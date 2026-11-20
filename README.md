@@ -53,6 +53,7 @@ cargo test --workspace
 ./target/debug/mcl dm-probe                   # TLS handshake with the relay
 ./target/debug/mcl kcp <hex>                  # decode a captured link datagram
 ./target/debug/mcl pcap capture.pcap          # summarise a capture
+./target/debug/mcl probe-link                 # send a keepalive to a live phone
 ./target/debug/mcl config --init              # write ~/.config/mcl/config.toml
 ./target/debug/mcl serve --once               # one discovery pass
 ./target/debug/mcl install                    # install the launchd agent

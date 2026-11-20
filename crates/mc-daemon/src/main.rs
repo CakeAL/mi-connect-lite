@@ -142,6 +142,12 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "probe-link" => {
+            if let Err(error) = probe_link(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "pcap" => {
             let Some(path) = args.get(1) else {
                 eprintln!("mcl: `pcap` needs a capture file");
@@ -1130,6 +1136,137 @@ fn show_tokens() -> Result<(), mc_identity::tokens::CacheError> {
                 ""
             }
         );
+    }
+    Ok(())
+}
+
+/// Sends a link keepalive to a discovered peer and prints whatever comes back.
+///
+/// This is the shortest possible test of the transport: one datagram out, any
+/// reply printed. It uses the same `Endpoint` the daemon does, so a reply proves
+/// the framing is right rather than only that the peer is reachable.
+fn probe_link(args: &[String]) -> Result<(), String> {
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let seconds: u64 = flag_value(args, "--seconds")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(10);
+    let config = load_config(args).map_err(|error| error.to_string())?;
+
+    let mut browser = mc_discovery::browser::Browser::new()
+        .map_err(|error| format!("cannot start discovery: {error}"))?
+        .with_interval(config.interval());
+    let deadline = Instant::now() + Duration::from_secs(seconds.min(30));
+    println!("looking for a peer with an address and a link port…");
+    let mut target = None;
+    while Instant::now() < deadline && target.is_none() {
+        browser.query_if_due().map_err(|error| error.to_string())?;
+        browser.poll().map_err(|error| error.to_string())?;
+        target = browser.peers().iter().find_map(|peer| {
+            let address = peer.addresses.first()?;
+            let port = peer.link_port()?;
+            Some((peer.did, std::net::SocketAddr::from((*address, port))))
+        });
+    }
+    let (did, address) = target.ok_or("no peer with an address and a link port")?;
+    println!("peer {did} at {address}");
+
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(|error| error.to_string())?;
+
+    let mut endpoint = mc_transport::endpoint::Endpoint::new();
+    let counter = endpoint.take_counter();
+    let body = mc_transport::endpoint::Endpoint::build_ping(counter);
+    let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_millis() as u32;
+    let datagram = endpoint
+        .send(&envelope, now)
+        .map_err(|error| error.to_string())?;
+    println!(
+        "-> {} bytes: {}",
+        datagram.len(),
+        datagram
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    socket
+        .send_to(&datagram, address)
+        .map_err(|error| error.to_string())?;
+
+    let mut buffer = [0_u8; 2048];
+    let mut bytes_in = 0_u64;
+    let mut datagrams_in = 0_u64;
+    let mut next_ping = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        // Keep talking: a peer that recognises us may start its own keepalive.
+        if Instant::now() >= next_ping {
+            let counter = endpoint.take_counter();
+            let body = mc_transport::endpoint::Endpoint::build_ping(counter);
+            let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
+            match endpoint.send(&envelope, now) {
+                Ok(datagram) => {
+                    println!("-> ping counter={counter} ({} bytes)", datagram.len());
+                    let _ = socket.send_to(&datagram, address);
+                }
+                Err(error) => println!("   cannot send: {error}"),
+            }
+            next_ping = Instant::now() + Duration::from_secs(5);
+        }
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) => {
+                datagrams_in += 1;
+                bytes_in += length as u64;
+                let head: String = buffer[..length.min(32)]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                println!("<- {} bytes from {from}: {head}", length);
+                // Parse first so the counters are visible even when the session
+                // will not accept the segment.
+                for segment in
+                    mc_proto::kcp::Segment::parse_all(&buffer[..length], mc_proto::kcp::CONV)
+                {
+                    println!(
+                        "   cmd={:?} frg={} wnd=0x{:04x} ts={} sn={} una={} len={}",
+                        segment.command,
+                        segment.fragment,
+                        segment.window,
+                        segment.timestamp,
+                        segment.sequence,
+                        segment.unacknowledged,
+                        segment.payload.len()
+                    );
+                }
+                let received = endpoint.receive(&buffer[..length], now);
+                match received {
+                    Ok(messages) => {
+                        for message in messages {
+                            println!(
+                                "   message kind={:?} len={}",
+                                message.kind,
+                                message.bytes.len()
+                            );
+                        }
+                    }
+                    Err(error) => println!("   cannot parse: {error}"),
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    println!("{datagrams_in} datagram(s), {bytes_in} byte(s) in reply");
+    if datagrams_in == 0 {
+        println!("no reply — an existing session is likely bound to the vendor app's port");
     }
     Ok(())
 }
