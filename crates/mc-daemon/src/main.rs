@@ -5,6 +5,9 @@
 //! inspectable; later milestones add `discover`, `import`, `receive` and
 //! `serve` subcommands on top of the same skeleton.
 
+mod config;
+mod service;
+
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -100,6 +103,31 @@ fn run_command(args: &[String]) -> ExitCode {
                 }
             }
         }
+        "config" => {
+            if let Err(error) = show_config(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "install" => {
+            if let Err(error) = install(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "uninstall" => {
+            if let Err(error) = uninstall() {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "serve" => {
+            if let Err(error) = serve(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "status" => show_status(),
         "account" => match show_account() {
             Ok(()) => {}
             Err(error) => {
@@ -213,6 +241,11 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!("    account     show the imported Xiaomi account material (redacted)");
+    println!("    config      show the configuration (--init writes a default file)");
+    println!("    install     install and load the launchd agent");
+    println!("    serve       run the background service (--once for a single pass)");
+    println!("    status      show service state");
+    println!("    uninstall   unload and remove the launchd agent");
     println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
     println!("    crates      list workspace crates and their responsibilities");
     println!("    discover    browse for lyra peers [--seconds N]");
@@ -833,4 +866,206 @@ fn summarize_capture(path: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Loads the configuration named by `--config`, or the default path.
+fn load_config(args: &[String]) -> Result<config::Config, config::ConfigError> {
+    let path = flag_value(args, "--config")
+        .map_or_else(config::Config::default_path, std::path::PathBuf::from);
+    config::Config::load(&path)
+}
+
+/// Prints the configuration, or writes a default one.
+fn show_config(args: &[String]) -> Result<(), String> {
+    let path = flag_value(args, "--config")
+        .map_or_else(config::Config::default_path, std::path::PathBuf::from);
+    if args.iter().any(|arg| arg == "--init") {
+        if path.exists() {
+            return Err(format!("{} already exists", path.display()));
+        }
+        let config = config::Config::default();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&path, config.to_toml()).map_err(|error| error.to_string())?;
+        println!("wrote {}", path.display());
+        return Ok(());
+    }
+    let config = config::Config::load(&path).map_err(|error| error.to_string())?;
+    println!("path        {}", path.display());
+    let device = config
+        .device_id()
+        .map_or_else(|_| "invalid".to_owned(), |did| did.to_text());
+    println!("device id   {device}");
+    println!("receive dir {}", config.receive_directory().display());
+    println!("interval    {} ms", config.discovery.interval_ms);
+    Ok(())
+}
+
+/// Writes the `LaunchAgent` and loads it.
+fn install(args: &[String]) -> Result<(), String> {
+    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+    let config_path = flag_value(args, "--config")
+        .map_or_else(config::Config::default_path, std::path::PathBuf::from);
+    let agent = service::agent_path();
+    if let Some(parent) = agent.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    if let Some(parent) = service::log_path().parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text = service::plist(&binary, &config_path);
+    std::fs::write(&agent, text).map_err(|error| error.to_string())?;
+    println!("wrote {}", agent.display());
+
+    // `launchctl bootstrap` is the modern spelling; fall back to `load`.
+    let status = std::process::Command::new("/bin/launchctl")
+        .args([
+            "bootstrap",
+            &format!("gui/{}", user_id()),
+            &agent.display().to_string(),
+        ])
+        .status();
+    let bootstrapped = matches!(&status, Ok(exit) if exit.success());
+    if bootstrapped {
+        let fallback = std::process::Command::new("/bin/launchctl")
+            .args(["load", "-w", &agent.display().to_string()])
+            .status();
+        let loaded = fallback.is_ok_and(|exit| exit.success());
+        println!("launchctl bootstrap failed, load: {loaded}");
+    } else {
+        println!("launchctl bootstrap: ok");
+    }
+    println!("log         {}", service::log_path().display());
+    Ok(())
+}
+
+/// Unloads and removes the `LaunchAgent`.
+fn uninstall() -> Result<(), String> {
+    let agent = service::agent_path();
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args([
+            "bootout",
+            &format!("gui/{}", user_id()),
+            &agent.display().to_string(),
+        ])
+        .status();
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["unload", "-w", &agent.display().to_string()])
+        .status();
+    match std::fs::remove_file(&agent) {
+        Ok(()) => println!("removed {}", agent.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            println!("no agent at {}", agent.display());
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(())
+}
+
+/// The current user's uid, for launchctl's `gui/<uid>` domain.
+fn user_id() -> u32 {
+    // `id -u` avoids pulling in a libc dependency for one number.
+    std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(501)
+}
+
+/// Reports whether the agent is loaded and whether the log exists.
+fn show_status() {
+    let agent = service::agent_path();
+    println!(
+        "agent       {}{}",
+        agent.display(),
+        if agent.exists() { "" } else { " (absent)" }
+    );
+    let listed = std::process::Command::new("/bin/launchctl")
+        .args(["list", service::LABEL])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    println!("loaded      {listed}");
+    let log = service::log_path();
+    println!(
+        "log         {}{}",
+        log.display(),
+        match std::fs::metadata(&log) {
+            Ok(meta) => format!(" ({} bytes)", meta.len()),
+            Err(_) => " (absent)".to_owned(),
+        }
+    );
+}
+
+/// Runs the background service.
+///
+/// Without the link keys this cannot receive files yet, so a pass advertises this
+/// Mac, browses for peers, and reports what it sees. That is the honest amount of
+/// work this build can do unattended.
+fn serve(args: &[String]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let config = load_config(args).map_err(|error| error.to_string())?;
+    let once = args.iter().any(|arg| arg == "--once");
+    let interval = config.interval();
+    let device_id = config.device_id().map_err(|error| error.to_string())?;
+
+    let log_path = service::log_path();
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|error| error.to_string())?;
+    let stamp = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    };
+    let mut note = |line: &str| {
+        let _ = writeln!(log, "[{}] {line}", stamp());
+        let _ = log.flush();
+    };
+
+    note(&format!(
+        "serve start device={} receive={} interval={}ms",
+        device_id,
+        config.receive_directory().display(),
+        config.discovery.interval_ms
+    ));
+
+    let mut browser = mc_discovery::browser::Browser::new()
+        .map_err(|error| format!("cannot start discovery: {error}"))?
+        .with_interval(interval);
+    note(&format!(
+        "discovery on {} interface(s)",
+        browser.interfaces().len()
+    ));
+
+    let mut reported: Vec<mc_proto::did::DidShort> = Vec::new();
+    loop {
+        browser.query_if_due().map_err(|error| error.to_string())?;
+        browser.poll().map_err(|error| error.to_string())?;
+        for peer in browser.peers().iter() {
+            if reported.contains(&peer.did) {
+                continue;
+            }
+            note(&format!(
+                "peer {} model={:?} host={:?} reachable={}",
+                peer.did,
+                peer.model_name(),
+                peer.host,
+                peer.is_reachable()
+            ));
+            reported.push(peer.did);
+        }
+        if once {
+            note("serve stop (--once)");
+            return Ok(());
+        }
+    }
 }

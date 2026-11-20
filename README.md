@@ -19,7 +19,7 @@ in Rust so the whole thing can live in a background daemon.
 | M4 | `mc-transport`: KCP codecs, envelope, ARQ, reassembly, auth-channel framing | in progress (link keys unknown) |
 | M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
 | M6 | `mc-express`: receive files end to end | pending |
-| M7 | `mc-daemon`: launchd background service | pending |
+| M7 | `mc-daemon`: config, launchd agent, `serve` | done (receive still waits on link keys) |
 | M8 | `mc-express`: send files to the phone | pending |
 | M9 | `mc-clipboard`: cross-device clipboard sync | pending |
 
@@ -52,6 +52,9 @@ cargo test --workspace
 ./target/debug/mcl dm-probe                   # TLS handshake with the relay
 ./target/debug/mcl kcp <hex>                  # decode a captured link datagram
 ./target/debug/mcl pcap capture.pcap          # summarise a capture
+./target/debug/mcl config --init              # write ~/.config/mcl/config.toml
+./target/debug/mcl serve --once               # one discovery pass
+./target/debug/mcl install                    # install the launchd agent
 ./target/debug/mcl bind --really --listen 30  # mint a token, bind, read messages
 ```
 
