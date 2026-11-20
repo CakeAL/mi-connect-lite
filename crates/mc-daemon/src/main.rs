@@ -244,14 +244,16 @@ fn discover(seconds: u64) -> std::io::Result<()> {
             if announced.contains(&peer.did) {
                 continue;
             }
+            let appdata = peer.appdata.as_ref().map_or_else(
+                || "-".to_owned(),
+                |data| format!("{}B {}", data.len(), hex(data.as_bytes())),
+            );
             println!(
                 "{}  host={} port={} appdata={} addrs={:?} reachable={}",
                 peer.did,
                 peer.host.as_deref().unwrap_or("-"),
                 peer.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
-                peer.appdata
-                    .as_ref()
-                    .map_or_else(|| "-".to_owned(), |data| format!("{}B", data.len())),
+                appdata,
                 peer.addresses,
                 peer.is_reachable()
             );
