@@ -27,6 +27,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a single read may block.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Read timeout used while the TLS handshake is in flight.
+const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How many handshake rounds to allow before giving up.
+const HANDSHAKE_ROUNDS: usize = 20;
+
 /// Something that went wrong talking to the relay.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -60,7 +66,8 @@ pub enum SessionError {
 
 /// A live connection to the relay.
 pub struct Connection {
-    stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    conn: rustls::ClientConnection,
+    socket: TcpStream,
     buffer: Vec<u8>,
     next_id: u64,
     user_id: u64,
@@ -122,7 +129,8 @@ impl Connection {
         socket.set_nodelay(true)?;
 
         let mut this = Self {
-            stream: rustls::StreamOwned::new(connection, socket),
+            conn: connection,
+            socket,
             buffer: Vec::new(),
             next_id: 1,
             user_id,
@@ -140,47 +148,94 @@ impl Connection {
 
     /// Drives the TLS handshake to completion.
     ///
-    /// rustls only advances the handshake when the stream is used, so a client
-    /// that merely opens a connection would report itself as still handshaking.
+    /// I/O is done by hand rather than through `StreamOwned` because rustls will
+    /// block on a read while merely flushing, and with a read timeout on the
+    /// socket that turns a harmless post-handshake ticket into a timed-out write.
     fn finish_handshake(&mut self) -> Result<(), SessionError> {
-        let mut rounds = 0;
-        while self.stream.conn.is_handshaking() {
-            rounds += 1;
-            if rounds > 8 {
-                return Err(SessionError::Tls("handshake did not complete".to_owned()));
+        // A short timeout keeps a stalled handshake from taking the full read
+        // timeout; it is restored once the session is up.
+        self.socket.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT))?;
+        let result = (|| {
+            for _ in 0..HANDSHAKE_ROUNDS {
+                if !self.conn.is_handshaking() {
+                    return Ok(());
+                }
+                self.drive_io()?;
             }
-            self.stream
-                .conn
-                .complete_io(&mut self.stream.sock)
-                .map_err(SessionError::Io)?;
+            if self.conn.is_handshaking() {
+                Err(SessionError::Tls("handshake did not complete".to_owned()))
+            } else {
+                Ok(())
+            }
+        })();
+        self.socket.set_read_timeout(Some(READ_TIMEOUT))?;
+        result
+    }
+
+    /// Moves whatever rustls currently has queued in both directions.
+    ///
+    /// A socket timeout is reported as "no data yet" rather than as an error:
+    /// `SO_RCVTIMEO` surfaces as `WouldBlock`, and `read_tls` reports zero bytes
+    /// both for a closed peer and for a socket that simply had nothing ready.
+    fn drive_io(&mut self) -> Result<(), SessionError> {
+        while self.conn.wants_write() {
+            match self.conn.write_tls(&mut self.socket) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if is_idle(&error) => break,
+                Err(error) => return Err(SessionError::Io(error)),
+            }
         }
-        Ok(())
+        match self.conn.read_tls(&mut self.socket) {
+            Ok(0) => Ok(()),
+            Ok(_) => {
+                self.conn
+                    .process_new_packets()
+                    .map_err(|error| SessionError::Tls(error.to_string()))?;
+                // `reader()` reports `WouldBlock` once it has no plaintext left,
+                // so drain it until it says so rather than reading to end.
+                let mut chunk = [0_u8; 8192];
+                loop {
+                    match self.conn.reader().read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                        Err(error) if is_idle(&error) => break,
+                        Err(error) => return Err(SessionError::Io(error)),
+                    }
+                }
+                Ok(())
+            }
+            Err(error) if is_idle(&error) => Ok(()),
+            Err(error) => Err(SessionError::Io(error)),
+        }
     }
 
     /// The TLS protocol version the handshake settled on, once connected.
     #[must_use]
     pub fn protocol_version(&self) -> Option<rustls::ProtocolVersion> {
-        self.stream.conn.protocol_version()
+        self.conn.protocol_version()
     }
 
     /// The negotiated cipher suite, once connected.
     #[must_use]
     pub fn cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
-        self.stream.conn.negotiated_cipher_suite()
+        self.conn.negotiated_cipher_suite()
     }
 
     /// Whether the transport has finished its handshake.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        !self.stream.conn.is_handshaking()
+        !self.conn.is_handshaking()
     }
 
     /// Sends one packet.
     pub fn send(&mut self, packet: &Packet) -> Result<(), SessionError> {
         let bytes = packet.to_vec();
-        self.stream.write_all(&bytes)?;
-        self.stream.flush()?;
-        Ok(())
+        self.conn
+            .writer()
+            .write_all(&bytes)
+            .map_err(SessionError::Io)?;
+        self.drive_io()
     }
 
     /// Sends the heartbeat the vendor client uses to keep the session alive.
@@ -192,10 +247,10 @@ impl Connection {
         self.send(&Packet::new(request.encode(), Vec::new()))
     }
 
-    /// Reads the next packet, blocking until one arrives.
+    /// Reads the next packet, blocking until one arrives or the deadline passes.
     pub fn recv(&mut self) -> Result<Packet, SessionError> {
+        let deadline = std::time::Instant::now() + READ_TIMEOUT;
         loop {
-            // Try whatever is already buffered before reading more.
             if !self.buffer.is_empty() {
                 match Packet::parse(&self.buffer) {
                     Ok((packet, used)) => {
@@ -206,15 +261,13 @@ impl Connection {
                     Err(other) => return Err(SessionError::Frame(other)),
                 }
             }
-            let mut chunk = [0_u8; 16 * 1024];
-            let read = self.stream.read(&mut chunk)?;
-            if read == 0 {
+            if std::time::Instant::now() >= deadline {
                 return Err(SessionError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "relay closed the connection",
+                    io::ErrorKind::TimedOut,
+                    "relay did not answer",
                 )));
             }
-            self.buffer.extend_from_slice(&chunk[..read]);
+            self.drive_io()?;
         }
     }
 
@@ -308,6 +361,14 @@ impl Connection {
             .map_or(0, |since| since.as_millis());
         format!("mcl_{stamp}_{id}")
     }
+}
+
+/// Whether an I/O error only means "nothing was ready".
+fn is_idle(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
 }
 
 /// Connects to the first address of `host` that accepts, in resolution order.

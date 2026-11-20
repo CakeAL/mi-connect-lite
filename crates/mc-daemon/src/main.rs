@@ -107,7 +107,7 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        "dm-probe" => match dm_probe() {
+        "dm-probe" => match dm_probe(args.iter().any(|arg| arg == "--bind-dummy")) {
             Ok(()) => {}
             Err(error) => {
                 eprintln!("mcl: dm-probe failed: {error}");
@@ -461,7 +461,7 @@ fn mint_token(sid: &str, really: bool) -> Result<(), mc_identity::account::Accou
 }
 
 /// Connects to the cloud relay and reports the TLS handshake. Uses no credential.
-fn dm_probe() -> Result<(), mc_identity::dm::client::SessionError> {
+fn dm_probe(bind_dummy: bool) -> Result<(), mc_identity::dm::client::SessionError> {
     use mc_identity::dm;
     let pinned: Option<std::net::SocketAddr> = std::env::var("MCL_DM_ADDR")
         .ok()
@@ -487,6 +487,27 @@ fn dm_probe() -> Result<(), mc_identity::dm::client::SessionError> {
     if let Some(suite) = connection.cipher_suite() {
         println!("cipher      {:?}", suite.suite());
     }
+    if bind_dummy {
+        // A deliberately invalid token: the point is to see whether the relay
+        // parses our bind message well enough to reject it with a structured
+        // verdict, which is the only way to check the encoding without spending a
+        // real credential.
+        println!("bind        sending CBIND with an invalid token");
+        let mut connection = connection;
+        match connection.bind(
+            "invalid-token-for-encoding-check",
+            "",
+            "mcl",
+            "macOS",
+            "0F1E2D3C",
+            "zh_CN",
+        ) {
+            Ok(reply) => println!("bind        unexpectedly accepted: {reply:?}"),
+            Err(error) => println!("bind        rejected: {error}"),
+        }
+        return Ok(());
+    }
     println!("no packets sent");
+    drop(connection);
     Ok(())
 }
