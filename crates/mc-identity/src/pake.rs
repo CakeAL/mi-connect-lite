@@ -22,6 +22,7 @@
 //! This module therefore implements the parts that are fixed and testable, and
 //! takes the transcript as arguments.
 
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
@@ -39,6 +40,9 @@ pub const KEY_LEN: usize = 64;
 
 /// Shortest password `computeGValue` accepts before it throws.
 pub const MIN_PASSWORD: usize = 16;
+
+/// Label that personalises the private-key expansion.
+pub const LABEL_PRIVATE: &[u8] = b"CPaceDerive";
 
 /// Something that went wrong deriving a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -63,6 +67,32 @@ pub fn generator_scalar(password: &[u8], label: &[u8]) -> Result<[u8; SCALAR_LEN
     let mut out = [0_u8; SCALAR_LEN];
     out.copy_from_slice(&digest);
     Ok(out)
+}
+
+/// Clamps a 32-byte scalar the way X25519 requires.
+///
+/// The vendor does this to the random bytes it draws before expanding them, so
+/// the clamping has to happen at the same point: clamping afterwards would give a
+/// different scalar.
+pub fn clamp_scalar(bytes: &mut [u8; SCALAR_LEN]) {
+    bytes[0] &= 0xF8;
+    bytes[SCALAR_LEN - 1] = (bytes[SCALAR_LEN - 1] & 0x3F) | 0x40;
+}
+
+/// Derives the X25519 private scalar from a random salt and the generator.
+///
+/// `hkdfExpand` in the vendor code is HKDF with HMAC-SHA-256 — the algorithm
+/// number in `CCHmacInit` is 2 — seeded with the clamped random bytes as input
+/// keying material and the generator `g` as the salt.
+#[must_use]
+pub fn derive_private(random: &[u8; SCALAR_LEN], generator: &[u8; SCALAR_LEN]) -> [u8; SCALAR_LEN] {
+    let mut salt = *random;
+    clamp_scalar(&mut salt);
+    let hk = Hkdf::<Sha256>::new(Some(generator), &salt);
+    let mut out = [0_u8; SCALAR_LEN];
+    hk.expand(LABEL_PRIVATE, &mut out)
+        .expect("32 bytes is a valid HKDF-SHA-256 output length");
+    out
 }
 
 /// Derives the session key from the transcript.
@@ -217,6 +247,35 @@ mod tests {
         assert_eq!(
             hex(&tag),
             "88dd08179aa2452233c6e8f5d5a90ef90f92f2aebc73d1446ec2b4ad55f0a6c1f9fd91e120c4e3630dd892351537fd3531121cf89cb653c6c7c09727cde4f156"
+        );
+    }
+
+    // Vector computed with an independent implementation of the vendor's steps:
+    // clamp, then HKDF-SHA-256 with the generator as salt and 'CPaceDerive' as
+    // the info string.
+
+    #[test]
+    fn clamping_matches_the_x25519_rules() {
+        let mut scalar = [0xFF_u8; SCALAR_LEN];
+        clamp_scalar(&mut scalar);
+        assert_eq!(scalar[0], 0xF8, "low three bits cleared");
+        assert_eq!(scalar[SCALAR_LEN - 1], 0x7F, "bit 6 set, bit 7 cleared");
+    }
+
+    #[test]
+    fn the_private_scalar_is_expanded_from_the_generator() {
+        let random: [u8; SCALAR_LEN] = core::array::from_fn(|i| i as u8);
+        let generator: [u8; SCALAR_LEN] = {
+            let bytes = [
+                0xcd, 0xcb, 0x46, 0x6b, 0x79, 0xf6, 0x17, 0x00, 0xe9, 0xb0, 0xbe, 0x48, 0x8c, 0xfe,
+                0x69, 0xf6, 0x16, 0x16, 0x6d, 0x5a, 0x6b, 0x5c, 0xdd, 0x87, 0x9b, 0x19, 0x55, 0xe8,
+                0x5b, 0x9e, 0x39, 0x1a,
+            ];
+            bytes
+        };
+        assert_eq!(
+            hex(&derive_private(&random, &generator)),
+            "5243dd41cc281bb79d42f0bef96ab2e84c5d26d45ac0e1d98996827728558d8f"
         );
     }
 
