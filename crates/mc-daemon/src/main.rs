@@ -1821,6 +1821,7 @@ fn listen(args: &[String]) -> Result<(), String> {
 /// The phone lists computers it has heard from by name, so a client that greets once
 /// and exits appears in its share sheet and then cannot be reached. This keeps a
 /// fixed port bound and the session answered for as long as it runs.
+#[allow(clippy::too_many_lines)]
 fn device(args: &[String]) -> Result<(), String> {
     use std::net::UdpSocket;
     use std::time::{Duration, Instant};
