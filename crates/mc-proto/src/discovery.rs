@@ -471,7 +471,7 @@ mod tests {
 
         // This is the base64 a TXT record would carry.
         let b64 = advert.to_base64(other, "mcl");
-        assert!(!b64.is_empty());
+        assert_ne!(b64.len(), 0);
         let decoded = {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD
