@@ -1,0 +1,61 @@
+# mi-connect-lite
+
+A minimal Rust reimplementation of Xiaomi's **HyperConnect (`lyra`)** protocol, so a Mac can
+receive files from a Xiaomi phone's native share sheet, send files back, and share the
+clipboard — without running the Electron `小米互联服务.app`.
+
+The vendor app is ~24% CPU on this machine and 99% of that is Electron's GPU/renderer
+processes; the native protocol stack itself costs 0.4%. This project rebuilds the protocol
+in Rust so the whole thing can live in a background daemon.
+
+## Status
+
+| Milestone | Scope | State |
+| --- | --- | --- |
+| M0 | workspace scaffold | done |
+| M1 | `mc-proto`: TLV, frame headers, mDNS app data codecs | pending |
+| M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | pending |
+| M3 | `mc-identity`: trust material import, device identity | pending |
+| M4 | `mc-transport`: TCP endpoint, reliable delivery, frame encryption | pending |
+| M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
+| M6 | `mc-express`: receive files end to end | pending |
+| M7 | `mc-daemon`: launchd background service | pending |
+| M8 | `mc-express`: send files to the phone | pending |
+| M9 | `mc-clipboard`: cross-device clipboard sync | pending |
+
+## Layout
+
+```
+crates/
+  mc-proto/       pure wire codecs, no I/O
+  mc-discovery/   mDNS `_lyra-mdns._udp` browse + advertise
+  mc-identity/    device identity and trust material
+  mc-transport/   TCP endpoints, reliable delivery, frame encryption
+  mc-channel/     service channel lifecycle
+  mc-express/     file transfer
+  mc-clipboard/   universalClipboard bridge
+  mc-ble/         CoreBluetooth scanning of FC66 advertisements
+  mc-daemon/      the `mcl` binary
+```
+
+## Build
+
+```sh
+cargo build --workspace
+cargo test --workspace
+./target/debug/mcl crates
+```
+
+## Research
+
+- [`docs/exploration-report.md`](docs/exploration-report.md) — local reverse-engineering of the
+  installed app: which protocol stack macOS actually uses, the `CoreBluetooth` advertising
+  constraint, the log/keychain evidence trail.
+- [`docs/research-tandem.md`](docs/research-tandem.md) — the legacy MiShare PC-mode protocol
+  (a different stack; useful context on why it is not reachable from macOS).
+- [`docs/research-chatgpt.md`](docs/research-chatgpt.md) — prior reverse-engineering notes on
+  the same legacy stack.
+
+## License
+
+MIT.

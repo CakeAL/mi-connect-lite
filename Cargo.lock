@@ -3,5 +3,47 @@
 version = 4
 
 [[package]]
-name = "mi-connect-lite"
+name = "mc-ble"
+version = "0.1.0"
+
+[[package]]
+name = "mc-channel"
+version = "0.1.0"
+
+[[package]]
+name = "mc-clipboard"
+version = "0.1.0"
+
+[[package]]
+name = "mc-daemon"
+version = "0.1.0"
+dependencies = [
+ "mc-ble",
+ "mc-channel",
+ "mc-clipboard",
+ "mc-discovery",
+ "mc-express",
+ "mc-identity",
+ "mc-proto",
+ "mc-transport",
+]
+
+[[package]]
+name = "mc-discovery"
+version = "0.1.0"
+
+[[package]]
+name = "mc-express"
+version = "0.1.0"
+
+[[package]]
+name = "mc-identity"
+version = "0.1.0"
+
+[[package]]
+name = "mc-proto"
+version = "0.1.0"
+
+[[package]]
+name = "mc-transport"
 version = "0.1.0"

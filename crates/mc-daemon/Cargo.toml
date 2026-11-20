@@ -1,0 +1,25 @@
+[package]
+name = "mc-daemon"
+description = "Background daemon binary that ties the protocol crates together."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mcl"
+path = "src/main.rs"
+
+[dependencies]
+mc-proto.workspace = true
+mc-discovery.workspace = true
+mc-identity.workspace = true
+mc-transport.workspace = true
+mc-channel.workspace = true
+mc-express.workspace = true
+mc-clipboard.workspace = true
+mc-ble.workspace = true
+
+[lints]
+workspace = true

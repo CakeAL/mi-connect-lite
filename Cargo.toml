@@ -1,6 +1,51 @@
-[package]
-name = "mi-connect-lite"
+[workspace]
+resolver = "3"
+members = [
+    "crates/mc-proto",
+    "crates/mc-discovery",
+    "crates/mc-identity",
+    "crates/mc-transport",
+    "crates/mc-channel",
+    "crates/mc-express",
+    "crates/mc-clipboard",
+    "crates/mc-ble",
+    "crates/mc-daemon",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/cakeal/mi-connect-lite"
+rust-version = "1.85"
 
-[dependencies]
+[workspace.dependencies]
+# Internal crates
+mc-proto = { path = "crates/mc-proto" }
+mc-discovery = { path = "crates/mc-discovery" }
+mc-identity = { path = "crates/mc-identity" }
+mc-transport = { path = "crates/mc-transport" }
+mc-channel = { path = "crates/mc-channel" }
+mc-express = { path = "crates/mc-express" }
+mc-clipboard = { path = "crates/mc-clipboard" }
+mc-ble = { path = "crates/mc-ble" }
+
+# Shared third-party dependencies. Crates opt in to what they need; entries
+# are added per milestone as the protocol surface grows.
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

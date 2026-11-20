@@ -1,0 +1,13 @@
+[package]
+name = "mc-discovery"
+description = "mDNS discovery and advertisement for the _lyra-mdns._udp service, plus the peer device model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
