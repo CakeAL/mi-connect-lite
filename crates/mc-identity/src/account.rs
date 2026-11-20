@@ -146,12 +146,12 @@ fn redact(value: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn read_service(service: &str) -> Result<Option<Vec<u8>>, AccountError> {
+pub(crate) fn read_service(service: &str) -> Result<Option<Vec<u8>>, AccountError> {
     platform::read_service(service)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_service(_service: &str) -> Result<Option<Vec<u8>>, AccountError> {
+pub(crate) fn read_service(_service: &str) -> Result<Option<Vec<u8>>, AccountError> {
     Err(AccountError::Unsupported)
 }
 
