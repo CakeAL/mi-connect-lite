@@ -27,7 +27,7 @@
 //! implemented yet, so [`Endpoint::send`] refuses anything that does not fit one
 //! segment rather than guessing at the fragment numbering.
 
-use mc_proto::kcp::{CONV, Command, HEADER_LEN, Segment};
+use mc_proto::kcp::{CONV, HEADER_LEN, Segment};
 use mc_proto::pb::{self, Encoder};
 
 use crate::fragment::{Fragment, Reassembler};
@@ -39,6 +39,12 @@ pub const VARIANT_PING: u64 = 4;
 
 /// Variant number of a keepalive answer.
 pub const VARIANT_PONG: u64 = 5;
+
+/// Value marking a keepalive as a request.
+pub const REQUEST_ROLE: u64 = 1;
+
+/// Value marking a keepalive as an answer.
+pub const ANSWER_ROLE: u64 = 2;
 
 /// Outer field every keepalive body nests under, twice.
 const NESTING_FIELD: u32 = 2;
@@ -54,6 +60,9 @@ const PONG_COUNTER_FIELD: u32 = 7;
 
 /// Field inside the counter message holding the echo.
 const ECHO_FIELD: u32 = 3;
+
+/// Field inside the counter message marking a request (`1`) or an answer (`2`).
+const ROLE_FIELD: u32 = 2;
 
 /// Largest message this endpoint will send in one go.
 pub const MAX_MESSAGE: usize = MAX_PAYLOAD - HEADER_LEN;
@@ -148,17 +157,21 @@ impl Endpoint {
     }
 
     /// Builds a keepalive answer body carrying `counter` and echoing `echo`.
+    ///
+    /// The counter message marks itself as an answer with `2`; a `1` there means
+    /// "request". Sending an answer marked as a request is what made a real phone
+    /// keep repeating its own keepalive: it never saw its question answered.
     #[must_use]
     pub fn build_pong(counter: u64, echo: u64) -> Vec<u8> {
         let mut counter_message = Encoder::new();
         counter_message
             .varint(1, counter)
-            .varint(2, 1)
+            .varint(ROLE_FIELD, ANSWER_ROLE)
             .varint(ECHO_FIELD, echo);
         let mut inner = Encoder::new();
         inner
-            .varint(VARIANT_FIELD, VARIANT_PONG)
-            .bytes(PONG_COUNTER_FIELD, counter_message.as_slice());
+            .varint(VARIANT_FIELD, VARIANT_PING)
+            .bytes(PING_COUNTER_FIELD, counter_message.as_slice());
         nest(inner.as_slice())
     }
 
@@ -255,13 +268,17 @@ impl Endpoint {
         Ok(out)
     }
 
-    /// Builds an acknowledgement datagram for everything received so far.
-    pub fn acknowledgements(&mut self, now: u32) -> Result<Vec<u8>, EndpointError> {
+    /// Collects everything the session owes the peer — acknowledgements,
+    /// retransmissions and new data — as one datagram.
+    ///
+    /// Calling this after `receive` is what stops a peer repeating itself: a sender
+    /// with no acknowledgement keeps retransmitting, and a keepalive storm is the
+    /// visible symptom.
+    pub fn flush(&mut self, now: u32) -> Result<Vec<u8>, EndpointError> {
+        let segments = self.session.flush(now)?;
         let mut out = Vec::new();
-        for segment in self.session.flush(now)? {
-            if segment.command == Command::Ack {
-                out.extend_from_slice(&segment.to_vec());
-            }
+        for segment in segments {
+            out.extend_from_slice(&segment.to_vec());
         }
         Ok(out)
     }
@@ -288,6 +305,25 @@ fn nest(inner: &[u8]) -> Vec<u8> {
     level_one.into_vec()
 }
 
+/// Reads the counter a keepalive carries.
+///
+/// Variant 4 keeps it in inner field 6, variant 5 in inner field 7; both nest the
+/// counter message the same way, with the value in its field 1.
+#[must_use]
+pub fn keepalive_counter(body: &[u8]) -> Option<u64> {
+    let variant = keepalive_variant(body)?;
+    let outer = pb::decode(body).ok()?;
+    let level_one = pb::decode(pb::bytes(&outer, NESTING_FIELD)?).ok()?;
+    let level_two = pb::decode(pb::bytes(&level_one, NESTING_FIELD)?).ok()?;
+    let counter_field = if variant == VARIANT_PONG {
+        PONG_COUNTER_FIELD
+    } else {
+        PING_COUNTER_FIELD
+    };
+    let counter = pb::decode(pb::bytes(&level_two, counter_field)?).ok()?;
+    pb::varint(&counter, 1)
+}
+
 /// Reads the variant of a keepalive body.
 #[must_use]
 pub fn keepalive_variant(body: &[u8]) -> Option<u64> {
@@ -300,12 +336,18 @@ pub fn keepalive_variant(body: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mc_proto::kcp::Command;
 
     /// Captured from the phone: a variant-4 keepalive, envelope included.
     const CAPTURED_PING: &str = "09040014120e120c1004320808ceb5cca2011001";
 
-    /// Captured from the vendor app: the variant-5 answer to it.
-    const CAPTURED_PONG: &str = "0904001a1214121210053a0e08f4d5b28201100118ceb5cca201";
+    /// Captured from the vendor app: its answer to a phone keepalive.
+    ///
+    /// Note what marks it as an answer: variant 4 (not 5), the counter in inner
+    /// field 6 (not 7), and `field 2 = 2` inside the counter message. Sending the
+    /// same body with `field 2 = 1` is a request, and a phone that receives it
+    /// keeps repeating its own keepalive because its question went unanswered.
+    const CAPTURED_PONG: &str = "0904001a121412121004320e0883f2de8201100218f0d1f8a201";
 
     /// The whole datagram the phone sent, KCP header included.
     const CAPTURED_PING_DATAGRAM: &str =
@@ -327,8 +369,27 @@ mod tests {
     #[test]
     fn building_a_pong_reproduces_the_captured_bytes() {
         let envelope =
-            Endpoint::keepalive_envelope(&Endpoint::build_pong(273_459_956, 340_990_670));
+            Endpoint::keepalive_envelope(&Endpoint::build_pong(274_184_451, 341_715_184));
         assert_eq!(envelope, from_hex(CAPTURED_PONG));
+    }
+
+    #[test]
+    fn a_pong_marks_itself_as_an_answer() {
+        let body = Endpoint::build_pong(1, 2);
+        let (envelope, _) = Envelope::parse(&Endpoint::keepalive_envelope(&body)).expect("parses");
+        let outer = mc_proto::pb::decode(&envelope.body).expect("outer");
+        let level_one = mc_proto::pb::decode(mc_proto::pb::bytes(&outer, 2).unwrap()).expect("one");
+        let level_two =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&level_one, 2).unwrap()).expect("two");
+        // Variant 4 with the counter message in field 6, as the vendor answers.
+        assert_eq!(mc_proto::pb::varint(&level_two, 2), Some(VARIANT_PING));
+        let counter =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&level_two, 6).unwrap()).expect("counter");
+        assert_eq!(
+            mc_proto::pb::varint(&counter, ROLE_FIELD),
+            Some(ANSWER_ROLE)
+        );
+        assert_eq!(mc_proto::pb::varint(&counter, ECHO_FIELD), Some(2));
     }
 
     #[test]
@@ -337,9 +398,10 @@ mod tests {
             keepalive_variant(&Endpoint::build_ping(1)),
             Some(VARIANT_PING)
         );
+        // An answer keeps variant 4 and is distinguished by its counter message.
         assert_eq!(
             keepalive_variant(&Endpoint::build_pong(2, 1)),
-            Some(VARIANT_PONG)
+            Some(VARIANT_PING)
         );
     }
 
@@ -354,6 +416,23 @@ mod tests {
         assert_eq!(messages[0].bytes, from_hex(CAPTURED_PING));
         let body = messages[0].keepalive_body().expect("body");
         assert_eq!(keepalive_variant(&body), Some(VARIANT_PING));
+    }
+
+    #[test]
+    fn the_counter_round_trips_through_both_variants() {
+        assert_eq!(
+            keepalive_counter(&Endpoint::build_ping(340_990_670)),
+            Some(340_990_670)
+        );
+        assert_eq!(
+            keepalive_counter(&Endpoint::build_pong(273_459_956, 340_990_670)),
+            Some(273_459_956)
+        );
+        // The captured bodies must yield their counters too.
+        let (captured, _) = Envelope::parse(&from_hex(CAPTURED_PING)).expect("parses");
+        assert_eq!(keepalive_counter(&captured.body), Some(340_990_670));
+        // A body that is not a keepalive yields nothing rather than a wrong number.
+        assert_eq!(keepalive_counter(b"\x12\x00"), None);
     }
 
     #[test]

@@ -1286,6 +1286,12 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                     );
                 }
                 let received = endpoint.receive(&buffer[..length], now);
+                // Acknowledge immediately; without this the peer retransmits.
+                if let Ok(reply) = endpoint.flush(now) {
+                    if !reply.is_empty() {
+                        let _ = socket.send_to(&reply, address);
+                    }
+                }
                 match received {
                     Ok(messages) => {
                         for message in messages {
@@ -1309,6 +1315,25 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                                     if message.bytes.len() > 60 {
                                         println!("      raw: {}", hex_head(&message.bytes, 260));
                                     }
+                                    // Answer the peer's keepalive so the session stays up.
+                                    if let Some(counter) = message
+                                        .keepalive_body()
+                                        .as_deref()
+                                        .and_then(mc_transport::endpoint::keepalive_counter)
+                                    {
+                                        let own = endpoint.take_counter();
+                                        let body = mc_transport::endpoint::Endpoint::build_pong(
+                                            own, counter,
+                                        );
+                                        let envelope =
+                                            mc_transport::endpoint::Endpoint::keepalive_envelope(
+                                                &body,
+                                            );
+                                        if let Ok(reply) = endpoint.send(&envelope, now) {
+                                            let _ = socket.send_to(&reply, address);
+                                            println!("   -> pong echo={counter}");
+                                        }
+                                    }
                                 }
                                 Err(_) => {
                                     let variant = message
@@ -1323,6 +1348,25 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                                     );
                                     if message.bytes.len() > 60 {
                                         println!("      raw: {}", hex_head(&message.bytes, 260));
+                                    }
+                                    // Answer the peer's keepalive so the session stays up.
+                                    if let Some(counter) = message
+                                        .keepalive_body()
+                                        .as_deref()
+                                        .and_then(mc_transport::endpoint::keepalive_counter)
+                                    {
+                                        let own = endpoint.take_counter();
+                                        let body = mc_transport::endpoint::Endpoint::build_pong(
+                                            own, counter,
+                                        );
+                                        let envelope =
+                                            mc_transport::endpoint::Endpoint::keepalive_envelope(
+                                                &body,
+                                            );
+                                        if let Ok(reply) = endpoint.send(&envelope, now) {
+                                            let _ = socket.send_to(&reply, address);
+                                            println!("   -> pong echo={counter}");
+                                        }
                                     }
                                 }
                             }
