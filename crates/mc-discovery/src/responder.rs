@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use hickory_proto::op::{Message, MessageType};
 use hickory_proto::rr::{Name, RecordType};
 use mc_proto::did::DidShort;
-use mc_proto::discovery::{ADVERTISED_PORT, AppData};
+use mc_proto::discovery::{ADVERTISED_PORT, TxtRecord};
 
 use crate::socket::MdnsSocket;
 use crate::wire;
@@ -45,17 +45,17 @@ pub struct Responder {
     instance: Name,
     host: Name,
     addresses: Vec<std::net::Ipv4Addr>,
-    appdata: AppData,
+    txt: TxtRecord,
     last_announce: Option<Instant>,
     buffer: Vec<u8>,
 }
 
 impl Responder {
     /// Publishes `did` with the given `appdata` payload.
-    pub fn new(did: DidShort, appdata: AppData) -> io::Result<Self> {
+    pub fn new(did: DidShort, txt: TxtRecord) -> io::Result<Self> {
         let socket = MdnsSocket::bind()?;
         let addresses = crate::socket::local_ipv4();
-        Self::with_socket(socket, did, appdata, addresses)
+        Self::with_socket(socket, did, txt, addresses)
     }
 
     /// Builds a responder on an existing socket. Split out so tests can avoid
@@ -63,7 +63,7 @@ impl Responder {
     fn with_socket(
         socket: MdnsSocket,
         did: DidShort,
-        appdata: AppData,
+        txt: TxtRecord,
         addresses: Vec<std::net::Ipv4Addr>,
     ) -> io::Result<Self> {
         let instance = Name::from_str(&did.mdns_instance()).map_err(to_io)?;
@@ -74,7 +74,7 @@ impl Responder {
             instance,
             host,
             addresses,
-            appdata,
+            txt,
             last_announce: None,
             buffer: vec![0; READ_BUFFER],
         })
@@ -86,9 +86,9 @@ impl Responder {
         self.did
     }
 
-    /// Replaces the advertised payload, for example when a service attaches.
-    pub fn set_appdata(&mut self, appdata: AppData) -> io::Result<()> {
-        self.appdata = appdata;
+    /// Replaces the advertised metadata, for example when a service attaches.
+    pub fn set_txt(&mut self, txt: TxtRecord) -> io::Result<()> {
+        self.txt = txt;
         self.announce()
     }
 
@@ -103,7 +103,7 @@ impl Responder {
                 ADVERTISED_PORT,
                 wire::RECORD_TTL,
             ),
-            wire::appdata_record(self.instance.clone(), &self.appdata, wire::RECORD_TTL),
+            wire::txt_record(self.instance.clone(), &self.txt, wire::RECORD_TTL),
         ];
         for address in &self.addresses {
             records.push(wire::a_record(
@@ -222,10 +222,16 @@ fn encode(message: &Message) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_proto::discovery::{APPDATA_LEN_IDLE, SERVICE_TYPE};
+    use mc_proto::discovery::SERVICE_TYPE;
 
-    fn appdata() -> AppData {
-        AppData::new(vec![0x5A; APPDATA_LEN_IDLE]).unwrap()
+    fn sample_txt() -> TxtRecord {
+        let mut record = TxtRecord::default();
+        record.insert(
+            mc_proto::discovery::TXT_KEY_APP_DATA,
+            "AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=",
+        );
+        record.insert(mc_proto::discovery::TXT_KEY_MEDIUM_TYPE, "256");
+        record
     }
 
     fn responder() -> Option<Responder> {
@@ -234,7 +240,7 @@ mod tests {
         Responder::with_socket(
             socket,
             did,
-            appdata(),
+            sample_txt(),
             vec![std::net::Ipv4Addr::new(192, 168, 1, 4)],
         )
         .ok()

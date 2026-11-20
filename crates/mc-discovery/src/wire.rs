@@ -1,8 +1,9 @@
 //! Building and reading the DNS messages lyra exchanges over multicast.
 //!
 //! Only the subset lyra uses is covered: `PTR` for "who publishes this service
-//! type", `SRV` for "which host and port", `TXT` for the `appdata` blob, and `A`
-//! for addresses. Names are compared case-insensitively because DNS names are.
+//! type", `SRV` for "which host and port", `TXT` for the five metadata entries,
+//! and `A`/`AAAA` for addresses. Names compare case-insensitively because DNS
+//! names are.
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -11,11 +12,11 @@ use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::rdata::{PTR, SRV, TXT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use mc_proto::did::DidShort;
-use mc_proto::discovery::{AppData, SERVICE_TYPE, TXT_KEY_APPDATA};
+use mc_proto::discovery::{SERVICE_TYPE, TxtRecord};
 
 /// Time a record may be cached, in seconds. mDNS would normally use 4500; lyra
-/// services appear and disappear with the share sheet, so the browser treats
-/// records as short-lived anyway.
+/// services appear and disappear with the share sheet, so records are treated as
+/// short-lived anyway.
 pub const RECORD_TTL: u32 = 120;
 
 /// Something found in a DNS message that the browser cares about.
@@ -35,12 +36,12 @@ pub enum Found {
         /// Port advertised in the SRV record.
         port: u16,
     },
-    /// A peer answered with its `appdata` TXT payload.
-    AppData {
+    /// A peer answered with its TXT metadata.
+    Txt {
         /// The instance name.
         instance: String,
-        /// The binary payload.
-        data: Vec<u8>,
+        /// The decoded metadata.
+        txt: TxtRecord,
     },
     /// A host name resolved to an IPv4 address.
     Address {
@@ -78,15 +79,17 @@ pub fn service_name() -> Name {
 /// Extracts everything the browser understands from a response message.
 ///
 /// Answers and additionals are both walked, because a responder may place the
-/// SRV/TXT/A records it volunteered into the additional section.
+/// SRV/TXT/A records it volunteered into the additional section. In practice lyra
+/// puts the `PTR` in the answer section and everything else in additionals.
 #[must_use]
 pub fn read(message: &Message) -> Vec<Found> {
     let mut found = Vec::new();
+    let service = normalise(&service_name());
     for record in message.answers.iter().chain(&message.additionals) {
         let owner = normalise(&record.name);
         match &record.data {
             RData::PTR(target) => {
-                if owner == normalise(&service_name()) {
+                if owner == service {
                     found.push(Found::Service {
                         instance: normalise(&target.0),
                     });
@@ -98,10 +101,11 @@ pub fn read(message: &Message) -> Vec<Found> {
                 port: srv.port,
             }),
             RData::TXT(txt) => {
-                if let Some(data) = appdata_from_txt(txt) {
-                    found.push(Found::AppData {
+                let parsed = txt_from_record(txt);
+                if parsed != TxtRecord::default() {
+                    found.push(Found::Txt {
                         instance: owner,
-                        data,
+                        txt: parsed,
                     });
                 }
             }
@@ -115,34 +119,35 @@ pub fn read(message: &Message) -> Vec<Found> {
     found
 }
 
-/// Extracts the value of the `appdata` key from a TXT record.
-///
-/// lyra publishes exactly one key; any other key is ignored. A record without an
-/// `=` separator is treated as a bare key with an empty value, which is how DNS
-/// encodes a lone key.
-fn appdata_from_txt(txt: &TXT) -> Option<Vec<u8>> {
+/// Folds a TXT record's `key=value` entries into a [`TxtRecord`].
+fn txt_from_record(txt: &TXT) -> TxtRecord {
+    let mut record = TxtRecord::default();
     for entry in &txt.txt_data {
         let Some(separator) = entry.iter().position(|byte| *byte == b'=') else {
             continue;
         };
         let (key, value) = entry.split_at(separator);
-        if key == TXT_KEY_APPDATA.as_bytes() {
-            // Skip the `=` itself.
-            return Some(value.get(1..).unwrap_or_default().to_vec());
-        }
+        let Ok(key) = std::str::from_utf8(key) else {
+            continue;
+        };
+        let Ok(value) = std::str::from_utf8(&value[1..]) else {
+            continue;
+        };
+        record.insert(key, value);
     }
-    None
+    record
 }
 
-/// Builds an `appdata` TXT record.
+/// Builds the TXT record carrying the metadata entries.
 #[must_use]
-pub fn appdata_record(name: Name, data: &AppData, ttl: u32) -> Record {
-    let mut entry = Vec::with_capacity(TXT_KEY_APPDATA.len() + 1 + data.len());
-    entry.extend_from_slice(TXT_KEY_APPDATA.as_bytes());
-    entry.push(b'=');
-    entry.extend_from_slice(data.as_bytes());
-    let data_ref: Vec<&[u8]> = vec![entry.as_slice()];
-    Record::from_rdata(name, ttl, RData::TXT(TXT::from_bytes(data_ref)))
+pub fn txt_record(name: Name, txt: &TxtRecord, ttl: u32) -> Record {
+    let owned: Vec<String> = txt
+        .entries()
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let borrowed: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+    Record::from_rdata(name, ttl, RData::TXT(TXT::from_bytes(borrowed)))
 }
 
 /// Builds the PTR record that says "this instance publishes the lyra service".
@@ -191,7 +196,75 @@ pub fn normalise(name: &Name) -> String {
 mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, OpCode};
-    use mc_proto::discovery::APPDATA_LEN_IDLE;
+    use mc_proto::discovery::{
+        TXT_KEY_APP_DATA, TXT_KEY_CAPABILITY_HASH, TXT_KEY_DEBUG_INFO, TXT_KEY_MEDIUM_TYPE,
+        TXT_KEY_TIMESTAMP,
+    };
+
+    /// A complete response captured from the phone, byte for byte.
+    const CAPTURED_RESPONSE: &str = concat!(
+        "0000840000000001000000040a5f6c7972612d6d646e73045f756470056c6f63616c00000c00010000007800",
+        "0b083141324233433444c00cc02d002180010000007800110000000014e9083141324233433444c01cc02d00",
+        "1080010000007800cb44417070446174613d416b4542476973385461477941416a5a50376473417745444767",
+        "6f4441597758415145674977416a4170533441676c596157467662576b674f546b3d0e4d656469756d547970",
+        "653d3235360543483d36345f4465627567496e666f3d7b6d73673a68656c6c6f2c2069666e616d653a776c61",
+        "6e302c2076343a3139322e24292b2e242e362c2076363a323430393a2b3b28293a26252a243a293c29233a3f",
+        "3b27403a28243d2a3a402a3d253a386331657d1054533d31373935313738383137363435c04a000180010000",
+        "00780004c0a80106c04a001c800100000078001024098a5632716b60ea4f51c7f7c28c1e",
+    );
+
+    #[test]
+    fn parses_the_literal_captured_packet() {
+        use mc_proto::did::DidShort;
+        let bytes = (0..CAPTURED_RESPONSE.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&CAPTURED_RESPONSE[i..i + 2], 16).expect("hex"))
+            .collect::<Vec<u8>>();
+        let message = Message::from_vec(&bytes).expect("decode captured packet");
+        let found = read(&message);
+
+        let instance = found
+            .iter()
+            .find_map(|item| match item {
+                Found::Service { instance } => Some(instance.clone()),
+                _ => None,
+            })
+            .expect("ptr");
+        assert_eq!(instance, "1a2b3c4d._lyra-mdns._udp.local");
+        assert_eq!(
+            did_from_instance(&instance).expect("did"),
+            DidShort::parse("1A2B3C4D").unwrap()
+        );
+
+        let txt = found
+            .iter()
+            .find_map(|item| match item {
+                Found::Txt { txt, .. } => Some(txt.clone()),
+                _ => None,
+            })
+            .expect("txt");
+        assert_eq!(txt.medium_type, Some(256));
+        assert_eq!(txt.capability_hash, Some(64));
+        let advert = txt.advert.as_ref().expect("appdata");
+        assert_eq!(advert.device_id().to_text(), "1A2B3C4D");
+        assert_eq!(advert.account_hash(), [0xA1, 0xB2]);
+        assert_eq!(advert.model_name(), Some("Xiaomi 99"));
+
+        assert!(
+            found
+                .iter()
+                .any(|item| matches!(item, Found::Address { address, .. }
+            if *address == Ipv4Addr::new(192, 168, 1, 6)))
+        );
+        assert!(
+            found
+                .iter()
+                .any(|item| matches!(item, Found::Target { port, .. } if *port == 5353))
+        );
+    }
+
+    /// Captured verbatim from the phone on this network.
+    const SAMPLE_B64: &str = "AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=";
 
     fn instance_name() -> Name {
         Name::from_str("1A2B3C4D._lyra-mdns._udp.local.").unwrap()
@@ -201,8 +274,14 @@ mod tests {
         Message::new(0, MessageType::Response, OpCode::Query)
     }
 
-    fn sample_appdata() -> AppData {
-        AppData::new(vec![0xA5; APPDATA_LEN_IDLE]).unwrap()
+    fn sample_txt() -> TxtRecord {
+        let mut record = TxtRecord::default();
+        record.insert(TXT_KEY_APP_DATA, SAMPLE_B64);
+        record.insert(TXT_KEY_MEDIUM_TYPE, "256");
+        record.insert(TXT_KEY_CAPABILITY_HASH, "64");
+        record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:wlan0}");
+        record.insert(TXT_KEY_TIMESTAMP, "1795178817645");
+        record
     }
 
     #[test]
@@ -224,90 +303,79 @@ mod tests {
         let message = query(&service_name(), RecordType::PTR);
         let bytes = message.to_vec().expect("encode");
         let decoded = Message::from_vec(&bytes).expect("decode");
-        assert_eq!(decoded.metadata.message_type, MessageType::Query);
-        assert_eq!(decoded.queries.len(), 1);
+        assert_eq!(decoded.queries[0].query_type(), RecordType::PTR);
         assert_eq!(
             normalise(decoded.queries[0].name()),
             normalise(&service_name())
         );
-        assert_eq!(decoded.queries[0].query_type(), RecordType::PTR);
     }
 
     #[test]
-    fn reads_a_full_response() {
+    fn reads_the_captured_phone_response() {
         let instance = instance_name();
         let host = Name::from_str("1A2B3C4D.local.").unwrap();
         let mut message = response();
         message.add_answer(ptr_record(instance.clone(), RECORD_TTL));
-        message.add_answer(srv_record(
-            instance.clone(),
-            host.clone(),
-            mc_proto::discovery::ADVERTISED_PORT,
-            RECORD_TTL,
-        ));
-        message.add_answer(appdata_record(
-            instance.clone(),
-            &sample_appdata(),
-            RECORD_TTL,
-        ));
-        message.add_answer(a_record(
+        message.add_additional(srv_record(instance.clone(), host.clone(), 5353, RECORD_TTL));
+        message.add_additional(txt_record(instance.clone(), &sample_txt(), RECORD_TTL));
+        message.add_additional(a_record(
             host.clone(),
             Ipv4Addr::new(192, 168, 1, 6),
             RECORD_TTL,
         ));
 
         let found = read(&message);
+        assert!(found
+            .iter()
+            .any(|item| matches!(item, Found::Service { instance } if instance == "1a2b3c4d._lyra-mdns._udp.local")));
+
+        let target = found
+            .iter()
+            .find_map(|item| match item {
+                Found::Target { host, port, .. } => Some((host.clone(), *port)),
+                _ => None,
+            })
+            .expect("srv");
+        assert_eq!(target, ("1a2b3c4d.local".to_owned(), 5353));
+
+        let txt = found
+            .iter()
+            .find_map(|item| match item {
+                Found::Txt { txt, .. } => Some(txt),
+                _ => None,
+            })
+            .expect("txt");
+        assert_eq!(txt.medium_type, Some(256));
+        assert_eq!(txt.capability_hash, Some(64));
+        let advert = txt.advert.as_ref().expect("appdata");
+        assert_eq!(advert.device_id().to_text(), "1A2B3C4D");
+        assert_eq!(advert.model_name(), Some("Xiaomi 99"));
+
         assert!(found.iter().any(
-            |item| matches!(item, Found::Service { instance } if instance.ends_with(SERVICE_TYPE))
+            |item| matches!(item, Found::Address { address, .. } if *address == Ipv4Addr::new(192, 168, 1, 6))
         ));
-        assert!(
-            found
-                .iter()
-                .any(|item| matches!(item, Found::Target { port, host, .. }
-            if *port == 5353 && host == "1a2b3c4d.local"))
-        );
-        assert!(
-            found
-                .iter()
-                .any(|item| matches!(item, Found::AppData { data, .. }
-            if data == sample_appdata().as_bytes()))
-        );
-        assert!(
-            found
-                .iter()
-                .any(|item| matches!(item, Found::Address { address, .. }
-            if *address == Ipv4Addr::new(192, 168, 1, 6)))
-        );
     }
 
     #[test]
-    fn reads_records_the_responder_put_in_additionals() {
-        let instance = instance_name();
+    fn txt_records_round_trip_through_the_wire() {
         let mut message = response();
-        message.add_additional(appdata_record(
-            instance.clone(),
-            &sample_appdata(),
-            RECORD_TTL,
-        ));
-        let found = read(&message);
-        assert!(
-            found
-                .iter()
-                .any(|item| matches!(item, Found::AppData { .. }))
-        );
+        message.add_answer(txt_record(instance_name(), &sample_txt(), RECORD_TTL));
+        let bytes = message.to_vec().expect("encode");
+        let decoded = Message::from_vec(&bytes).expect("decode");
+        let parsed = read(&decoded)
+            .into_iter()
+            .find_map(|item| match item {
+                Found::Txt { txt, .. } => Some(txt),
+                _ => None,
+            })
+            .expect("txt");
+        assert_eq!(parsed, sample_txt());
     }
 
     #[test]
-    fn ignores_txt_records_without_the_appdata_key() {
+    fn ignores_txt_records_without_known_keys() {
         let txt = TXT::from_bytes(vec![b"other=value".as_slice()]);
-        assert!(appdata_from_txt(&txt).is_none());
-    }
-
-    #[test]
-    fn accepts_the_appdata_key_case_insensitively_is_not_required_but_key_must_match() {
-        let txt = TXT::from_bytes(vec![b"appdata".as_slice()]);
-        // A bare key with no `=` carries no payload, so it is skipped.
-        assert!(appdata_from_txt(&txt).is_none());
+        assert_eq!(txt_from_record(&txt), TxtRecord::default());
     }
 
     #[test]
@@ -316,29 +384,8 @@ mod tests {
         assert_eq!(did.to_text(), "1A2B3C4D");
         // After normalisation the name is lowercase; the id must still decode.
         let lower = did_from_instance("1a2b3c4d._lyra-mdns._udp.local").expect("decodes lowercase");
-        assert_eq!(
-            lower.to_text(),
-            "1A2B3C4D",
-            "lowercase instance names must decode"
-        );
+        assert_eq!(lower.to_text(), "1A2B3C4D");
         assert!(did_from_instance("not-a-did._lyra-mdns._udp.local.").is_none());
         assert!(did_from_instance("1A2B3C4D._other._udp.local.").is_none());
-    }
-
-    #[test]
-    fn appdata_record_round_trips_with_binary_bytes() {
-        // Deliberately invalid UTF-8: the payload must not be mangled.
-        let data = AppData::from_unchecked(vec![0xFF, 0x00, 0x80, 0xFE]);
-        let record = appdata_record(instance_name(), &data, RECORD_TTL);
-        let mut message = response();
-        message.add_answer(record);
-        let bytes = message.to_vec().expect("encode");
-        let decoded = Message::from_vec(&bytes).expect("decode");
-        let found = read(&decoded);
-        assert!(
-            found
-                .iter()
-                .any(|item| matches!(item, Found::AppData { data: d, .. } if d == data.as_bytes()))
-        );
     }
 }

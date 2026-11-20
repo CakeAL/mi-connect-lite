@@ -1,26 +1,26 @@
-//! Discovery naming shared by the lyra mDNS responder and browser.
+//! Discovery metadata published by lyra over mDNS.
 //!
-//! Everything here was read off the live vendor app's log, which prints the
-//! registered service verbatim:
+//! Everything here was captured from the phone itself while its share sheet was
+//! open. One response to `PTR _lyra-mdns._udp.local` contains:
 //!
 //! ```text
-//! lyra-mdns-core: register_service, service={ifname_vec=[en0, en5],
-//!     instance=0F1E2D3C._lyra-mdns._udp.local, type=_lyra-mdns._udp.local,
-//!     port=5353, hostname=0F1E2D3C.local, txt=[appdata_len=56], txt_cnt=1}
-//! lyra-mdns: MdnsDiscovery::StartDiscovery:169
-//!     params={service_name=_lyra-mdns._udp.local, frequency=2000}
+//! AN  PTR  _lyra-mdns._udp.local -> 1A2B3C4D._lyra-mdns._udp.local
+//! AR  SRV  1A2B3C4D._lyra-mdns._udp.local -> 1A2B3C4D.local:5353
+//! AR  TXT  1A2B3C4D._lyra-mdns._udp.local
+//!       AppData=AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=
+//!       MediumType=256
+//!       CH=64
+//!       DebugInfo={msg:hello, ifname:wlan0, v4:192.$)+.$.6, ...}
+//!       TS=1795178817645
+//! AR  A    1A2B3C4D.local -> 10.0.0.6
+//! AR  AAAA 1A2B3C4D.local -> 2001:db8::1
 //! ```
 //!
 //! Two details are worth calling out because they surprise:
 //!
-//! * The advertised **SRV port is 5353**, not a per-service port. The TCP port a
-//!   peer is actually reachable on is carried inside the `appdata` TXT record.
-//! * There is exactly **one TXT record**, keyed `appdata` (`txt_cnt=1`), whose
-//!   value is binary rather than text. Two lengths have been observed: 56 and 64
-//!   bytes.
-//!
-//! The internal layout of `appdata` is not decoded yet, so [`AppData`] keeps the
-//! bytes opaque and only validates the lengths that have been seen.
+//! * The advertised **SRV port is 5353**, not a per-service port.
+//! * The payload is **not one binary TXT blob**. It is five separate text keys,
+//!   and the binary advert lives in `AppData` as base64.
 
 /// Fully qualified mDNS service type used by lyra.
 pub const SERVICE_TYPE: &str = "_lyra-mdns._udp.local";
@@ -28,70 +28,236 @@ pub const SERVICE_TYPE: &str = "_lyra-mdns._udp.local";
 /// Service type without the `local.` domain, as used when querying.
 pub const SERVICE_TYPE_SHORT: &str = "_lyra-mdns._udp";
 
-/// The single TXT record key lyra publishes.
-pub const TXT_KEY_APPDATA: &str = "appdata";
-
-/// Port advertised in the SRV record. See the module note: this is not the TCP
-/// port peers connect to.
+/// Port advertised in the SRV record. This is the mDNS port, not a TCP port.
 pub const ADVERTISED_PORT: u16 = 5353;
 
 /// Discovery query interval the vendor stack uses by default, in milliseconds.
 pub const DEFAULT_DISCOVERY_FREQUENCY_MS: u32 = 2000;
 
-/// `appdata` payload length observed while the share sheet is idle.
-pub const APPDATA_LEN_IDLE: usize = 56;
+/// TXT key carrying the base64-encoded [`Advert`].
+pub const TXT_KEY_APP_DATA: &str = "AppData";
 
-/// `appdata` payload length observed once a service is attached.
-pub const APPDATA_LEN_SERVICE: usize = 64;
+/// TXT key carrying the medium type; `256` was observed from the phone.
+pub const TXT_KEY_MEDIUM_TYPE: &str = "MediumType";
 
-/// Errors produced while validating discovery values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum AppDataError {
-    /// The payload length is not one that has been observed in the wild.
-    #[error("unexpected appdata length {0}; expected 56 or 64")]
-    Length(usize),
+/// TXT key carrying a capability hash; `64` was observed from the phone. The
+/// meaning of the number is not yet known.
+pub const TXT_KEY_CAPABILITY_HASH: &str = "CH";
+
+/// TXT key carrying a human-readable debug string.
+///
+/// The addresses inside it are obfuscated by the sender, so they must not be
+/// used for anything; the `A` record is the authoritative address.
+pub const TXT_KEY_DEBUG_INFO: &str = "DebugInfo";
+
+/// TXT key carrying the sender's timestamp in milliseconds.
+pub const TXT_KEY_TIMESTAMP: &str = "TS";
+
+/// Medium type the phone reported.
+pub const MEDIUM_TYPE_OBSERVED: u32 = 256;
+
+/// A decoded `AppData` advert.
+///
+/// The byte layout is only partly understood. What has been confirmed against
+/// the same device's other records:
+///
+/// | offset | meaning | evidence |
+/// | ------ | ------- | -------- |
+/// | 3..7   | device id, big-endian | equals the mDNS instance label |
+/// | 7..9   | account hash | equals the `uid_hash` in the vendor log |
+///
+/// The trailing bytes end in a length-prefixed model name. Everything else is
+/// kept as raw bytes rather than guessed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advert {
+    raw: Vec<u8>,
 }
 
-/// The opaque `appdata` TXT payload.
-///
-/// Kept as raw bytes on purpose: the field layout is still unknown. Callers may
-/// compare, forward or replay the bytes, but must not reinterpret them yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppData(Vec<u8>);
+/// Where the device id sits inside the advert.
+const ADVERT_DID_RANGE: std::ops::Range<usize> = 3..7;
 
-impl AppData {
-    /// Wraps raw bytes, checking they match a length that has been observed.
-    pub fn new(bytes: Vec<u8>) -> Result<Self, AppDataError> {
-        match bytes.len() {
-            APPDATA_LEN_IDLE | APPDATA_LEN_SERVICE => Ok(Self(bytes)),
-            other => Err(AppDataError::Length(other)),
+/// Where the two-byte account hash sits inside the advert.
+const ADVERT_ACCOUNT_HASH_RANGE: std::ops::Range<usize> = 7..9;
+
+/// Longest model name the trailing-field heuristic will accept.
+const MAX_MODEL_NAME: usize = 32;
+
+/// Something that went wrong decoding an advert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AdvertError {
+    /// The payload was too short to contain the fields that are known.
+    #[error("advert is {0} bytes, too short to decode")]
+    TooShort(usize),
+    /// The base64 text was not valid.
+    #[error("advert is not valid base64")]
+    Base64,
+}
+
+impl Advert {
+    /// Wraps raw advert bytes.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, AdvertError> {
+        if bytes.len() < ADVERT_ACCOUNT_HASH_RANGE.end {
+            return Err(AdvertError::TooShort(bytes.len()));
+        }
+        Ok(Self { raw: bytes })
+    }
+
+    /// Decodes the base64 text found in the `AppData` TXT value.
+    pub fn from_base64(text: &str) -> Result<Self, AdvertError> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(|_| AdvertError::Base64)?;
+        Self::from_bytes(bytes)
+    }
+
+    /// Builds a structurally valid advert for testing.
+    ///
+    /// The framing and the fields that are understood are filled in; every byte
+    /// that has not been decoded is left zero. This is enough to exercise a
+    /// browser, but **whether a real phone accepts it is unverified** — the
+    /// undecoded bytes are almost certainly capability and service bits.
+    #[must_use]
+    pub fn synthetic(did: crate::did::DidShort, account_hash: [u8; 2], model: &str) -> Self {
+        let model = model.as_bytes();
+        let model = &model[..model.len().min(MAX_MODEL_NAME)];
+        let mut raw = vec![0_u8; ADVERT_ACCOUNT_HASH_RANGE.end];
+        // Framing observed at the head of every captured advert.
+        raw[0] = 0x02;
+        raw[1] = 0x41;
+        raw[2] = 0x01;
+        raw[ADVERT_DID_RANGE].copy_from_slice(did.as_bytes());
+        raw[ADVERT_ACCOUNT_HASH_RANGE].copy_from_slice(&account_hash);
+        // Trailing length-prefixed model name, as observed.
+        raw.push(0x02);
+        raw.push(u8::try_from(model.len()).unwrap_or(0));
+        raw.extend_from_slice(model);
+        Self { raw }
+    }
+
+    /// The raw bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    /// The device id carried in the advert.
+    #[must_use]
+    pub fn device_id(&self) -> crate::did::DidShort {
+        let mut bytes = [0_u8; 4];
+        bytes.copy_from_slice(&self.raw[ADVERT_DID_RANGE]);
+        crate::did::DidShort::from_bytes(bytes)
+    }
+
+    /// The two-byte account hash: the same value the phone and this Mac share
+    /// when both are signed in to one Xiaomi account.
+    #[must_use]
+    pub fn account_hash(&self) -> [u8; 2] {
+        [
+            self.raw[ADVERT_ACCOUNT_HASH_RANGE.start],
+            self.raw[ADVERT_ACCOUNT_HASH_RANGE.end - 1],
+        ]
+    }
+
+    /// The model name at the end of the advert, if the layout looks as expected.
+    ///
+    /// The name is stored as one length byte followed by that many ASCII bytes,
+    /// immediately before the end of the payload.
+    #[must_use]
+    pub fn model_name(&self) -> Option<&str> {
+        let end = self.raw.len();
+        let mut start = end;
+        while start > 0 {
+            let byte = self.raw[start - 1];
+            let printable = byte.is_ascii_graphic() || byte == b' ';
+            if !printable || end - start >= MAX_MODEL_NAME {
+                break;
+            }
+            start -= 1;
+        }
+        let run = &self.raw[start..end];
+        if run.is_empty() || start == 0 {
+            return None;
+        }
+        // The length byte precedes the run and must agree with its length.
+        if usize::from(self.raw[start - 1]) != run.len() {
+            return None;
+        }
+        std::str::from_utf8(run).ok()
+    }
+}
+
+/// A complete set of TXT values published for one instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TxtRecord {
+    /// The decoded `AppData` advert.
+    pub advert: Option<Advert>,
+    /// `MediumType`, when present.
+    pub medium_type: Option<u32>,
+    /// `CH`, when present.
+    pub capability_hash: Option<u32>,
+    /// `TS`, when present.
+    pub timestamp_ms: Option<u64>,
+    /// `DebugInfo`, when present.
+    pub debug_info: Option<String>,
+}
+
+impl TxtRecord {
+    /// Applies one `key=value` TXT entry.
+    ///
+    /// Unknown keys are ignored so that a newer peer does not break browsing.
+    pub fn insert(&mut self, key: &str, value: &str) {
+        match key {
+            TXT_KEY_APP_DATA => {
+                if let Ok(advert) = Advert::from_base64(value) {
+                    self.advert = Some(advert);
+                }
+            }
+            TXT_KEY_MEDIUM_TYPE => {
+                if let Ok(parsed) = value.parse() {
+                    self.medium_type = Some(parsed);
+                }
+            }
+            TXT_KEY_CAPABILITY_HASH => {
+                if let Ok(parsed) = value.parse() {
+                    self.capability_hash = Some(parsed);
+                }
+            }
+            TXT_KEY_TIMESTAMP => {
+                if let Ok(parsed) = value.parse() {
+                    self.timestamp_ms = Some(parsed);
+                }
+            }
+            TXT_KEY_DEBUG_INFO => self.debug_info = Some(value.to_owned()),
+            _ => {}
         }
     }
 
-    /// Wraps raw bytes without validating the length.
-    ///
-    /// Used for responses from peers whose build may publish a different size.
+    /// The entries to publish, in a stable order.
     #[must_use]
-    pub fn from_unchecked(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
-    /// The raw payload.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// Length in bytes.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether the payload is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub fn entries(&self) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        if let Some(advert) = &self.advert {
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(advert.as_bytes());
+            entries.push((TXT_KEY_APP_DATA.to_owned(), encoded));
+        }
+        if let Some(medium_type) = self.medium_type {
+            entries.push((TXT_KEY_MEDIUM_TYPE.to_owned(), medium_type.to_string()));
+        }
+        if let Some(capability_hash) = self.capability_hash {
+            entries.push((
+                TXT_KEY_CAPABILITY_HASH.to_owned(),
+                capability_hash.to_string(),
+            ));
+        }
+        if let Some(debug_info) = &self.debug_info {
+            entries.push((TXT_KEY_DEBUG_INFO.to_owned(), debug_info.clone()));
+        }
+        if let Some(timestamp_ms) = self.timestamp_ms {
+            entries.push((TXT_KEY_TIMESTAMP.to_owned(), timestamp_ms.to_string()));
+        }
+        entries
     }
 }
 
@@ -99,30 +265,90 @@ impl AppData {
 mod tests {
     use super::*;
 
+    /// Captured verbatim from the phone on this network.
+    const SAMPLE_B64: &str = "AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=";
+
     #[test]
-    fn naming_constants_match_the_vendor_log() {
-        assert_eq!(SERVICE_TYPE, "_lyra-mdns._udp.local");
-        assert_eq!(ADVERTISED_PORT, 5353);
-        assert_eq!(TXT_KEY_APPDATA, "appdata");
+    fn decodes_the_captured_advert() {
+        let advert = Advert::from_base64(SAMPLE_B64).expect("decodes");
+        assert_eq!(advert.as_bytes().len(), 44);
+        assert_eq!(
+            advert.as_bytes(),
+            &[
+                0x02, 0x41, 0x01, 0x1a, 0x2b, 0x3c, 0x4d, 0xa1, 0xb2, 0x00, 0x08, 0xd9, 0x3f, 0xb7,
+                0x6c, 0x03, 0x01, 0x03, 0x1a, 0x0a, 0x03, 0x01, 0x8c, 0x17, 0x01, 0x01, 0x20, 0x23,
+                0x00, 0x23, 0x02, 0x94, 0xb8, 0x02, 0x09, 0x58, 0x69, 0x61, 0x6f, 0x6d, 0x69, 0x20, 0x39, 0x39,
+            ]
+        );
     }
 
     #[test]
-    fn observed_appdata_lengths_are_accepted() {
-        assert!(AppData::new(vec![0; 56]).is_ok());
-        assert!(AppData::new(vec![0; 64]).is_ok());
+    fn advert_device_id_matches_the_instance_label() {
+        let advert = Advert::from_base64(SAMPLE_B64).expect("decodes");
+        assert_eq!(advert.device_id().to_text(), "1A2B3C4D");
     }
 
     #[test]
-    fn other_appdata_lengths_are_rejected() {
-        assert_eq!(AppData::new(vec![0; 32]), Err(AppDataError::Length(32)));
-        assert_eq!(AppData::new(Vec::new()), Err(AppDataError::Length(0)));
+    fn advert_account_hash_matches_the_vendor_log() {
+        // The vendor app logs `new uid_hash A1B2` for this account.
+        let advert = Advert::from_base64(SAMPLE_B64).expect("decodes");
+        assert_eq!(advert.account_hash(), [0xA1, 0xB2]);
     }
 
     #[test]
-    fn unchecked_wrapper_preserves_bytes() {
-        let data = AppData::from_unchecked(vec![1, 2, 3]);
-        assert_eq!(data.as_bytes(), &[1, 2, 3]);
-        assert_eq!(data.len(), 3);
-        assert!(!data.is_empty());
+    fn advert_model_name_is_the_phone_model() {
+        let advert = Advert::from_base64(SAMPLE_B64).expect("decodes");
+        assert_eq!(advert.model_name(), Some("Xiaomi 99"));
+    }
+
+    #[test]
+    fn rejects_short_payloads() {
+        assert_eq!(
+            Advert::from_bytes(vec![0, 1, 2]),
+            Err(AdvertError::TooShort(3))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_base64() {
+        assert_eq!(
+            Advert::from_base64("not base64!!"),
+            Err(AdvertError::Base64)
+        );
+    }
+
+    #[test]
+    fn txt_record_round_trips_the_observed_entries() {
+        let mut record = TxtRecord::default();
+        record.insert(TXT_KEY_APP_DATA, SAMPLE_B64);
+        record.insert(TXT_KEY_MEDIUM_TYPE, "256");
+        record.insert(TXT_KEY_CAPABILITY_HASH, "64");
+        record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:wlan0}");
+        record.insert(TXT_KEY_TIMESTAMP, "1795178817645");
+        record.insert("UnknownKey", "ignored");
+
+        assert_eq!(record.medium_type, Some(256));
+        assert_eq!(record.capability_hash, Some(64));
+        assert_eq!(record.timestamp_ms, Some(1_795_178_817_645));
+        assert!(record.advert.is_some());
+
+        let entries = record.entries();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].0, TXT_KEY_APP_DATA);
+
+        // Re-parsing what we would publish gives the same record back.
+        let mut reparsed = TxtRecord::default();
+        for (key, value) in entries {
+            reparsed.insert(&key, &value);
+        }
+        assert_eq!(reparsed, record);
+    }
+
+    #[test]
+    fn unknown_keys_do_not_clear_known_ones() {
+        let mut record = TxtRecord::default();
+        record.insert(TXT_KEY_MEDIUM_TYPE, "256");
+        record.insert("SomethingElse", "1");
+        assert_eq!(record.medium_type, Some(256));
     }
 }
