@@ -258,22 +258,21 @@ fn discover(seconds: u64) -> std::io::Result<()> {
                 || "none".to_owned(),
                 |advert| {
                     format!(
-                        "{}B model={:?} account={}",
+                        "{}B account={}",
                         advert.as_bytes().len(),
-                        advert.model_name().unwrap_or("?"),
                         hex(&advert.account_hash())
                     )
                 },
             );
             println!(
-                "{}  model={:?} host={} port={} advert={} addrs={:?} reachable={}",
-                peer.did,
-                peer.model_name(),
+                "{:>8}  {:<12} host={} port={} advert={} addrs={:?}",
+                peer.did.to_text(),
+                peer.model_name().unwrap_or("?"),
                 peer.host.as_deref().unwrap_or("-"),
-                peer.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
+                peer.port
+                    .map_or_else(|| "-".to_owned(), |port| port.to_string()),
                 advert,
                 peer.addresses,
-                peer.is_reachable()
             );
             announced.push(peer.did);
         }
