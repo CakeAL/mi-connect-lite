@@ -1894,6 +1894,8 @@ fn device(args: &[String]) -> Result<(), String> {
     let mut heard_from_peer = false;
     let mut answered_offer = false;
     let mut greets_sent = 1_u32;
+    let mut last_heard = Instant::now();
+    let mut last_report = Instant::now();
     let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
     loop {
         let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
@@ -1902,6 +1904,7 @@ fn device(args: &[String]) -> Result<(), String> {
                 // Any datagram counts: an acknowledgement proves the peer is in a
                 // session with us, and greeting it again would reset that session.
                 heard_from_peer = true;
+                last_heard = Instant::now();
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
@@ -1963,15 +1966,33 @@ fn device(args: &[String]) -> Result<(), String> {
         // Greet again only while the peer has not answered. Repeating a greeting at
         // a peer that is already in a session with us restarts its side of it, which
         // looks exactly like the peer going quiet.
-        if !heard_from_peer && last_greeting.elapsed() > Duration::from_secs(20) {
+        // Greet when nothing has been heard for a while: a peer that is in a session
+        // resets it on a fresh greeting, but a peer that has gone quiet needs one to
+        // stay in its list of nearby computers.
+        let quiet = if heard_from_peer {
+            last_heard.elapsed() > Duration::from_secs(60)
+        } else {
+            last_greeting.elapsed() > Duration::from_secs(20)
+        };
+        if quiet {
             if let Some(datagram) = greet(&mut endpoint) {
                 let _ = socket.send_to(&datagram, address);
                 greets_sent += 1;
-                if greets_sent == 3 {
-                    println!("peer is not answering; still listening, not greeting again");
-                }
+                println!(
+                    "greeted ({greets_sent}) after {}s of quiet",
+                    if heard_from_peer {
+                        last_heard.elapsed().as_secs()
+                    } else {
+                        last_greeting.elapsed().as_secs()
+                    }
+                );
             }
             last_greeting = Instant::now();
+            heard_from_peer = false;
+        }
+        if last_report.elapsed() > Duration::from_secs(30) {
+            println!("status: kinds {kinds:?}");
+            last_report = Instant::now();
         }
     }
 }
