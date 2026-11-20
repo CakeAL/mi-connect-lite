@@ -563,6 +563,10 @@ dependencies = [
 [[package]]
 name = "mc-transport"
 version = "0.1.0"
+dependencies = [
+ "mc-proto",
+ "thiserror",
+]
 
 [[package]]
 name = "memchr"

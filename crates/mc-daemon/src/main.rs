@@ -107,6 +107,19 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "kcp" => {
+            let Some(hex_text) = args.get(1) else {
+                eprintln!("mcl: `kcp` needs a hex datagram");
+                return ExitCode::FAILURE;
+            };
+            match decode_kcp(hex_text) {
+                Ok(()) => {}
+                Err(message) => {
+                    eprintln!("mcl: {message}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         "bind" => {
             let really = args.iter().any(|arg| arg == "--really");
             let sid = flag_value(args, "--sid").unwrap_or_else(|| "micloud".to_owned());
@@ -193,6 +206,7 @@ fn print_help() {
     println!("    bind        mint a token and bind the relay (needs --really)");
     println!("                --listen <secs>  stay connected and print relay messages");
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
+    println!("    kcp <hex>   decode a captured link datagram");
     println!("    passport    dry-run the service-token exchange for a sid");
     println!("    token <sid> do the real exchange (needs --really)");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
@@ -667,4 +681,76 @@ fn bind(really: bool, sid: &str, listen: u64) -> Result<(), mc_identity::account
 
 fn convert(error: &mc_identity::dm::client::SessionError) -> mc_identity::account::AccountError {
     mc_identity::account::AccountError::Keychain(error.to_string())
+}
+
+/// Decodes a captured KCP datagram into segments and link envelopes.
+fn decode_kcp(hex_text: &str) -> Result<(), String> {
+    use mc_proto::kcp::{CONV, Segment};
+    use mc_transport::link::{Envelope, KIND_ENCRYPTED, KIND_KEEPALIVE, parse_keepalive};
+
+    let cleaned: String = hex_text.chars().filter(char::is_ascii_hexdigit).collect();
+    if cleaned.len() % 2 != 0 {
+        return Err("hex datagram has an odd number of digits".to_owned());
+    }
+    let bytes: Vec<u8> = (0..cleaned.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).map_err(|error| hex_error(&error)))
+        .collect::<Result<_, _>>()?;
+
+    let segments = Segment::parse_all(&bytes, CONV);
+    if segments.is_empty() {
+        return Err("no lyra segments in that datagram".to_owned());
+    }
+    println!("{} segment(s), conv 0x{CONV:08X}", segments.len());
+    for (index, segment) in segments.iter().enumerate() {
+        println!(
+            "  [{}] {:<4} sn={} una={} ts={} window={} payload={}B",
+            index + 1,
+            format!("{:?}", segment.command),
+            segment.sequence,
+            segment.unacknowledged,
+            segment.timestamp,
+            segment.window,
+            segment.payload.len()
+        );
+        if segment.payload.is_empty() {
+            continue;
+        }
+        match Envelope::parse(&segment.payload) {
+            Ok((envelope, used)) => {
+                let kind = match envelope.kind {
+                    KIND_KEEPALIVE => "keepalive",
+                    KIND_ENCRYPTED => "encrypted",
+                    _ => "unknown",
+                };
+                println!(
+                    "      envelope kind={} ({kind}) version={} body={}B{suffix}",
+                    envelope.kind,
+                    envelope.version,
+                    envelope.body.len(),
+                    suffix = if used == segment.payload.len() {
+                        ""
+                    } else {
+                        " (with trailing bytes)"
+                    }
+                );
+                if envelope.kind == KIND_KEEPALIVE {
+                    match parse_keepalive(&envelope.body) {
+                        Ok(keepalive) => println!(
+                            "      keepalive variant={} counter={} echoed={:?}",
+                            keepalive.variant, keepalive.counter, keepalive.echoed
+                        ),
+                        Err(error) => println!("      keepalive unreadable: {error}"),
+                    }
+                }
+            }
+            Err(error) => println!("      envelope unreadable: {error}"),
+        }
+    }
+    Ok(())
+}
+
+/// Renders a hex parse failure.
+fn hex_error(error: &std::num::ParseIntError) -> String {
+    format!("not a hex datagram: {error}")
 }

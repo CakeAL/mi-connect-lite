@@ -16,7 +16,7 @@ in Rust so the whole thing can live in a background daemon.
 | M1 | `mc-proto`: device ids, discovery naming, trust levels, packet vocabulary | done |
 | M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done; advert can be rebadged from a captured peer |
 | M3 | `mc-identity`: account import, passport token, DM session | done — relay bind accepted, heartbeat round-trips |
-| M4 | `mc-transport`: TCP endpoint, reliable delivery, frame encryption | pending |
+| M4 | `mc-transport`: KCP segment + link envelope codecs | in progress (codecs done from captures) |
 | M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
 | M6 | `mc-express`: receive files end to end | pending |
 | M7 | `mc-daemon`: launchd background service | pending |
@@ -50,6 +50,7 @@ cargo test --workspace
 ./target/debug/mcl account                    # redacted account material
 ./target/debug/mcl passport miclaw            # dry-run the token exchange
 ./target/debug/mcl dm-probe                   # TLS handshake with the relay
+./target/debug/mcl kcp <hex>                  # decode a captured link datagram
 ./target/debug/mcl bind --really --listen 30  # mint a token, bind, read messages
 ```
 
