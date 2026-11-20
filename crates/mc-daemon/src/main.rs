@@ -1636,6 +1636,7 @@ const AUTH_PORT: u16 = 35236;
 /// The phone offers `miLyraShareTransfer` to a client it does not know when it is
 /// open to one. The vendor app answers with a 154-byte announcement that carries its
 /// public key; this sends the same shape with ours and logs whatever follows.
+#[allow(clippy::too_many_lines)]
 fn answer(args: &[String]) -> Result<(), String> {
     use std::net::UdpSocket;
     use std::time::{Duration, Instant};
@@ -1707,9 +1708,8 @@ fn answer(args: &[String]) -> Result<(), String> {
     while Instant::now() < deadline {
         match socket.recv_from(&mut buffer) {
             Ok((length, from)) => {
-                let messages = match endpoint.receive(&buffer[..length], now) {
-                    Ok(messages) => messages,
-                    Err(_) => continue,
+                let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
+                    continue;
                 };
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
