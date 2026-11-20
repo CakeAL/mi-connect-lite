@@ -1723,9 +1723,6 @@ fn answer(args: &[String]) -> Result<(), String> {
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
-                if !messages.is_empty() {
-                    heard_from_peer = true;
-                }
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
                         let _ = socket.send_to(&reply, from);
