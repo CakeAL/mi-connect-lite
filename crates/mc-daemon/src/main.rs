@@ -1197,11 +1197,17 @@ fn probe_link(args: &[String]) -> Result<(), String> {
     // Field-for-field with the captured greeting: the phone answers ours with or
     // without these, but a real peer sends them, and the capability fields may be
     // what decides whether it offers its services.
+    // Advertise the port we listen on, so the phone can open a channel *to us*.
+    // The captured phone connects back to a port the Mac told it about, and the
+    // only field we have seen carrying a port is this one.
+    let listen_port: u16 = flag_value(args, "--listen-port")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0);
     let advert = mc_proto::discovery::Advert::synthetic(
         mc_proto::did::DidShort::parse("0F1E2D3C").expect("literal"),
         [0xA1, 0xB2],
         "mcl",
-        0,
+        listen_port,
     );
     let mut key_block = mc_proto::pb::Encoder::new();
     key_block.bytes(1, &[0u8; 8]).bytes(2, &[0u8; 32]);
@@ -1234,7 +1240,13 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         },
         // The captured greeting carries a 44-byte key block here, not the mDNS
         // advert: inner field 1 is eight bytes and field 2 is thirty-two.
-        advert: key_block.into_vec(),
+        advert: if listen_port == 0 {
+            key_block.into_vec()
+        } else {
+            // The greeting's field 8 carries a 44-byte block; put the advert there
+            // so its port field reaches the phone.
+            advert.as_bytes().to_vec()
+        },
         extras: vec![
             (3, mc_proto::pb::Field::Varint(256)),
             (5, mc_proto::pb::Field::Varint(128)),
