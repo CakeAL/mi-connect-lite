@@ -1893,17 +1893,18 @@ fn device(args: &[String]) -> Result<(), String> {
     let mut last_greeting = Instant::now();
     let mut heard_from_peer = false;
     let mut answered_offer = false;
+    let mut greets_sent = 1_u32;
     let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
     loop {
         let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
         match socket.recv_from(&mut buffer) {
             Ok((length, from)) => {
+                // Any datagram counts: an acknowledgement proves the peer is in a
+                // session with us, and greeting it again would reset that session.
+                heard_from_peer = true;
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
-                if !messages.is_empty() {
-                    heard_from_peer = true;
-                }
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
                         let _ = socket.send_to(&reply, from);
@@ -1965,6 +1966,10 @@ fn device(args: &[String]) -> Result<(), String> {
         if !heard_from_peer && last_greeting.elapsed() > Duration::from_secs(20) {
             if let Some(datagram) = greet(&mut endpoint) {
                 let _ = socket.send_to(&datagram, address);
+                greets_sent += 1;
+                if greets_sent == 3 {
+                    println!("peer is not answering; still listening, not greeting again");
+                }
             }
             last_greeting = Instant::now();
         }
