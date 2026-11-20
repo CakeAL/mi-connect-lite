@@ -47,6 +47,8 @@ pub const VARIANT_ANSWER: u64 = 5;
 
 /// Field number the counter sits in when answering.
 pub const ANSWER_COUNTER_FIELD: u32 = 7;
+
+/// Value marking a keepalive as a request.
 pub const REQUEST_ROLE: u64 = 1;
 
 /// Value marking a keepalive as an answer.
@@ -167,7 +169,6 @@ impl Endpoint {
     /// The counter message marks itself as an answer with `2`; a `1` there means
     /// "request". Sending an answer marked as a request is what made a real phone
     /// keep repeating its own keepalive: it never saw its question answered.
-    #[must_use]
     /// Builds the answer the peer accepts without answering back.
     ///
     /// Measured against the phone: answering in the request's variant draws around two
@@ -186,6 +187,11 @@ impl Endpoint {
         nest(inner.as_slice())
     }
 
+    /// Builds the answer that keeps the request's variant.
+    ///
+    /// Kept for comparison: against the phone this form turns the exchange into a storm,
+    /// which is what made it the wrong one.
+    #[must_use]
     pub fn build_pong(counter: u64, echo: u64) -> Vec<u8> {
         let mut counter_message = Encoder::new();
         counter_message
