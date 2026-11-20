@@ -37,7 +37,9 @@ base64 = "0.23"
 cbc = { version = "0.1", features = ["alloc"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.9"
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
