@@ -1198,9 +1198,7 @@ fn probe_link(args: &[String]) -> Result<(), String> {
     // without these, but a real peer sends them, and the capability fields may be
     // what decides whether it offers its services.
     let advert = mc_proto::discovery::Advert::synthetic(
-        config
-            .device_id()
-            .unwrap_or_else(|_| mc_proto::did::DidShort::parse("0F1E2D3C").expect("literal")),
+        mc_proto::did::DidShort::parse("0F1E2D3C").expect("literal"),
         [0xA1, 0xB2],
         "mcl",
         0,
