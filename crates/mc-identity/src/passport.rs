@@ -495,6 +495,9 @@ pub struct ServiceToken {
     pub token: String,
     /// The `cUserId` the account service assigned, when it sent one.
     pub c_user_id: Option<String>,
+    /// The account secret the same reply carried. The bind signature is computed
+    /// over it, so the two must come from one exchange.
+    pub ssecurity: String,
 }
 
 impl ServiceToken {
@@ -561,7 +564,11 @@ pub fn fetch_service_token(
     )
     .ok_or(PassportError::NoToken)?;
 
-    Ok(ServiceToken { token, c_user_id })
+    Ok(ServiceToken {
+        token,
+        c_user_id,
+        ssecurity: login.ssecurity,
+    })
 }
 
 /// All values of a response header, as owned strings.

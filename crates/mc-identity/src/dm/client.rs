@@ -239,12 +239,12 @@ impl Connection {
     }
 
     /// Sends the heartbeat the vendor client uses to keep the session alive.
+    ///
+    /// The vendor's ping is a completely empty packet — no header fields at all.
+    /// Adding an id to it makes the relay reset the connection, so this stays
+    /// empty on purpose.
     pub fn send_ping(&mut self) -> Result<(), SessionError> {
-        let request = Request {
-            id: Some(self.next_message_id()),
-            ..Request::default()
-        };
-        self.send(&Packet::new(request.encode(), Vec::new()))
+        self.send(&Packet::new(Vec::new(), Vec::new()))
     }
 
     /// Reads the next packet, blocking until one arrives or the deadline passes.

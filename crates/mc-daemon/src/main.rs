@@ -107,6 +107,17 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "bind" => {
+            let really = args.iter().any(|arg| arg == "--really");
+            let sid = flag_value(args, "--sid").unwrap_or_else(|| "micloud".to_owned());
+            let listen = flag_value(args, "--listen")
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0);
+            if let Err(error) = bind(really, &sid, listen) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "dm-probe" => match dm_probe(args.iter().any(|arg| arg == "--bind-dummy")) {
             Ok(()) => {}
             Err(error) => {
@@ -179,6 +190,8 @@ fn print_help() {
     println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
     println!("    crates      list workspace crates and their responsibilities");
     println!("    discover    browse for lyra peers [--seconds N]");
+    println!("    bind        mint a token and bind the relay (needs --really)");
+    println!("                --listen <secs>  stay connected and print relay messages");
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    passport    dry-run the service-token exchange for a sid");
     println!("    token <sid> do the real exchange (needs --really)");
@@ -543,4 +556,115 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Runs the whole cloud session: mint a token, then bind the relay.
+///
+/// Refuses without `--really` because both halves spend a live credential and
+/// talk to Xiaomi's servers. The ssecurity the bind signature needs comes out of
+/// the same exchange, which is why this cannot be split into two commands.
+fn bind(really: bool, sid: &str, listen: u64) -> Result<(), mc_identity::account::AccountError> {
+    use mc_identity::{dm, passport};
+
+    let material = mc_identity::account::AccountMaterial::import()?;
+    if !really {
+        println!("refusing to spend a live credential without --really");
+        println!(
+            "would mint a `{sid}` token, then bind {}:{}",
+            dm::HOST,
+            dm::PORT
+        );
+        return Ok(());
+    }
+
+    let cookies = passport::AccountCookies {
+        user_id: material.user_id.clone(),
+        c_user_id: String::new(),
+        pass_token: material.pass_token.clone(),
+        device_id: material.device_id.clone(),
+    };
+    let user_agent = format!("mcl/{}", env!("CARGO_PKG_VERSION"));
+    println!("minting `{sid}` service token");
+    let minted =
+        passport::fetch_service_token(passport::PASSPORT_ORIGIN, sid, &cookies, &user_agent)
+            .map_err(|error| mc_identity::account::AccountError::Keychain(error.to_string()))?;
+    println!(
+        "minted      token {} bytes, ssecurity {} bytes",
+        minted.token.len(),
+        minted.ssecurity.len()
+    );
+
+    let user_id: u64 = material.user_id.parse().unwrap_or(0);
+    let resource = format!("mcl-{}", material.device_id);
+    let pinned: Option<std::net::SocketAddr> = std::env::var("MCL_DM_ADDR")
+        .ok()
+        .and_then(|text| text.parse().ok());
+    let mut connection = match pinned {
+        Some(address) => {
+            println!("relay pinned to {address} (MCL_DM_ADDR)");
+            dm::client::Connection::open_at(dm::HOST, address, user_id, resource, dm::DOMAIN)
+        }
+        None => dm::client::Connection::open_default(user_id, resource),
+    }
+    .map_err(|error| convert(&error))?;
+    println!("connected   {:?}", connection.protocol_version());
+
+    match connection.bind(
+        &minted.token,
+        &minted.ssecurity,
+        "mcl",
+        "macOS",
+        &material.device_id,
+        "zh_CN",
+    ) {
+        Ok(reply) => {
+            println!("bind        accepted");
+            println!("challenge   {}", reply.challenge.unwrap_or_default());
+            println!("host        {}", reply.host.unwrap_or_default());
+            if listen > 0 {
+                println!();
+                println!("listening {listen}s for relay messages");
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(listen);
+                let mut next_ping = std::time::Instant::now();
+                while std::time::Instant::now() < until {
+                    if std::time::Instant::now() >= next_ping {
+                        match connection.send_ping() {
+                            Ok(()) => println!("  -> ping"),
+                            Err(error) => println!("  -> ping failed: {error}"),
+                        }
+                        next_ping = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    }
+                    match connection.recv() {
+                        Ok(packet) => {
+                            let command = mc_identity::dm::Response::decode(&packet.header)
+                                .ok()
+                                .and_then(|header| header.command())
+                                .map_or_else(|| "?".to_owned(), |dir| dir.as_wire().to_owned());
+                            println!(
+                                "  <- cmd={command} header={}B payload={}B",
+                                packet.header.len(),
+                                packet.payload.len()
+                            );
+                            if !packet.payload.is_empty() {
+                                println!(
+                                    "     payload {}",
+                                    hex(&packet.payload[..packet.payload.len().min(96)])
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            println!("  <- read ended: {error}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Err(error) => println!("bind        rejected: {error}"),
+    }
+    Ok(())
+}
+
+fn convert(error: &mc_identity::dm::client::SessionError) -> mc_identity::account::AccountError {
+    mc_identity::account::AccountError::Keychain(error.to_string())
 }
