@@ -24,6 +24,7 @@
 //! assert_eq!(phone.short(), DidShort::parse("1A2B3C4D").unwrap());
 //! ```
 
+pub mod announce;
 pub mod checksum;
 pub mod did;
 pub mod discovery;
