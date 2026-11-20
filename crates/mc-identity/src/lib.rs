@@ -17,6 +17,7 @@
 pub mod account;
 pub mod dm;
 pub mod pake;
+pub mod pake_message;
 pub mod passport;
 pub mod tokens;
 pub mod weaver;
