@@ -10,12 +10,15 @@
 //!   connections (`lyra-micont-ch`), while KCP carries link traffic.
 //!
 //! So this crate holds the codecs that are pinned by captures: the KCP segment
-//! format lives in [`mc_proto::kcp`], and the message envelope in [`link`].
+//! format lives in [`mc_proto::kcp`], the message envelope in [`link`], and
+//! [`capture`] reads datagrams back out of a libpcap file so the same code that
+//! produced the test vectors can inspect the next capture.
 //!
 //! The state machine around them — acknowledgement, retransmission and window
 //! management — is not implemented yet. It needs the retransmission behaviour to
 //! be observed before it can be written honestly rather than guessed.
 
+pub mod capture;
 pub mod link;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
