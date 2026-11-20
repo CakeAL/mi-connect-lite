@@ -15,7 +15,7 @@ use mc_discovery::browser::Browser;
 use mc_discovery::responder::Responder;
 use mc_proto::did::DidShort;
 use mc_proto::discovery::{
-    Advert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
+    Advert, ComputerAdvert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
 };
 
 /// Workspace version, injected by Cargo at build time.
@@ -256,7 +256,9 @@ fn run_command(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(error) = advertise(did, template) {
+            let clone = flag_value(args, "--clone").map(std::path::PathBuf::from);
+            let name = flag_value(args, "--name").unwrap_or_else(|| "mcl".to_owned());
+            if let Err(error) = advertise(did, template, clone.as_deref(), &name) {
                 eprintln!("mcl: advertise failed: {error}");
                 return ExitCode::FAILURE;
             }
@@ -305,6 +307,8 @@ fn print_help() {
     println!();
     println!("OPTIONS:");
     println!("    --did <id>          device id to advertise (default 0F1E2D3C)");
+    println!("    --clone <file>      publish a computer advert cloned from a captured one");
+    println!("    --name <name>       name to publish with --clone (default mcl)");
     println!("    --from-appdata <b64> rebadge a captured peer's advert instead of a placeholder");
     println!("    --seconds <n>   how long to browse (default 10)");
 }
@@ -438,13 +442,46 @@ fn discover(seconds: u64) -> std::io::Result<()> {
 }
 
 /// Publishes this Mac on mDNS and answers questions until interrupted.
-fn advertise(did: DidShort, template: Option<Advert>) -> std::io::Result<()> {
+fn advertise(
+    did: DidShort,
+    template: Option<Advert>,
+    clone_file: Option<&std::path::Path>,
+    name: &str,
+) -> std::io::Result<()> {
     // The account hash and the undecoded capability bytes are still unknown, so
     // the advert is synthetic: correct framing, correct device id, everything
     // else zero. Good enough to exercise the responder; not yet good enough to
     // expect a phone to list this Mac.
     // The account hash is only ours if the template came from a same-account
     // peer; otherwise the placeholder is used. Either way the advert says so.
+    // Cloning a captured computer advert is the only way to publish the shape a phone
+    // expects: its capability block is not decoded, so it has to be carried over from a
+    // real one rather than invented.
+    if let Some(path) = clone_file {
+        let text = std::fs::read_to_string(path)?;
+        let text = text.trim();
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let computer = ComputerAdvert::parse(&raw)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let encoded = computer.to_base64(did, name);
+        let mut record = TxtRecord {
+            appdata_base64: Some(encoded),
+            medium_type: Some(MEDIUM_TYPE_OBSERVED),
+            ..TxtRecord::default()
+        };
+        record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:probe}");
+        record.insert(TXT_KEY_TIMESTAMP, &now_millis().to_string());
+        println!(
+            "advertising {did} \"{name}\" cloned from {} ({} capability bytes kept)",
+            path.display(),
+            computer.capabilities.len()
+        );
+        return serve_advert(did, record);
+    }
+
     let (advert, shape) = match template {
         Some(template) => (
             template.rebadge(did, template.account_hash(), "mi-connect-lite"),
@@ -470,12 +507,17 @@ fn advertise(did: DidShort, template: Option<Advert>) -> std::io::Result<()> {
             .to_string(),
     );
 
+    println!("advertising {did}; advert {shape} ({advert_bytes} bytes)");
+    serve_advert(did, txt)
+}
+
+/// Announces a TXT record until the process is stopped.
+fn serve_advert(did: DidShort, txt: TxtRecord) -> std::io::Result<()> {
     let mut responder = Responder::new(did, txt)?;
     responder.announce()?;
     println!(
-        "advertising {did} on {} address(es); advert {shape} ({} bytes); Ctrl-C to stop",
+        "announcing on {} address(es); Ctrl-C to stop",
         mc_discovery::socket::local_ipv4().len(),
-        advert_bytes,
     );
     loop {
         responder.announce_if_due()?;
