@@ -1165,8 +1165,17 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("cannot start discovery: {error}"))?
         .with_interval(config.interval());
     let deadline = Instant::now() + Duration::from_secs(seconds.min(30));
+    // Discovery depends on the phone answering mDNS, which it only does with the
+    // screen on; --to skips that and uses an address directly.
+    let pinned = flag_value(args, "--to");
     println!("looking for a peer with an address and a link port…");
-    let mut target = None;
+    let mut target = pinned.and_then(|text| {
+        let (did, address) = text.split_once('=')?;
+        Some((
+            mc_proto::did::DidShort::parse(did).ok()?,
+            address.parse().ok()?,
+        ))
+    });
     while Instant::now() < deadline && target.is_none() {
         browser.query_if_due().map_err(|error| error.to_string())?;
         browser.poll().map_err(|error| error.to_string())?;
@@ -1240,13 +1249,9 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         },
         // The captured greeting carries a 44-byte key block here, not the mDNS
         // advert: inner field 1 is eight bytes and field 2 is thirty-two.
-        advert: if listen_port == 0 {
-            key_block.into_vec()
-        } else {
-            // The greeting's field 8 carries a 44-byte block; put the advert there
-            // so its port field reaches the phone.
-            advert.as_bytes().to_vec()
-        },
+        // Field 8 must keep the 44-byte key block: replacing it with the mDNS advert
+        // makes the phone accept the greeting and say nothing back.
+        advert: key_block.into_vec(),
         extras: vec![
             (3, mc_proto::pb::Field::Varint(256)),
             (5, mc_proto::pb::Field::Varint(128)),
