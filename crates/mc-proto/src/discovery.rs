@@ -93,6 +93,9 @@ pub enum AdvertError {
     Base64,
 }
 
+/// Offset of the link port inside an advert.
+pub const LINK_PORT_OFFSET: usize = 0x16;
+
 impl Advert {
     /// Wraps raw advert bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, AdvertError> {
@@ -118,7 +121,12 @@ impl Advert {
     /// browser, but **whether a real phone accepts it is unverified** — the
     /// undecoded bytes are almost certainly capability and service bits.
     #[must_use]
-    pub fn synthetic(did: crate::did::DidShort, account_hash: [u8; 2], model: &str) -> Self {
+    pub fn synthetic(
+        did: crate::did::DidShort,
+        account_hash: [u8; 2],
+        model: &str,
+        link_port: u16,
+    ) -> Self {
         let model = model.as_bytes();
         let model = &model[..model.len().min(MAX_MODEL_NAME)];
         let mut raw = vec![0_u8; ADVERT_ACCOUNT_HASH_RANGE.end];
@@ -128,6 +136,10 @@ impl Advert {
         raw[2] = 0x01;
         raw[ADVERT_DID_RANGE].copy_from_slice(did.as_bytes());
         raw[ADVERT_ACCOUNT_HASH_RANGE].copy_from_slice(&account_hash);
+        // Pad up to the link port so the advertised port lands at the offset the
+        // captures put it at.
+        raw.resize(LINK_PORT_OFFSET, 0);
+        raw.extend_from_slice(&link_port.to_be_bytes());
         // Trailing length-prefixed model name, as observed.
         raw.push(0x02);
         raw.push(u8::try_from(model.len()).unwrap_or(0));
@@ -170,6 +182,26 @@ impl Advert {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.raw
+    }
+
+    /// Offset of the link port inside the advert.
+    ///
+    /// Confirmed against three separate captures: the two bytes here are 35863 in
+    /// every one, and 35863 is the port the phone's lyra link was running on at the
+    /// same time. The surrounding grammar is not fully decoded — these bytes sit
+    /// inside a length-delimited field whose remaining content is unexplained — so
+    /// this is exposed as a fixed offset with a length guard rather than parsed.
+    ///
+    /// It matters because the addresses the channels use are agreed inside the
+    /// encrypted link; this port is the one piece of connection information the
+    /// phone publishes in the clear.
+    #[must_use]
+    pub fn link_port(&self) -> Option<u16> {
+        let start = LINK_PORT_OFFSET;
+        let bytes = self.raw.get(start..start + 2)?;
+        let port = u16::from_be_bytes([bytes[0], bytes[1]]);
+        // Port 0 is not something a peer listens on; treat it as absent.
+        (port != 0).then_some(port)
     }
 
     /// The device id carried in the advert.
@@ -298,6 +330,22 @@ mod tests {
 
     /// Captured verbatim from the phone on this network.
     const SAMPLE_B64: &str = "AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=";
+
+    #[test]
+    fn the_captured_advert_carries_the_live_link_port() {
+        // Three captures from different sessions all advertise 35863 here, and the
+        // phone's link was running on exactly that port at the time.
+        let advert = Advert::from_base64(SAMPLE_B64).expect("decodes");
+        assert_eq!(advert.link_port(), Some(35_863));
+    }
+
+    #[test]
+    fn a_short_advert_has_no_port() {
+        // Exactly the bytes before the port field: nothing to read.
+        let short = vec![0_u8; LINK_PORT_OFFSET];
+        let advert = Advert::from_bytes(short).expect("long enough for the fixed fields");
+        assert_eq!(advert.link_port(), None);
+    }
 
     #[test]
     fn decodes_the_captured_advert() {
