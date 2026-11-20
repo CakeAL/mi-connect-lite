@@ -1,0 +1,165 @@
+//! Browsing for lyra peers over multicast DNS.
+//!
+//! The loop is deliberately simple and synchronous: send a `PTR` question for the
+//! service type, then read whatever arrives and fold it into a [`PeerStore`].
+//! When a `PTR` names an instance the browser has not resolved yet, it asks for
+//! that instance's records straight away, which shortens discovery from "wait for
+//! the next announcement" to one round trip.
+//!
+//! Queries go out **without** the unicast-response bit so that answers are
+//! multicast. That matters on this host: several processes bind `:5353`, and
+//! while multicast fans out to all of them, a unicast answer would be delivered
+//! to only one arbitrary socket.
+
+use std::io;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use hickory_proto::op::Message;
+use hickory_proto::rr::{Name, RecordType};
+use mc_proto::did::DidShort;
+use mc_proto::discovery::DEFAULT_DISCOVERY_FREQUENCY_MS;
+
+use crate::peer::{Change, PeerStore};
+use crate::socket::MdnsSocket;
+use crate::wire;
+
+/// Largest mDNS datagram this browser will read.
+const READ_BUFFER: usize = 9000;
+
+/// How many unresolved instances to keep asking about per poll.
+const MAX_PENDING_RESOLVES: usize = 32;
+
+/// A running lyra discovery browser.
+#[derive(Debug)]
+pub struct Browser {
+    socket: MdnsSocket,
+    store: PeerStore,
+    service: Name,
+    interval: Duration,
+    last_query: Option<Instant>,
+    pending: Vec<Name>,
+    buffer: Vec<u8>,
+}
+
+impl Browser {
+    /// Creates a browser, binding the mDNS port and joining the group.
+    pub fn new() -> io::Result<Self> {
+        let socket = MdnsSocket::bind()?;
+        Ok(Self {
+            socket,
+            store: PeerStore::new(),
+            service: wire::service_name(),
+            interval: Duration::from_millis(u64::from(DEFAULT_DISCOVERY_FREQUENCY_MS)),
+            last_query: None,
+            pending: Vec::new(),
+            buffer: vec![0; READ_BUFFER],
+        })
+    }
+
+    /// Uses a specific poll interval instead of lyra's default 2000 ms.
+    #[must_use]
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
+    }
+
+    /// The peers discovered so far.
+    #[must_use]
+    pub fn peers(&self) -> &PeerStore {
+        &self.store
+    }
+
+    /// The local interfaces the group was joined on.
+    #[must_use]
+    pub fn interfaces(&self) -> &[std::net::Ipv4Addr] {
+        self.socket.interfaces()
+    }
+
+    /// Sends the service-type question if the interval has elapsed.
+    pub fn query_if_due(&mut self) -> io::Result<bool> {
+        let due = self
+            .last_query
+            .is_none_or(|sent| sent.elapsed() >= self.interval);
+        if !due {
+            return Ok(false);
+        }
+        self.last_query = Some(Instant::now());
+        let message = wire::query(&self.service, RecordType::PTR);
+        self.socket.send_multicast(&encode(&message)?)?;
+        Ok(true)
+    }
+
+    /// Reads and processes one datagram.
+    ///
+    /// Returns the changes this datagram caused. A read timeout yields an empty
+    /// vector, which makes this safe to call in a tight loop.
+    pub fn poll(&mut self) -> io::Result<Vec<Change>> {
+        let mut changes = Vec::new();
+
+        // Drain pending resolves first: they are one-shot questions.
+        let pending: Vec<Name> = self.pending.drain(..).take(MAX_PENDING_RESOLVES).collect();
+        for instance in pending {
+            let message = wire::any_query(&instance);
+            self.socket.send_multicast(&encode(&message)?)?;
+        }
+
+        let Some((length, _from)) = self.socket.recv(&mut self.buffer)? else {
+            return Ok(changes);
+        };
+        let Ok(message) = Message::from_vec(&self.buffer[..length]) else {
+            // Malformed or non-DNS traffic on the group is not our problem.
+            return Ok(changes);
+        };
+
+        for found in wire::read(&message) {
+            if let wire::Found::Service { instance } = &found {
+                if let Ok(name) = Name::from_str(instance) {
+                    if !self.pending.contains(&name) {
+                        self.pending.push(name);
+                    }
+                }
+            }
+            let change = self.store.apply(&found);
+            if change != Change::None {
+                changes.push(change);
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Runs the browser for a fixed amount of time, returning the peers found.
+    pub fn run_for(&mut self, duration: Duration) -> io::Result<Vec<DidShort>> {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            self.query_if_due()?;
+            self.poll()?;
+        }
+        Ok(self.store.iter().map(|peer| peer.did).collect())
+    }
+}
+
+fn encode(message: &Message) -> io::Result<Vec<u8>> {
+    message
+        .to_vec()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_binds_and_reports_a_service_name() {
+        let Ok(mut browser) = Browser::new().map(|b| b.with_interval(Duration::from_millis(10)))
+        else {
+            // Binding :5353 can legitimately fail on a locked-down host.
+            return;
+        };
+        assert_eq!(browser.peers().len(), 0);
+        // The first query is always due.
+        assert!(browser.query_if_due().unwrap_or(false));
+        // And the second one is not, because the interval has not elapsed.
+        assert!(!browser.query_if_due().unwrap_or(true));
+    }
+}

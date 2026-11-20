@@ -8,6 +8,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mc-proto.workspace = true
+hickory-proto.workspace = true
+if-addrs.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
