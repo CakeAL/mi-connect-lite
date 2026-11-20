@@ -20,9 +20,9 @@ sha1.workspace = true
 ureq = { workspace = true }
 url.workspace = true
 plist.workspace = true
+sha2.workspace = true
 security-framework.workspace = true
 thiserror.workspace = true
 
 [lints]
 workspace = true
-

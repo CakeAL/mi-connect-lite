@@ -18,6 +18,7 @@ pub mod account;
 pub mod dm;
 pub mod passport;
 pub mod tokens;
+pub mod weaver;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
 pub const CRATE: &str = "mc-identity";
