@@ -15,7 +15,7 @@ in Rust so the whole thing can live in a background daemon.
 | M0 | workspace scaffold | done |
 | M1 | `mc-proto`: device ids, discovery naming, trust levels, packet vocabulary | done |
 | M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done (verified against the real phone) |
-| M3 | `mc-identity`: account import, DM channel codec | in progress |
+| M3 | `mc-identity`: account import, DM codec, passport crypto | in progress (session not yet bound) |
 | M4 | `mc-transport`: TCP endpoint, reliable delivery, frame encryption | pending |
 | M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
 | M6 | `mc-express`: receive files end to end | pending |
@@ -48,6 +48,7 @@ cargo test --workspace
 ./target/debug/mcl advertise --did 0F1E2D3C   # in one shell
 ./target/debug/mcl discover --seconds 6       # in another
 ./target/debug/mcl account                    # redacted account material
+./target/debug/mcl passport miclaw            # dry-run the token exchange
 ```
 
 ## Research

@@ -102,6 +102,13 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "passport" => {
+            let sid = args.get(1).map_or("miclaw", String::as_str);
+            if let Err(error) = show_passport(sid) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "discover" => {
             let seconds = match flag_seconds(&args) {
                 Ok(seconds) => seconds,
@@ -150,6 +157,7 @@ fn print_help() {
     println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
     println!("    crates      list workspace crates and their responsibilities");
     println!("    discover    browse for lyra peers [--seconds N]");
+    println!("    passport    dry-run the service-token exchange for a sid");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
     println!("    plan        print the milestone roadmap");
     println!("    version     print the version");
@@ -347,4 +355,52 @@ fn mask(value: &str) -> String {
     let head: String = characters.iter().take(2).collect();
     let tail: String = characters.iter().skip(characters.len() - 2).collect();
     format!("{head}****{tail}")
+}
+
+/// Prints what the service-token exchange would send, without sending it.
+///
+/// Deliberately a dry run: minting a token spends a live credential and can trip
+/// account risk controls, so it stays an explicit, separate action.
+fn show_passport(sid: &str) -> Result<(), mc_identity::account::AccountError> {
+    use mc_identity::passport;
+
+    let material = mc_identity::account::AccountMaterial::import()?;
+    let cookies = passport::AccountCookies {
+        user_id: material.user_id.clone(),
+        c_user_id: String::new(),
+        pass_token: material.pass_token.clone(),
+        device_id: material.device_id.clone(),
+    };
+
+    println!("sid         {sid}");
+    println!(
+        "step 1      GET {}",
+        passport::service_login_url(passport::PASSPORT_ORIGIN, sid)
+    );
+    println!("cookie      {}", redact_cookie_header(&cookies.header()));
+    println!(
+        "step 2      <location>&clientSign=<base64 sha1 of nonce&ssecurity>&_userIdNeedEncrypt=true"
+    );
+    println!("result      a `{sid}_serviceToken` cookie");
+    println!();
+    println!("not sent: this is a dry run");
+    Ok(())
+}
+
+/// Keeps cookie names and drops the values.
+fn redact_cookie_header(header: &str) -> String {
+    header
+        .split("; ")
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) => {
+                if name == "locale" {
+                    pair.to_owned()
+                } else {
+                    format!("{name}=<{} chars>", value.len())
+                }
+            }
+            None => pair.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }

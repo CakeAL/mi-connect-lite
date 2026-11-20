@@ -32,7 +32,12 @@ mc-ble = { path = "crates/mc-ble" }
 
 # Shared third-party dependencies. Crates opt in to what they need; entries
 # are added per milestone as the protocol surface grows.
+aes = "0.8"
 base64 = "0.23"
+cbc = { version = "0.1", features = ["alloc"] }
+serde_json = "1"
+url = "2"
+sha1 = "0.11"
 security-framework = "3"
 hickory-proto = "0.26"
 if-addrs = "0.15"
