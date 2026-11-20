@@ -1,0 +1,465 @@
+//! The passport exchange that turns an account into a service token.
+//!
+//! Xiaomi's account service hands out a short-lived "service token" per service
+//! id (`sid`) in two steps, and the vendor client implements both in plain
+//! JavaScript, which is where every rule here comes from:
+//!
+//! 1. `GET {origin}/pass/serviceLogin?_locale=zh_CN&_snsNone=true&sid=<sid>&_json=true`
+//!    with the account cookies. The body is JSON behind an `&&&START&&&` marker
+//!    and carries `code`, `location`, `ssecurity` and `nonce`.
+//! 2. `GET {location}&clientSign=<sign>&_userIdNeedEncrypt=true`, where `sign` is
+//!    the base64 SHA-1 of `nonce=<nonce>&<ssecurity>`. The reply sets a
+//!    `<sid>_serviceToken` cookie.
+//!
+//! The same account also signs ordinary API calls with an AES-CBC encrypted
+//! parameter blob and an SHA-1 signature over the request, which
+//! [`encrypt_param`] and [`api_signature`] implement.
+//!
+//! Nothing in this module performs I/O. It builds URLs, headers and signatures,
+//! and parses what comes back, so all of it can be tested without a network or an
+//! account — which matters, because exercising it for real spends a live
+//! credential.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+
+/// Where the passport endpoints live.
+pub const PASSPORT_ORIGIN: &str = "https://account.xiaomi.com";
+
+/// Marker the account service puts in front of its JSON bodies.
+pub const BODY_PREFIX: &str = "&&&START&&&";
+
+/// Locale the vendor client always asks for.
+pub const LOCALE: &str = "zh_CN";
+
+/// The fixed IV the vendor client uses for parameter encryption.
+pub const PARAM_IV: &[u8; 16] = b"0102030405060708";
+
+/// Something that went wrong in the passport exchange.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PassportError {
+    /// The reply body was not JSON after the marker was stripped.
+    #[error("service login reply is not JSON: {0}")]
+    BadJson(String),
+    /// The reply carried no redirect location, so the exchange cannot proceed.
+    #[error("service login reply has no redirect location (code {0})")]
+    NoLocation(i64),
+    /// The redirect location was not a usable URL.
+    #[error("redirect location is not a URL")]
+    BadLocation,
+    /// The security secret was not 16 or 32 bytes, so no AES mode fits.
+    #[error("ssecurity is {0} bytes, expected 16 or 32")]
+    BadSecretLength(usize),
+    /// Padding was wrong while decrypting an encrypted parameter.
+    #[error("encrypted parameter could not be decrypted")]
+    Decrypt,
+}
+
+/// The cookie set the account service expects on every call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountCookies {
+    /// Numeric account id.
+    pub user_id: String,
+    /// The `cUserId` value the service assigned.
+    pub c_user_id: String,
+    /// The account pass token.
+    pub pass_token: String,
+    /// This machine's account device id.
+    pub device_id: String,
+}
+
+impl AccountCookies {
+    /// Builds the `Cookie` header value.
+    ///
+    /// `uDevId` is the base64 SHA-1 of the user id followed by the device id,
+    /// which the vendor client sends whenever it knows a device id.
+    #[must_use]
+    pub fn header(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.pass_token.is_empty() {
+            parts.push(format!("passToken={}", self.pass_token));
+        }
+        if !self.user_id.is_empty() {
+            parts.push(format!("userId={}", self.user_id));
+        }
+        if !self.c_user_id.is_empty() {
+            parts.push(format!("cUserId={}", self.c_user_id));
+        }
+        if !self.device_id.is_empty() {
+            parts.push(format!("deviceId={}", self.device_id));
+            parts.push(format!(
+                "uDevId={}",
+                BASE64.encode(sha1_bytes(
+                    format!("{}{}", self.user_id, self.device_id).as_bytes()
+                ))
+            ));
+        }
+        parts.push(format!("locale={LOCALE}"));
+        parts.join("; ")
+    }
+}
+
+/// The useful part of a `serviceLogin` reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceLogin {
+    /// Result code; `0` means the request was understood.
+    pub code: i64,
+    /// Redirect location for step two.
+    pub location: String,
+    /// Secret the second step signs with.
+    pub ssecurity: String,
+    /// Nonce the second step signs with.
+    pub nonce: String,
+}
+
+/// Builds the step-one URL for a service id.
+#[must_use]
+pub fn service_login_url(origin: &str, sid: &str) -> String {
+    let origin = origin.trim_end_matches('/');
+    format!("{origin}/pass/serviceLogin?_locale={LOCALE}&_snsNone=true&sid={sid}&_json=true")
+}
+
+/// Strips the `&&&START&&&` marker from a reply body.
+#[must_use]
+pub fn strip_prefix(body: &str) -> &str {
+    body.strip_prefix(BODY_PREFIX).unwrap_or(body)
+}
+
+/// Parses a step-one reply body.
+pub fn parse_service_login(body: &str) -> Result<ServiceLogin, PassportError> {
+    let cleaned = strip_prefix(body.trim());
+    let value: serde_json::Value =
+        serde_json::from_str(cleaned).map_err(|error| PassportError::BadJson(error.to_string()))?;
+
+    let text = |key: &str| -> Option<String> {
+        match value.get(key) {
+            Some(serde_json::Value::String(text)) => Some(text.clone()),
+            Some(serde_json::Value::Number(number)) => Some(number.to_string()),
+            _ => None,
+        }
+    };
+    let code = value
+        .get("code")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    Ok(ServiceLogin {
+        code,
+        location: text("location").unwrap_or_default(),
+        ssecurity: text("ssecurity").unwrap_or_default(),
+        nonce: text("nonce").unwrap_or_default(),
+    })
+}
+
+/// The `clientSign` value for step two: base64 SHA-1 of
+/// `nonce=<nonce>&<ssecurity>`.
+#[must_use]
+pub fn client_sign(nonce: &str, ssecurity: &str) -> String {
+    BASE64.encode(sha1_bytes(format!("nonce={nonce}&{ssecurity}").as_bytes()))
+}
+
+/// Appends `clientSign` and `_userIdNeedEncrypt` to the redirect location.
+///
+/// The signature is percent-encoded because base64 contains `+` and `/`.
+pub fn redirect_url(location: &str, nonce: &str, ssecurity: &str) -> Result<String, PassportError> {
+    let mut url = url::Url::parse(location).map_err(|_| PassportError::BadLocation)?;
+    url.query_pairs_mut()
+        .append_pair("clientSign", &client_sign(nonce, ssecurity))
+        .append_pair("_userIdNeedEncrypt", "true");
+    Ok(url.into())
+}
+
+/// Finds the service token in a set of `Set-Cookie` header values.
+///
+/// The account service may name the cookie `<sid>_serviceToken` or plain
+/// `serviceToken`, so both are accepted.
+#[must_use]
+pub fn service_token_from_cookies<'a, I>(cookies: I, sid: &str) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let prefixed = format!("{sid}_serviceToken");
+    let mut fallback = None;
+    for header in cookies {
+        for piece in header.split(';') {
+            let piece = piece.trim();
+            let Some((name, value)) = piece.split_once('=') else {
+                continue;
+            };
+            if name == prefixed {
+                return Some(value.to_owned());
+            }
+            if name == "serviceToken" {
+                fallback = Some(value.to_owned());
+            }
+        }
+    }
+    fallback
+}
+
+/// Encrypts one API parameter with the account secret.
+///
+/// AES-CBC with the secret as key, [`PARAM_IV`] as IV, PKCS#7 padding, base64 out.
+pub fn encrypt_param(plaintext: &str, ssecurity: &str) -> Result<String, PassportError> {
+    let key = BASE64
+        .decode(ssecurity)
+        .map_err(|_| PassportError::BadSecretLength(0))?;
+    let cipher = match key.len() {
+        16 => cbc::Encryptor::<aes::Aes128>::new_from_slices(&key, PARAM_IV)
+            .map_err(|_| PassportError::BadSecretLength(key.len()))?
+            .encrypt_padded_vec_mut::<Pkcs7>(plaintext.as_bytes()),
+        32 => cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, PARAM_IV)
+            .map_err(|_| PassportError::BadSecretLength(key.len()))?
+            .encrypt_padded_vec_mut::<Pkcs7>(plaintext.as_bytes()),
+        other => return Err(PassportError::BadSecretLength(other)),
+    };
+    Ok(BASE64.encode(cipher))
+}
+
+/// Reverses [`encrypt_param`], which the tests use to prove the encryption.
+pub fn decrypt_param(ciphertext: &str, ssecurity: &str) -> Result<String, PassportError> {
+    let key = BASE64
+        .decode(ssecurity)
+        .map_err(|_| PassportError::BadSecretLength(0))?;
+    let data = BASE64
+        .decode(ciphertext.trim())
+        .map_err(|_| PassportError::Decrypt)?;
+    let plain = match key.len() {
+        16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(&key, PARAM_IV)
+            .map_err(|_| PassportError::BadSecretLength(key.len()))?
+            .decrypt_padded_vec_mut::<Pkcs7>(&data),
+        32 => cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, PARAM_IV)
+            .map_err(|_| PassportError::BadSecretLength(key.len()))?
+            .decrypt_padded_vec_mut::<Pkcs7>(&data),
+        other => return Err(PassportError::BadSecretLength(other)),
+    }
+    .map_err(|_| PassportError::Decrypt)?;
+    String::from_utf8(plain).map_err(|_| PassportError::Decrypt)
+}
+
+/// The signature the account service checks on ordinary API calls: base64 SHA-1
+/// of `METHOD&path&k=v&...&<ssecurity>`, with keys sorted and `_`-prefixed
+/// parameters included verbatim.
+#[must_use]
+pub fn api_signature(
+    method: &str,
+    path: &str,
+    params: &[(String, String)],
+    ssecurity: &str,
+) -> String {
+    let mut sorted: Vec<&(String, String)> = params.iter().collect();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut parts = vec![method.to_ascii_uppercase(), path.to_owned()];
+    for (key, value) in sorted {
+        if key == "_nonce" {
+            continue;
+        }
+        parts.push(format!("{key}={value}"));
+    }
+    parts.push(ssecurity.to_owned());
+    BASE64.encode(sha1_bytes(parts.join("&").as_bytes()))
+}
+
+fn sha1_bytes(input: &[u8]) -> Vec<u8> {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(input);
+    hasher.finalize().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 16-byte secret, base64 encoded, standing in for a real `ssecurity`.
+    const SECRET: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+
+    #[test]
+    fn step_one_url_matches_the_vendor_shape() {
+        let url = service_login_url(PASSPORT_ORIGIN, "miclaw");
+        assert_eq!(
+            url,
+            "https://account.xiaomi.com/pass/serviceLogin?_locale=zh_CN&_snsNone=true&sid=miclaw&_json=true"
+        );
+        // A trailing slash on the origin must not double up.
+        assert!(service_login_url("https://account.xiaomi.com/", "x").contains("com/pass"));
+    }
+
+    #[test]
+    fn body_prefix_is_stripped() {
+        assert_eq!(strip_prefix("&&&START&&&{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(strip_prefix("{\"a\":1}"), "{\"a\":1}");
+    }
+
+    #[test]
+    fn parses_a_service_login_reply() {
+        let body = "&&&START&&&{\"code\":0,\"location\":\"https://account.xiaomi.com/fe/service/login?_json=true\",\"ssecurity\":\"abc\",\"nonce\":123456}";
+        let login = parse_service_login(body).expect("parses");
+        assert_eq!(login.code, 0);
+        assert!(login.location.contains("service/login"));
+        assert_eq!(login.ssecurity, "abc");
+        // Nonces arrive as numbers but are signed as text.
+        assert_eq!(login.nonce, "123456");
+    }
+
+    #[test]
+    fn reports_a_reply_without_a_location() {
+        let login = parse_service_login("&&&START&&&{\"code\":70016}").expect("parses");
+        assert_eq!(login.code, 70016);
+        assert_eq!(login.location.len(), 0);
+        assert_eq!(
+            redirect_url("", &login.nonce, &login.ssecurity),
+            Err(PassportError::BadLocation)
+        );
+    }
+
+    #[test]
+    fn rejects_a_non_json_reply() {
+        assert!(matches!(
+            parse_service_login("&&&START&&&<html>"),
+            Err(PassportError::BadJson(_))
+        ));
+    }
+
+    #[test]
+    fn client_sign_is_base64_sha1_of_the_documented_string() {
+        // Computed independently: SHA-1 of "nonce=42&abc".
+        let expected = {
+            use sha1::{Digest, Sha1};
+            let mut hasher = Sha1::new();
+            hasher.update(b"nonce=42&abc");
+            BASE64.encode(hasher.finalize())
+        };
+        assert_eq!(client_sign("42", "abc"), expected);
+    }
+
+    #[test]
+    fn redirect_url_keeps_existing_parameters_and_encodes_the_signature() {
+        let url = redirect_url(
+            "https://account.xiaomi.com/fe/service/login?_json=true&sid=miclaw",
+            "42",
+            "abc",
+        )
+        .expect("builds");
+        assert!(url.contains("_json=true"));
+        assert!(url.contains("sid=miclaw"));
+        assert!(url.contains("clientSign="));
+        assert!(url.contains("_userIdNeedEncrypt=true"));
+        // The signature is percent-encoded, never raw base64.
+        let sign = client_sign("42", "abc");
+        assert!(!url.contains(&format!("clientSign={sign}")));
+    }
+
+    #[test]
+    fn cookie_header_includes_derived_device_hash() {
+        let cookies = AccountCookies {
+            user_id: "2400000000".to_owned(),
+            c_user_id: "cuser".to_owned(),
+            pass_token: "token".to_owned(),
+            device_id: "device".to_owned(),
+        };
+        let header = cookies.header();
+        assert!(header.contains("passToken=token"));
+        assert!(header.contains("userId=2400000000"));
+        assert!(header.contains("cUserId=cuser"));
+        assert!(header.contains("deviceId=device"));
+        let expected = BASE64.encode(sha1_bytes(b"2400000000device"));
+        assert!(header.contains(&format!("uDevId={expected}")));
+        assert!(header.contains("locale=zh_CN"));
+    }
+
+    #[test]
+    fn cookie_header_skips_absent_values() {
+        let header = AccountCookies::default().header();
+        assert_eq!(header, "locale=zh_CN");
+    }
+
+    #[test]
+    fn finds_both_service_token_cookie_spellings() {
+        assert_eq!(
+            service_token_from_cookies(["other=1; miclaw_serviceToken=abc; Path=/"], "miclaw"),
+            Some("abc".to_owned())
+        );
+        assert_eq!(
+            service_token_from_cookies(["serviceToken=xyz"], "miclaw"),
+            Some("xyz".to_owned())
+        );
+        assert_eq!(service_token_from_cookies(["other=1"], "miclaw"), None);
+        // The prefixed name wins over the bare one.
+        assert_eq!(
+            service_token_from_cookies(
+                ["serviceToken=plain; miclaw_serviceToken=prefixed"],
+                "miclaw"
+            ),
+            Some("prefixed".to_owned())
+        );
+    }
+
+    /// Vectors produced by Node's `createCipheriv("aes-128-cbc", key, iv)` with
+    /// the same key, IV and padding the vendor client uses. This is what proves
+    /// the encryption is byte-compatible rather than merely self-consistent.
+    #[test]
+    fn parameter_encryption_matches_the_vendor_cipher() {
+        const SECRET_32: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let cases = [
+            ("", "druKoo/VUrppfwp5XKsJyg=="),
+            ("2400000000", "aHeN2pG5m1LMCY0kwMa45Q=="),
+            ("hello world", "x81UkTuFebpVfUlU3dQspw=="),
+            (
+                "\u{4e2d}\u{6587}\u{53c2}\u{6570}",
+                "XDQbsMYVgy2uaB8zsLMUkQ==",
+            ),
+        ];
+        for (plaintext, expected) in cases {
+            assert_eq!(
+                encrypt_param(plaintext, SECRET).expect("encrypts"),
+                expected,
+                "plaintext {plaintext:?}"
+            );
+        }
+        // The same plaintext under a 32-byte secret must select AES-256.
+        assert_eq!(
+            encrypt_param("hello world", SECRET_32).expect("encrypts"),
+            "8oc9x9ATmAZHsMe+cU03Mw=="
+        );
+    }
+
+    #[test]
+    fn parameter_encryption_round_trips() {
+        for plaintext in ["", "2400000000", "hello world", "中文参数"] {
+            let encrypted = encrypt_param(plaintext, SECRET).expect("encrypts");
+            assert_ne!(encrypted, plaintext);
+            assert_eq!(
+                decrypt_param(&encrypted, SECRET).expect("decrypts"),
+                plaintext
+            );
+        }
+    }
+
+    #[test]
+    fn parameter_encryption_rejects_a_wrong_secret_length() {
+        let twelve_bytes = BASE64.encode([0_u8; 12]);
+        assert_eq!(
+            encrypt_param("x", &twelve_bytes),
+            Err(PassportError::BadSecretLength(12))
+        );
+    }
+
+    #[test]
+    fn api_signature_sorts_parameters_and_covers_the_secret() {
+        let params = vec![
+            ("b".to_owned(), "2".to_owned()),
+            ("a".to_owned(), "1".to_owned()),
+            ("_nonce".to_owned(), "skip".to_owned()),
+        ];
+        let signature = api_signature("get", "/path", &params, "secret");
+        let expected = {
+            use sha1::{Digest, Sha1};
+            let mut hasher = Sha1::new();
+            hasher.update(b"GET&/path&a=1&b=2&secret");
+            BASE64.encode(hasher.finalize())
+        };
+        assert_eq!(signature, expected);
+    }
+}
