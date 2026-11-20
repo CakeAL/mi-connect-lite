@@ -13,7 +13,7 @@ in Rust so the whole thing can live in a background daemon.
 | Milestone | Scope | State |
 | --- | --- | --- |
 | M0 | workspace scaffold | done |
-| M1 | `mc-proto`: TLV, frame headers, mDNS app data codecs | pending |
+| M1 | `mc-proto`: device ids, discovery naming, trust levels, packet vocabulary | done |
 | M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | pending |
 | M3 | `mc-identity`: trust material import, device identity | pending |
 | M4 | `mc-transport`: TCP endpoint, reliable delivery, frame encryption | pending |
@@ -44,6 +44,7 @@ crates/
 cargo build --workspace
 cargo test --workspace
 ./target/debug/mcl crates
+./target/debug/mcl did Gis8TVpr
 ```
 
 ## Research
