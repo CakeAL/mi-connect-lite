@@ -1881,7 +1881,13 @@ fn device(args: &[String]) -> Result<(), String> {
             advert: Vec::new(),
             extras: Vec::new(),
         };
-        endpoint.send(&hello.to_bytes(), now).ok()
+        match endpoint.send(&hello.to_bytes(), now) {
+            Ok(datagram) => Some(datagram),
+            Err(error) => {
+                println!("cannot greet: {error}");
+                None
+            }
+        }
     };
 
     let mut endpoint = mc_transport::endpoint::Endpoint::new();
