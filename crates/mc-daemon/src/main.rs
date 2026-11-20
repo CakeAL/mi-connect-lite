@@ -1178,7 +1178,47 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .map_err(|error| error.to_string())?;
 
+    let now = u32::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_millis(),
+    )
+    .unwrap_or(u32::MAX);
+
     let mut endpoint = mc_transport::endpoint::Endpoint::new();
+    // A link opens with the plaintext greeting, not a keepalive.
+    let greeting = mc_proto::hello::Hello {
+        message_id: now_millis(),
+        role: 1,
+        body_field: 3,
+        sent_at_ms: now_millis(),
+        device: mc_proto::hello::DeviceInfo {
+            device_id: config
+                .device_id()
+                .map(|did| did.to_text())
+                .unwrap_or_default(),
+            marker: 1,
+            account_hash: "A1B2".to_owned(),
+            device_type: 14,
+            name: "mcl".to_owned(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            sdk_version: "0".to_owned(),
+            hardware: "Mac".to_owned(),
+            extras: Vec::new(),
+        },
+        advert: Vec::new(),
+        extras: Vec::new(),
+    };
+    let greeting_bytes = greeting.to_bytes();
+    let greeting_datagram = endpoint
+        .send(&greeting_bytes, now)
+        .map_err(|error| error.to_string())?;
+    println!("-> greeting {} bytes", greeting_datagram.len());
+    socket
+        .send_to(&greeting_datagram, address)
+        .map_err(|error| error.to_string())?;
+
     let counter = endpoint.take_counter();
     let body = mc_transport::endpoint::Endpoint::build_ping(counter);
     let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
@@ -1249,11 +1289,43 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                 match received {
                     Ok(messages) => {
                         for message in messages {
-                            println!(
-                                "   message kind={:?} len={}",
-                                message.kind,
-                                message.bytes.len()
-                            );
+                            match mc_proto::hello::Hello::parse(&message.bytes) {
+                                Ok(hello) if !hello.device.device_id.is_empty() => println!(
+                                    "   greeting id={} device={} name={:?} type={} hw={:?} app={:?}",
+                                    hello.message_id,
+                                    hello.device.device_id,
+                                    hello.device.name,
+                                    hello.device.device_type,
+                                    hello.device.hardware,
+                                    hello.device.app_version
+                                ),
+                                Ok(hello) => {
+                                    println!(
+                                        "   message kind={:?} len={} id={}",
+                                        message.kind,
+                                        message.bytes.len(),
+                                        hello.message_id
+                                    );
+                                    if message.bytes.len() > 60 {
+                                        println!("      raw: {}", hex_head(&message.bytes, 260));
+                                    }
+                                }
+                                Err(_) => {
+                                    let variant = message
+                                        .keepalive_body()
+                                        .as_deref()
+                                        .and_then(mc_transport::endpoint::keepalive_variant);
+                                    println!(
+                                        "   message kind={:?} len={} variant={:?}",
+                                        message.kind,
+                                        message.bytes.len(),
+                                        variant
+                                    );
+                                    if message.bytes.len() > 60 {
+                                        println!("      raw: {}", hex_head(&message.bytes, 260));
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(error) => println!("   cannot parse: {error}"),
@@ -1270,6 +1342,15 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         println!("no reply — an existing session is likely bound to the vendor app's port");
     }
     Ok(())
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Renders up to `limit` bytes as hex.
