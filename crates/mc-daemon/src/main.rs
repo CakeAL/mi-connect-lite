@@ -95,6 +95,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "account" => match show_account() {
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
         "discover" => {
             let seconds = match flag_seconds(&args) {
                 Ok(seconds) => seconds,
@@ -139,6 +146,7 @@ fn print_help() {
     println!("    mcl <COMMAND>");
     println!();
     println!("COMMANDS:");
+    println!("    account     show the imported Xiaomi account material (redacted)");
     println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
     println!("    crates      list workspace crates and their responsibilities");
     println!("    discover    browse for lyra peers [--seconds N]");
@@ -306,4 +314,38 @@ fn advertise(did: DidShort) -> std::io::Result<()> {
         responder.announce_if_due()?;
         responder.poll()?;
     }
+}
+
+/// Imports the account material and prints what is needed to continue.
+fn show_account() -> Result<(), mc_identity::account::AccountError> {
+    let material = mc_identity::account::AccountMaterial::import()?;
+    println!("user id     {}", mask(&material.user_id));
+    println!("device id   {}", mask(&material.device_id));
+    println!("pass token  {} bytes", material.pass_token.len());
+    println!(
+        "storage     {}",
+        material.storage.as_ref().map_or_else(
+            || "absent".to_owned(),
+            |bytes| format!("{} bytes", bytes.len())
+        )
+    );
+    println!("complete    {}", material.is_complete());
+    println!();
+    println!(
+        "next: mint a service token, then bind {}:{}",
+        mc_identity::dm::HOST,
+        mc_identity::dm::PORT
+    );
+    Ok(())
+}
+
+/// Keeps only the edges of an identifier visible.
+fn mask(value: &str) -> String {
+    let characters: Vec<char> = value.chars().collect();
+    if characters.len() <= 4 {
+        return "****".to_owned();
+    }
+    let head: String = characters.iter().take(2).collect();
+    let tail: String = characters.iter().skip(characters.len() - 2).collect();
+    format!("{head}****{tail}")
 }

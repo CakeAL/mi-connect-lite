@@ -1,8 +1,21 @@
-//! lyra device identity and trust material.
+//! `lyra` device identity: account material, device ids and the cloud channel.
 //!
-//! Derives the local device id, imports trust credentials from the vendor app and drives the authentication handshake.
+//! The networking layer will not start until an account sync has happened — the
+//! vendor SDK answers a pairing-QR request with "Add device QR is unavailable
+//! before Lyra account sync completes" — so identity is the gate everything else
+//! waits behind. This crate covers the pieces that can be built and tested
+//! without a live session:
 //!
-//! Owned by milestone M3.
+//! * [`account`] imports the Xiaomi account material the vendor app already
+//!   stored in the login keychain;
+//! * [`dm`] implements the framing and messages of the cloud device-messaging
+//!   channel, which is how a device joins the account and receives pushes.
+//!
+//! Turning the imported material into a live session — minting a service token
+//! and binding the channel — is the next step and does not live here yet.
+
+pub mod account;
+pub mod dm;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
 pub const CRATE: &str = "mc-identity";
