@@ -12,6 +12,8 @@
 //! * [`did`] — the long and short device id forms and the mapping between them.
 //! * [`discovery`] — mDNS naming, the `appdata` TXT record and its observed sizes.
 //! * [`express`] — the file-transfer service name and packet vocabulary.
+//! * [`pb`] — the protobuf subset the cloud device-messaging channel uses.
+//! * [`checksum`] — Adler-32, the checksum that channel appends to every packet.
 //! * [`trust`] — the trust levels carried in frames.
 //!
 //! ```
@@ -21,9 +23,11 @@
 //! assert_eq!(phone.short(), DidShort::parse("1A2B3C4D").unwrap());
 //! ```
 
+pub mod checksum;
 pub mod did;
 pub mod discovery;
 pub mod express;
+pub mod pb;
 pub mod trust;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
