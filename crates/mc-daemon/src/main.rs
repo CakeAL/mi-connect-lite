@@ -175,7 +175,8 @@ fn run_command(args: &[String]) -> ExitCode {
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(0);
             let cached = args.iter().any(|arg| arg == "--cached");
-            if let Err(error) = bind(really, &sid, listen, cached) {
+            let resource = flag_value(args, "--resource");
+            if let Err(error) = bind(really, &sid, listen, cached, resource) {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
             }
@@ -261,6 +262,7 @@ fn print_help() {
     println!("    bind        mint a token and bind the relay (needs --really)");
     println!("                --listen <secs>  stay connected and print relay messages");
     println!("                --cached         reuse the vendor app's cached token");
+    println!("                --resource <r>   override the bind resource string");
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
@@ -640,6 +642,7 @@ fn bind(
     sid: &str,
     listen: u64,
     cached: bool,
+    resource_override: Option<String>,
 ) -> Result<(), mc_identity::account::AccountError> {
     use mc_identity::{dm, passport};
 
@@ -694,7 +697,7 @@ fn bind(
     };
 
     let user_id: u64 = material.user_id.parse().unwrap_or(0);
-    let resource = format!("mcl-{}", material.device_id);
+    let resource = resource_override.unwrap_or_else(|| format!("mcl-{}", material.device_id));
     let pinned: Option<std::net::SocketAddr> = std::env::var("MCL_DM_ADDR")
         .ok()
         .and_then(|text| text.parse().ok());
