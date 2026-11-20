@@ -18,7 +18,7 @@ in Rust so the whole thing can live in a background daemon.
 | M3 | `mc-identity`: account import, passport token, DM session | done — relay bind accepted, heartbeat round-trips |
 | M4 | `mc-transport`: KCP codecs, envelope, ARQ, reassembly, auth-channel framing | in progress (link keys unknown) |
 | M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
-| M6 | `mc-express`: receive files end to end | pending |
+| M6 | `mc-express`: data-channel ingress | in progress (keys unknown) |
 | M7 | `mc-daemon`: config, launchd agent, `serve` | done (receive still waits on link keys) |
 | M8 | `mc-express`: send files to the phone | pending |
 | M9 | `mc-clipboard`: cross-device clipboard sync | pending |
