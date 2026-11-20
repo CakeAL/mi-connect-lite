@@ -1,0 +1,341 @@
+//! A link endpoint: the codecs assembled into something that holds a conversation.
+//!
+//! This ties together the pieces decoded from captures — KCP segments in
+//! `mc_proto::kcp`, the [`crate::link`] envelope, and the [`crate::session`]
+//! state machine — so the daemon can actually speak to a peer rather than only
+//! parse captures.
+//!
+//! The keepalive is the one exchange that can be verified end to end without any
+//! key, because the captured exchange is plaintext and complete:
+//!
+//! ```text
+//! phone -> Mac    kind 9, variant 4, counter 340990670
+//! Mac   -> phone  kind 9, variant 5, counter 273459956, echo 340990670
+//! ```
+//!
+//! Variant `4` keeps this side's counter in inner field 6; variant `5` keeps its
+//! own counter in inner field 7 and echoes the peer's in field 3 *inside* field 7.
+//! Building either from the captured numbers reproduces the captured bytes
+//! exactly, which is what the tests require.
+//!
+//! Messages above the keepalive are encrypted by their sender, so an endpoint
+//! carries them without understanding them — and claims nothing more.
+//!
+//! Not wired here yet: reassembling a message that spans several segments. The
+//! session delivers payloads in order but does not surface the `frg` field, and
+//! reassembly is meaningless without it, so long messages are refused rather than
+//! silently truncated.
+
+use mc_proto::kcp::{CONV, Command, HEADER_LEN, Segment};
+use mc_proto::pb::{self, Encoder};
+
+use crate::link::{Envelope, KIND_KEEPALIVE};
+use crate::session::{MAX_PAYLOAD, Session, WINDOW};
+
+/// Variant number of a keepalive request.
+pub const VARIANT_PING: u64 = 4;
+
+/// Variant number of a keepalive answer.
+pub const VARIANT_PONG: u64 = 5;
+
+/// Outer field every keepalive body nests under, twice.
+const NESTING_FIELD: u32 = 2;
+
+/// Field holding the variant number.
+const VARIANT_FIELD: u32 = 2;
+
+/// Field holding the counter message in a ping.
+const PING_COUNTER_FIELD: u32 = 6;
+
+/// Field holding the counter message in a pong.
+const PONG_COUNTER_FIELD: u32 = 7;
+
+/// Field inside the counter message holding the echo.
+const ECHO_FIELD: u32 = 3;
+
+/// Largest message this endpoint will send in one go.
+pub const MAX_MESSAGE: usize = MAX_PAYLOAD - HEADER_LEN;
+
+/// A message that arrived complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// Envelope kind, or `None` when the payload was not envelope-shaped.
+    pub kind: Option<u8>,
+    /// The payload as received, envelope header included.
+    pub bytes: Vec<u8>,
+}
+
+impl Message {
+    /// The keepalive body, when this is a keepalive.
+    #[must_use]
+    pub fn keepalive_body(&self) -> Option<Vec<u8>> {
+        if self.kind != Some(KIND_KEEPALIVE) {
+            return None;
+        }
+        Envelope::parse(&self.bytes)
+            .ok()
+            .map(|(envelope, _)| envelope.body)
+    }
+}
+
+/// Something that went wrong at the endpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum EndpointError {
+    /// The transport session gave up.
+    #[error("session: {0}")]
+    Session(#[from] crate::session::SessionError),
+    /// The message does not fit one segment.
+    #[error("message of {0} bytes does not fit one segment yet")]
+    TooLarge(usize),
+}
+
+/// One end of a link.
+#[derive(Debug)]
+pub struct Endpoint {
+    session: Session,
+    next_counter: u64,
+}
+
+impl Endpoint {
+    /// Creates an endpoint for the lyra connection id, starting at sequence zero.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_conv(CONV)
+    }
+
+    /// Creates an endpoint for a specific connection id.
+    #[must_use]
+    pub fn with_conv(conv: u32) -> Self {
+        Self {
+            session: Session::new(conv),
+            next_counter: 1,
+        }
+    }
+
+    /// Resumes at sequence numbers a capture shows in use.
+    #[must_use]
+    pub fn resume(next_sequence: u32, expected_sequence: u32) -> Self {
+        Self {
+            session: Session::resume(CONV, next_sequence, expected_sequence),
+            next_counter: 1,
+        }
+    }
+
+    /// The underlying session, for inspecting counters.
+    #[must_use]
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Builds a keepalive request body carrying `counter`.
+    #[must_use]
+    pub fn build_ping(counter: u64) -> Vec<u8> {
+        let mut counter_message = Encoder::new();
+        counter_message.varint(1, counter).varint(2, 1);
+        let mut inner = Encoder::new();
+        inner
+            .varint(VARIANT_FIELD, VARIANT_PING)
+            .bytes(PING_COUNTER_FIELD, counter_message.as_slice());
+        nest(inner.as_slice())
+    }
+
+    /// Builds a keepalive answer body carrying `counter` and echoing `echo`.
+    #[must_use]
+    pub fn build_pong(counter: u64, echo: u64) -> Vec<u8> {
+        let mut counter_message = Encoder::new();
+        counter_message
+            .varint(1, counter)
+            .varint(2, 1)
+            .varint(ECHO_FIELD, echo);
+        let mut inner = Encoder::new();
+        inner
+            .varint(VARIANT_FIELD, VARIANT_PONG)
+            .bytes(PONG_COUNTER_FIELD, counter_message.as_slice());
+        nest(inner.as_slice())
+    }
+
+    /// Wraps a keepalive body in its envelope.
+    #[must_use]
+    pub fn keepalive_envelope(body: &[u8]) -> Vec<u8> {
+        Envelope::new(KIND_KEEPALIVE, body.to_vec()).to_vec()
+    }
+
+    /// Returns the next counter this endpoint will use.
+    pub fn take_counter(&mut self) -> u64 {
+        let counter = self.next_counter;
+        self.next_counter = self.next_counter.wrapping_add(1);
+        counter
+    }
+
+    /// Feeds one received datagram through the session and returns any messages
+    /// that became complete.
+    ///
+    /// Keepalives come back as ordinary messages; answering one is the caller's
+    /// decision, because only the caller knows its own counter.
+    pub fn receive(&mut self, datagram: &[u8], now: u32) -> Result<Vec<Message>, EndpointError> {
+        let incoming = Segment::parse_all(datagram, CONV);
+        if incoming.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.session.input(&incoming, now)?;
+
+        let mut messages = Vec::new();
+        while let Some(payload) = self.session.poll() {
+            let kind = Envelope::parse(&payload)
+                .ok()
+                .map(|(envelope, _)| envelope.kind);
+            messages.push(Message {
+                kind,
+                bytes: payload,
+            });
+        }
+        Ok(messages)
+    }
+
+    /// Frames `message` into one datagram, ready to send to the peer.
+    pub fn send(&mut self, message: &[u8], now: u32) -> Result<Vec<u8>, EndpointError> {
+        if message.len() > MAX_MESSAGE {
+            return Err(EndpointError::TooLarge(message.len()));
+        }
+        self.session.send(message)?;
+        let mut out = Vec::new();
+        for segment in self.session.flush(now)? {
+            out.extend_from_slice(&segment.to_vec());
+        }
+        Ok(out)
+    }
+
+    /// Builds an acknowledgement datagram for everything received so far.
+    pub fn acknowledgements(&mut self, now: u32) -> Result<Vec<u8>, EndpointError> {
+        let mut out = Vec::new();
+        for segment in self.session.flush(now)? {
+            if segment.command == Command::Ack {
+                out.extend_from_slice(&segment.to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The window both sides advertise.
+    #[must_use]
+    pub fn window(&self) -> u16 {
+        WINDOW
+    }
+}
+
+impl Default for Endpoint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Wraps `inner` in the two layers of field 2 the keepalive body uses.
+fn nest(inner: &[u8]) -> Vec<u8> {
+    let mut level_two = Encoder::new();
+    level_two.bytes(NESTING_FIELD, inner);
+    let mut level_one = Encoder::new();
+    level_one.bytes(NESTING_FIELD, level_two.as_slice());
+    level_one.into_vec()
+}
+
+/// Reads the variant of a keepalive body.
+#[must_use]
+pub fn keepalive_variant(body: &[u8]) -> Option<u64> {
+    let outer = pb::decode(body).ok()?;
+    let level_one = pb::decode(pb::bytes(&outer, NESTING_FIELD)?).ok()?;
+    let level_two = pb::decode(pb::bytes(&level_one, NESTING_FIELD)?).ok()?;
+    pb::varint(&level_two, VARIANT_FIELD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captured from the phone: a variant-4 keepalive, envelope included.
+    const CAPTURED_PING: &str = "09040014120e120c1004320808ceb5cca2011001";
+
+    /// Captured from the vendor app: the variant-5 answer to it.
+    const CAPTURED_PONG: &str = "0904001a1214121210053a0e08f4d5b28201100118ceb5cca201";
+
+    /// The whole datagram the phone sent, KCP header included.
+    const CAPTURED_PING_DATAGRAM: &str =
+        "78563412510000108b70170052010000200100001400000009040014120e120c1004320808ceb5cca2011001";
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn building_a_ping_reproduces_the_captured_bytes() {
+        let envelope = Endpoint::keepalive_envelope(&Endpoint::build_ping(340_990_670));
+        assert_eq!(envelope, from_hex(CAPTURED_PING));
+    }
+
+    #[test]
+    fn building_a_pong_reproduces_the_captured_bytes() {
+        let envelope =
+            Endpoint::keepalive_envelope(&Endpoint::build_pong(273_459_956, 340_990_670));
+        assert_eq!(envelope, from_hex(CAPTURED_PONG));
+    }
+
+    #[test]
+    fn variants_are_readable_from_built_bodies() {
+        assert_eq!(
+            keepalive_variant(&Endpoint::build_ping(1)),
+            Some(VARIANT_PING)
+        );
+        assert_eq!(
+            keepalive_variant(&Endpoint::build_pong(2, 1)),
+            Some(VARIANT_PONG)
+        );
+    }
+
+    #[test]
+    fn a_captured_datagram_becomes_a_keepalive_message() {
+        let mut endpoint = Endpoint::resume(288, 338);
+        let messages = endpoint
+            .receive(&from_hex(CAPTURED_PING_DATAGRAM), 1_000)
+            .expect("receives");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].kind, Some(KIND_KEEPALIVE));
+        assert_eq!(messages[0].bytes, from_hex(CAPTURED_PING));
+        let body = messages[0].keepalive_body().expect("body");
+        assert_eq!(keepalive_variant(&body), Some(VARIANT_PING));
+    }
+
+    #[test]
+    fn counters_advance_from_one() {
+        let mut endpoint = Endpoint::new();
+        assert_eq!(endpoint.take_counter(), 1);
+        assert_eq!(endpoint.take_counter(), 2);
+    }
+
+    #[test]
+    fn a_small_message_round_trips_through_two_endpoints() {
+        let mut sender = Endpoint::new();
+        let mut receiver = Endpoint::new();
+        let datagram = sender.send(b"\x09\x04\x00\x04ping", 100).expect("sends");
+        let messages = receiver.receive(&datagram, 100).expect("receives");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].bytes, b"\x09\x04\x00\x04ping");
+    }
+
+    #[test]
+    fn an_oversized_message_is_refused_rather_than_truncated() {
+        let mut endpoint = Endpoint::new();
+        let big = vec![0; MAX_MESSAGE + 1];
+        assert!(matches!(
+            endpoint.send(&big, 1),
+            Err(EndpointError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn garbage_is_ignored() {
+        let mut endpoint = Endpoint::new();
+        assert_eq!(endpoint.receive(b"not a datagram", 1).expect("ok").len(), 0);
+    }
+}
