@@ -80,6 +80,22 @@ impl DeviceKey {
         out
     }
 
+    /// A 32-byte digest of the public point.
+    ///
+    /// The captured reply carries one next to the key. What it is a digest *of* is
+    /// not established, so this hashes the point itself and says so rather than
+    /// pretending to know.
+    #[must_use]
+    pub fn public_digest(&self) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.public_point());
+        let digest = hasher.finalize();
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
     /// Loads the key from `path`, or creates and stores one when absent.
     pub fn load_or_create(path: &Path) -> Result<Self, KeyError> {
         match std::fs::read_to_string(path) {
