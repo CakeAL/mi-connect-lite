@@ -102,6 +102,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "token" => {
+            let sid = args.get(1).map_or("micloud", String::as_str);
+            let really = args.iter().any(|arg| arg == "--really");
+            if let Err(error) = mint_token(sid, really) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "passport" => {
             let sid = args.get(1).map_or("miclaw", String::as_str);
             if let Err(error) = show_passport(sid) {
@@ -158,6 +166,7 @@ fn print_help() {
     println!("    crates      list workspace crates and their responsibilities");
     println!("    discover    browse for lyra peers [--seconds N]");
     println!("    passport    dry-run the service-token exchange for a sid");
+    println!("    token <sid> do the real exchange (needs --really)");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
     println!("    plan        print the milestone roadmap");
     println!("    version     print the version");
@@ -403,4 +412,37 @@ fn redact_cookie_header(header: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// Mints a service token. Requires `--really` because it spends a live
+/// credential and performs network I/O.
+fn mint_token(sid: &str, really: bool) -> Result<(), mc_identity::account::AccountError> {
+    use mc_identity::passport;
+
+    let material = mc_identity::account::AccountMaterial::import()?;
+    if !really {
+        println!("refusing to spend a live credential without --really");
+        println!("would request a service token for sid `{sid}`");
+        return Ok(());
+    }
+    let cookies = passport::AccountCookies {
+        user_id: material.user_id.clone(),
+        c_user_id: String::new(),
+        pass_token: material.pass_token.clone(),
+        device_id: material.device_id.clone(),
+    };
+    let user_agent = format!("mcl/{}", env!("CARGO_PKG_VERSION"));
+    match passport::fetch_service_token(passport::PASSPORT_ORIGIN, sid, &cookies, &user_agent) {
+        Ok(token) => {
+            println!("service token for `{sid}`: {} bytes", token.len());
+            if let Some(c_user_id) = token.c_user_id {
+                println!("cUserId       {}", mask(&c_user_id));
+            }
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("exchange failed: {error}");
+            Ok(())
+        }
+    }
 }

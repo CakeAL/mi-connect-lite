@@ -55,6 +55,12 @@ pub enum PassportError {
     /// Padding was wrong while decrypting an encrypted parameter.
     #[error("encrypted parameter could not be decrypted")]
     Decrypt,
+    /// A network call failed.
+    #[error("request failed: {0}")]
+    Http(String),
+    /// The exchange completed but no service token came back.
+    #[error("the account service returned no service token")]
+    NoToken,
 }
 
 /// The cookie set the account service expects on every call.
@@ -172,14 +178,19 @@ pub fn redirect_url(location: &str, nonce: &str, ssecurity: &str) -> Result<Stri
 
 /// Finds the service token in a set of `Set-Cookie` header values.
 ///
-/// The account service may name the cookie `<sid>_serviceToken` or plain
-/// `serviceToken`, so both are accepted.
+/// The account service names the cookie `<cUserId>_serviceToken`; the vendor
+/// client also accepts a bare `serviceToken`, and older deployments used
+/// `<sid>_serviceToken`, so all three are tried.
 #[must_use]
-pub fn service_token_from_cookies<'a, I>(cookies: I, sid: &str) -> Option<String>
+pub fn service_token_from_cookies<'a, I>(cookies: I, sid: &str, c_user_id: &str) -> Option<String>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let prefixed = format!("{sid}_serviceToken");
+    let names = [
+        format!("{c_user_id}_serviceToken"),
+        format!("{sid}_serviceToken"),
+        "serviceToken".to_owned(),
+    ];
     let mut fallback = None;
     for header in cookies {
         for piece in header.split(';') {
@@ -187,10 +198,10 @@ where
             let Some((name, value)) = piece.split_once('=') else {
                 continue;
             };
-            if name == prefixed {
+            if names[0] == name || names[1] == name {
                 return Some(value.to_owned());
             }
-            if name == "serviceToken" {
+            if name == names[2] {
                 fallback = Some(value.to_owned());
             }
         }
@@ -378,19 +389,32 @@ mod tests {
     #[test]
     fn finds_both_service_token_cookie_spellings() {
         assert_eq!(
-            service_token_from_cookies(["other=1; miclaw_serviceToken=abc; Path=/"], "miclaw"),
+            service_token_from_cookies(
+                ["other=1; miclaw_serviceToken=abc; Path=/"],
+                "miclaw",
+                "cuser"
+            ),
             Some("abc".to_owned())
         );
         assert_eq!(
-            service_token_from_cookies(["serviceToken=xyz"], "miclaw"),
+            service_token_from_cookies(["serviceToken=xyz"], "miclaw", "cuser"),
             Some("xyz".to_owned())
         );
-        assert_eq!(service_token_from_cookies(["other=1"], "miclaw"), None);
+        assert_eq!(
+            service_token_from_cookies(["other=1"], "miclaw", "cuser"),
+            None
+        );
+        // The cUserId-prefixed name is what the account service actually sets.
+        assert_eq!(
+            service_token_from_cookies(["other=1; abc123_serviceToken=real"], "miclaw", "abc123"),
+            Some("real".to_owned())
+        );
         // The prefixed name wins over the bare one.
         assert_eq!(
             service_token_from_cookies(
                 ["serviceToken=plain; miclaw_serviceToken=prefixed"],
-                "miclaw"
+                "miclaw",
+                "cuser"
             ),
             Some("prefixed".to_owned())
         );
@@ -462,4 +486,104 @@ mod tests {
         };
         assert_eq!(signature, expected);
     }
+}
+
+/// A service token and the cookies that came with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceToken {
+    /// The token itself.
+    pub token: String,
+    /// The `cUserId` the account service assigned, when it sent one.
+    pub c_user_id: Option<String>,
+}
+
+impl ServiceToken {
+    /// Renders the token's length instead of the token.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.token.len()
+    }
+
+    /// Whether the token is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.token.is_empty()
+    }
+}
+
+/// Runs the two-step exchange and returns the service token for `sid`.
+///
+/// This performs network I/O and spends the supplied credential, which is why
+/// nothing calls it automatically: it sits behind an explicit command.
+pub fn fetch_service_token(
+    origin: &str,
+    sid: &str,
+    cookies: &AccountCookies,
+    user_agent: &str,
+) -> Result<ServiceToken, PassportError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .user_agent(user_agent)
+        .build()
+        .into();
+
+    // Step one: ask for a redirect location plus the signing material.
+    let step_one = agent
+        .get(service_login_url(origin, sid))
+        .header("Cookie", cookies.header())
+        .call()
+        .map_err(|error| PassportError::Http(error.to_string()))?;
+    let c_user_id = header_values(&step_one, "set-cookie")
+        .iter()
+        .find_map(|value| cookie_value(value, "cUserId"));
+    let body = step_one
+        .into_body()
+        .read_to_string()
+        .map_err(|error| PassportError::Http(error.to_string()))?;
+    let login = parse_service_login(&body)?;
+    if login.location.is_empty() {
+        return Err(PassportError::NoLocation(login.code));
+    }
+
+    // Step two: fetch the redirect, signed with the nonce and secret.
+    let signed = redirect_url(&login.location, &login.nonce, &login.ssecurity)?;
+    let step_two = agent
+        .get(&signed)
+        .call()
+        .map_err(|error| PassportError::Http(error.to_string()))?;
+    let headers = header_values(&step_two, "set-cookie");
+    let effective_c_user_id = c_user_id
+        .clone()
+        .unwrap_or_else(|| cookies.c_user_id.clone());
+    let token = service_token_from_cookies(
+        headers.iter().map(String::as_str),
+        sid,
+        &effective_c_user_id,
+    )
+    .ok_or(PassportError::NoToken)?;
+
+    Ok(ServiceToken { token, c_user_id })
+}
+
+/// All values of a response header, as owned strings.
+fn header_values(response: &ureq::http::Response<ureq::Body>, name: &str) -> Vec<String> {
+    response
+        .headers()
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect()
+}
+
+/// Extracts one cookie value from a `Set-Cookie` header value.
+fn cookie_value(header: &str, name: &str) -> Option<String> {
+    for piece in header.split(';') {
+        let piece = piece.trim();
+        let Some((key, value)) = piece.split_once('=') else {
+            continue;
+        };
+        if key == name {
+            return Some(value.to_owned());
+        }
+    }
+    None
 }
