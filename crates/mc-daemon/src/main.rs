@@ -1848,12 +1848,35 @@ fn device(args: &[String]) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let point = key.public_point();
 
-    let pinned = flag_value(args, "--to").ok_or("--to <did>=<ip:port> is required")?;
+    let pinned = flag_value(args, "--to").ok_or("--to <did>=ip:port is required")?;
     let (did_text, address) = pinned.split_once('=').ok_or("--to must be did=ip:port")?;
     let did = mc_proto::did::DidShort::parse(did_text).map_err(|error| error.to_string())?;
     let address: std::net::SocketAddr = address
         .parse()
         .map_err(|error: std::net::AddrParseError| error.to_string())?;
+
+    // The account hash says which account a device belongs to, and the phone
+    // publishes its own in the advert. Sending the same two bytes is what makes this
+    // client look like the same account's device rather than a stranger's; a
+    // placeholder hash is what it sends otherwise.
+    let account_hash = flag_value(args, "--account-hash")
+        .or_else(|| {
+            let mut browser = mc_discovery::browser::Browser::new().ok()?;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(4) {
+                browser.query_if_due().ok()?;
+                browser.poll().ok()?;
+                if let Some(peer) = browser.peers().iter().find(|peer| peer.did == did) {
+                    if let Some(advert) = peer.advert() {
+                        let bytes = advert.account_hash();
+                        return Some(format!("{:02X}{:02X}", bytes[0], bytes[1]));
+                    }
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| "A1B2".to_owned());
+    println!("account hash {account_hash}");
 
     let socket = UdpSocket::bind(format!("0.0.0.0:{port}")).map_err(|error| error.to_string())?;
     socket
@@ -1879,7 +1902,7 @@ fn device(args: &[String]) -> Result<(), String> {
             device: mc_proto::hello::DeviceInfo {
                 device_id: own_did.to_text(),
                 marker: 1,
-                account_hash: "A1B2".to_owned(),
+                account_hash: account_hash.clone(),
                 device_type: 14,
                 name: "mcl".to_owned(),
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1887,8 +1910,30 @@ fn device(args: &[String]) -> Result<(), String> {
                 hardware: "Mac".to_owned(),
                 extras: Vec::new(),
             },
-            advert: Vec::new(),
-            extras: Vec::new(),
+            // Field 8 of the app's greeting is a 44-byte block: eight bytes and
+            // thirty-two, the same shape it uses for a key elsewhere. Ours carries
+            // this client's identity, which is the one thing the app has that we did
+            // not until now.
+            advert: {
+                let mut block = mc_proto::pb::Encoder::new();
+                block
+                    .bytes(1, &key.public_digest()[..8])
+                    .bytes(2, &key.public_digest());
+                block.into_vec()
+            },
+            extras: vec![
+                (3, mc_proto::pb::Field::Varint(256)),
+                (5, mc_proto::pb::Field::Varint(128)),
+                (
+                    6,
+                    mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00]),
+                ),
+                (
+                    6,
+                    mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00]),
+                ),
+                (7, mc_proto::pb::Field::Bytes(Vec::new())),
+            ],
         };
         match endpoint.send(&hello.to_bytes(), now) {
             Ok(datagram) => Some(datagram),
@@ -1958,16 +2003,36 @@ fn device(args: &[String]) -> Result<(), String> {
                             let offers = advert.names();
                             if !offers.is_empty() {
                                 println!("<- offer {offers:?}");
-                                let reply = mc_proto::announce::build_key_reply(
-                                    &key.public_digest(),
-                                    &point,
-                                    now_millis(),
-                                );
-                                if let Ok(datagram) = endpoint.send(&reply, now) {
-                                    let _ = socket.send_to(&datagram, from);
-                                    println!("-> our key ({} bytes)", datagram.len());
-                                    answered_offer = true;
+                                // The app answers with several messages in order: a
+                                // short acknowledgement, its login status and finally
+                                // the key. Sending only the key left the phone with
+                                // nothing to act on.
+                                let replies = [
+                                    ("ack", mc_proto::announce::build_offer_ack(now_millis())),
+                                    (
+                                        "status",
+                                        mc_proto::announce::build_status_reply(now_millis(), false),
+                                    ),
+                                    (
+                                        "key",
+                                        mc_proto::announce::build_key_reply(
+                                            &key.public_digest(),
+                                            &point,
+                                            now_millis(),
+                                        ),
+                                    ),
+                                ];
+                                for (label, reply) in replies {
+                                    match endpoint.send(&reply, now) {
+                                        Ok(datagram) => {
+                                            let _ = socket.send_to(&datagram, from);
+                                            println!("-> {label} ({} bytes)", reply.len());
+                                        }
+                                        Err(error) => println!("   cannot send {label}: {error}"),
+                                    }
+                                    std::thread::sleep(Duration::from_millis(20));
                                 }
+                                answered_offer = true;
                             }
                         }
                     }
