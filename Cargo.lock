@@ -507,6 +507,7 @@ version = "0.1.0"
 name = "mc-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "mc-ble",
  "mc-channel",
  "mc-clipboard",

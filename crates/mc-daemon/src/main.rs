@@ -143,6 +143,8 @@ fn run_command(args: &[String]) -> ExitCode {
             }
         }
         "advertise" => {
+            let template = flag_value(args, "--from-appdata")
+                .and_then(|text| mc_proto::discovery::Advert::from_base64(&text).ok());
             let did = match flag_did(args) {
                 Ok(did) => did,
                 Err(message) => {
@@ -150,7 +152,7 @@ fn run_command(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(error) = advertise(did) {
+            if let Err(error) = advertise(did, template) {
                 eprintln!("mcl: advertise failed: {error}");
                 return ExitCode::FAILURE;
             }
@@ -186,7 +188,8 @@ fn print_help() {
     println!("    help        print this message");
     println!();
     println!("OPTIONS:");
-    println!("    --did <id>      device id to advertise (default 0F1E2D3C)");
+    println!("    --did <id>          device id to advertise (default 0F1E2D3C)");
+    println!("    --from-appdata <b64> rebadge a captured peer's advert instead of a placeholder");
     println!("    --seconds <n>   how long to browse (default 10)");
 }
 
@@ -294,6 +297,13 @@ fn discover(seconds: u64) -> std::io::Result<()> {
                     )
                 },
             );
+            if let Some(advert) = peer.advert() {
+                use base64::Engine as _;
+                println!(
+                    "          appdata={}",
+                    base64::engine::general_purpose::STANDARD.encode(advert.as_bytes())
+                );
+            }
             println!(
                 "{:>8}  {:<12} host={} port={} advert={} addrs={:?}",
                 peer.did.to_text(),
@@ -312,12 +322,24 @@ fn discover(seconds: u64) -> std::io::Result<()> {
 }
 
 /// Publishes this Mac on mDNS and answers questions until interrupted.
-fn advertise(did: DidShort) -> std::io::Result<()> {
+fn advertise(did: DidShort, template: Option<Advert>) -> std::io::Result<()> {
     // The account hash and the undecoded capability bytes are still unknown, so
     // the advert is synthetic: correct framing, correct device id, everything
     // else zero. Good enough to exercise the responder; not yet good enough to
     // expect a phone to list this Mac.
-    let advert = Advert::synthetic(did, [0xA1, 0xB2], "mi-connect-lite");
+    // The account hash is only ours if the template came from a same-account
+    // peer; otherwise the placeholder is used. Either way the advert says so.
+    let (advert, shape) = match template {
+        Some(template) => (
+            template.rebadge(did, template.account_hash(), "mi-connect-lite"),
+            "rebadged from a captured peer",
+        ),
+        None => (
+            Advert::synthetic(did, [0xA1, 0xB2], "mi-connect-lite"),
+            "synthetic placeholder",
+        ),
+    };
+    let advert_bytes = advert.as_bytes().len();
     let mut txt = TxtRecord {
         advert: Some(advert),
         medium_type: Some(MEDIUM_TYPE_OBSERVED),
@@ -335,9 +357,9 @@ fn advertise(did: DidShort) -> std::io::Result<()> {
     let mut responder = Responder::new(did, txt)?;
     responder.announce()?;
     println!(
-        "advertising {} on {} address(es) with a SYNTHETIC advert (phone acceptance unverified); Ctrl-C to stop",
-        did,
-        mc_discovery::socket::local_ipv4().len()
+        "advertising {did} on {} address(es); advert {shape} ({} bytes); Ctrl-C to stop",
+        mc_discovery::socket::local_ipv4().len(),
+        advert_bytes,
     );
     loop {
         responder.announce_if_due()?;
@@ -510,4 +532,15 @@ fn dm_probe(bind_dummy: bool) -> Result<(), mc_identity::dm::client::SessionErro
     println!("no packets sent");
     drop(connection);
     Ok(())
+}
+
+/// Reads `--flag <value>` from the argument list.
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+    }
+    None
 }

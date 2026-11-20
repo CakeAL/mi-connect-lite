@@ -14,7 +14,7 @@ in Rust so the whole thing can live in a background daemon.
 | --- | --- | --- |
 | M0 | workspace scaffold | done |
 | M1 | `mc-proto`: device ids, discovery naming, trust levels, packet vocabulary | done |
-| M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done (verified against the real phone) |
+| M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done; advert can be rebadged from a captured peer |
 | M3 | `mc-identity`: account import, passport token mint, DM codec + TLS | in progress (bind not done) |
 | M4 | `mc-transport`: TCP endpoint, reliable delivery, frame encryption | pending |
 | M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
