@@ -14,12 +14,14 @@
 //! [`capture`] reads datagrams back out of a libpcap file so the same code that
 //! produced the test vectors can inspect the next capture.
 //!
-//! The state machine around them — acknowledgement, retransmission and window
-//! management — is not implemented yet. It needs the retransmission behaviour to
-//! be observed before it can be written honestly rather than guessed.
+//! [`session`] is the state machine around them: sequence numbers,
+//! acknowledgements, timeout-driven retransmission and in-order delivery. It
+//! deliberately has no congestion control, because the captures show
+//! `nfastresend=0` and a steady window with no congestion to learn from.
 
 pub mod capture;
 pub mod link;
+pub mod session;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
 pub const CRATE: &str = "mc-transport";

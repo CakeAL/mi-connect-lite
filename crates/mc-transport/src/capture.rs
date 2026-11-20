@@ -29,9 +29,6 @@ pub enum CaptureError {
     /// The magic number is not one this reader understands.
     #[error("unsupported capture magic {0:#010x}")]
     Magic(u32),
-    /// A record header ran past the end of the file.
-    #[error("truncated capture record")]
-    TruncatedRecord,
 }
 
 /// Link types this reader can walk.
@@ -76,7 +73,9 @@ pub fn datagrams(file: &[u8]) -> Result<Vec<Datagram>, CaptureError> {
         offset += 16;
         let end = match offset.checked_add(included) {
             Some(end) if end <= file.len() => end,
-            _ => return Err(CaptureError::TruncatedRecord),
+            // A capture still being written ends mid-record; the datagrams read
+            // so far are still valid, so stop rather than fail.
+            _ => break,
         };
         if let Some(datagram) = parse_frame(&file[offset..end]) {
             datagrams.push(datagram);
@@ -179,6 +178,17 @@ mod tests {
         assert_eq!(datagrams.len(), 2);
         assert_eq!(datagrams[0].payload, b"one");
         assert_eq!(datagrams[1].payload, b"two");
+    }
+
+    #[test]
+    fn a_capture_cut_mid_record_still_yields_its_datagrams() {
+        let mut file = capture_with(b"one", 1, 2);
+        let second = capture_with(b"two", 3, 4);
+        // Append only half of the second record: what a live capture looks like.
+        file.extend_from_slice(&second[24..second.len() - 3]);
+        let datagrams = datagrams(&file).expect("parses what is complete");
+        assert_eq!(datagrams.len(), 1);
+        assert_eq!(datagrams[0].payload, b"one");
     }
 
     #[test]
