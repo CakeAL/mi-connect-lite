@@ -21,14 +21,16 @@
 //! Messages above the keepalive are encrypted by their sender, so an endpoint
 //! carries them without understanding them — and claims nothing more.
 //!
-//! Not wired here yet: reassembling a message that spans several segments. The
-//! session delivers payloads in order but does not surface the `frg` field, and
-//! reassembly is meaningless without it, so long messages are refused rather than
-//! silently truncated.
+//! Messages that span several segments are reassembled: the head carries the
+//! envelope header (and so the total length) and arrives first with the highest
+//! `frg`, and the follow-on fragments complete it. Sending such a message is not
+//! implemented yet, so [`Endpoint::send`] refuses anything that does not fit one
+//! segment rather than guessing at the fragment numbering.
 
 use mc_proto::kcp::{CONV, Command, HEADER_LEN, Segment};
 use mc_proto::pb::{self, Encoder};
 
+use crate::fragment::{Fragment, Reassembler};
 use crate::link::{Envelope, KIND_KEEPALIVE};
 use crate::session::{MAX_PAYLOAD, Session, WINDOW};
 
@@ -87,12 +89,16 @@ pub enum EndpointError {
     /// The message does not fit one segment.
     #[error("message of {0} bytes does not fit one segment yet")]
     TooLarge(usize),
+    /// A fragmented message could not be reassembled.
+    #[error("reassembly: {0}")]
+    Fragment(String),
 }
 
 /// One end of a link.
 #[derive(Debug)]
 pub struct Endpoint {
     session: Session,
+    reassembler: Reassembler,
     next_counter: u64,
 }
 
@@ -108,6 +114,7 @@ impl Endpoint {
     pub fn with_conv(conv: u32) -> Self {
         Self {
             session: Session::new(conv),
+            reassembler: Reassembler::new(),
             next_counter: 1,
         }
     }
@@ -117,6 +124,7 @@ impl Endpoint {
     pub fn resume(next_sequence: u32, expected_sequence: u32) -> Self {
         Self {
             session: Session::resume(CONV, next_sequence, expected_sequence),
+            reassembler: Reassembler::new(),
             next_counter: 1,
         }
     }
@@ -180,16 +188,58 @@ impl Endpoint {
         self.session.input(&incoming, now)?;
 
         let mut messages = Vec::new();
-        while let Some(payload) = self.session.poll() {
-            let kind = Envelope::parse(&payload)
-                .ok()
-                .map(|(envelope, _)| envelope.kind);
-            messages.push(Message {
-                kind,
-                bytes: payload,
-            });
+        while let Some((fragment, payload)) = self.session.poll_fragment() {
+            // The head of a multi-segment message declares more than it carries;
+            // only its four-byte header is readable, because the rest of the
+            // message is in later segments.
+            // Only the first fragment of a message can be a head, and a real
+            // envelope carries version 4 — which keeps arbitrary continuation
+            // bytes from being mistaken for one.
+            let declared_total = if self.reassembler.is_empty() {
+                Envelope::peek_header(&payload)
+                    .filter(|(_, version, _)| *version == crate::link::VERSION)
+                    .map(|(_, _, total)| total)
+                    .filter(|total| *total > payload.len())
+            } else {
+                None
+            };
+
+            let completed = if let Some(total) = declared_total {
+                self.push_fragment(fragment, payload, Some(total))?
+            } else if self.reassembler.is_empty() {
+                // A whole message in one segment, or something unreadable.
+                Some(payload)
+            } else {
+                // A tail fragment: its head already fixed the total length.
+                self.push_fragment(fragment, payload, None)?
+            };
+
+            if let Some(bytes) = completed {
+                let kind = Envelope::parse(&bytes)
+                    .ok()
+                    .map(|(envelope, _)| envelope.kind);
+                messages.push(Message { kind, bytes });
+            }
         }
         Ok(messages)
+    }
+
+    /// Adds one fragment to the reassembler.
+    fn push_fragment(
+        &mut self,
+        fragment: u8,
+        payload: Vec<u8>,
+        total: Option<usize>,
+    ) -> Result<Option<Vec<u8>>, EndpointError> {
+        self.reassembler
+            .push(
+                Fragment {
+                    remaining: fragment,
+                },
+                payload,
+                total,
+            )
+            .map_err(|error| EndpointError::Fragment(error.to_string()))
     }
 
     /// Frames `message` into one datagram, ready to send to the peer.
@@ -331,6 +381,42 @@ mod tests {
             endpoint.send(&big, 1),
             Err(EndpointError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn a_message_spanning_segments_is_reassembled() {
+        // Build a 4334-byte envelope and split it the way the capture shows:
+        // four segments of 1376, 1376, 1376 and 206 with frg 3, 2, 1, 0.
+        let total = 4334;
+        let mut message = vec![0x29, 0x04, 0x10, 0xEE];
+        message.resize(total, 0xA5);
+        assert_eq!(message.len(), total);
+
+        let chunks: Vec<&[u8]> = message.chunks(1376).collect();
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[3].len(), 206);
+
+        let mut receiver = Endpoint::resume(288, 404);
+        let mut delivered = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            // frg counts down: 3, 2, 1, 0.
+            let fragment = 3 - u8::try_from(index).unwrap();
+            let segment = Segment {
+                conv: CONV,
+                command: Command::Push,
+                fragment,
+                window: WINDOW,
+                timestamp: 1,
+                sequence: 404 + u32::try_from(index).unwrap(),
+                unacknowledged: 345,
+                payload: chunk.to_vec(),
+            };
+            let datagram = segment.to_vec();
+            delivered.extend(receiver.receive(&datagram, 1).expect("receives"));
+        }
+        assert_eq!(delivered.len(), 1, "one complete message");
+        assert_eq!(delivered[0].bytes.len(), total);
+        assert_eq!(delivered[0].kind, Some(crate::link::KIND_ENCRYPTED));
     }
 
     #[test]
