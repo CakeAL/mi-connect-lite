@@ -2025,6 +2025,8 @@ fn device(args: &[String]) -> Result<(), String> {
     let mut announced = false;
     // Answering only when asked is the shape the phone accepts.
     let quiet = args.iter().any(|arg| arg == "--quiet");
+    // Answering every keepalive may be what keeps the peer asking; --no-pong tests it.
+    let no_pong = args.iter().any(|arg| arg == "--no-pong");
     let mut greets_sent = 1_u32;
     let mut last_heard = Instant::now();
     let mut last_report = Instant::now();
@@ -2087,9 +2089,14 @@ fn device(args: &[String]) -> Result<(), String> {
                         .keepalive_body()
                         .as_deref()
                         .and_then(mc_transport::endpoint::keepalive_counter)
+                        .filter(|_| !no_pong)
                     {
                         let own = endpoint.take_counter();
-                        let body = mc_transport::endpoint::Endpoint::build_pong(own, counter);
+                        let body = if args.iter().any(|arg| arg == "--pong-v5") {
+                            mc_transport::endpoint::Endpoint::build_pong_v5(own, counter)
+                        } else {
+                            mc_transport::endpoint::Endpoint::build_pong(own, counter)
+                        };
                         let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
                         if let Ok(reply) = endpoint.send(&envelope, now) {
                             let _ = socket.send_to(&reply, from);
