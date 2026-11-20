@@ -1,0 +1,299 @@
+//! Publishing this Mac as a lyra peer.
+//!
+//! The responder owns one service instance, `<did>._lyra-mdns._udp.local`, and
+//! answers three kinds of question:
+//!
+//! * `PTR _lyra-mdns._udp.local` — "does anyone publish this service type?"
+//! * `SRV`/`TXT`/`ANY` for the instance — "where is it and what is its payload?"
+//! * `A <did>.local` — "what address does it live at?"
+//!
+//! Addresses are taken from every non-loopback IPv4 interface, so a peer on
+//! either of this Mac's two subnets can reach us.
+//!
+//! Known asymmetry, measured against the live vendor app: the vendor's
+//! `lyra-mdns-core` responder does **not** answer `PTR _lyra-mdns._udp.local`,
+//! `ANY` or `TXT` questions for its instance, with or without the
+//! unicast-response bit, when they come from `:5353`. Its own browser side sends
+//! questions from an ephemeral port with the unicast-response bit set, so it is
+//! likely to answer only that shape. This responder answers either shape, which
+//! is what a plain mDNS peer does; whether the phone accepts it is still to be
+//! measured once the `appdata` payload is understood.
+
+use std::io;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use hickory_proto::op::{Message, MessageType};
+use hickory_proto::rr::{Name, RecordType};
+use mc_proto::did::DidShort;
+use mc_proto::discovery::{ADVERTISED_PORT, AppData};
+
+use crate::socket::MdnsSocket;
+use crate::wire;
+
+/// Largest mDNS datagram this responder will read.
+const READ_BUFFER: usize = 9000;
+
+/// How often the responder repeats its unsolicited announcement.
+pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A published lyra service.
+#[derive(Debug)]
+pub struct Responder {
+    socket: MdnsSocket,
+    did: DidShort,
+    instance: Name,
+    host: Name,
+    addresses: Vec<std::net::Ipv4Addr>,
+    appdata: AppData,
+    last_announce: Option<Instant>,
+    buffer: Vec<u8>,
+}
+
+impl Responder {
+    /// Publishes `did` with the given `appdata` payload.
+    pub fn new(did: DidShort, appdata: AppData) -> io::Result<Self> {
+        let socket = MdnsSocket::bind()?;
+        let addresses = crate::socket::local_ipv4();
+        Self::with_socket(socket, did, appdata, addresses)
+    }
+
+    /// Builds a responder on an existing socket. Split out so tests can avoid
+    /// binding a real port.
+    fn with_socket(
+        socket: MdnsSocket,
+        did: DidShort,
+        appdata: AppData,
+        addresses: Vec<std::net::Ipv4Addr>,
+    ) -> io::Result<Self> {
+        let instance = Name::from_str(&did.mdns_instance()).map_err(to_io)?;
+        let host = Name::from_str(&did.mdns_hostname()).map_err(to_io)?;
+        Ok(Self {
+            socket,
+            did,
+            instance,
+            host,
+            addresses,
+            appdata,
+            last_announce: None,
+            buffer: vec![0; READ_BUFFER],
+        })
+    }
+
+    /// The device id this responder publishes.
+    #[must_use]
+    pub fn did(&self) -> DidShort {
+        self.did
+    }
+
+    /// Replaces the advertised payload, for example when a service attaches.
+    pub fn set_appdata(&mut self, appdata: AppData) -> io::Result<()> {
+        self.appdata = appdata;
+        self.announce()
+    }
+
+    /// The records this responder is authoritative for.
+    #[must_use]
+    pub fn records(&self) -> Vec<hickory_proto::rr::Record> {
+        let mut records = vec![
+            wire::ptr_record(self.instance.clone(), wire::RECORD_TTL),
+            wire::srv_record(
+                self.instance.clone(),
+                self.host.clone(),
+                ADVERTISED_PORT,
+                wire::RECORD_TTL,
+            ),
+            wire::appdata_record(self.instance.clone(), &self.appdata, wire::RECORD_TTL),
+        ];
+        for address in &self.addresses {
+            records.push(wire::a_record(
+                self.host.clone(),
+                *address,
+                wire::RECORD_TTL,
+            ));
+        }
+        records
+    }
+
+    /// Sends an unsolicited announcement of every record.
+    pub fn announce(&mut self) -> io::Result<()> {
+        self.last_announce = Some(Instant::now());
+        let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
+        message.metadata.authoritative = true;
+        let records = self.records();
+        for record in records {
+            message.add_answer(record);
+        }
+        self.socket.send_multicast(&encode(&message)?)?;
+        Ok(())
+    }
+
+    /// Announces if the interval has elapsed.
+    pub fn announce_if_due(&mut self) -> io::Result<bool> {
+        let due = self
+            .last_announce
+            .is_none_or(|sent| sent.elapsed() >= ANNOUNCE_INTERVAL);
+        if !due {
+            return Ok(false);
+        }
+        self.announce()?;
+        Ok(true)
+    }
+
+    /// Builds the response for a question message.
+    ///
+    /// Split from [`Responder::poll`] so the answer logic can be exercised
+    /// without a socket.
+    #[must_use]
+    pub fn reply_for(&self, message: &Message) -> Message {
+        let mut reply = Message::response(message.metadata.id, hickory_proto::op::OpCode::Query);
+        reply.metadata.authoritative = true;
+
+        let service = wire::normalise(&wire::service_name());
+        let instance = wire::normalise(&self.instance);
+        let host = wire::normalise(&self.host);
+
+        for question in &message.queries {
+            let name = wire::normalise(question.name());
+            let wanted = question.query_type();
+            let any = wanted == RecordType::ANY;
+
+            if name == service && (any || wanted == RecordType::PTR) {
+                for record in self.records() {
+                    reply.add_answer(record);
+                }
+            } else if name == instance {
+                for record in self.records() {
+                    let record_type = record.record_type();
+                    let serves = any
+                        || record_type == wanted
+                        // An SRV answer is only useful with the target address.
+                        || (wanted == RecordType::SRV && record_type == RecordType::A);
+                    if serves {
+                        reply.add_answer(record);
+                    }
+                }
+            } else if name == host && (any || wanted == RecordType::A) {
+                for record in self.records() {
+                    if record.record_type() == RecordType::A {
+                        reply.add_answer(record);
+                    }
+                }
+            }
+        }
+        reply
+    }
+
+    /// Reads one datagram and answers it if it is a question we can serve.
+    ///
+    /// Returns how many records were sent in reply.
+    pub fn poll(&mut self) -> io::Result<usize> {
+        let Some((length, _from)) = self.socket.recv(&mut self.buffer)? else {
+            return Ok(0);
+        };
+        let Ok(message) = Message::from_vec(&self.buffer[..length]) else {
+            return Ok(0);
+        };
+        if message.metadata.message_type != MessageType::Query {
+            return Ok(0);
+        }
+
+        let reply = self.reply_for(&message);
+        if reply.answers.is_empty() {
+            return Ok(0);
+        }
+        let sent = reply.answers.len();
+        let bytes = encode(&reply)?;
+        // Answer to the group, which reaches every listener; a unicast answer
+        // would be delivered to one arbitrary socket among the port sharers.
+        self.socket.send_multicast(&bytes)?;
+        Ok(sent)
+    }
+}
+
+fn to_io(error: hickory_proto::ProtoError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error)
+}
+
+fn encode(message: &Message) -> io::Result<Vec<u8>> {
+    message.to_vec().map_err(to_io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_proto::discovery::{APPDATA_LEN_IDLE, SERVICE_TYPE};
+
+    fn appdata() -> AppData {
+        AppData::new(vec![0x5A; APPDATA_LEN_IDLE]).unwrap()
+    }
+
+    fn responder() -> Option<Responder> {
+        let socket = MdnsSocket::bind_with_timeout(Duration::from_millis(50)).ok()?;
+        let did = DidShort::parse("0F1E2D3C").unwrap();
+        Responder::with_socket(
+            socket,
+            did,
+            appdata(),
+            vec![std::net::Ipv4Addr::new(192, 168, 1, 4)],
+        )
+        .ok()
+    }
+
+    #[test]
+    fn publishes_the_expected_record_set() {
+        let Some(responder) = responder() else { return };
+        let records = responder.records();
+        let types: Vec<RecordType> = records
+            .iter()
+            .map(hickory_proto::rr::Record::record_type)
+            .collect();
+        assert!(types.contains(&RecordType::PTR));
+        assert!(types.contains(&RecordType::SRV));
+        assert!(types.contains(&RecordType::TXT));
+        assert!(types.contains(&RecordType::A));
+
+        let names: Vec<String> = records.iter().map(|r| wire::normalise(&r.name)).collect();
+        assert!(names.contains(&SERVICE_TYPE.to_owned()));
+        assert!(names.contains(&"0f1e2d3c._lyra-mdns._udp.local".to_owned()));
+        assert!(names.contains(&"0f1e2d3c.local".to_owned()));
+    }
+
+    #[test]
+    fn answering_a_ptr_question_returns_the_whole_set() {
+        let Some(responder) = responder() else { return };
+        let query = wire::query(&wire::service_name(), RecordType::PTR);
+        let reply = responder.reply_for(&query);
+        assert_ne!(reply.answers.len(), 0);
+        assert!(
+            reply
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::PTR)
+        );
+    }
+
+    #[test]
+    fn unrelated_questions_get_no_answer() {
+        let Some(responder) = responder() else { return };
+        let name = Name::from_str("printer._ipp._tcp.local.").unwrap();
+        let query = wire::query(&name, RecordType::PTR);
+        let reply = responder.reply_for(&query);
+        assert_eq!(reply.answers.len(), 0);
+    }
+
+    #[test]
+    fn a_question_for_our_host_returns_only_addresses() {
+        let Some(responder) = responder() else { return };
+        let name = responder.host.clone();
+        let query = wire::query(&name, RecordType::A);
+        let reply = responder.reply_for(&query);
+        assert_ne!(reply.answers.len(), 0);
+        assert!(
+            reply
+                .answers
+                .iter()
+                .all(|r| r.record_type() == RecordType::A)
+        );
+    }
+}

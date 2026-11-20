@@ -6,6 +6,12 @@
 //! `serve` subcommands on top of the same skeleton.
 
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use mc_discovery::browser::Browser;
+use mc_discovery::responder::Responder;
+use mc_proto::did::DidShort;
+use mc_proto::discovery::{APPDATA_LEN_SERVICE, AppData};
 
 /// Workspace version, injected by Cargo at build time.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -87,6 +93,32 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "discover" => {
+            let seconds = match flag_seconds(&args) {
+                Ok(seconds) => seconds,
+                Err(message) => {
+                    eprintln!("mcl: {message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(error) = discover(seconds) {
+                eprintln!("mcl: discover failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "advertise" => {
+            let did = match flag_did(&args) {
+                Ok(did) => did,
+                Err(message) => {
+                    eprintln!("mcl: {message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(error) = advertise(did) {
+                eprintln!("mcl: advertise failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "help" | "--help" | "-h" => print_help(),
         other => {
             eprintln!("mcl: unknown command `{other}`");
@@ -105,11 +137,17 @@ fn print_help() {
     println!("    mcl <COMMAND>");
     println!();
     println!("COMMANDS:");
+    println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
     println!("    crates      list workspace crates and their responsibilities");
+    println!("    discover    browse for lyra peers [--seconds N]");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
     println!("    plan        print the milestone roadmap");
     println!("    version     print the version");
     println!("    help        print this message");
+    println!();
+    println!("OPTIONS:");
+    println!("    --did <id>      device id to advertise (default 0F1E2D3C)");
+    println!("    --seconds <n>   how long to browse (default 10)");
 }
 
 /// Which textual form a device id argument is in.
@@ -159,4 +197,89 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02X}");
     }
     out
+}
+
+/// Default device id to advertise: this Mac's lyra id, as recorded by the vendor
+/// app in `my_device_id=0F1E2D3C`.
+const DEFAULT_DID: &str = "0F1E2D3C";
+
+fn flag_seconds(args: &[String]) -> Result<u64, String> {
+    let mut seconds = 10_u64;
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--seconds" {
+            let value = iter.next().ok_or("`--seconds` needs a value")?;
+            seconds = value
+                .parse()
+                .map_err(|_| format!("`{value}` is not a whole number of seconds"))?;
+        }
+    }
+    Ok(seconds)
+}
+
+fn flag_did(args: &[String]) -> Result<DidShort, String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--did" {
+            let value = iter.next().ok_or("`--did` needs a value")?;
+            return DidShort::parse(value).map_err(|error| error.to_string());
+        }
+    }
+    DidShort::parse(DEFAULT_DID).map_err(|error| error.to_string())
+}
+
+/// Browses for peers until the deadline, printing each as it becomes reachable.
+fn discover(seconds: u64) -> std::io::Result<()> {
+    let mut browser = Browser::new()?;
+    println!(
+        "browsing _lyra-mdns._udp for {seconds}s on {} interface(s)",
+        browser.interfaces().len()
+    );
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut announced: Vec<DidShort> = Vec::new();
+    while Instant::now() < deadline {
+        browser.query_if_due()?;
+        browser.poll()?;
+        for peer in browser.peers().iter() {
+            if announced.contains(&peer.did) {
+                continue;
+            }
+            println!(
+                "{}  host={} port={} appdata={} addrs={:?} reachable={}",
+                peer.did,
+                peer.host.as_deref().unwrap_or("-"),
+                peer.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
+                peer.appdata
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), |data| format!("{}B", data.len())),
+                peer.addresses,
+                peer.is_reachable()
+            );
+            announced.push(peer.did);
+        }
+    }
+    println!("{} peer(s) seen", browser.peers().len());
+    Ok(())
+}
+
+/// Publishes this Mac on mDNS and answers questions until interrupted.
+fn advertise(did: DidShort) -> std::io::Result<()> {
+    // The real payload layout is not decoded yet (see mc-proto::discovery), so a
+    // zero-filled placeholder of the observed size is used. It is enough to prove
+    // the responder works; it will not make the phone list this Mac.
+    let placeholder = vec![0_u8; APPDATA_LEN_SERVICE];
+    let appdata =
+        AppData::new(placeholder).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut responder = Responder::new(did, appdata)?;
+    responder.announce()?;
+    println!(
+        "advertising {} on {} address(es); placeholder appdata {}B; Ctrl-C to stop",
+        did,
+        mc_discovery::socket::local_ipv4().len(),
+        APPDATA_LEN_SERVICE
+    );
+    loop {
+        responder.announce_if_due()?;
+        responder.poll()?;
+    }
 }
