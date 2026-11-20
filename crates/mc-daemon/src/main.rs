@@ -1728,7 +1728,7 @@ fn answer(args: &[String]) -> Result<(), String> {
                     if offers.is_empty() {
                         continue;
                     }
-                    println!("<- peer offers {:?}", offers);
+                    println!("<- peer offers {offers:?}");
                     if answered {
                         continue;
                     }
