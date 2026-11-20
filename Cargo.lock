@@ -540,12 +540,15 @@ dependencies = [
  "base64",
  "cbc",
  "mc-proto",
+ "rustls",
+ "rustls-pki-types",
  "security-framework",
  "serde_json",
  "sha1",
  "thiserror",
  "ureq",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

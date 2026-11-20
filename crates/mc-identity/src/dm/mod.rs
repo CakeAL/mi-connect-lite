@@ -14,6 +14,8 @@
 //! adler32` with every integer big-endian and the checksum covering everything
 //! before it.
 
+pub mod client;
+
 use mc_proto::checksum::adler32;
 use mc_proto::pb::{self, Encoder};
 
