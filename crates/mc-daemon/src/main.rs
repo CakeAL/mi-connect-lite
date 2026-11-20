@@ -142,6 +142,12 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "answer" => {
+            if let Err(error) = answer(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "auth-probe" => {
             if let Err(error) = auth_probe(args) {
                 eprintln!("mcl: {error}");
@@ -1624,3 +1630,133 @@ fn auth_probe(args: &[String]) -> Result<(), String> {
 
 /// The port the pairing channel answers on, seen on every capture.
 const AUTH_PORT: u16 = 35236;
+
+/// Answers a service offer with an announcement carrying this client's key.
+///
+/// The phone offers `miLyraShareTransfer` to a client it does not know when it is
+/// open to one. The vendor app answers with a 154-byte announcement that carries its
+/// public key; this sends the same shape with ours and logs whatever follows.
+fn answer(args: &[String]) -> Result<(), String> {
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+
+    let seconds: u64 = flag_value(args, "--seconds")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(30);
+    let config = load_config(args).map_err(|error| error.to_string())?;
+    let key = mc_identity::device_key::DeviceKey::load_or_create(
+        &mc_identity::device_key::DeviceKey::default_path(),
+    )
+    .map_err(|error| error.to_string())?;
+    let point = key.public_point();
+    println!(
+        "device key {}… ({} bytes)",
+        hex_head(&point, 4),
+        point.len()
+    );
+
+    let pinned = flag_value(args, "--to").ok_or("--to <did>=<ip:port> is required")?;
+    let (did_text, address) = pinned.split_once('=').ok_or("--to must be did=ip:port")?;
+    let did = mc_proto::did::DidShort::parse(did_text).map_err(|error| error.to_string())?;
+    let address: std::net::SocketAddr = address
+        .parse()
+        .map_err(|error: std::net::AddrParseError| error.to_string())?;
+    println!("peer {did} at {address}");
+
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(|error| error.to_string())?;
+
+    let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
+    let mut endpoint = mc_transport::endpoint::Endpoint::new();
+    let greeting = mc_proto::hello::Hello {
+        message_id: now_millis(),
+        role: 1,
+        body_field: 3,
+        sent_at_ms: now_millis(),
+        device: mc_proto::hello::DeviceInfo {
+            device_id: config
+                .device_id()
+                .map(|id| id.to_text())
+                .unwrap_or_default(),
+            marker: 1,
+            account_hash: "A1B2".to_owned(),
+            device_type: 14,
+            name: "mcl".to_owned(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            sdk_version: "0".to_owned(),
+            hardware: "Mac".to_owned(),
+            extras: Vec::new(),
+        },
+        advert: Vec::new(),
+        extras: Vec::new(),
+    };
+    let greeting = endpoint
+        .send(&greeting.to_bytes(), now)
+        .map_err(|error| error.to_string())?;
+    socket
+        .send_to(&greeting, address)
+        .map_err(|error| error.to_string())?;
+    println!("-> greeting");
+
+    let deadline = Instant::now() + Duration::from_secs(seconds.min(120));
+    let mut buffer = [0_u8; 4096];
+    let mut answered = false;
+    let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
+    while Instant::now() < deadline {
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) => {
+                let messages = match endpoint.receive(&buffer[..length], now) {
+                    Ok(messages) => messages,
+                    Err(_) => continue,
+                };
+                if let Ok(reply) = endpoint.flush(now) {
+                    if !reply.is_empty() {
+                        let _ = socket.send_to(&reply, from);
+                    }
+                }
+                for message in messages {
+                    let kind = message.kind.unwrap_or(0);
+                    *kinds.entry(kind).or_insert(0) += 1;
+                    if kind != mc_proto::announce::KIND {
+                        continue;
+                    }
+                    let advert = mc_proto::announce::Announcement::parse(&message.bytes);
+                    let Ok(advert) = advert else { continue };
+                    let offers = advert.names();
+                    if offers.is_empty() {
+                        continue;
+                    }
+                    println!("<- peer offers {:?}", offers);
+                    if answered {
+                        continue;
+                    }
+                    let reply = mc_proto::announce::build_key_reply(
+                        &key.public_digest(),
+                        &point,
+                        now_millis(),
+                    );
+                    match endpoint.send(&reply, now) {
+                        Ok(datagram) => {
+                            let _ = socket.send_to(&datagram, from);
+                            println!("-> our key announcement ({} bytes)", datagram.len());
+                            answered = true;
+                        }
+                        Err(error) => println!("   cannot answer: {error}"),
+                    }
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    println!("kinds seen: {kinds:?}");
+    if !answered {
+        println!("no service offer arrived — the peer must be open to new clients");
+    }
+    let _ = mc_identity::device_key::DeviceKey::default_path();
+    Ok(())
+}
