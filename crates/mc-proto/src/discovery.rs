@@ -96,6 +96,110 @@ pub enum AdvertError {
 /// Offset of the link port inside an advert.
 pub const LINK_PORT_OFFSET: usize = 0x16;
 
+/// Framing the phone uses at the head of its advert.
+pub const PHONE_MAGIC: [u8; 3] = [0x02, 0x41, 0x01];
+
+/// Devices of this type describe themselves as computers.
+pub const TYPE_COMPUTER: u8 = 14;
+
+/// A computer's advert, which is a different shape from a phone's.
+///
+/// Captured from the vendor app on this machine:
+///
+/// ```text
+/// 00 40        version bytes
+/// 0e           device type, 14 for a computer
+/// 02 f7 2d 77  device id
+/// 00 08        reserved
+/// <17 bytes>   capability block
+/// 17           name length
+/// "…"          device name, UTF-8
+/// ```
+///
+/// The phone's advert begins `02 41 01` and carries a different tail, so a parser that
+/// knows only one shape silently sees nothing for the other — which is exactly what
+/// happened here: a discovery run against this Mac's own advert returned no devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputerAdvert {
+    /// Device type byte; 14 on a computer.
+    pub device_type: u8,
+    /// Device id.
+    pub did: crate::did::DidShort,
+    /// The capability block, kept verbatim.
+    pub capabilities: Vec<u8>,
+    /// The device name.
+    pub name: String,
+}
+
+/// Something in a computer advert did not parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ComputerAdvertError {
+    /// The bytes were not a computer advert.
+    #[error("not a computer advert")]
+    NotComputer,
+    /// The advert ended before its fields did.
+    #[error("advert is truncated")]
+    Truncated,
+}
+
+impl ComputerAdvert {
+    /// Bytes before the capability block.
+    pub const HEAD_LEN: usize = 9;
+
+    /// Parses a computer advert.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ComputerAdvertError> {
+        if bytes.len() < Self::HEAD_LEN + 1 || bytes[0] == 0x02 {
+            return Err(ComputerAdvertError::NotComputer);
+        }
+        let mut did_bytes = [0_u8; 4];
+        did_bytes.copy_from_slice(&bytes[3..7]);
+        let name_len = usize::from(
+            *bytes
+                .get(Self::HEAD_LEN + 17)
+                .ok_or(ComputerAdvertError::Truncated)?,
+        );
+        let name_start = Self::HEAD_LEN + 18;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|end| *end <= bytes.len())
+            .ok_or(ComputerAdvertError::Truncated)?;
+        Ok(Self {
+            device_type: bytes[2],
+            did: crate::did::DidShort::from_bytes(did_bytes),
+            capabilities: bytes[Self::HEAD_LEN..Self::HEAD_LEN + 17].to_vec(),
+            name: String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned(),
+        })
+    }
+
+    /// Re-emits the advert for another device, keeping the capability block.
+    ///
+    /// The capabilities are the part that is not understood, so they are carried over
+    /// rather than invented: an advert with zeroed capabilities is what a peer ignores.
+    #[must_use]
+    pub fn rebadge(&self, did: crate::did::DidShort, name: &str) -> Vec<u8> {
+        let raw_name = name.as_bytes();
+        let keep = raw_name.len().min(u8::MAX as usize);
+        let mut out = Vec::with_capacity(Self::HEAD_LEN + 17 + 1 + keep);
+        out.push(0x00);
+        out.push(0x40);
+        out.push(self.device_type);
+        out.extend_from_slice(did.as_bytes());
+        out.push(0x00);
+        out.push(0x08);
+        out.extend_from_slice(&self.capabilities);
+        out.push(u8::try_from(keep).unwrap_or(u8::MAX));
+        out.extend_from_slice(&raw_name[..keep]);
+        out
+    }
+
+    /// Renders as base64, the form a `TXT` record carries.
+    #[must_use]
+    pub fn to_base64(&self, did: crate::did::DidShort, name: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(self.rebadge(did, name))
+    }
+}
+
 impl Advert {
     /// Wraps raw advert bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, AdvertError> {
@@ -330,6 +434,74 @@ mod tests {
 
     /// Captured verbatim from the phone on this network.
     const SAMPLE_B64: &str = "AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=";
+
+    #[test]
+    fn a_computer_advert_parses_and_rebadges() {
+        // Shape taken from a captured computer advert, with the name replaced.
+        let mut raw = vec![
+            0x00,
+            0x40,
+            TYPE_COMPUTER,
+            0x0F,
+            0x1E,
+            0x2D,
+            0x3C,
+            0x00,
+            0x08,
+        ];
+        raw.extend_from_slice(&[0xD9, 0x25, 0x37, 0x01, 0x03, 0x00, 0x02, 0x00, 0x0A, 0x03]);
+        raw.extend_from_slice(&[0x01, 0xDA, 0xF2, 0x01, 0x01, 0x80, 0x02]);
+        let name = "Test Laptop";
+        raw.push(u8::try_from(name.len()).unwrap());
+        raw.extend_from_slice(name.as_bytes());
+
+        let advert = ComputerAdvert::parse(&raw).expect("parses");
+        assert_eq!(advert.device_type, TYPE_COMPUTER);
+        assert_eq!(advert.did.to_text(), "0F1E2D3C");
+        assert_eq!(advert.name, name);
+        assert_eq!(advert.capabilities.len(), 17);
+
+        let other = crate::did::DidShort::parse("1A2B3C4D").expect("did");
+        let rebadged = advert.rebadge(other, "mcl");
+        let back = ComputerAdvert::parse(&rebadged).expect("parses");
+        assert_eq!(back.did.to_text(), "1A2B3C4D");
+        assert_eq!(back.name, "mcl");
+        // The capability block is what a peer looks at, so it must survive.
+        assert_eq!(back.capabilities, advert.capabilities);
+
+        // This is the base64 a TXT record would carry.
+        let b64 = advert.to_base64(other, "mcl");
+        assert!(!b64.is_empty());
+        let decoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("valid base64")
+        };
+        assert_eq!(ComputerAdvert::parse(&decoded).expect("parses").name, "mcl");
+    }
+
+    #[test]
+    fn a_phone_advert_is_not_read_as_a_computer_one() {
+        let phone = Advert::from_base64(SAMPLE_B64).expect("phone advert");
+        assert!(ComputerAdvert::parse(phone.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_truncated_computer_advert_is_refused() {
+        let raw = vec![
+            0x00,
+            0x40,
+            TYPE_COMPUTER,
+            0x0F,
+            0x1E,
+            0x2D,
+            0x3C,
+            0x00,
+            0x08,
+        ];
+        assert!(ComputerAdvert::parse(&raw).is_err());
+    }
 
     #[test]
     fn the_captured_advert_carries_the_live_link_port() {
