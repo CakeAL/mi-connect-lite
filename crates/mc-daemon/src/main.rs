@@ -128,6 +128,13 @@ fn run_command(args: &[String]) -> ExitCode {
             }
         }
         "status" => show_status(),
+        "tokens" => match show_tokens() {
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
         "account" => match show_account() {
             Ok(()) => {}
             Err(error) => {
@@ -167,7 +174,8 @@ fn run_command(args: &[String]) -> ExitCode {
             let listen = flag_value(args, "--listen")
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(0);
-            if let Err(error) = bind(really, &sid, listen) {
+            let cached = args.iter().any(|arg| arg == "--cached");
+            if let Err(error) = bind(really, &sid, listen, cached) {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
             }
@@ -241,6 +249,7 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!("    account     show the imported Xiaomi account material (redacted)");
+    println!("    tokens      list the service tokens the vendor app cached");
     println!("    config      show the configuration (--init writes a default file)");
     println!("    install     install and load the launchd agent");
     println!("    serve       run the background service (--once for a single pass)");
@@ -251,6 +260,7 @@ fn print_help() {
     println!("    discover    browse for lyra peers [--seconds N]");
     println!("    bind        mint a token and bind the relay (needs --really)");
     println!("                --listen <secs>  stay connected and print relay messages");
+    println!("                --cached         reuse the vendor app's cached token");
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
@@ -624,7 +634,13 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 /// Refuses without `--really` because both halves spend a live credential and
 /// talk to Xiaomi's servers. The ssecurity the bind signature needs comes out of
 /// the same exchange, which is why this cannot be split into two commands.
-fn bind(really: bool, sid: &str, listen: u64) -> Result<(), mc_identity::account::AccountError> {
+#[allow(clippy::too_many_lines)]
+fn bind(
+    really: bool,
+    sid: &str,
+    listen: u64,
+    cached: bool,
+) -> Result<(), mc_identity::account::AccountError> {
     use mc_identity::{dm, passport};
 
     let material = mc_identity::account::AccountMaterial::import()?;
@@ -638,22 +654,44 @@ fn bind(really: bool, sid: &str, listen: u64) -> Result<(), mc_identity::account
         return Ok(());
     }
 
-    let cookies = passport::AccountCookies {
-        user_id: material.user_id.clone(),
-        c_user_id: String::new(),
-        pass_token: material.pass_token.clone(),
-        device_id: material.device_id.clone(),
-    };
-    let user_agent = format!("mcl/{}", env!("CARGO_PKG_VERSION"));
-    println!("minting `{sid}` service token");
-    let minted =
-        passport::fetch_service_token(passport::PASSPORT_ORIGIN, sid, &cookies, &user_agent)
+    // Either reuse what the vendor app already cached, or mint a fresh token.
+    let (token, ssecurity) = if cached {
+        let sid_name = sid;
+        let cache = mc_identity::tokens::load()
             .map_err(|error| mc_identity::account::AccountError::Keychain(error.to_string()))?;
-    println!(
-        "minted      token {} bytes, ssecurity {} bytes",
-        minted.token.len(),
-        minted.ssecurity.len()
-    );
+        let credentials = cache.get(sid_name).ok_or_else(|| {
+            mc_identity::account::AccountError::Keychain(format!(
+                "no cached token for `{sid_name}`"
+            ))
+        })?;
+        println!(
+            "cached      `{sid_name}` token {} chars, ssecurity {} chars",
+            credentials.service_token.len(),
+            credentials.ssecurity.len()
+        );
+        (
+            credentials.service_token.clone(),
+            credentials.ssecurity.clone(),
+        )
+    } else {
+        let cookies = passport::AccountCookies {
+            user_id: material.user_id.clone(),
+            c_user_id: String::new(),
+            pass_token: material.pass_token.clone(),
+            device_id: material.device_id.clone(),
+        };
+        let user_agent = format!("mcl/{}", env!("CARGO_PKG_VERSION"));
+        println!("minting `{sid}` service token");
+        let minted =
+            passport::fetch_service_token(passport::PASSPORT_ORIGIN, sid, &cookies, &user_agent)
+                .map_err(|error| mc_identity::account::AccountError::Keychain(error.to_string()))?;
+        println!(
+            "minted      token {} bytes, ssecurity {} bytes",
+            minted.token.len(),
+            minted.ssecurity.len()
+        );
+        (minted.token, minted.ssecurity)
+    };
 
     let user_id: u64 = material.user_id.parse().unwrap_or(0);
     let resource = format!("mcl-{}", material.device_id);
@@ -671,8 +709,8 @@ fn bind(really: bool, sid: &str, listen: u64) -> Result<(), mc_identity::account
     println!("connected   {:?}", connection.protocol_version());
 
     match connection.bind(
-        &minted.token,
-        &minted.ssecurity,
+        &token,
+        &ssecurity,
         "mcl",
         "macOS",
         &material.device_id,
@@ -1068,4 +1106,26 @@ fn serve(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+/// Lists the service tokens the vendor app cached in the keychain.
+fn show_tokens() -> Result<(), mc_identity::tokens::CacheError> {
+    let cache = mc_identity::tokens::load()?;
+    println!("{} cached service(s)", cache.len());
+    for sid in cache.sids() {
+        let Some(credentials) = cache.get(sid) else {
+            continue;
+        };
+        println!(
+            "  {sid:<14} serviceToken={:>4} chars  ssecurity={:>3} chars{}",
+            credentials.service_token.len(),
+            credentials.ssecurity.len(),
+            if sid == mc_identity::tokens::SID_LYRA {
+                "   <- lyra identity"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
 }

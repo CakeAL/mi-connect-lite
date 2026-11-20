@@ -19,6 +19,7 @@ webpki-roots.workspace = true
 sha1.workspace = true
 ureq = { workspace = true }
 url.workspace = true
+plist.workspace = true
 security-framework.workspace = true
 thiserror.workspace = true
 
