@@ -125,14 +125,16 @@ pub fn derive_mac_key(isk: &[u8]) -> [u8; KEY_LEN] {
     out
 }
 
-/// Computes the confirmation tag over the same transcript.
+/// Computes the confirmation tag.
 ///
 /// Keyed with the MAC key, which the caller must have derived first; this is the
-/// value each side compares to prove it reached the same session key.
+/// value each side compares to prove it reached the same session key. Unlike the
+/// session key derivation this covers **three** values, because the shared secret
+/// is already implied by the MAC key.
 #[must_use]
 pub fn confirmation_tag(
     mac_key: &[u8],
-    values: [&[u8]; 4],
+    values: [&[u8]; 3],
     label_a: &[u8],
     label_b: &[u8],
 ) -> [u8; KEY_LEN] {
@@ -238,13 +240,14 @@ mod tests {
         let mac_key = derive_mac_key(&isk);
         let tag = confirmation_tag(
             &mac_key,
-            [&values[0], &values[1], &values[2], &values[3]],
+            [&values[2], &values[3], &values[0]],
             b"alice",
             b"bob",
         );
         assert_eq!(
             hex(&tag),
-            "88dd08179aa2452233c6e8f5d5a90ef90f92f2aebc73d1446ec2b4ad55f0a6c1f9fd91e120c4e3630dd892351537fd3531121cf89cb653c6c7c09727cde4f156"
+            // Produced by the vendor's own calculateTa, via tools/trust_oracle.cpp.
+            "b9cedcef8f8f46aa33635b3ce0105bbf7b1cddfb863b2a516892c90980e921d741373d76ea434da6e24b04bacad296092c7c3c78dce76b40fa15d26cb353113a"
         );
     }
 
