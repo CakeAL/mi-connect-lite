@@ -19,11 +19,13 @@ webpki-roots.workspace = true
 sha1.workspace = true
 ureq = { workspace = true }
 url.workspace = true
+p256.workspace = true
 plist.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 x25519-dalek.workspace = true
 sha2.workspace = true
+rand_core = { version = "0.6", features = ["getrandom"] }
 security-framework.workspace = true
 thiserror.workspace = true
 
