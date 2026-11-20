@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 use mc_proto::did::DidShort;
-use mc_proto::discovery::AppData;
+use mc_proto::discovery::TxtRecord;
 
 use crate::wire::Found;
 
@@ -25,8 +25,8 @@ pub struct PeerRecord {
     pub host: Option<String>,
     /// Port from the `SRV` record. This is the mDNS port, not the TCP port.
     pub port: Option<u16>,
-    /// The opaque `appdata` payload from the `TXT` record.
-    pub appdata: Option<AppData>,
+    /// The decoded TXT metadata, including the base64 `AppData` advert.
+    pub txt: Option<TxtRecord>,
     /// Addresses resolved for the host.
     pub addresses: Vec<Ipv4Addr>,
 }
@@ -38,7 +38,7 @@ impl PeerRecord {
             instance,
             host: None,
             port: None,
-            appdata: None,
+            txt: None,
             addresses: Vec::new(),
         }
     }
@@ -48,8 +48,21 @@ impl PeerRecord {
     pub fn is_reachable(&self) -> bool {
         self.host.is_some()
             && self.port.is_some()
-            && self.appdata.is_some()
+            && self.advert().is_some()
             && !self.addresses.is_empty()
+    }
+
+    /// The advert the peer published, when it has been decoded.
+    #[must_use]
+    pub fn advert(&self) -> Option<&mc_proto::discovery::Advert> {
+        self.txt.as_ref().and_then(|txt| txt.advert.as_ref())
+    }
+
+    /// The model name the peer reported, when known.
+    #[must_use]
+    pub fn model_name(&self) -> Option<&str> {
+        self.advert()
+            .and_then(mc_proto::discovery::Advert::model_name)
     }
 
     /// The address a connexion to this peer should go to, when known.
@@ -150,15 +163,17 @@ impl PeerStore {
                     Change::None
                 }
             }
-            Found::AppData { instance, data } => {
+            Found::Txt {
+                instance,
+                txt: parsed,
+            } => {
                 let Some(did) = crate::wire::did_from_instance(instance) else {
                     return Change::None;
                 };
                 let existed = self.peers.contains_key(&did);
-                let appdata = AppData::from_unchecked(data.clone());
                 let peer = self.entry(did, instance.clone());
-                let changed = peer.appdata.as_ref() != Some(&appdata);
-                peer.appdata = Some(appdata);
+                let changed = peer.txt.as_ref() != Some(parsed);
+                peer.txt = Some(parsed.clone());
                 if changed {
                     if existed {
                         Change::Updated(did)
@@ -199,13 +214,18 @@ impl PeerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_proto::discovery::APPDATA_LEN_IDLE;
 
     const INSTANCE: &str = "1A2B3C4D._lyra-mdns._udp.local.";
     const HOST: &str = "1a2b3c4d.local";
 
-    fn appdata() -> AppData {
-        AppData::new(vec![0x11; APPDATA_LEN_IDLE]).unwrap()
+    fn sample_txt() -> TxtRecord {
+        let mut record = TxtRecord::default();
+        record.insert(
+            mc_proto::discovery::TXT_KEY_APP_DATA,
+            "AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=",
+        );
+        record.insert(mc_proto::discovery::TXT_KEY_MEDIUM_TYPE, "256");
+        record
     }
 
     fn service() -> Found {
@@ -223,9 +243,9 @@ mod tests {
     }
 
     fn txt() -> Found {
-        Found::AppData {
+        Found::Txt {
             instance: INSTANCE.to_owned(),
-            data: appdata().as_bytes().to_vec(),
+            txt: sample_txt(),
         }
     }
 
@@ -257,7 +277,7 @@ mod tests {
         assert!(peer.is_reachable());
         assert_eq!(peer.address(), Some(Ipv4Addr::new(192, 168, 1, 6)));
         assert_eq!(peer.port, Some(5353));
-        assert_eq!(peer.appdata.as_ref(), Some(&appdata()));
+        assert_eq!(peer.txt.as_ref(), Some(&sample_txt()));
     }
 
     #[test]

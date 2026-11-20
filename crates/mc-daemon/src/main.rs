@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use mc_discovery::browser::Browser;
 use mc_discovery::responder::Responder;
 use mc_proto::did::DidShort;
-use mc_proto::discovery::{APPDATA_LEN_SERVICE, AppData};
+use mc_proto::discovery::{
+    Advert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
+};
 
 /// Workspace version, injected by Cargo at build time.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -244,16 +246,24 @@ fn discover(seconds: u64) -> std::io::Result<()> {
             if announced.contains(&peer.did) {
                 continue;
             }
-            let appdata = peer.appdata.as_ref().map_or_else(
-                || "-".to_owned(),
-                |data| format!("{}B {}", data.len(), hex(data.as_bytes())),
+            let advert = peer.advert().map_or_else(
+                || "none".to_owned(),
+                |advert| {
+                    format!(
+                        "{}B model={:?} account={}",
+                        advert.as_bytes().len(),
+                        advert.model_name().unwrap_or("?"),
+                        hex(&advert.account_hash())
+                    )
+                },
             );
             println!(
-                "{}  host={} port={} appdata={} addrs={:?} reachable={}",
+                "{}  model={:?} host={} port={} advert={} addrs={:?} reachable={}",
                 peer.did,
+                peer.model_name(),
                 peer.host.as_deref().unwrap_or("-"),
                 peer.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
-                appdata,
+                advert,
                 peer.addresses,
                 peer.is_reachable()
             );
@@ -266,19 +276,31 @@ fn discover(seconds: u64) -> std::io::Result<()> {
 
 /// Publishes this Mac on mDNS and answers questions until interrupted.
 fn advertise(did: DidShort) -> std::io::Result<()> {
-    // The real payload layout is not decoded yet (see mc-proto::discovery), so a
-    // zero-filled placeholder of the observed size is used. It is enough to prove
-    // the responder works; it will not make the phone list this Mac.
-    let placeholder = vec![0_u8; APPDATA_LEN_SERVICE];
-    let appdata =
-        AppData::new(placeholder).map_err(|error| std::io::Error::other(error.to_string()))?;
-    let mut responder = Responder::new(did, appdata)?;
+    // The account hash and the undecoded capability bytes are still unknown, so
+    // the advert is synthetic: correct framing, correct device id, everything
+    // else zero. Good enough to exercise the responder; not yet good enough to
+    // expect a phone to list this Mac.
+    let advert = Advert::synthetic(did, [0xA1, 0xB2], "mi-connect-lite");
+    let mut txt = TxtRecord {
+        advert: Some(advert),
+        medium_type: Some(MEDIUM_TYPE_OBSERVED),
+        ..TxtRecord::default()
+    };
+    txt.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:probe}");
+    txt.insert(
+        TXT_KEY_TIMESTAMP,
+        &std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis())
+            .to_string(),
+    );
+
+    let mut responder = Responder::new(did, txt)?;
     responder.announce()?;
     println!(
-        "advertising {} on {} address(es); placeholder appdata {}B; Ctrl-C to stop",
+        "advertising {} on {} address(es) with a SYNTHETIC advert (phone acceptance unverified); Ctrl-C to stop",
         did,
-        mc_discovery::socket::local_ipv4().len(),
-        APPDATA_LEN_SERVICE
+        mc_discovery::socket::local_ipv4().len()
     );
     loop {
         responder.announce_if_due()?;
