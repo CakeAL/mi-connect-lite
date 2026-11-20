@@ -41,6 +41,8 @@ pub const VARIANT_PING: u64 = 4;
 pub const VARIANT_PONG: u64 = 5;
 
 /// Value marking a keepalive as a request.
+pub const VARIANT_ANSWER: u64 = 5;
+pub const ANSWER_COUNTER_FIELD: u32 = 7;
 pub const REQUEST_ROLE: u64 = 1;
 
 /// Value marking a keepalive as an answer.
@@ -162,6 +164,19 @@ impl Endpoint {
     /// "request". Sending an answer marked as a request is what made a real phone
     /// keep repeating its own keepalive: it never saw its question answered.
     #[must_use]
+    pub fn build_pong_v5(counter: u64, echo: u64) -> Vec<u8> {
+        let mut counter_message = Encoder::new();
+        counter_message
+            .varint(1, counter)
+            .varint(ROLE_FIELD, ANSWER_ROLE)
+            .varint(ECHO_FIELD, echo);
+        let mut inner = Encoder::new();
+        inner
+            .varint(VARIANT_FIELD, VARIANT_ANSWER)
+            .bytes(ANSWER_COUNTER_FIELD, counter_message.as_slice());
+        nest(inner.as_slice())
+    }
+
     pub fn build_pong(counter: u64, echo: u64) -> Vec<u8> {
         let mut counter_message = Encoder::new();
         counter_message
