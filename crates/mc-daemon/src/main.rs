@@ -1830,6 +1830,18 @@ fn device(args: &[String]) -> Result<(), String> {
         .and_then(|text| text.parse().ok())
         .unwrap_or(47000);
     let config = load_config(args).map_err(|error| error.to_string())?;
+    // The phone appears to remember devices by id, so --did makes it possible to ask
+    // whether a fresh identity changes what it offers.
+    let own_did = match flag_value(args, "--did") {
+        Some(text) => mc_proto::did::DidShort::parse(&text).unwrap_or_else(|_| {
+            config
+                .device_id()
+                .unwrap_or_else(|_| mc_proto::did::DidShort::parse("0F1E2D3C").expect("literal"))
+        }),
+        None => config
+            .device_id()
+            .unwrap_or_else(|_| mc_proto::did::DidShort::parse("0F1E2D3C").expect("literal")),
+    };
     let key = mc_identity::device_key::DeviceKey::load_or_create(
         &mc_identity::device_key::DeviceKey::default_path(),
     )
@@ -1865,10 +1877,7 @@ fn device(args: &[String]) -> Result<(), String> {
             body_field: 3,
             sent_at_ms: now_millis(),
             device: mc_proto::hello::DeviceInfo {
-                device_id: config
-                    .device_id()
-                    .map(|id| id.to_text())
-                    .unwrap_or_default(),
+                device_id: own_did.to_text(),
                 marker: 1,
                 account_hash: "A1B2".to_owned(),
                 device_type: 14,
