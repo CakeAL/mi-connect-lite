@@ -43,6 +43,19 @@ pub const KIND: u8 = 17;
 /// Envelope version.
 pub const VERSION: u8 = 4;
 
+/// Length of an uncompressed elliptic-curve point: one marker byte and two
+/// coordinates.
+pub const EC_POINT_LEN: usize = 65;
+
+/// Byte that marks an uncompressed curve point.
+pub const EC_UNCOMPRESSED: u8 = 0x04;
+
+/// How many distinct byte values a 64-byte coordinate must contain to be believed.
+///
+/// A real coordinate has around sixty; a run of structured message bytes has far
+/// fewer.
+pub const MIN_POINT_ENTROPY: usize = 48;
+
 /// One service a device offers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Service {
@@ -80,6 +93,8 @@ pub struct Announcement {
     pub sequence: u64,
     /// Services carried by this message.
     pub services: Vec<Service>,
+    /// The message as received, for the parts that are not decoded into fields.
+    pub raw: Vec<u8>,
 }
 
 /// Something in an announcement did not match what the capture shows.
@@ -166,7 +181,10 @@ impl Announcement {
             return Err(AnnouncementError::NotAnnouncement);
         }
         let outer = pb::decode(&bytes[4..]).map_err(|_| AnnouncementError::NotProtobuf)?;
-        let mut announcement = Self::default();
+        let mut announcement = Self {
+            raw: bytes.to_vec(),
+            ..Self::default()
+        };
 
         for field in &outer {
             if field.number != 2 {
@@ -207,6 +225,32 @@ impl Announcement {
             }
         }
         Ok(announcement)
+    }
+
+    /// A 65-byte uncompressed curve point found anywhere in the message.
+    ///
+    /// The phone publishes one in a captured announcement, and the Mac's reply
+    /// carries none because the phone already knows it. Accepting a transfer is
+    /// therefore authorising a device key, which is why exposing it matters: a
+    /// client with a key of its own would be asking for the same single click.
+    ///
+    /// This scans rather than walking fields, because the point sits inside a block
+    /// whose nesting is not decoded. It returns the first plausible point, which is
+    /// unambiguous because a 65-byte run starting with 0x04 almost never occurs by
+    /// chance.
+    #[must_use]
+    pub fn device_key(&self) -> Option<[u8; EC_POINT_LEN]> {
+        // A point's coordinates look random; the message around them does not. That
+        // matters because the envelope header itself starts with byte 0x04 (the
+        // version), so a plain prefix match finds the header first.
+        self.raw
+            .windows(EC_POINT_LEN)
+            .filter(|window| window[0] == EC_UNCOMPRESSED)
+            .find(|window| {
+                let distinct: std::collections::BTreeSet<&u8> = window[1..].iter().collect();
+                distinct.len() >= MIN_POINT_ENTROPY
+            })
+            .and_then(|window| window.try_into().ok())
     }
 
     /// The announced service names.
@@ -282,6 +326,50 @@ mod tests {
             announcement.services[0].name,
             "com.milink.service:universalClipboard"
         );
+    }
+
+    /// Builds an announcement whose service payload holds `payload`.
+    fn with_payload(payload: &[u8]) -> Vec<u8> {
+        let mut service = pb::Encoder::new();
+        service
+            .varint(1, 10_000)
+            .text(4, "com.milink.service:universalClipboard")
+            .bytes(6, payload);
+        let service = service.into_vec();
+        let mut group = pb::Encoder::new();
+        group.varint(1, 5).bytes(6, &service);
+        let group = group.into_vec();
+        let mut inner = pb::Encoder::new();
+        inner.varint(1, 4).bytes(5, &group);
+        let inner = inner.into_vec();
+        let mut wrapper = pb::Encoder::new();
+        wrapper.bytes(1, &inner);
+        let wrapper = wrapper.into_vec();
+        let mut outer = pb::Encoder::new();
+        outer.bytes(2, &wrapper);
+        let body = outer.into_vec();
+        let mut message = vec![KIND, VERSION];
+        let total = 4 + body.len();
+        message.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
+        message.extend_from_slice(&body);
+        message
+    }
+
+    #[test]
+    fn a_device_key_is_found_where_the_phone_puts_it() {
+        // The captured announcement embeds a 65-byte point inside a block whose
+        // nesting is not decoded, so the key is located by shape.
+        // A real coordinate looks random; an all-equal run is rejected on purpose.
+        let mut point = vec![EC_UNCOMPRESSED];
+        point.extend((0_u8..64).map(|index| index.wrapping_mul(37).wrapping_add(11)));
+        let parsed = Announcement::parse(&with_payload(&point)).expect("parses");
+        assert_eq!(parsed.device_key().map(|key| key.to_vec()), Some(point));
+    }
+
+    #[test]
+    fn no_point_means_no_key_rather_than_a_wrong_one() {
+        let parsed = Announcement::parse(&with_payload(&[0u8; 16])).expect("parses");
+        assert!(parsed.device_key().is_none());
     }
 
     #[test]
