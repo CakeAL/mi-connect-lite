@@ -107,6 +107,19 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "pcap" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("mcl: `pcap` needs a capture file");
+                return ExitCode::FAILURE;
+            };
+            match summarize_capture(path) {
+                Ok(()) => {}
+                Err(message) => {
+                    eprintln!("mcl: {message}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         "kcp" => {
             let Some(hex_text) = args.get(1) else {
                 eprintln!("mcl: `kcp` needs a hex datagram");
@@ -207,6 +220,7 @@ fn print_help() {
     println!("                --listen <secs>  stay connected and print relay messages");
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
+    println!("    pcap <file> summarise and decode a capture");
     println!("    passport    dry-run the service-token exchange for a sid");
     println!("    token <sid> do the real exchange (needs --really)");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
@@ -753,4 +767,70 @@ fn decode_kcp(hex_text: &str) -> Result<(), String> {
 /// Renders a hex parse failure.
 fn hex_error(error: &std::num::ParseIntError) -> String {
     format!("not a hex datagram: {error}")
+}
+
+/// Summary of one flow in a capture.
+#[derive(Default)]
+struct FlowSummary {
+    datagrams: usize,
+    segments: usize,
+    keepalives: usize,
+    encrypted: usize,
+    unsupported: usize,
+}
+
+/// Lists the flows in a capture and decodes lyra link traffic.
+fn summarize_capture(path: &str) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    use mc_proto::kcp::{CONV, Segment};
+    use mc_transport::capture;
+    use mc_transport::link::{Envelope, KIND_ENCRYPTED, KIND_KEEPALIVE};
+
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    let datagrams =
+        capture::datagrams(&bytes).map_err(|error| format!("not a usable capture: {error}"))?;
+    println!("{} UDP datagram(s) in {path}", datagrams.len());
+
+    let mut flows: BTreeMap<String, FlowSummary> = BTreeMap::new();
+
+    for datagram in &datagrams {
+        let mut ends = [
+            format!("{}:{}", datagram.source.0, datagram.source.1),
+            format!("{}:{}", datagram.destination.0, datagram.destination.1),
+        ];
+        ends.sort();
+        let key = format!("{} <-> {}", ends[0], ends[1]);
+        let summary = flows.entry(key).or_default();
+        summary.datagrams += 1;
+
+        let segments = Segment::parse_all(&datagram.payload, CONV);
+        if segments.is_empty() {
+            summary.unsupported += 1;
+            continue;
+        }
+        for segment in &segments {
+            summary.segments += 1;
+            let Ok((envelope, _)) = Envelope::parse(&segment.payload) else {
+                continue;
+            };
+            match envelope.kind {
+                KIND_KEEPALIVE => summary.keepalives += 1,
+                KIND_ENCRYPTED => summary.encrypted += 1,
+                _ => {}
+            }
+        }
+    }
+
+    for (flow, summary) in flows {
+        println!(
+            "  {flow}\n    datagrams={} segments={} keepalives={} encrypted={} non-lyra={}",
+            summary.datagrams,
+            summary.segments,
+            summary.keepalives,
+            summary.encrypted,
+            summary.unsupported
+        );
+    }
+    Ok(())
 }

@@ -51,6 +51,7 @@ cargo test --workspace
 ./target/debug/mcl passport miclaw            # dry-run the token exchange
 ./target/debug/mcl dm-probe                   # TLS handshake with the relay
 ./target/debug/mcl kcp <hex>                  # decode a captured link datagram
+./target/debug/mcl pcap capture.pcap          # summarise a capture
 ./target/debug/mcl bind --really --listen 30  # mint a token, bind, read messages
 ```
 
