@@ -20,6 +20,7 @@
 //! `nfastresend=0` and a steady window with no congestion to learn from.
 
 pub mod capture;
+pub mod fragment;
 pub mod link;
 pub mod session;
 
