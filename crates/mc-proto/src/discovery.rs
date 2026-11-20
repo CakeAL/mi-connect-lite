@@ -357,8 +357,14 @@ impl Advert {
 /// A complete set of TXT values published for one instance.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxtRecord {
-    /// The decoded `AppData` advert.
+    /// The decoded `AppData` advert, when it is the phone's shape.
     pub advert: Option<Advert>,
+    /// The `AppData` exactly as it will be published.
+    ///
+    /// A computer advert is a different shape from a phone's, so it cannot go through
+    /// `advert`. Keeping the encoded form lets either be advertised without the TXT
+    /// layer needing to know which.
+    pub appdata_base64: Option<String>,
     /// `MediumType`, when present.
     pub medium_type: Option<u32>,
     /// `CH`, when present.
@@ -376,6 +382,7 @@ impl TxtRecord {
     pub fn insert(&mut self, key: &str, value: &str) {
         match key {
             TXT_KEY_APP_DATA => {
+                self.appdata_base64 = Some(value.to_owned());
                 if let Ok(advert) = Advert::from_base64(value) {
                     self.advert = Some(advert);
                 }
@@ -404,7 +411,9 @@ impl TxtRecord {
     #[must_use]
     pub fn entries(&self) -> Vec<(String, String)> {
         let mut entries = Vec::new();
-        if let Some(advert) = &self.advert {
+        if let Some(encoded) = &self.appdata_base64 {
+            entries.push((TXT_KEY_APP_DATA.to_owned(), encoded.clone()));
+        } else if let Some(advert) = &self.advert {
             use base64::Engine as _;
             let encoded = base64::engine::general_purpose::STANDARD.encode(advert.as_bytes());
             entries.push((TXT_KEY_APP_DATA.to_owned(), encoded));
