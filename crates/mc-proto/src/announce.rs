@@ -474,11 +474,8 @@ mod tests {
         let message = build_key_reply(&[0_u8; 32], &point, 2_118_816_309);
         // The captured reply was 154 bytes; ours must not be wildly different, or a
         // field is missing.
-        assert!(
-            (message.len() as i64 - 154).abs() <= 2,
-            "got {} bytes",
-            message.len()
-        );
+        let difference = message.len().abs_diff(154);
+        assert!(difference <= 2, "got {} bytes", message.len());
     }
 
     #[test]
