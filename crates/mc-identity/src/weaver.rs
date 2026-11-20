@@ -1,39 +1,22 @@
 //! How the trust service turns a password into a PAKE key.
 //!
-//! The password-stretching path is:
-//!
-//! ```text
-//! stretchedLskfToWeaverKey(std::vector<uint8_t> const& lskf, int length)
-//!     -> personalizedHash(build("weaver-key"), lskf)
-//! ```
-//!
-//! and `personalizedHash(label, data)` is three CommonCrypto calls, which the
-//! imports pin down exactly:
-//!
-//! ```text
-//! CC_SHA512_Update(ctx, label padded with zeros to 128 bytes, 128)
-//! CC_SHA512_Update(ctx, data, data.len)
-//! CC_SHA512_Final(out, ctx)      // first 32 bytes are kept
-//! ```
-//!
-//! So the derivation is
+//! The password-stretching path hashes the lock-screen knowledge factor (`LSKF`)
+//! with a 128-byte zero-padded `"weaver-key"` label using SHA-512:
 //!
 //! ```text
 //! weaver_key = SHA-512("weaver-key" ++ 112 zero bytes ++ lskf)[0..32]
 //! ```
 //!
-//! truncated to the requested length — **16 bytes** where `checkPassword` uses it.
+//! truncated to the requested length — **16 bytes** for the PAKE step.
 //!
 //! `LSKF` is the lock-screen knowledge factor: the phone's PIN, pattern or
-//! password. Other strings in the same framework name it: `locksetting_password_type`,
-//! `remote_password_is_support`, and the event `REPASS_PAKE1`, which is the PAKE
-//! step this key feeds. That is also why the Mac side never stores the password
-//! itself: it keeps a salt and a verifier, and the exchange proves knowledge
-//! without revealing it.
+//! password, used in the `REPASS_PAKE1` step. The Mac side never stores the
+//! password itself; it keeps a salt and a verifier, and the exchange proves
+//! knowledge without revealing it.
 //!
 //! Implementing this does **not** by itself unlock a transfer — the password is
-//! still the user's — but it is the missing piece for a client that participates
-//! in its own pairing instead of trying to read the vendor's store.
+//! still the user's — it simply lets an independent client participate in its
+//! own pairing flow.
 
 use sha2::{Digest, Sha512};
 
@@ -85,8 +68,13 @@ pub fn check_password_key(lskf: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    use std::fmt::Write as _;
+
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        bytes.iter().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
     }
 
     // Vectors computed with an independent implementation:
