@@ -135,6 +135,37 @@ impl Advert {
         Self { raw }
     }
 
+    /// Re-badges this advert for another device.
+    ///
+    /// The capability bytes cannot be synthesised yet, so the honest way to
+    /// announce a different device is to start from an advert that a real peer
+    /// accepted and replace only the fields that are understood: the device id,
+    /// the account hash and the trailing model name.
+    #[must_use]
+    pub fn rebadge(&self, did: crate::did::DidShort, account_hash: [u8; 2], model: &str) -> Self {
+        let model = model.as_bytes();
+        let model = &model[..model.len().min(MAX_MODEL_NAME)];
+        // Everything up to the old trailing model block is carried over; only the
+        // understood fields are replaced.
+        let keep = self.model_tail_start();
+        let mut raw = self.raw[..keep].to_vec();
+        raw[ADVERT_DID_RANGE].copy_from_slice(did.as_bytes());
+        raw[ADVERT_ACCOUNT_HASH_RANGE].copy_from_slice(&account_hash);
+        raw.push(0x02);
+        // The length byte cannot exceed the model name limit.
+        raw.push(u8::try_from(model.len()).unwrap_or(0));
+        raw.extend_from_slice(model);
+        Self { raw }
+    }
+
+    /// Where the trailing `0x02 <len> <model>` block starts, when present.
+    fn model_tail_start(&self) -> usize {
+        let Some(name) = self.model_name() else {
+            return self.raw.len();
+        };
+        self.raw.len() - name.len() - 2
+    }
+
     /// The raw bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -299,6 +330,37 @@ mod tests {
     fn advert_model_name_is_the_phone_model() {
         let advert = Advert::from_base64(SAMPLE_B64).expect("decodes");
         assert_eq!(advert.model_name(), Some("Xiaomi 99"));
+    }
+
+    #[test]
+    fn rebadging_replaces_the_understood_fields() {
+        let source = Advert::from_base64(SAMPLE_B64).expect("decodes");
+        let target = crate::did::DidShort::parse("0F1E2D3C").unwrap();
+        let rebadged = source.rebadge(target, [0x12, 0x34], "mi-connect-lite");
+
+        assert_eq!(rebadged.device_id(), target);
+        assert_eq!(rebadged.account_hash(), [0x12, 0x34]);
+        assert_eq!(rebadged.model_name(), Some("mi-connect-lite"));
+        // The framing bytes before the device id are carried over untouched.
+        assert_eq!(
+            &rebadged.as_bytes()[..ADVERT_DID_RANGE.start],
+            &source.as_bytes()[..ADVERT_DID_RANGE.start]
+        );
+        let source_head_end = source.model_tail_start();
+        assert_eq!(
+            &rebadged.as_bytes()[ADVERT_ACCOUNT_HASH_RANGE.end..source_head_end],
+            &source.as_bytes()[ADVERT_ACCOUNT_HASH_RANGE.end..source_head_end]
+        );
+    }
+
+    #[test]
+    fn rebadging_an_advert_without_a_model_appends_one() {
+        let bare = Advert::from_bytes(vec![0x02, 0x41, 0x01, 1, 2, 3, 4, 5, 6, 7]).expect("builds");
+        let target = crate::did::DidShort::parse("0F1E2D3C").unwrap();
+        let rebadged = bare.rebadge(target, [0xAA, 0xBB], "mcl");
+        assert_eq!(rebadged.device_id(), target);
+        assert_eq!(rebadged.account_hash(), [0xAA, 0xBB]);
+        assert_eq!(rebadged.model_name(), Some("mcl"));
     }
 
     #[test]
