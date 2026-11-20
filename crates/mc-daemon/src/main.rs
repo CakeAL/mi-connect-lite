@@ -142,6 +142,12 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "auth-probe" => {
+            if let Err(error) = auth_probe(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "probe-link" => {
             if let Err(error) = probe_link(args) {
                 eprintln!("mcl: {error}");
@@ -1207,7 +1213,10 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         body_field: 3,
         sent_at_ms: now_millis(),
         device: mc_proto::hello::DeviceInfo {
-            device_id: config.device_id().map(|did| did.to_text()).unwrap_or_default(),
+            device_id: config
+                .device_id()
+                .map(|did| did.to_text())
+                .unwrap_or_default(),
             marker: 1,
             account_hash: "A1B2".to_owned(),
             device_type: 14,
@@ -1217,7 +1226,10 @@ fn probe_link(args: &[String]) -> Result<(), String> {
             hardware: "Mac".to_owned(),
             extras: vec![
                 (9, mc_proto::pb::Field::Varint(262_274)),
-                (10, mc_proto::pb::Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                (
+                    10,
+                    mc_proto::pb::Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00]),
+                ),
                 (12, mc_proto::pb::Field::Bytes(vec![0x08, 0x01])),
                 (13, mc_proto::pb::Field::Varint(256)),
             ],
@@ -1228,8 +1240,14 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         extras: vec![
             (3, mc_proto::pb::Field::Varint(256)),
             (5, mc_proto::pb::Field::Varint(128)),
-            (6, mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
-            (6, mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
+            (
+                6,
+                mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00]),
+            ),
+            (
+                6,
+                mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00]),
+            ),
             (7, mc_proto::pb::Field::Bytes(Vec::new())),
         ],
     };
@@ -1242,6 +1260,20 @@ fn probe_link(args: &[String]) -> Result<(), String> {
     socket
         .send_to(&greeting_datagram, address)
         .map_err(|error| error.to_string())?;
+
+    // Announce a service of our own. The phone is free to ignore it, but if it
+    // answers, the channel protocol is observable on hardware we control.
+    let announce = args.iter().any(|arg| arg == "--announce");
+    if announce {
+        let message = build_announcement("com.xiaomi.hyperConnect:miLyraShareTransfer");
+        match endpoint.send(&message, now) {
+            Ok(datagram) => {
+                println!("-> announcement {} bytes", datagram.len());
+                let _ = socket.send_to(&datagram, address);
+            }
+            Err(error) => println!("   cannot announce: {error}"),
+        }
+    }
 
     let counter = endpoint.take_counter();
     let body = mc_transport::endpoint::Endpoint::build_ping(counter);
@@ -1431,3 +1463,149 @@ fn hex_head(bytes: &[u8], limit: usize) -> String {
             out
         })
 }
+
+/// Builds a kind-17 service announcement, field for field as the capture shows.
+fn build_announcement(service: &str) -> Vec<u8> {
+    use mc_proto::pb::Encoder;
+
+    // The key block that travels with a service: eight bytes and thirty-two.
+    let mut key = Encoder::new();
+    key.bytes(1, &[0xA1; 8]).bytes(2, &[0xB2; 32]);
+
+    let mut block = Encoder::new();
+    block
+        .varint(1, 10_000)
+        .varint(2, 16)
+        .varint(3, 25)
+        .text(4, service)
+        .bytes(5, key.as_slice())
+        .bytes(6, &[0u8; 16]);
+    let block = block.into_vec();
+
+    let mut group = Encoder::new();
+    group.varint(1, 5).bytes(6, &block);
+    let group = group.into_vec();
+
+    let mut inner = Encoder::new();
+    inner.varint(1, 4).varint(3, now_millis()).bytes(5, &group);
+    let inner = inner.into_vec();
+
+    let mut wrapper = Encoder::new();
+    wrapper.bytes(1, &inner);
+    let wrapper = wrapper.into_vec();
+
+    let mut outer = Encoder::new();
+    outer.bytes(2, &wrapper);
+    let body = outer.into_vec();
+
+    let mut message = vec![mc_proto::announce::KIND, mc_proto::announce::VERSION];
+    let total = 4 + body.len();
+    message.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
+    message.extend_from_slice(&body);
+    message
+}
+
+/// The pairing channel handshake, captured when a link is established.
+///
+/// It is plaintext and identical on every capture, which is what makes it worth
+/// trying: if the phone answers it, the pairing exchange is between the phone and
+/// us rather than something only the vendor app can start.
+const AUTH_HANDSHAKE: &str = "0101ffff0000002e0000010000000000002400030000000004000000c400030001000000040000000100030002000000040000ff00";
+
+/// Knocks on the phone's pairing channel and prints whatever answers.
+fn auth_probe(args: &[String]) -> Result<(), String> {
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+
+    let seconds: u64 = flag_value(args, "--seconds")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(10);
+    let config = load_config(args).map_err(|error| error.to_string())?;
+
+    let mut browser = mc_discovery::browser::Browser::new()
+        .map_err(|error| format!("cannot start discovery: {error}"))?
+        .with_interval(config.interval());
+    let deadline = Instant::now() + Duration::from_secs(seconds.min(30));
+    let mut address = None;
+    while Instant::now() < deadline && address.is_none() {
+        browser.query_if_due().map_err(|error| error.to_string())?;
+        browser.poll().map_err(|error| error.to_string())?;
+        address = browser.peers().iter().find_map(|peer| {
+            let ip = peer.addresses.first()?;
+            // The pairing channel sits next to the link; both are fixed ports the
+            // phone listens on.
+            Some(std::net::SocketAddr::from((*ip, AUTH_PORT)))
+        });
+    }
+    let address = address.ok_or("no peer discovered")?;
+    println!("pairing channel at {address}");
+
+    // Announce ourselves on the link first: the pairing channel may only answer a
+    // device it has just seen.
+    if let Some(link_port) = browser
+        .peers()
+        .iter()
+        .find_map(mc_discovery::peer::PeerRecord::link_port)
+    {
+        let link: std::net::SocketAddr = std::net::SocketAddr::from((address.ip(), link_port));
+        let link_socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+        let mut link_endpoint = mc_transport::endpoint::Endpoint::new();
+        let greeting = mc_proto::hello::Hello::default().to_bytes();
+        if let Ok(datagram) = link_endpoint.send(&greeting, 1) {
+            let _ = link_socket.send_to(&datagram, link);
+            println!("-> greeting to {link}");
+        }
+        // Give the phone a moment to register the greeting.
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(|error| error.to_string())?;
+
+    let frame: Vec<u8> = (0..AUTH_HANDSHAKE.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&AUTH_HANDSHAKE[i..i + 2], 16).unwrap_or(0))
+        .collect();
+    let mut endpoint = mc_transport::endpoint::Endpoint::new();
+    let datagram = endpoint
+        .send(&frame, 1)
+        .map_err(|error| error.to_string())?;
+    println!("-> handshake {} bytes", datagram.len());
+    socket
+        .send_to(&datagram, address)
+        .map_err(|error| error.to_string())?;
+
+    let mut buffer = [0_u8; 4096];
+    let mut seen = 0_u32;
+    while Instant::now() < deadline {
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) => {
+                seen += 1;
+                println!(
+                    "<- {} bytes from {from}: {}",
+                    length,
+                    hex_head(&buffer[..length], 80)
+                );
+                if let Ok(reply) = endpoint.flush(1) {
+                    if !reply.is_empty() {
+                        let _ = socket.send_to(&reply, address);
+                    }
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    println!("{seen} datagram(s) in reply");
+    if seen == 0 {
+        println!("no answer — the pairing channel may only serve known peers");
+    }
+    Ok(())
+}
+
+/// The port the pairing channel answers on, seen on every capture.
+const AUTH_PORT: u16 = 35236;
