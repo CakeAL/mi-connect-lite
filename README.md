@@ -16,7 +16,7 @@ in Rust so the whole thing can live in a background daemon.
 | M1 | `mc-proto`: device ids, discovery naming, trust levels, packet vocabulary | done |
 | M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done; advert can be rebadged from a captured peer |
 | M3 | `mc-identity`: account import, passport token, DM session | done — relay bind accepted, heartbeat round-trips |
-| M4 | `mc-transport`: KCP codecs, envelope, ARQ session, fragment reassembly | in progress (no congestion control) |
+| M4 | `mc-transport`: KCP codecs, envelope, ARQ, reassembly, auth-channel framing | in progress (link keys unknown) |
 | M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
 | M6 | `mc-express`: receive files end to end | pending |
 | M7 | `mc-daemon`: launchd background service | pending |
