@@ -58,7 +58,18 @@ impl PeerRecord {
         self.txt.as_ref().and_then(|txt| txt.advert.as_ref())
     }
 
-    /// The model name the peer reported, when known.
+    /// The port the peer's lyra link listens on.
+    ///
+    /// Taken from the advert rather than the `SRV` record: the `SRV` port is the
+    /// mDNS port (5353 on every capture), while the advert carries the port the
+    /// link actually runs on.
+    #[must_use]
+    pub fn link_port(&self) -> Option<u16> {
+        self.advert()
+            .and_then(mc_proto::discovery::Advert::link_port)
+    }
+
+    /// The peer's model name, as the advert spells it.
     #[must_use]
     pub fn model_name(&self) -> Option<&str> {
         self.advert()

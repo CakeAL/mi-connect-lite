@@ -421,7 +421,7 @@ fn advertise(did: DidShort, template: Option<Advert>) -> std::io::Result<()> {
             "rebadged from a captured peer",
         ),
         None => (
-            Advert::synthetic(did, [0xA1, 0xB2], "mi-connect-lite"),
+            Advert::synthetic(did, [0xA1, 0xB2], "mi-connect-lite", 0),
             "synthetic placeholder",
         ),
     };
@@ -1096,10 +1096,11 @@ fn serve(args: &[String]) -> Result<(), String> {
                 continue;
             }
             note(&format!(
-                "peer {} model={:?} host={:?} reachable={}",
+                "peer {} model={:?} host={:?} link_port={:?} reachable={}",
                 peer.did,
                 peer.model_name(),
                 peer.host,
+                peer.link_port(),
                 peer.is_reachable()
             ));
             reported.push(peer.did);
