@@ -333,6 +333,80 @@ pub fn build_key_reply(digest: &[u8; 32], point: &[u8; EC_POINT_LEN], sent_at: u
     message
 }
 
+/// Builds the short acknowledgement the app sends first in reply to an offer.
+///
+/// Captured as `5 { 1: 5, 6 { 1: 10000, 2: 48, 5: "" } }` with the same three levels
+/// of wrapping every announcement uses.
+#[must_use]
+pub fn build_offer_ack(sent_at: u64) -> Vec<u8> {
+    let mut slot = pb::Encoder::new();
+    slot.varint(1, 10_000).varint(2, 48).bytes(5, &[]);
+    let slot = slot.into_vec();
+
+    let mut five = pb::Encoder::new();
+    five.varint(1, 5).bytes(6, &slot);
+    let five = five.into_vec();
+
+    wrap(sent_at, &five)
+}
+
+/// Builds the status message the app sends next.
+///
+/// Captured verbatim as a device that is not signed in:
+/// `5 { 1: 6, 7 { 1: 8, 2 { 1: 6, 2: 1, 3 { 1: 203, 2: "device not logged in" } } } }`.
+/// Saying so matters: the app reports its login state rather than hiding it, and a
+/// client that pretends to be signed in when it is not would be lying to the phone.
+#[must_use]
+pub fn build_status_reply(sent_at: u64, logged_in: bool) -> Vec<u8> {
+    let mut status = pb::Encoder::new();
+    status.varint(1, if logged_in { 1 } else { 203 });
+    let text = if logged_in {
+        "logged in"
+    } else {
+        "device not logged in"
+    };
+    status.text(2, text);
+    let status = status.into_vec();
+
+    let mut inner = pb::Encoder::new();
+    inner.varint(1, 6).varint(2, 1).bytes(3, &status);
+    let inner = inner.into_vec();
+
+    let mut seven = pb::Encoder::new();
+    seven.varint(1, 8).bytes(2, &inner);
+    let seven = seven.into_vec();
+
+    let mut five = pb::Encoder::new();
+    five.varint(1, 6).bytes(7, &seven);
+    let five = five.into_vec();
+
+    wrap(sent_at, &five)
+}
+
+/// Wraps a body in the three levels of announcement nesting.
+fn wrap(sent_at: u64, five: &[u8]) -> Vec<u8> {
+    let mut body = pb::Encoder::new();
+    body.varint(1, 1)
+        .varint(2, 1)
+        .varint(3, sent_at)
+        .bytes(5, five);
+    let body = body.into_vec();
+
+    let mut first = pb::Encoder::new();
+    first.bytes(1, &body);
+    let first = first.into_vec();
+
+    let mut outer = pb::Encoder::new();
+    outer.bytes(2, &first);
+    let outer = outer.into_vec();
+
+    let mut message = vec![KIND, VERSION];
+    let total = 4 + outer.len();
+    message.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
+    message.extend_from_slice(&outer);
+    message
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +551,32 @@ mod tests {
         // field is missing.
         let difference = message.len().abs_diff(154);
         assert!(difference <= 2, "got {} bytes", message.len());
+    }
+
+    #[test]
+    fn the_offer_ack_matches_the_captured_size() {
+        let message = build_offer_ack(2_118_816_309);
+        assert_eq!(
+            message.len(),
+            31,
+            "the captured acknowledgement is 31 bytes"
+        );
+        assert_eq!(message[0], KIND);
+    }
+
+    #[test]
+    fn the_status_reply_says_what_it_means() {
+        let signed_out = build_status_reply(2_118_816_309, false);
+        assert_eq!(
+            signed_out.len(),
+            59,
+            "the captured status message is 59 bytes"
+        );
+        let text = String::from_utf8_lossy(&signed_out);
+        assert!(
+            text.contains("device not logged in"),
+            "the phone is told the truth about the login state"
+        );
     }
 
     #[test]
