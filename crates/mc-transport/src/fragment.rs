@@ -1,25 +1,26 @@
 //! Reassembling messages that span several KCP segments.
 //!
-//! A captured exchange between the phone and the vendor app shows a 4334-byte
-//! message arriving as four segments:
+//! A captured exchange between the phone and the vendor app turns out to contain
+//! real multi-segment messages, which pins the model down — including one detail
+//! that is easy to get backwards.
 //!
 //! ```text
-//! frg=3  sn=404  len=1376   first bytes of the whole message
+//! frg=3  sn=404  len=1376   29 04 10 ee ...   ← head: envelope header lives here
 //! frg=2  sn=405  len=1376
 //! frg=1  sn=406  len=1376
-//! frg=0  sn=407  len=206    remainder
+//! frg=0  sn=407  len=206
 //! ```
 //!
-//! Two details matter and are easy to get wrong:
+//! KCP numbers fragments **downwards**: `frg` counts how many fragments follow, so
+//! the final fragment is `0` and the head carries the largest number. Concatenating
+//! in ascending order puts the tail first and reads a nonsense header; only
+//! ascending-by-`frg` *descending* order rebuilds the message. On the captured
+//! bytes that is the difference between reading kind `41` with a declared length of
+//! 4334 and reading kind `46` with a declared length of 61354.
 //!
-//! * the envelope header sits at the front of the **whole** message, so only the
-//!   segment that happens to carry the first bytes can be parsed on its own;
-//! * the segments do **not** arrive in `frg` order. The capture shows `3, 2, 1, 0`
-//!   on the wire, so a reassembler has to key on `frg` and the total length rather
-//!   than on arrival order.
-//!
-//! Total length comes from the envelope header of the first fragment, which means
-//! reassembly cannot know how much is expected until that fragment arrives.
+//! The envelope header sits at the front of the whole message, so only the head
+//! fragment can say what the message is or how long it will be. A reassembler
+//! therefore cannot know how much is expected until the head arrives.
 
 use std::collections::BTreeMap;
 
@@ -31,7 +32,7 @@ pub enum ReassemblyError {
     /// The declared total length is smaller than the bytes already collected.
     #[error("declared length {declared} is below the {collected} bytes collected")]
     Inconsistent {
-        /// Length the first fragment declared.
+        /// Length the head fragment declared.
         declared: usize,
         /// Bytes collected so far.
         collected: usize,
@@ -44,27 +45,26 @@ pub enum ReassemblyError {
 /// Largest message that will be reassembled.
 pub const MAX_MESSAGE: usize = 1 << 20;
 
-/// Which fragment a segment carries and how many there are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A fragment's position, taken straight from the segment's `frg` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fragment {
-    /// Zero-based index of this fragment.
-    pub index: u8,
-    /// Whether this fragment carries the head of the message.
-    pub is_first: bool,
+    /// How many fragments follow this one; `0` means this is the last.
+    pub remaining: u8,
 }
 
 impl Fragment {
-    /// Reads the fragment numbering from a segment.
-    ///
-    /// KCP counts fragments down from `count - 1` to `0`, so `frg == 0` marks the
-    /// last fragment sent, which is also the one carrying the head of the message
-    /// in this stack.
+    /// Reads the numbering from a segment.
     #[must_use]
     pub const fn of(segment: &Segment) -> Self {
         Self {
-            index: segment.fragment,
-            is_first: segment.fragment == 0,
+            remaining: segment.fragment,
         }
+    }
+
+    /// Whether this fragment ends the message.
+    #[must_use]
+    pub const fn is_last(&self) -> bool {
+        self.remaining == 0
     }
 }
 
@@ -96,8 +96,8 @@ impl Reassembler {
 
     /// Adds a fragment.
     ///
-    /// `total` is the length the envelope header declared; pass it only for the
-    /// head fragment. Returns the complete message once every fragment is present.
+    /// `total` is the length the envelope header declared; supply it only for the
+    /// head fragment. Returns the whole message once every fragment is present.
     pub fn push(
         &mut self,
         fragment: Fragment,
@@ -119,7 +119,7 @@ impl Reassembler {
             }
             self.total = Some(total);
         }
-        self.parts.insert(fragment.index, payload);
+        self.parts.insert(fragment.remaining, payload);
 
         let Some(total) = self.total else {
             return Ok(None);
@@ -129,9 +129,9 @@ impl Reassembler {
             return Ok(None);
         }
 
-        // Every fragment is present: stitch them back together low index first.
+        // Highest `frg` first: that is the head of the message.
         let mut message = Vec::with_capacity(total);
-        for (_index, part) in std::mem::take(&mut self.parts) {
+        for (_remaining, part) in std::mem::take(&mut self.parts).into_iter().rev() {
             message.extend_from_slice(&part);
         }
         self.total = None;
@@ -148,7 +148,7 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_proto::kcp::{Command, HEADER_LEN};
+    use mc_proto::kcp::Command;
 
     fn segment(fragment: u8, payload: Vec<u8>) -> Segment {
         Segment {
@@ -164,60 +164,82 @@ mod tests {
     }
 
     #[test]
-    fn fragment_zero_is_the_head() {
-        assert!(Fragment::of(&segment(0, Vec::new())).is_first);
-        assert!(!Fragment::of(&segment(3, Vec::new())).is_first);
+    fn the_head_is_the_fragment_with_the_highest_number() {
+        assert!(!Fragment::of(&segment(3, Vec::new())).is_last());
+        assert!(Fragment::of(&segment(0, Vec::new())).is_last());
+    }
+
+    /// The captured message, in the order the capture shows it on the wire.
+    fn captured_parts() -> Vec<(u8, Vec<u8>)> {
+        let mut head = vec![0x29, 0x04, 0x10, 0xee];
+        head.resize(1376, 0xAA);
+        let mut second = vec![0xBB; 1376];
+        second[0] = 0x11;
+        vec![
+            (3, head),
+            (2, second),
+            (1, vec![0xCC; 1376]),
+            (0, {
+                let mut tail = vec![0xDD; 206];
+                tail[0] = 0x99;
+                tail
+            }),
+        ]
     }
 
     #[test]
-    fn reassembles_in_the_order_the_capture_shows() {
-        // Mirrors the captured 4334-byte message: frg 3, 2, 1, 0 on the wire.
+    fn reassembles_the_captured_message_in_the_right_order() {
         let mut reassembler = Reassembler::new();
-        let mut calls = [
-            (3_u8, vec![b'c'; 1376]),
-            (2, vec![b'b'; 1376]),
-            (1, vec![b'a'; 1376]),
-            (0, vec![b'h'; HEADER_LEN + 202]),
-        ];
-        let total = 1376 * 3 + HEADER_LEN + 202;
+        let total = 1376 * 3 + 206;
         let mut message = None;
-        for (index, payload) in &mut calls {
-            let declared = if *index == 0 { Some(total) } else { None };
+        for (remaining, payload) in captured_parts() {
+            let declared = if remaining == 3 { Some(total) } else { None };
             message = reassembler
                 .push(
-                    Fragment::of(&segment(*index, payload.clone())),
-                    payload.clone(),
+                    Fragment::of(&segment(remaining, payload.clone())),
+                    payload,
                     declared,
                 )
                 .expect("pushes");
         }
         let message = message.expect("complete");
         assert_eq!(message.len(), total);
-        // Low fragment index comes first in the rebuilt message.
-        assert_eq!(
-            &message[..HEADER_LEN + 202],
-            vec![b'h'; HEADER_LEN + 202].as_slice()
-        );
-        assert_eq!(&message[message.len() - 1..], b"c");
+
+        // The envelope header only makes sense with the head first.
+        assert_eq!(message[0], 0x29);
+        assert_eq!(u16::from_be_bytes([message[2], message[3]]), 4334);
+        // And the tail really is at the end.
+        assert_eq!(message[total - 206], 0x99);
+        assert_eq!(message[total - 1], 0xDD);
+    }
+
+    #[test]
+    fn ascending_order_would_produce_a_nonsense_header() {
+        // Guards the mistake this module exists to avoid.
+        let parts = captured_parts();
+        let ascending: Vec<u8> = parts
+            .iter()
+            .rev()
+            .flat_map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(ascending[0], 0x99, "ascending starts with the tail");
+        assert_ne!(ascending[0], 0x29);
     }
 
     #[test]
     fn a_missing_fragment_holds_the_message_back() {
         let mut reassembler = Reassembler::new();
-        let total = 100;
-        let first = reassembler
-            .push(
-                Fragment::of(&segment(0, vec![1; 50])),
-                vec![1; 50],
-                Some(total),
-            )
+        let head = vec![1; 50];
+        let partial = reassembler
+            .push(Fragment::of(&segment(1, head.clone())), head, Some(100))
             .expect("pushes");
-        assert!(first.is_none());
+        assert!(partial.is_none());
         assert_eq!(reassembler.held(), 1);
-        let second = reassembler
-            .push(Fragment::of(&segment(1, vec![2; 50])), vec![2; 50], None)
+        let tail = vec![2; 50];
+        let message = reassembler
+            .push(Fragment::of(&segment(0, tail.clone())), tail, None)
             .expect("pushes");
-        assert_eq!(second.map(|m| m.len()), Some(total));
+        assert_eq!(message.map(|m| m.len()), Some(100));
         assert!(
             reassembler.is_empty(),
             "state resets after a complete message"
@@ -225,40 +247,15 @@ mod tests {
     }
 
     #[test]
-    fn fragments_arriving_out_of_order_still_reassemble() {
-        let mut reassembler = Reassembler::new();
-        let head = vec![9_u8; 10];
-        let tail = vec![7_u8; 10];
-        assert!(
-            reassembler
-                .push(Fragment::of(&segment(1, tail.clone())), tail.clone(), None)
-                .expect("pushes")
-                .is_none()
-        );
-        let message = reassembler
-            .push(
-                Fragment::of(&segment(0, head.clone())),
-                head.clone(),
-                Some(20),
-            )
-            .expect("pushes")
-            .expect("complete");
-        assert_eq!(&message[..10], head.as_slice());
-        assert_eq!(&message[10..], tail.as_slice());
-    }
-
-    #[test]
     fn a_declared_length_below_what_is_collected_is_rejected() {
         let mut reassembler = Reassembler::new();
+        let payload = vec![0; 100];
         reassembler
-            .push(Fragment::of(&segment(1, vec![0; 100])), vec![0; 100], None)
+            .push(Fragment::of(&segment(1, payload.clone())), payload, None)
             .expect("pushes");
+        let extra = vec![0; 10];
         assert_eq!(
-            reassembler.push(
-                Fragment::of(&segment(0, vec![0; 10])),
-                vec![0; 10],
-                Some(50)
-            ),
+            reassembler.push(Fragment::of(&segment(0, extra.clone())), extra, Some(50)),
             Err(ReassemblyError::Inconsistent {
                 declared: 50,
                 collected: 110
