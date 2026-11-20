@@ -96,6 +96,23 @@ impl Envelope {
         out
     }
 
+    /// Reads only the four-byte envelope header.
+    ///
+    /// Needed for messages split across KCP segments: every fragment but the head
+    /// starts mid-message, and even the head declares a total larger than itself,
+    /// so [`Envelope::parse`] cannot be used to recognise them.
+    #[must_use]
+    pub fn peek_header(input: &[u8]) -> Option<(u8, u8, usize)> {
+        if input.len() < HEADER_LEN {
+            return None;
+        }
+        Some((
+            input[0],
+            input[1],
+            usize::from(u16::from_be_bytes([input[2], input[3]])),
+        ))
+    }
+
     /// Reads one envelope from the front of `input`.
     ///
     /// Returns the envelope and how many bytes it consumed.

@@ -71,8 +71,8 @@ pub struct Session {
     snd_una: u32,
     rcv_nxt: u32,
     pending: BTreeMap<u32, Pending>,
-    out_of_order: BTreeMap<u32, Vec<u8>>,
-    delivered: VecDeque<Vec<u8>>,
+    out_of_order: BTreeMap<u32, (u8, Vec<u8>)>,
+    delivered: VecDeque<(u8, Vec<u8>)>,
     ack_due: bool,
     srtt: f64,
     rttvar: f64,
@@ -261,15 +261,18 @@ impl Session {
     fn on_push(&mut self, segment: &Segment) {
         self.ack_due = true;
         if segment.sequence == self.rcv_nxt {
-            self.delivered.push_back(segment.payload.clone());
+            self.delivered
+                .push_back((segment.fragment, segment.payload.clone()));
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-            while let Some(payload) = self.out_of_order.remove(&self.rcv_nxt) {
-                self.delivered.push_back(payload);
+            while let Some((fragment, payload)) = self.out_of_order.remove(&self.rcv_nxt) {
+                self.delivered.push_back((fragment, payload));
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
             }
         } else if sequence_after(segment.sequence, self.rcv_nxt) {
-            self.out_of_order
-                .insert(segment.sequence, segment.payload.clone());
+            self.out_of_order.insert(
+                segment.sequence,
+                (segment.fragment, segment.payload.clone()),
+            );
         }
         // Anything else is a duplicate: already delivered, so only the
         // acknowledgement above matters.
@@ -292,9 +295,18 @@ impl Session {
         self.rto = round_to_u32(clamped);
     }
 
-    /// Takes the next payload that has been delivered in order.
-    pub fn poll(&mut self) -> Option<Vec<u8>> {
+    /// Takes the next payload that has been delivered in order, with the `frg`
+    /// value its segment carried.
+    ///
+    /// The fragment index is needed to reassemble messages that span segments, so
+    /// it is surfaced rather than discarded.
+    pub fn poll_fragment(&mut self) -> Option<(u8, Vec<u8>)> {
         self.delivered.pop_front()
+    }
+
+    /// Takes the next payload, discarding the fragment index.
+    pub fn poll(&mut self) -> Option<Vec<u8>> {
+        self.poll_fragment().map(|(_, payload)| payload)
     }
 }
 
