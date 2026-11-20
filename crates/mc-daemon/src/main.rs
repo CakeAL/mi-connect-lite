@@ -458,9 +458,9 @@ fn advertise(
     // expects: its capability block is not decoded, so it has to be carried over from a
     // real one rather than invented.
     if let Some(path) = clone_file {
+        use base64::Engine as _;
         let text = std::fs::read_to_string(path)?;
         let text = text.trim();
-        use base64::Engine as _;
         let raw = base64::engine::general_purpose::STANDARD
             .decode(text)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
