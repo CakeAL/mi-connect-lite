@@ -25,6 +25,7 @@
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
+use x25519_dalek::x25519;
 
 /// Label prefixed to the session key derivation.
 pub const LABEL_ISK: &[u8] = b"_ISK";
@@ -50,6 +51,10 @@ pub enum PakeError {
     /// The password was shorter than the vendor code accepts.
     #[error("password of {0} bytes is below the {MIN_PASSWORD}-byte minimum")]
     PasswordTooShort(usize),
+    /// Multiplying by the peer's value gave an all-zero result, which the vendor
+    /// also rejects.
+    #[error("peer public value is degenerate")]
+    DegenerateSharedSecret,
 }
 
 /// Derives the generator scalar from a stretched password.
@@ -277,6 +282,79 @@ mod tests {
     }
 
     #[test]
+    fn the_scalarmult_matches_rfc_7748() {
+        // RFC 7748 section 5.2, the first test vector: this pins the primitive the
+        // whole exchange rests on.
+        let scalar: [u8; 32] = [
+            0xa5, 0x46, 0xe3, 0x6b, 0xf0, 0x52, 0x7c, 0x9d, 0x3b, 0x16, 0x15, 0x4b, 0x82, 0x46,
+            0x5e, 0xdd, 0x62, 0x14, 0x4c, 0x0a, 0xc1, 0xfc, 0x5a, 0x18, 0x50, 0x6a, 0x22, 0x44,
+            0xba, 0x44, 0x9a, 0xc4,
+        ];
+        let point: [u8; 32] = [
+            0xe6, 0xdb, 0x68, 0x67, 0x58, 0x30, 0x30, 0xdb, 0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1,
+            0x5f, 0x7c, 0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b, 0x10, 0xa9, 0x03, 0xa6,
+            0xd0, 0xab, 0x1c, 0x4c,
+        ];
+        assert_eq!(
+            hex(&x25519(scalar, point)),
+            "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+        );
+    }
+
+    #[test]
+    fn two_parties_with_one_password_agree_on_a_generator_and_a_secret() {
+        let password = [7_u8; 16];
+        let alice = Party::new(&password, "A").expect("party");
+        let bob = Party::new(&password, "A").expect("party");
+        assert_eq!(alice.generator(), bob.generator(), "same password, same g");
+
+        let random_a = [1_u8; 32];
+        let random_b = [2_u8; 32];
+        let private_a = derive_private(&random_a, alice.generator());
+        let private_b = derive_private(&random_b, bob.generator());
+        let public_a = x25519(private_a, *alice.generator());
+        let public_b = x25519(private_b, *bob.generator());
+
+        // Each side multiplies its own scalar by the other's public value.
+        assert_eq!(
+            x25519(private_a, public_b),
+            x25519(private_b, public_a),
+            "X25519 is symmetric, so the shared secret is the same"
+        );
+    }
+
+    #[test]
+    fn an_exchange_produces_a_public_value_a_key_and_a_tag() {
+        let password = [9_u8; 16];
+        let party = Party::new(&password, "A").expect("party");
+        let peer = Party::new(&password, "A").expect("party");
+        let peer_private = derive_private(&[3_u8; 32], peer.generator());
+        let peer_public = x25519(peer_private, *peer.generator());
+
+        let exchange = party
+            .exchange(&[4_u8; 32], &peer_public, &[0xAA, 0xBB], "peer")
+            .expect("exchange");
+        assert_eq!(exchange.session_key.len(), KEY_LEN);
+        assert_eq!(exchange.tag.len(), KEY_LEN);
+        assert_ne!(
+            exchange.public, peer_public,
+            "different randoms, different values"
+        );
+        assert_eq!(party.party(), "A");
+    }
+
+    #[test]
+    fn a_degenerate_peer_value_is_refused() {
+        let party = Party::new(&[1_u8; 16], "A").expect("party");
+        // All-zero is the canonical low-order input the vendor's isAllZeros guard
+        // rejects as well.
+        assert_eq!(
+            party.exchange(&[2_u8; 32], &[0_u8; 32], &[], "peer"),
+            Err(PakeError::DegenerateSharedSecret)
+        );
+    }
+
+    #[test]
     fn every_transcript_input_changes_the_result() {
         let values = values();
         let base = derive_isk(
@@ -299,4 +377,114 @@ mod tests {
         );
         assert_ne!(base, swapped);
     }
+}
+
+/// One participant in the pairing exchange.
+///
+/// The flow, in the order the vendor's `checkPassword` performs it:
+///
+/// ```text
+/// g     = SHA-256(stretched password ‖ ci)
+/// salt  = clamped random 32 bytes
+/// priv  = HKDF-SHA-256(ikm = salt, salt = g, info = "CPaceDerive")
+/// Ya    = X25519(priv, g)          // the generator, not the base point
+/// ss    = X25519(priv, Yb0)
+/// isk   = SHA-512("_ISK" ‖ sid ‖ ss ‖ Ya ‖ Yb0 ‖ "client" ‖ ADb)
+/// mac   = SHA-512("CPaceMac" ‖ isk)
+/// Ta    = HMAC-SHA-512(mac, Ya ‖ Yb0 ‖ sid ‖ "client" ‖ ADb)
+/// ```
+///
+/// Note that the session key and the confirmation tag cover the transcript in
+/// *different* orders, and the tag omits the shared secret — it proves knowledge
+/// of the MAC key instead. Both were read off the call sites rather than guessed.
+#[derive(Debug, Clone)]
+pub struct Party {
+    generator: [u8; SCALAR_LEN],
+    party: String,
+}
+
+/// What one exchange produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exchange {
+    /// This side's public value.
+    pub public: [u8; SCALAR_LEN],
+    /// The session key both sides should reach.
+    pub session_key: [u8; KEY_LEN],
+    /// The confirmation tag to send.
+    pub tag: [u8; KEY_LEN],
+}
+
+impl Party {
+    /// Creates a party from the stretched password and the peer's party identifier.
+    pub fn new(stretched_password: &[u8], party: &str) -> Result<Self, PakeError> {
+        Ok(Self {
+            generator: generator_scalar(stretched_password, party.as_bytes())?,
+            party: party.to_owned(),
+        })
+    }
+
+    /// The generator derived from the password.
+    #[must_use]
+    pub fn generator(&self) -> &[u8; SCALAR_LEN] {
+        &self.generator
+    }
+
+    /// Runs one exchange against the peer's public value.
+    ///
+    /// `random` is the caller's 32 random bytes; the clamping happens inside, on
+    /// the copy, so the caller's buffer is left alone.
+    pub fn exchange(
+        &self,
+        random: &[u8; SCALAR_LEN],
+        peer_public: &[u8; SCALAR_LEN],
+        session_id: &[u8],
+        associated_data: &str,
+    ) -> Result<Exchange, PakeError> {
+        let private = derive_private(random, &self.generator);
+        let public = x25519(private, self.generator);
+        let shared = x25519(private, *peer_public);
+        if shared.iter().all(|byte| *byte == 0) {
+            return Err(PakeError::DegenerateSharedSecret);
+        }
+
+        let sid = session_id.to_vec();
+        let values = [&sid[..], &shared[..], &public[..], &peer_public[..]];
+        let session_key = derive_isk(values, b"client", associated_data.as_bytes());
+        let mac_key = derive_mac_key(&session_key);
+        // The vendor's tag covers three values, not four, and in its own order.
+        let tag = vendor_tag(&mac_key, &public, peer_public, &sid, associated_data);
+        Ok(Exchange {
+            public,
+            session_key,
+            tag,
+        })
+    }
+
+    /// The party identifier this side was created with.
+    #[must_use]
+    pub fn party(&self) -> &str {
+        &self.party
+    }
+}
+
+/// The confirmation tag the vendor computes: HMAC over three values and two labels.
+#[must_use]
+pub fn vendor_tag(
+    mac_key: &[u8],
+    own_public: &[u8],
+    peer_public: &[u8],
+    session_id: &[u8],
+    associated_data: &str,
+) -> [u8; KEY_LEN] {
+    let mut mac =
+        <Hmac<Sha512> as Mac>::new_from_slice(mac_key).expect("HMAC takes any key length");
+    mac.update(own_public);
+    mac.update(peer_public);
+    mac.update(session_id);
+    mac.update(b"client");
+    mac.update(associated_data.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut out = [0_u8; KEY_LEN];
+    out.copy_from_slice(&digest);
+    out
 }
