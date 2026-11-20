@@ -617,6 +617,10 @@ version = "0.1.0"
 [[package]]
 name = "mc-channel"
 version = "0.1.0"
+dependencies = [
+ "mc-proto",
+ "thiserror",
+]
 
 [[package]]
 name = "mc-clipboard"

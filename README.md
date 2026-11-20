@@ -17,7 +17,7 @@ in Rust so the whole thing can live in a background daemon.
 | M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done; advert can be rebadged from a captured peer |
 | M3 | `mc-identity`: account, cached tokens, DM session | done — binds with the app's cached token |
 | M4 | `mc-transport`: KCP codecs, envelope, ARQ, reassembly, framing, endpoint | in progress (link keys unknown) |
-| M5 | `mc-channel`: service channel create/confirm/negotiate | pending |
+| M5 | `mc-channel`: channel lifecycle and ids | done (wire encoding unknown) |
 | M6 | `mc-express`: data-channel ingress | in progress (keys unknown) |
 | M7 | `mc-daemon`: config, launchd agent, `serve` | done (receive still waits on link keys) |
 | M8 | `mc-express`: send files to the phone | pending |
