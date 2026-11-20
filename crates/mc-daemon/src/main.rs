@@ -1757,6 +1757,7 @@ fn answer(args: &[String]) -> Result<(), String> {
 
     let deadline = Instant::now() + Duration::from_secs(seconds.min(120));
     let mut buffer = [0_u8; 4096];
+    let mut announced = false;
     let mut answered = false;
     let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
     while Instant::now() < deadline {
@@ -1768,6 +1769,32 @@ fn answer(args: &[String]) -> Result<(), String> {
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
                         let _ = socket.send_to(&reply, from);
+                    }
+                }
+                // Announce unprompted once the peer has spoken: waiting for an offer
+                // means waiting for the phone to decide, which it does only sometimes.
+                if !messages.is_empty() && !announced {
+                    announced = true;
+                    for (label, reply) in [
+                        ("ack", mc_proto::announce::build_offer_ack(now_millis())),
+                        (
+                            "status",
+                            mc_proto::announce::build_status_reply(now_millis(), false),
+                        ),
+                        (
+                            "key",
+                            mc_proto::announce::build_key_reply(
+                                &key.public_digest(),
+                                &point,
+                                now_millis(),
+                            ),
+                        ),
+                    ] {
+                        if let Ok(datagram) = endpoint.send(&reply, now) {
+                            let _ = socket.send_to(&datagram, from);
+                            println!("-> {label} unprompted ({} bytes)", reply.len());
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
                     }
                 }
                 for message in messages {
@@ -1995,6 +2022,7 @@ fn device(args: &[String]) -> Result<(), String> {
     let mut last_greeting = Instant::now();
     let mut heard_from_peer = false;
     let mut answered_offer = false;
+    let mut announced = false;
     let mut greets_sent = 1_u32;
     let mut last_heard = Instant::now();
     let mut last_report = Instant::now();
@@ -2013,6 +2041,32 @@ fn device(args: &[String]) -> Result<(), String> {
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
                         let _ = socket.send_to(&reply, from);
+                    }
+                }
+                // Announce unprompted once the peer speaks. Waiting for an offer means
+                // waiting for the phone to decide, and it only sometimes does.
+                if !announced {
+                    announced = true;
+                    for (label, reply) in [
+                        ("ack", mc_proto::announce::build_offer_ack(now_millis())),
+                        (
+                            "status",
+                            mc_proto::announce::build_status_reply(now_millis(), false),
+                        ),
+                        (
+                            "key",
+                            mc_proto::announce::build_key_reply(
+                                &key.public_digest(),
+                                &point,
+                                now_millis(),
+                            ),
+                        ),
+                    ] {
+                        if let Ok(datagram) = endpoint.send(&reply, now) {
+                            let _ = socket.send_to(&datagram, from);
+                            println!("-> {label} unprompted ({} bytes)", reply.len());
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
                     }
                 }
                 for message in messages {
@@ -2043,6 +2097,19 @@ fn device(args: &[String]) -> Result<(), String> {
                         if let Ok(advert) = mc_proto::announce::Announcement::parse(&message.bytes)
                         {
                             let offers = advert.names();
+                            if let Some(peer_key) = advert.device_key() {
+                                println!("phone published a point: {}", hex_head(&peer_key, 16));
+                                match key.shared_secret(&peer_key) {
+                                    Ok(secret) => println!(
+                                        "ecdh shared secret {}… ({} bytes)",
+                                        hex_head(&secret, 8),
+                                        secret.len()
+                                    ),
+                                    Err(error) => println!("cannot agree a secret: {error}"),
+                                }
+                            } else {
+                                println!("phone's announcement carried no point");
+                            }
                             if !offers.is_empty() {
                                 println!("<- offer {offers:?}");
                                 // The app answers with several messages in order: a
