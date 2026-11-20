@@ -2023,6 +2023,8 @@ fn device(args: &[String]) -> Result<(), String> {
     let mut heard_from_peer = false;
     let mut answered_offer = false;
     let mut announced = false;
+    // Answering only when asked is the shape the phone accepts.
+    let quiet = args.iter().any(|arg| arg == "--quiet");
     let mut greets_sent = 1_u32;
     let mut last_heard = Instant::now();
     let mut last_report = Instant::now();
@@ -2045,7 +2047,7 @@ fn device(args: &[String]) -> Result<(), String> {
                 }
                 // Announce unprompted once the peer speaks. Waiting for an offer means
                 // waiting for the phone to decide, and it only sometimes does.
-                if !announced {
+                if !announced && !quiet {
                     announced = true;
                     for (label, reply) in [
                         ("ack", mc_proto::announce::build_offer_ack(now_millis())),
@@ -2092,6 +2094,15 @@ fn device(args: &[String]) -> Result<(), String> {
                         if let Ok(reply) = endpoint.send(&envelope, now) {
                             let _ = socket.send_to(&reply, from);
                         }
+                    }
+                    // Anything encrypted is the channel talking, and its shape is
+                    // what a client has to reproduce.
+                    if kind == 41 {
+                        println!(
+                            "kind 41 ({} bytes) {}",
+                            message.bytes.len(),
+                            hex_head(&message.bytes, 32)
+                        );
                     }
                     if kind == mc_proto::announce::KIND && !answered_offer {
                         if let Ok(advert) = mc_proto::announce::Announcement::parse(&message.bytes)
