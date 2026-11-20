@@ -1145,6 +1145,7 @@ fn show_tokens() -> Result<(), mc_identity::tokens::CacheError> {
 /// This is the shortest possible test of the transport: one datagram out, any
 /// reply printed. It uses the same `Endpoint` the daemon does, so a reply proves
 /// the framing is right rather than only that the peer is reachable.
+#[allow(clippy::too_many_lines)]
 fn probe_link(args: &[String]) -> Result<(), String> {
     use std::net::UdpSocket;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1181,20 +1182,20 @@ fn probe_link(args: &[String]) -> Result<(), String> {
     let counter = endpoint.take_counter();
     let body = mc_transport::endpoint::Endpoint::build_ping(counter);
     let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_millis() as u32;
+    let now = u32::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_millis(),
+    )
+    .unwrap_or(u32::MAX);
     let datagram = endpoint
         .send(&envelope, now)
         .map_err(|error| error.to_string())?;
     println!(
         "-> {} bytes: {}",
         datagram.len(),
-        datagram
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
+        hex_head(&datagram, datagram.len())
     );
     socket
         .send_to(&datagram, address)
@@ -1223,11 +1224,11 @@ fn probe_link(args: &[String]) -> Result<(), String> {
             Ok((length, from)) => {
                 datagrams_in += 1;
                 bytes_in += length as u64;
-                let head: String = buffer[..length.min(32)]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
-                println!("<- {} bytes from {from}: {head}", length);
+                println!(
+                    "<- {} bytes from {from}: {}",
+                    length,
+                    hex_head(&buffer[..length], 32)
+                );
                 // Parse first so the counters are visible even when the session
                 // will not accept the segment.
                 for segment in
@@ -1269,4 +1270,15 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         println!("no reply — an existing session is likely bound to the vendor app's port");
     }
     Ok(())
+}
+
+/// Renders up to `limit` bytes as hex.
+fn hex_head(bytes: &[u8], limit: usize) -> String {
+    use std::fmt::Write as _;
+    bytes[..bytes.len().min(limit)]
+        .iter()
+        .fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
