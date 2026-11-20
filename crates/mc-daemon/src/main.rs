@@ -61,6 +61,32 @@ fn main() -> ExitCode {
                 println!("{id}  {summary}");
             }
         }
+        "did" => {
+            let mut form = None;
+            let mut value = None;
+            for arg in args.iter().skip(1) {
+                match arg.as_str() {
+                    "--long" => form = Some(Form::Long),
+                    "--short" => form = Some(Form::Short),
+                    other if other.starts_with('-') => {
+                        eprintln!("mcl: unknown option `{other}`");
+                        return ExitCode::FAILURE;
+                    }
+                    other => value = Some(other),
+                }
+            }
+            let Some(value) = value else {
+                eprintln!("mcl: `did` needs a device id");
+                return ExitCode::FAILURE;
+            };
+            match show_did(value, form) {
+                Ok(()) => {}
+                Err(err) => {
+                    eprintln!("mcl: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         "help" | "--help" | "-h" => print_help(),
         other => {
             eprintln!("mcl: unknown command `{other}`");
@@ -80,7 +106,57 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!("    crates      list workspace crates and their responsibilities");
+    println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
     println!("    plan        print the milestone roadmap");
     println!("    version     print the version");
     println!("    help        print this message");
+}
+
+/// Which textual form a device id argument is in.
+///
+/// Both forms are exactly eight characters, so they cannot be told apart by
+/// length. The default rule is that an all-uppercase-hex argument is read as a
+/// short id, because the chance of a random six-byte long id happening to be
+/// eight uppercase hex characters is about one in 370,000. `--long` and
+/// `--short` override the guess.
+#[derive(Debug, Clone, Copy)]
+enum Form {
+    Long,
+    Short,
+}
+
+/// Decodes either device-id form and prints everything derived from it.
+fn show_did(value: &str, form: Option<Form>) -> Result<(), mc_proto::did::DidError> {
+    let looks_like_hex = value
+        .chars()
+        .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+    let use_long = match form {
+        Some(Form::Long) => true,
+        Some(Form::Short) => false,
+        None => !looks_like_hex,
+    };
+
+    let short = if use_long {
+        let long = mc_proto::did::DidLong::parse(value)?;
+        println!("long        {long}");
+        println!("bytes       {}", hex(long.as_bytes()));
+        println!("trailer     {}", hex(&long.trailer()));
+        long.short()
+    } else {
+        mc_proto::did::DidShort::parse(value)?
+    };
+    println!("short       {short}");
+    println!("instance    {}", short.mdns_instance());
+    println!("hostname    {}", short.mdns_hostname());
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // Writing into a String cannot fail.
+        let _ = write!(out, "{byte:02X}");
+    }
+    out
 }
