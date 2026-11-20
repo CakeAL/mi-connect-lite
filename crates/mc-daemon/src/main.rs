@@ -1723,6 +1723,9 @@ fn answer(args: &[String]) -> Result<(), String> {
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
+                if !messages.is_empty() {
+                    heard_from_peer = true;
+                }
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
                         let _ = socket.send_to(&reply, from);
@@ -1891,6 +1894,7 @@ fn device(args: &[String]) -> Result<(), String> {
 
     let mut buffer = [0_u8; 4096];
     let mut last_greeting = Instant::now();
+    let mut heard_from_peer = false;
     let mut answered_offer = false;
     let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
     loop {
@@ -1900,6 +1904,9 @@ fn device(args: &[String]) -> Result<(), String> {
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
+                if !messages.is_empty() {
+                    heard_from_peer = true;
+                }
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
                         let _ = socket.send_to(&reply, from);
@@ -1955,8 +1962,10 @@ fn device(args: &[String]) -> Result<(), String> {
                     || error.kind() == std::io::ErrorKind::TimedOut => {}
             Err(error) => return Err(error.to_string()),
         }
-        // Re-greet periodically so we stay in the peer's list.
-        if last_greeting.elapsed() > Duration::from_secs(20) {
+        // Greet again only while the peer has not answered. Repeating a greeting at
+        // a peer that is already in a session with us restarts its side of it, which
+        // looks exactly like the peer going quiet.
+        if !heard_from_peer && last_greeting.elapsed() > Duration::from_secs(20) {
             if let Some(datagram) = greet(&mut endpoint) {
                 let _ = socket.send_to(&datagram, address);
             }
