@@ -1188,16 +1188,26 @@ fn probe_link(args: &[String]) -> Result<(), String> {
 
     let mut endpoint = mc_transport::endpoint::Endpoint::new();
     // A link opens with the plaintext greeting, not a keepalive.
+    // Field-for-field with the captured greeting: the phone answers ours with or
+    // without these, but a real peer sends them, and the capability fields may be
+    // what decides whether it offers its services.
+    let advert = mc_proto::discovery::Advert::synthetic(
+        config
+            .device_id()
+            .unwrap_or_else(|_| mc_proto::did::DidShort::parse("0F1E2D3C").expect("literal")),
+        [0xA1, 0xB2],
+        "mcl",
+        0,
+    );
+    let mut key_block = mc_proto::pb::Encoder::new();
+    key_block.bytes(1, &[0u8; 8]).bytes(2, &[0u8; 32]);
     let greeting = mc_proto::hello::Hello {
         message_id: now_millis(),
         role: 1,
         body_field: 3,
         sent_at_ms: now_millis(),
         device: mc_proto::hello::DeviceInfo {
-            device_id: config
-                .device_id()
-                .map(|did| did.to_text())
-                .unwrap_or_default(),
+            device_id: config.device_id().map(|did| did.to_text()).unwrap_or_default(),
             marker: 1,
             account_hash: "A1B2".to_owned(),
             device_type: 14,
@@ -1205,11 +1215,25 @@ fn probe_link(args: &[String]) -> Result<(), String> {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             sdk_version: "0".to_owned(),
             hardware: "Mac".to_owned(),
-            extras: Vec::new(),
+            extras: vec![
+                (9, mc_proto::pb::Field::Varint(262_274)),
+                (10, mc_proto::pb::Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                (12, mc_proto::pb::Field::Bytes(vec![0x08, 0x01])),
+                (13, mc_proto::pb::Field::Varint(256)),
+            ],
         },
-        advert: Vec::new(),
-        extras: Vec::new(),
+        // The captured greeting carries a 44-byte key block here, not the mDNS
+        // advert: inner field 1 is eight bytes and field 2 is thirty-two.
+        advert: key_block.into_vec(),
+        extras: vec![
+            (3, mc_proto::pb::Field::Varint(256)),
+            (5, mc_proto::pb::Field::Varint(128)),
+            (6, mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
+            (6, mc_proto::pb::Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
+            (7, mc_proto::pb::Field::Bytes(Vec::new())),
+        ],
     };
+    let _ = advert;
     let greeting_bytes = greeting.to_bytes();
     let greeting_datagram = endpoint
         .send(&greeting_bytes, now)

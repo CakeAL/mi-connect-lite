@@ -1,5 +1,15 @@
 # mi-connect-lite
 
+> **Unofficial.** This is an independent interoperability project. It is not
+> affiliated with, endorsed by, or supported by Xiaomi. It is not a redistribution
+> of their software: no vendor binary, capture, credential or asset is included
+> here, and every protocol fact was derived from observing traffic on hardware the
+> author owns.
+>
+> The pairing half of the protocol is deliberately *not* reverse engineered into a
+> bypass. It is implemented as a standard CPace client that a user can join, which
+> keeps the trust decision where it belongs — with the device owner.
+
 A minimal Rust reimplementation of Xiaomi's **HyperConnect (`lyra`)** protocol, so a Mac can
 receive files from a Xiaomi phone's native share sheet, send files back, and share the
 clipboard — without running the Electron `小米互联服务.app`.
@@ -15,13 +25,13 @@ in Rust so the whole thing can live in a background daemon.
 | M0 | workspace scaffold | done |
 | M1 | `mc-proto`: device ids, discovery naming, trust levels, packet vocabulary | done |
 | M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done; advert can be rebadged from a captured peer |
-| M3 | `mc-identity`: account, tokens, DM session, weaver KDF, CPace | done (peer role unverified) |
+| M3 | `mc-identity`: account, tokens, DM session, weaver KDF, CPace | done; key schedule byte-identical with the vendor's own code |
 | M4 | `mc-transport`: KCP, envelope, ARQ, reassembly, endpoint, live session | done (no encryption yet) |
 | M5 | `mc-channel`: channel lifecycle and ids | done (wire encoding unknown) |
-| M6 | `mc-express`: data-channel ingress | in progress (keys unknown) |
+| M6 | `mc-express`: data-channel ingress | blocked on pairing |
 | M7 | `mc-daemon`: config, launchd agent, `serve` | done (receive still waits on link keys) |
-| M8 | `mc-express`: send files to the phone | pending |
-| M9 | `mc-clipboard`: cross-device clipboard sync | pending |
+| M8 | `mc-express`: send files to the phone | blocked on pairing |
+| M9 | `mc-clipboard`: cross-device clipboard sync | blocked on pairing |
 
 ## Layout
 
