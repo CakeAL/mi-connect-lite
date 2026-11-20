@@ -264,6 +264,75 @@ impl Announcement {
     }
 }
 
+/// Builds the announcement a peer sends when it answers a service offer.
+///
+/// The shape is copied field for field from the vendor app's reply: the outer kind
+/// 17 envelope, three levels of wrapping, and at the bottom
+///
+/// ```text
+/// 5 { 1: 6, 7 { 1: 8, 2 { 1: 5, 2: 6, 8 { 1: 2, 3 { 1: { 1: 1, 2: digest, 3: 32,
+///                                                      4: 2, 5 { 1: 1, 2: point } } } } } } }
+/// ```
+///
+/// `digest` and `point` are the two things a peer has to check: a 32-byte value the
+/// app sends alongside the key, and the 65-byte uncompressed public key itself.
+#[must_use]
+pub fn build_key_reply(digest: &[u8; 32], point: &[u8; EC_POINT_LEN], sent_at: u64) -> Vec<u8> {
+    let mut key = pb::Encoder::new();
+    key.varint(1, 1).bytes(2, point);
+    let key = key.into_vec();
+
+    let mut inner = pb::Encoder::new();
+    inner
+        .varint(1, 1)
+        .bytes(2, digest)
+        .varint(3, 32)
+        .varint(4, 2)
+        .bytes(5, &key);
+    let inner = inner.into_vec();
+
+    let mut level = pb::Encoder::new();
+    level.bytes(1, &inner);
+    let level = level.into_vec();
+
+    let mut block = pb::Encoder::new();
+    block.varint(1, 2).bytes(3, &level);
+    let block = block.into_vec();
+
+    let mut eight = pb::Encoder::new();
+    eight.varint(1, 5).varint(2, 6).bytes(8, &block);
+    let eight = eight.into_vec();
+
+    let mut seven = pb::Encoder::new();
+    seven.varint(1, 8).bytes(2, &eight);
+    let seven = seven.into_vec();
+
+    let mut five = pb::Encoder::new();
+    five.varint(1, 6).bytes(7, &seven);
+    let five = five.into_vec();
+
+    let mut body = pb::Encoder::new();
+    body.varint(1, 1)
+        .varint(2, 1)
+        .varint(3, sent_at)
+        .bytes(5, &five);
+    let body = body.into_vec();
+
+    let mut first = pb::Encoder::new();
+    first.bytes(1, &body);
+    let first = first.into_vec();
+
+    let mut outer = pb::Encoder::new();
+    outer.bytes(2, &first);
+    let outer = outer.into_vec();
+
+    let mut message = vec![KIND, VERSION];
+    let total = 4 + outer.len();
+    message.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
+    message.extend_from_slice(&outer);
+    message
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +439,47 @@ mod tests {
     fn no_point_means_no_key_rather_than_a_wrong_one() {
         let parsed = Announcement::parse(&with_payload(&[0u8; 16])).expect("parses");
         assert!(parsed.device_key().is_none());
+    }
+
+    #[test]
+    fn the_key_reply_has_the_shape_the_app_sends() {
+        let mut point = [0_u8; EC_POINT_LEN];
+        point[0] = EC_UNCOMPRESSED;
+        for (index, byte) in point[1..].iter_mut().enumerate() {
+            *byte = u8::try_from(index)
+                .unwrap_or(0)
+                .wrapping_mul(53)
+                .wrapping_add(7);
+        }
+        let digest = [0x3C_u8; 32];
+        let message = build_key_reply(&digest, &point, 2_118_816_309);
+
+        // The peer must be able to find the key back with the same rule a captured
+        // message satisfies.
+        let parsed = Announcement::parse(&message).expect("parses");
+        assert_eq!(
+            parsed.device_key().map(|key| key.to_vec()),
+            Some(point.to_vec())
+        );
+        assert_eq!(message[0], KIND);
+        assert_eq!(message[1], VERSION);
+        let declared = usize::from(u16::from_be_bytes([message[2], message[3]]));
+        assert_eq!(declared, message.len(), "the header counts itself");
+    }
+
+    #[test]
+    fn the_key_reply_is_close_in_size_to_the_captured_one() {
+        let point = [0x04_u8; EC_POINT_LEN];
+        // Same magnitude as the captured timestamp: a small one encodes in fewer
+        // bytes and would make the comparison meaningless.
+        let message = build_key_reply(&[0_u8; 32], &point, 2_118_816_309);
+        // The captured reply was 154 bytes; ours must not be wildly different, or a
+        // field is missing.
+        assert!(
+            (message.len() as i64 - 154).abs() <= 2,
+            "got {} bytes",
+            message.len()
+        );
     }
 
     #[test]
