@@ -52,6 +52,11 @@ const MILESTONES: &[(&str, &str)] = &[
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    run_command(&args)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_command(args: &[String]) -> ExitCode {
     let command = args.first().map_or("help", String::as_str);
 
     match command {
@@ -102,6 +107,13 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "dm-probe" => match dm_probe() {
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("mcl: dm-probe failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
         "token" => {
             let sid = args.get(1).map_or("micloud", String::as_str);
             let really = args.iter().any(|arg| arg == "--really");
@@ -118,7 +130,7 @@ fn main() -> ExitCode {
             }
         }
         "discover" => {
-            let seconds = match flag_seconds(&args) {
+            let seconds = match flag_seconds(args) {
                 Ok(seconds) => seconds,
                 Err(message) => {
                     eprintln!("mcl: {message}");
@@ -131,7 +143,7 @@ fn main() -> ExitCode {
             }
         }
         "advertise" => {
-            let did = match flag_did(&args) {
+            let did = match flag_did(args) {
                 Ok(did) => did,
                 Err(message) => {
                     eprintln!("mcl: {message}");
@@ -165,6 +177,7 @@ fn print_help() {
     println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
     println!("    crates      list workspace crates and their responsibilities");
     println!("    discover    browse for lyra peers [--seconds N]");
+    println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    passport    dry-run the service-token exchange for a sid");
     println!("    token <sid> do the real exchange (needs --really)");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
@@ -445,4 +458,35 @@ fn mint_token(sid: &str, really: bool) -> Result<(), mc_identity::account::Accou
             Ok(())
         }
     }
+}
+
+/// Connects to the cloud relay and reports the TLS handshake. Uses no credential.
+fn dm_probe() -> Result<(), mc_identity::dm::client::SessionError> {
+    use mc_identity::dm;
+    let pinned: Option<std::net::SocketAddr> = std::env::var("MCL_DM_ADDR")
+        .ok()
+        .and_then(|text| text.parse().ok());
+    match pinned {
+        Some(address) => println!("connecting {}:{} via {address}", dm::HOST, dm::PORT),
+        None => println!("connecting {}:{}", dm::HOST, dm::PORT),
+    }
+    let connection = match pinned {
+        Some(address) => dm::client::Connection::open_at(
+            dm::HOST,
+            address,
+            0,
+            "mcl-probe".to_owned(),
+            dm::DOMAIN,
+        )?,
+        None => dm::client::Connection::open_default(0, "mcl-probe".to_owned())?,
+    };
+    println!("handshake   complete={}", connection.is_connected());
+    if let Some(version) = connection.protocol_version() {
+        println!("tls version {version:?}");
+    }
+    if let Some(suite) = connection.cipher_suite() {
+        println!("cipher      {:?}", suite.suite());
+    }
+    println!("no packets sent");
+    Ok(())
 }
