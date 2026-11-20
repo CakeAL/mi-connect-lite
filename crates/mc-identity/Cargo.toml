@@ -22,6 +22,7 @@ url.workspace = true
 plist.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+x25519-dalek.workspace = true
 sha2.workspace = true
 security-framework.workspace = true
 thiserror.workspace = true
