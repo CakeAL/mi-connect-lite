@@ -15,6 +15,7 @@
 //! necessary. Sending and decrypting wait on the link key exchange.
 
 pub mod ingress;
+pub mod receiver;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
 pub const CRATE: &str = "mc-express";

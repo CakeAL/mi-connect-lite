@@ -142,6 +142,18 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "device" => {
+            if let Err(error) = device(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "listen" => {
+            if let Err(error) = listen(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "answer" => {
             if let Err(error) = answer(args) {
                 eprintln!("mcl: {error}");
@@ -1759,4 +1771,195 @@ fn answer(args: &[String]) -> Result<(), String> {
     }
     let _ = mc_identity::device_key::DeviceKey::default_path();
     Ok(())
+}
+
+/// Accepts transfer data connections and stores what arrives.
+///
+/// The bodies are encrypted, so what lands on disk is ciphertext. The command says
+/// so when it stores something rather than implying it received a file.
+fn listen(args: &[String]) -> Result<(), String> {
+    let port: u16 = flag_value(args, "--port")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0);
+    let directory = flag_value(args, "--dir").map_or_else(
+        || {
+            let home = std::env::var_os("HOME")
+                .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+            home.join("Downloads").join("mcl")
+        },
+        std::path::PathBuf::from,
+    );
+    let mut receiver = mc_express::receiver::Receiver::bind(&format!("0.0.0.0:{port}"), &directory)
+        .map_err(|error| error.to_string())?;
+    let address = receiver
+        .local_address()
+        .map_err(|error| error.to_string())?;
+    println!(
+        "listening on {address}, storing bodies under {}",
+        directory.display()
+    );
+    loop {
+        match receiver.accept() {
+            Ok(accepted) if accepted.carries_data => println!(
+                "data connection: header {} bytes, body {} bytes{} (encrypted)",
+                accepted.header_len,
+                accepted.body_len,
+                accepted
+                    .stored_at
+                    .as_ref()
+                    .map(|path| format!(" -> {}", path.display()))
+                    .unwrap_or_default()
+            ),
+            Ok(_) => println!("control connection: preamble only"),
+            Err(error) => println!("accept failed: {error}"),
+        }
+    }
+}
+
+/// Runs as a visible device: greets a peer, keeps the session alive and answers.
+///
+/// The phone lists computers it has heard from by name, so a client that greets once
+/// and exits appears in its share sheet and then cannot be reached. This keeps a
+/// fixed port bound and the session answered for as long as it runs.
+fn device(args: &[String]) -> Result<(), String> {
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+
+    let port: u16 = flag_value(args, "--port")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(47000);
+    let config = load_config(args).map_err(|error| error.to_string())?;
+    let key = mc_identity::device_key::DeviceKey::load_or_create(
+        &mc_identity::device_key::DeviceKey::default_path(),
+    )
+    .map_err(|error| error.to_string())?;
+    let point = key.public_point();
+
+    let pinned = flag_value(args, "--to").ok_or("--to <did>=<ip:port> is required")?;
+    let (did_text, address) = pinned.split_once('=').ok_or("--to must be did=ip:port")?;
+    let did = mc_proto::did::DidShort::parse(did_text).map_err(|error| error.to_string())?;
+    let address: std::net::SocketAddr = address
+        .parse()
+        .map_err(|error: std::net::AddrParseError| error.to_string())?;
+
+    let socket = UdpSocket::bind(format!("0.0.0.0:{port}")).map_err(|error| error.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .map_err(|error| error.to_string())?;
+    println!(
+        "device listening on {} as {:?}, peer {did} at {address}",
+        socket
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default(),
+        "mcl",
+    );
+    println!("public key {}…", hex_head(&point, 4));
+
+    let greet = |endpoint: &mut mc_transport::endpoint::Endpoint| {
+        let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
+        let hello = mc_proto::hello::Hello {
+            message_id: now_millis(),
+            role: 1,
+            body_field: 3,
+            sent_at_ms: now_millis(),
+            device: mc_proto::hello::DeviceInfo {
+                device_id: config
+                    .device_id()
+                    .map(|id| id.to_text())
+                    .unwrap_or_default(),
+                marker: 1,
+                account_hash: "A1B2".to_owned(),
+                device_type: 14,
+                name: "mcl".to_owned(),
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                sdk_version: "0".to_owned(),
+                hardware: "Mac".to_owned(),
+                extras: Vec::new(),
+            },
+            advert: Vec::new(),
+            extras: Vec::new(),
+        };
+        endpoint.send(&hello.to_bytes(), now).ok()
+    };
+
+    let mut endpoint = mc_transport::endpoint::Endpoint::new();
+    if let Some(datagram) = greet(&mut endpoint) {
+        let _ = socket.send_to(&datagram, address);
+    }
+
+    let mut buffer = [0_u8; 4096];
+    let mut last_greeting = Instant::now();
+    let mut answered_offer = false;
+    let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
+    loop {
+        let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) => {
+                let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
+                    continue;
+                };
+                if let Ok(reply) = endpoint.flush(now) {
+                    if !reply.is_empty() {
+                        let _ = socket.send_to(&reply, from);
+                    }
+                }
+                for message in messages {
+                    let kind = message.kind.unwrap_or(0);
+                    let seen = kinds.entry(kind).or_insert(0);
+                    *seen += 1;
+                    // Log everything that is not a keepalive; the channel traffic is
+                    // the interesting part and silence there is a real signal.
+                    let is_keepalive = message.keepalive_body().is_some();
+                    if *seen == 1 || !is_keepalive {
+                        let preview = hex_head(&message.bytes, 32);
+                        println!("kind {kind} ({} bytes) {}", message.bytes.len(), preview);
+                    }
+                    // Answer keepalives so the peer keeps the session.
+                    if let Some(counter) = message
+                        .keepalive_body()
+                        .as_deref()
+                        .and_then(mc_transport::endpoint::keepalive_counter)
+                    {
+                        let own = endpoint.take_counter();
+                        let body = mc_transport::endpoint::Endpoint::build_pong(own, counter);
+                        let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
+                        if let Ok(reply) = endpoint.send(&envelope, now) {
+                            let _ = socket.send_to(&reply, from);
+                        }
+                    }
+                    if kind == mc_proto::announce::KIND && !answered_offer {
+                        if let Ok(advert) = mc_proto::announce::Announcement::parse(&message.bytes)
+                        {
+                            let offers = advert.names();
+                            if !offers.is_empty() {
+                                println!("<- offer {offers:?}");
+                                let reply = mc_proto::announce::build_key_reply(
+                                    &key.public_digest(),
+                                    &point,
+                                    now_millis(),
+                                );
+                                if let Ok(datagram) = endpoint.send(&reply, now) {
+                                    let _ = socket.send_to(&datagram, from);
+                                    println!("-> our key ({} bytes)", datagram.len());
+                                    answered_offer = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        // Re-greet periodically so we stay in the peer's list.
+        if last_greeting.elapsed() > Duration::from_secs(20) {
+            if let Some(datagram) = greet(&mut endpoint) {
+                let _ = socket.send_to(&datagram, address);
+            }
+            last_greeting = Instant::now();
+        }
+    }
 }
