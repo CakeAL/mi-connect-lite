@@ -97,6 +97,26 @@ impl DeviceKey {
         out
     }
 
+    /// Derives the shared secret with a peer's public point.
+    ///
+    /// Both sides publish a 65-byte uncompressed point in their announcement, which is
+    /// the shape a key agreement needs. This computes the standard ECDH result so a
+    /// channel key can be derived from it without anything pre-shared — the reason it
+    /// matters is that an untrusted device has no pre-shared material to fall back on.
+    pub fn shared_secret(&self, peer_point: &[u8]) -> Result<[u8; 32], KeyError> {
+        use p256::elliptic_curve::PublicKey;
+        use p256::elliptic_curve::sec1::FromEncodedPoint;
+        let point = p256::EncodedPoint::from_bytes(peer_point).map_err(|_| KeyError::Invalid)?;
+        let peer = Option::<PublicKey<p256::NistP256>>::from(PublicKey::from_encoded_point(&point))
+            .ok_or(KeyError::Invalid)?;
+        let shared = p256::ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), peer.as_affine());
+        Ok(shared
+            .raw_secret_bytes()
+            .to_vec()
+            .try_into()
+            .unwrap_or([0_u8; 32]))
+    }
+
     /// Loads the key from `path`, or creates and stores one when absent.
     pub fn load_or_create(path: &Path) -> Result<Self, KeyError> {
         match std::fs::read_to_string(path) {
@@ -171,6 +191,34 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_keys_agree_on_a_shared_secret() {
+        // The property the whole key agreement rests on: the same secret from both
+        // directions.
+        let ours = DeviceKey::generate();
+        let theirs = DeviceKey::generate();
+        let mine = ours.shared_secret(&theirs.public_point()).expect("agrees");
+        let packaged = DeviceKey::from_scalar(&theirs.scalar()).expect("valid scalar");
+        let theirs_view = packaged
+            .shared_secret(&ours.public_point())
+            .expect("agrees");
+        assert_eq!(mine, theirs_view);
+    }
+
+    #[test]
+    fn a_point_that_is_not_on_the_curve_is_refused() {
+        let key = DeviceKey::generate();
+        // A well-formed length but nonsense coordinates.
+        let mut bogus = [0x04_u8; 65];
+        for (index, byte) in bogus[1..].iter_mut().enumerate() {
+            *byte = u8::try_from(index)
+                .unwrap_or(0)
+                .wrapping_mul(97)
+                .wrapping_add(3);
+        }
+        assert!(key.shared_secret(&bogus).is_err());
+    }
 
     #[test]
     fn a_generated_key_has_the_shape_a_peer_expects() {
