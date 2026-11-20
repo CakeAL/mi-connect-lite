@@ -9,7 +9,7 @@
 //!     -> personalizedHash(build("weaver-key"), lskf)
 //! ```
 //!
-//! and `personalizedHash(label, data)` is three CommonCrypto calls, which the
+//! and `personalizedHash(label, data)` is three `CommonCrypto` calls, which the
 //! imports pin down exactly:
 //!
 //! ```text
@@ -87,8 +87,13 @@ pub fn check_password_key(lskf: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    use std::fmt::Write as _;
+
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        bytes.iter().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
     }
 
     // Vectors computed with an independent implementation:
