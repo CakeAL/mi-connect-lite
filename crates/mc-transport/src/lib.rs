@@ -1,8 +1,22 @@
-//! Transport layer for lyra channels.
+//! The transport layer of the `lyra` stack.
 //!
-//! Owns TCP endpoints, KCP-style reliable delivery, frame encryption and MTU negotiation.
+//! What has been confirmed from captures on this network:
 //!
-//! Owned by milestone M4.
+//! * the link layer is **KCP over UDP** with connection id `0x12345678`, and a
+//!   datagram may carry several segments back to back;
+//! * each segment payload is a four-byte envelope header followed by a body, and
+//!   message kinds `9` (periodic, plaintext) and `41` (encrypted) have been seen;
+//! * the file-transfer service does **not** run here — it uses its own TCP
+//!   connections (`lyra-micont-ch`), while KCP carries link traffic.
+//!
+//! So this crate holds the codecs that are pinned by captures: the KCP segment
+//! format lives in [`mc_proto::kcp`], and the message envelope in [`link`].
+//!
+//! The state machine around them — acknowledgement, retransmission and window
+//! management — is not implemented yet. It needs the retransmission behaviour to
+//! be observed before it can be written honestly rather than guessed.
+
+pub mod link;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
 pub const CRATE: &str = "mc-transport";

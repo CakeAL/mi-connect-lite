@@ -14,6 +14,7 @@
 //! * [`express`] — the file-transfer service name and packet vocabulary.
 //! * [`pb`] — the protobuf subset the cloud device-messaging channel uses.
 //! * [`checksum`] — Adler-32, the checksum that channel appends to every packet.
+//! * [`kcp`] — the KCP segment format the link layer uses over UDP.
 //! * [`trust`] — the trust levels carried in frames.
 //!
 //! ```
@@ -27,6 +28,7 @@ pub mod checksum;
 pub mod did;
 pub mod discovery;
 pub mod express;
+pub mod kcp;
 pub mod pb;
 pub mod trust;
 
