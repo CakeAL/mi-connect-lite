@@ -37,6 +37,7 @@ base64 = "0.23"
 cbc = { version = "0.1", features = ["alloc"] }
 p256 = { version = "0.13", features = ["ecdsa", "arithmetic", "ecdh"] }
 plist = "1"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 hkdf = "0.12"

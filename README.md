@@ -25,13 +25,13 @@ in Rust so the whole thing can live in a background daemon.
 | M0 | workspace scaffold | done |
 | M1 | `mc-proto`: device ids, discovery naming, trust levels, packet vocabulary | done |
 | M2 | `mc-discovery`: browse and advertise `_lyra-mdns._udp` | done; advert can be rebadged from a captured peer |
-| M3 | `mc-identity`: account, tokens, DM session, weaver KDF, CPace | done; key schedule byte-identical with the vendor's own code |
-| M4 | `mc-transport`: KCP, envelope, ARQ, reassembly, endpoint, live session | done (no encryption yet) |
-| M5 | `mc-channel`: channel lifecycle and ids | done (wire encoding unknown) |
-| M6 | `mc-express`: data-channel ingress | blocked on pairing |
-| M7 | `mc-daemon`: config, launchd agent, `serve` | done (receive still waits on link keys) |
-| M8 | `mc-express`: send files to the phone | blocked on pairing |
-| M9 | `mc-clipboard`: cross-device clipboard sync | blocked on pairing |
+| M3 | `mc-identity`: account, tokens, DM session, weaver KDF, CPace | primitives and relay tested. Phone pairing incomplete |
+| M4 | `mc-transport`: KCP, envelope, ARQ, reassembly, endpoint, live session | plaintext greeting and keepalives observed on a phone. Encrypted session incomplete |
+| M5 | `mc-channel`: channel lifecycle and ids | service announcement observed. Authenticated channel open incomplete |
+| M6 | `mc-express`: receive a file from the phone | TCP framing verified against a complete capture. AES-GCM decoder accepts a negotiated key. Live file receive pending |
+| M7 | `mc-daemon`: config, launchd agent, `serve` | launchd scaffold runs discovery. Transfer handling pending |
+| M8 | `mc-express`: send files to the phone | pending authenticated channel and transfer negotiation |
+| M9 | `mc-clipboard`: cross-device clipboard sync | topic identified. Clipboard transport and macOS integration pending |
 
 ## Layout
 
@@ -40,7 +40,7 @@ crates/
   mc-proto/       pure wire codecs, no I/O
   mc-discovery/   mDNS `_lyra-mdns._udp` browse + advertise
   mc-identity/    device identity and trust material
-  mc-transport/   TCP endpoints, reliable delivery, frame encryption
+  mc-transport/   UDP/KCP link, reliable delivery, envelope and reassembly
   mc-channel/     service channel lifecycle
   mc-express/     file transfer
   mc-clipboard/   universalClipboard bridge
@@ -62,7 +62,8 @@ cargo test --workspace
 ./target/debug/mcl passport miclaw            # dry-run the token exchange
 ./target/debug/mcl dm-probe                   # TLS handshake with the relay
 ./target/debug/mcl kcp <hex>                  # decode a captured link datagram
-./target/debug/mcl pcap capture.pcap          # summarise a capture
+./target/debug/mcl pcap capture.pcap          # summarise a KCP capture
+./target/debug/mcl express-records stream.bin # inspect the reassembled Express TCP stream
 ./target/debug/mcl probe-link                 # send a keepalive to a live phone
 ./target/debug/mcl config --init              # write ~/.config/mcl/config.toml
 ./target/debug/mcl serve --once               # one discovery pass
@@ -71,6 +72,8 @@ cargo test --workspace
 ```
 
 ## Research
+
+- [Current interoperability evidence and remaining work](docs/next-steps.md).
 
 - [`docs/exploration-report.md`](docs/exploration-report.md) — local reverse-engineering of the
   installed app: which protocol stack macOS actually uses, the `CoreBluetooth` advertising

@@ -1,135 +1,102 @@
-//! The receiving side of the data channel.
+//! TCP record framing for the `ExpressChannel` data plane.
 //!
-//! A captured phone-to-Mac transfer shows the shape of the ingress:
-//!
-//! ```text
-//! Mac listens on a TCP port; the phone opens eight connections to it.
-//!   seven of them send exactly six zero bytes and nothing else
-//!   the main one sends   00 00 00 00 00 00 | 00 20 | <32-byte header> | 4.8 MB
-//! ```
-//!
-//! So every connection starts with a six-byte preamble that is all zeros in the
-//! capture, and the connection that carries data continues with a big-endian
-//! 16-bit header length, that many header bytes, and then a stream whose length
-//! is not in the stream itself — the receiver learns it from the control channel,
-//! which is why the body is exposed as a reader rather than a framed message.
-//!
-//! What the preamble and the header *mean* is still unknown: both are either
-//! constant or high entropy across the capture, and nothing in the vendor log
-//! names them. They are therefore surfaced as bytes with their sizes recorded,
-//! which is what a later decoding step will need.
+//! The sender writes a ten-byte header for each record. Its final four bytes
+//! give the big-endian payload length. The meaning of the first six bytes
+//! remains unknown. A captured transfer has records of 2,097,248, 2,097,248,
+//! 636,836 and 96 bytes, each preceded by this header.
 
 use std::io::{self, Read};
 
-/// Length of the preamble every connection opens with.
-pub const PREAMBLE_LEN: usize = 6;
+/// Number of bytes before the payload length.
+pub const PREFIX_LEN: usize = 6;
+/// Number of bytes in a complete record header.
+pub const HEADER_LEN: usize = PREFIX_LEN + 4;
+/// Local allocation limit per record, above the observed 2 MiB chunk size.
+pub const MAX_RECORD_LEN: usize = 4 * 1024 * 1024;
 
-/// Length of the header-length field that follows it.
-pub const HEADER_LEN_FIELD: usize = 2;
-
-/// Largest header this will read, as a guard against a nonsense length.
-///
-/// The captured header is 32 bytes, so this is far above anything a real peer
-/// sends while still refusing an obviously bogus length.
-pub const MAX_HEADER: usize = 4 * 1024;
-
-/// Something that went wrong reading the ingress.
+/// A failure reading an Express data stream.
 #[derive(Debug, thiserror::Error)]
 pub enum IngressError {
-    /// The connection ended before the preamble was complete.
-    #[error("connection ended during the preamble after {0} bytes")]
-    ShortPreamble(usize),
-    /// The connection ended before the header was complete.
-    #[error("connection ended during the header")]
-    ShortHeader(#[from] io::Error),
-    /// The declared header length is beyond what this will accept.
-    #[error("header length {0} is over the limit")]
-    HeaderTooLarge(usize),
+    /// A record header or payload could not be read, including a premature EOF.
+    #[error("reading express {part}: {source}")]
+    Read {
+        /// Which part of the record was being read.
+        part: &'static str,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// The length exceeds the local allocation limit.
+    #[error("express record length {0} exceeds {MAX_RECORD_LEN} bytes")]
+    RecordTooLarge(usize),
 }
 
-/// One accepted connection, positioned at the start of its body.
+/// One data record, with its original header and opaque payload.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Record {
+    /// Header as it appeared on the wire.
+    pub header: [u8; HEADER_LEN],
+    /// Encoded record body.
+    pub payload: Vec<u8>,
+}
+
+/// Reads complete records from a connection or a reassembled TCP stream.
 #[derive(Debug)]
-pub struct IncomingConnection<R> {
-    preamble: [u8; PREAMBLE_LEN],
-    header: Vec<u8>,
+pub struct RecordReader<R> {
     reader: R,
+    at_start: bool,
 }
 
-impl<R: Read> IncomingConnection<R> {
-    /// Reads the preamble and, when one follows, the header.
-    ///
-    /// A connection that ends right after the preamble — the seven short ones in
-    /// the capture — is a valid outcome: `header` is then empty and the reader is
-    /// at end of stream.
-    pub fn accept(mut reader: R) -> Result<Self, IngressError> {
-        let mut preamble = [0_u8; PREAMBLE_LEN];
-        let mut filled = 0;
-        while filled < PREAMBLE_LEN {
-            match reader.read(&mut preamble[filled..]) {
-                Ok(0) => return Err(IngressError::ShortPreamble(filled)),
-                Ok(read) => filled += read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(IngressError::ShortHeader(error)),
-            }
+impl<R: Read> RecordReader<R> {
+    /// Wraps a stream at its first record.
+    pub const fn new(reader: R) -> Self {
+        Self {
+            reader,
+            at_start: true,
         }
+    }
 
-        // The header length is optional: a preamble-only connection has none.
-        let mut length_field = [0_u8; HEADER_LEN_FIELD];
+    /// Reads the next record. A clean EOF, or a connection containing only six
+    /// zero bytes, returns `None`. EOF inside a record is an error.
+    pub fn next_record(&mut self) -> Result<Option<Record>, IngressError> {
+        let mut header = [0; HEADER_LEN];
         let mut filled = 0;
-        while filled < HEADER_LEN_FIELD {
-            match reader.read(&mut length_field[filled..]) {
-                Ok(0) if filled == 0 => {
-                    return Ok(Self {
-                        preamble,
-                        header: Vec::new(),
-                        reader,
-                    });
+        while filled < HEADER_LEN {
+            match self.reader.read(&mut header[filled..]) {
+                Ok(0) if filled == 0 => return Ok(None),
+                Ok(0) if self.at_start && filled == PREFIX_LEN && header == [0; HEADER_LEN] => {
+                    return Ok(None);
                 }
                 Ok(0) => {
-                    return Err(IngressError::ShortHeader(
-                        io::ErrorKind::UnexpectedEof.into(),
-                    ));
+                    return Err(IngressError::Read {
+                        part: "header",
+                        source: io::ErrorKind::UnexpectedEof.into(),
+                    });
                 }
                 Ok(read) => filled += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(IngressError::ShortHeader(error)),
+                Err(source) => {
+                    return Err(IngressError::Read {
+                        part: "header",
+                        source,
+                    });
+                }
             }
         }
-        let header_len = usize::from(u16::from_be_bytes(length_field));
-        if header_len > MAX_HEADER {
-            return Err(IngressError::HeaderTooLarge(header_len));
+
+        self.at_start = false;
+        let length =
+            u32::from_be_bytes(header[6..].try_into().expect("four length bytes")) as usize;
+        if length > MAX_RECORD_LEN {
+            return Err(IngressError::RecordTooLarge(length));
         }
-        let mut header = vec![0_u8; header_len];
-        reader.read_exact(&mut header)?;
-
-        Ok(Self {
-            preamble,
-            header,
-            reader,
-        })
-    }
-
-    /// The six preamble bytes.
-    #[must_use]
-    pub fn preamble(&self) -> &[u8; PREAMBLE_LEN] {
-        &self.preamble
-    }
-
-    /// The header bytes, empty for a preamble-only connection.
-    #[must_use]
-    pub fn header(&self) -> &[u8] {
-        &self.header
-    }
-
-    /// Whether this connection carries data rather than only a preamble.
-    #[must_use]
-    pub fn carries_data(&self) -> bool {
-        !self.header.is_empty()
-    }
-
-    /// The body stream.
-    pub fn into_body(self) -> R {
+        let mut payload = vec![0; length];
         self.reader
+            .read_exact(&mut payload)
+            .map_err(|source| IngressError::Read {
+                part: "payload",
+                source,
+            })?;
+        Ok(Some(Record { header, payload }))
     }
 }
 
@@ -137,83 +104,48 @@ impl<R: Read> IncomingConnection<R> {
 mod tests {
     use super::*;
 
-    /// The exact first 40 bytes captured on the main data connection:
-    /// six preamble bytes, a `0x0020` header length and the 32 header bytes.
-    const MAIN_HEAD: &str = "000000000000\
-        0020\
-        0060e7daf0f3b1d835c8e1d810cff404\
-        5f2aa9fcf2f34449a2c3edb0bd604296";
+    #[test]
+    fn reads_all_four_records_at_the_offsets_observed_in_the_capture() {
+        let lengths = [0x20_0060_u32, 0x20_0060, 0x09_b7a4, 0x60];
+        let mut data = Vec::new();
+        for length in lengths {
+            data.extend_from_slice(&[0; PREFIX_LEN]);
+            data.extend_from_slice(&length.to_be_bytes());
+            data.resize(data.len() + length as usize, 0xab);
+        }
 
-    /// What each of the seven short connections sent.
-    const SHORT_CONNECTION: &str = "000000000000";
-
-    fn from_hex(text: &str) -> Vec<u8> {
-        let cleaned: String = text.chars().filter(char::is_ascii_hexdigit).collect();
-        (0..cleaned.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).expect("hex"))
-            .collect()
+        let mut stream = RecordReader::new(data.as_slice());
+        for length in lengths {
+            let record = stream.next_record().unwrap().unwrap();
+            assert_eq!(record.payload.len(), length as usize);
+            assert_eq!(record.payload[0], 0xab);
+        }
+        assert_eq!(stream.next_record().unwrap(), None);
     }
 
     #[test]
-    fn reads_the_preamble_and_header_of_the_captured_main_connection() {
-        let bytes = from_hex(MAIN_HEAD);
-        let connection = IncomingConnection::accept(&bytes[..]).expect("accepts");
-        assert_eq!(connection.preamble(), &[0; PREAMBLE_LEN]);
-        assert!(connection.carries_data());
-        // The capture shows a 0x0020 length followed by 32 header bytes.
-        assert_eq!(connection.header().len(), 32);
-        assert_eq!(connection.header()[0], 0x00);
-        assert_eq!(connection.header()[1], 0x60);
+    fn only_a_six_byte_zero_stub_is_accepted_as_an_empty_connection() {
+        assert_eq!(RecordReader::new(&[0; 6][..]).next_record().unwrap(), None);
+        for truncated in [&[1, 0, 0, 0, 0, 0][..], &[0; 7], &[0; 9]] {
+            assert!(matches!(
+                RecordReader::new(truncated).next_record(),
+                Err(IngressError::Read { part: "header", .. })
+            ));
+        }
     }
 
     #[test]
-    fn a_preamble_only_connection_is_valid() {
-        let bytes = from_hex(SHORT_CONNECTION);
-        let connection = IncomingConnection::accept(&bytes[..]).expect("accepts");
-        assert_eq!(connection.preamble(), &[0; PREAMBLE_LEN]);
-        assert!(!connection.carries_data());
-        assert_eq!(connection.header().len(), 0);
-    }
-
-    #[test]
-    fn the_body_follows_the_header() {
-        let mut bytes = from_hex(MAIN_HEAD);
-        bytes.extend_from_slice(b"body");
-        let connection = IncomingConnection::accept(&bytes[..]).expect("accepts");
-        let mut body = Vec::new();
-        connection
-            .into_body()
-            .read_to_end(&mut body)
-            .expect("reads");
-        assert_eq!(body, b"body", "the header must not eat the body");
-    }
-
-    #[test]
-    fn a_truncated_preamble_is_an_error() {
+    fn rejects_oversized_and_truncated_payloads() {
         assert!(matches!(
-            IncomingConnection::accept(&[0, 0, 0][..]),
-            Err(IngressError::ShortPreamble(3))
+            RecordReader::new(&[0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff][..]).next_record(),
+            Err(IngressError::RecordTooLarge(_))
         ));
-    }
-
-    #[test]
-    fn a_truncated_header_is_an_error() {
-        let mut bytes = from_hex(SHORT_CONNECTION);
-        bytes.extend_from_slice(&[0x00, 0x20, 0x01]);
         assert!(matches!(
-            IncomingConnection::accept(&bytes[..]),
-            Err(IngressError::ShortHeader(_))
-        ));
-    }
-
-    #[test]
-    fn an_absurd_header_length_is_refused() {
-        let mut bytes = from_hex(SHORT_CONNECTION);
-        bytes.extend_from_slice(&[0xFF, 0xFF]);
-        assert!(matches!(
-            IncomingConnection::accept(&bytes[..]),
-            Err(IngressError::HeaderTooLarge(65_535))
+            RecordReader::new(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1][..]).next_record(),
+            Err(IngressError::Read {
+                part: "payload",
+                ..
+            })
         ));
     }
 }

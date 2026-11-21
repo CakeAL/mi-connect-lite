@@ -1,19 +1,9 @@
-//! `ExpressChannel`: the file-transfer service.
+//! `ExpressChannel` data records and authenticated payload decoding.
 //!
-//! What the captures establish:
-//!
-//! * the control conversation (offer, accept, metadata) runs over the lyra link,
-//!   inside the encrypted message envelope — nothing about it is visible yet;
-//! * the file bytes travel over separate TCP connections the **phone opens to
-//!   this Mac**, eight of them in the capture, which is the `data_conns=8` the
-//!   vendor log reports;
-//! * those bytes are encrypted: the first 64 KB has 8.00 bits per byte of entropy
-//!   and no file magic appears anywhere.
-//!
-//! So this crate currently covers the part that is understood — [`ingress`], the
-//! server side of the data connections — and stops where the key becomes
-//! necessary. Sending and decrypting wait on the link key exchange.
+//! TCP ingress can capture complete records. Decoding each payload requires
+//! the Express transfer key negotiated by the service.
 
+pub mod crypto;
 pub mod ingress;
 pub mod receiver;
 

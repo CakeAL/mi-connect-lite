@@ -746,6 +746,7 @@ dependencies = [
 name = "mc-express"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "thiserror",
 ]
 
