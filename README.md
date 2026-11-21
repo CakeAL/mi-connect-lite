@@ -32,7 +32,7 @@ in Rust so the whole thing can live in a background daemon.
 | M7 | `mc-daemon`: config, launchd agent, `serve` | launchd scaffold runs discovery. Transfer handling pending |
 | M8 | `mc-express`: send files to the phone | pending authenticated channel and transfer negotiation |
 | M9 | `mc-clipboard`: cross-device clipboard sync | topic identified. Clipboard transport and macOS integration pending |
-| M10 | `mc-hyperconnect`: transitional vendor-SDK backend | works locally (doctor/devices/receive/accept/send/serve); real-phone transfer acceptance pending |
+| M10 | `mc-hyperconnect`: transitional vendor-SDK backend | phone → Mac receive verified with a real phone (photos + a 250 MB video, no Electron, host logged out); send and launchd soak pending |
 
 ## Layout
 
@@ -79,7 +79,9 @@ cargo test --workspace
 
 The `doctor`/`devices`/`receive`/`accept`/`send` commands use the installed
 `小米互联服务.app` through a small Node bridge while the Rust protocol stack is
-still being finished. They are documented in
+still being finished. Receiving is verified end to end with a real phone and no
+Electron process; the host runs logged out, and the occasional macOS keychain
+prompt can be denied without affecting file transfers. They are documented in
 [`docs/hyperconnect-addon-backend.md`](docs/hyperconnect-addon-backend.md); the
 same document records what still needs a real phone to verify.
 

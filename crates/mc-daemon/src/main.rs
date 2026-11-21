@@ -360,6 +360,7 @@ fn print_help() {
     println!("    receive     receive files through the vendor SDK (Ctrl-C to stop)");
     println!("                --auto-accept    accept arrivals without asking");
     println!("                --seconds N      stop after N seconds");
+    println!("                --dir PATH       where received files are written");
     println!("    accept <id> accept a pending incoming transfer");
     println!("    reject <id> reject a pending incoming transfer");
     println!("    pending     list transfers the running receiver has not finished");
@@ -1360,6 +1361,7 @@ fn run_backend(
     let options = hyperconnect::ReceiverOptions {
         auto_accept: config.hyperconnect.auto_accept,
         seconds: None,
+        directory: config.receive_directory(),
         verbose,
         json: false,
         stop: Arc::clone(stop),
