@@ -6,6 +6,7 @@
 //! `serve` subcommands on top of the same skeleton.
 
 mod config;
+mod receive_probe;
 mod service;
 
 use std::process::ExitCode;
@@ -144,6 +145,12 @@ fn run_command(args: &[String]) -> ExitCode {
         },
         "device" => {
             if let Err(error) = device(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "receive-probe" => {
+            if let Err(error) = receive_probe_command(args) {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
             }
@@ -308,6 +315,7 @@ fn print_help() {
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
+    println!("    receive-probe --clone FILE --did ID --peer IP [--port N] [--seconds N]");
     println!("    express-records <file> inspect a reassembled Express TCP stream");
     println!("    listen      capture Express TCP records [--port N] [--dir PATH]");
     println!("    passport    dry-run the service-token exchange for a sid");
@@ -1878,6 +1886,25 @@ fn answer(args: &[String]) -> Result<(), String> {
     }
     let _ = mc_identity::device_key::DeviceKey::default_path();
     Ok(())
+}
+
+/// Starts the discovery and physical-link receiver for a bounded test.
+fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let template =
+        flag_value(args, "--clone").ok_or("--clone <computer AppData file> is required")?;
+    let did = flag_value(args, "--did").ok_or("--did <local device id> is required")?;
+    let peer = flag_value(args, "--peer").ok_or("--peer <phone IPv4 address> is required")?;
+    let name = flag_value(args, "--name").unwrap_or_else(|| "mcl".to_owned());
+    let port = flag_value(args, "--port").map_or(Ok(0), |value| value.parse::<u16>())?;
+    let duration = Duration::from_secs(flag_seconds(args)?);
+    receive_probe::run(
+        std::path::Path::new(&template),
+        DidShort::parse(&did)?,
+        &name,
+        std::net::IpAddr::V4(peer.parse()?),
+        port,
+        duration,
+    )
 }
 
 /// Reports the record boundaries of a reassembled data-plane stream.

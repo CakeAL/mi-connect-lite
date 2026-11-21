@@ -1,0 +1,214 @@
+//! Native-share discovery and the phone-initiated physical link.
+
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use mc_discovery::responder::Responder;
+use mc_proto::did::DidShort;
+use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::pb::Field;
+use mc_transport::endpoint::{Endpoint, keepalive_request_counter};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Binds the listener before advertising its assigned port.
+pub fn run(
+    template: &Path,
+    identity: DidShort,
+    name: &str,
+    phone: IpAddr,
+    port: u16,
+    duration: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind(("0.0.0.0", port))?;
+    socket.set_read_timeout(Some(POLL_INTERVAL))?;
+    let port = socket.local_addr()?.port();
+    let record = super::computer_txt(template, identity, name, Some(port))?;
+    let mut responder = Responder::with_timeout(identity, record, POLL_INTERVAL)?;
+    responder.announce()?;
+    println!("Advertising {name:?} ({identity}); listening on UDP {port} for {phone}");
+
+    let started = Instant::now();
+    let mut link = None;
+    let mut greeted = 0_u32;
+    let mut control = 0_u32;
+    let mut buffer = [0; 4096];
+    while started.elapsed() < duration {
+        responder.announce_if_due()?;
+        responder.poll()?;
+        if let Some(session) = &mut link {
+            let session: &mut Link = session;
+            if session.last_seen.elapsed() >= IDLE_TIMEOUT
+                || session.flush(&socket, started).is_err()
+            {
+                link = None;
+            }
+        }
+        let (length, from) = match socket.recv_from(&mut buffer) {
+            Ok(packet) => packet,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if from.ip() != phone {
+            continue;
+        }
+        let datagram = &buffer[..length];
+        let now = super::link_tick(started);
+
+        if let Some(session) = link.as_mut().filter(|session| session.remote == from) {
+            for message in session.endpoint.receive(datagram, now)? {
+                if let Some(counter) = message
+                    .keepalive_body()
+                    .as_deref()
+                    .and_then(keepalive_request_counter)
+                {
+                    let own = session.endpoint.take_counter();
+                    let reply =
+                        Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(own, counter));
+                    send(&socket, from, &session.endpoint.send(&reply, now)?)?;
+                } else if message.kind == Some(mc_proto::announce::KIND) {
+                    control += 1;
+                    if let Ok(frame) = mc_proto::announce::Announcement::parse(&message.bytes) {
+                        println!(
+                            "<- kind 17 category={} services={:?}",
+                            frame.category,
+                            frame.names()
+                        );
+                    }
+                } else if message.kind == Some(41) {
+                    println!(
+                        "<- kind 41 encrypted control, {} bytes",
+                        message.bytes.len()
+                    );
+                }
+            }
+            session.last_seen = Instant::now();
+            session.flush(&socket, started)?;
+        } else if let Some((mut endpoint, hello)) = incoming_hello(datagram, now) {
+            greeted += 1;
+            println!(
+                "<- phone initiated hello from {from} (id {})",
+                hello.device.device_id
+            );
+            let response = response_hello(identity, name);
+            send(&socket, from, &endpoint.send(&response.to_bytes(), now)?)?;
+            link = Some(Link {
+                endpoint,
+                remote: from,
+                last_seen: Instant::now(),
+            });
+        }
+    }
+    println!("{greeted} phone-initiated link(s), {control} kind-17 control message(s)");
+    Ok(())
+}
+
+struct Link {
+    endpoint: Endpoint,
+    remote: SocketAddr,
+    last_seen: Instant,
+}
+
+impl Link {
+    fn flush(
+        &mut self,
+        socket: &UdpSocket,
+        started: Instant,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        send(
+            socket,
+            self.remote,
+            &self.endpoint.flush(super::link_tick(started))?,
+        )?;
+        Ok(())
+    }
+}
+
+fn send(socket: &UdpSocket, to: SocketAddr, datagram: &[u8]) -> io::Result<()> {
+    if !datagram.is_empty() {
+        socket.send_to(datagram, to)?;
+    }
+    Ok(())
+}
+
+fn incoming_hello(datagram: &[u8], now: u32) -> Option<(Endpoint, Hello)> {
+    let mut endpoint = Endpoint::new();
+    let messages = endpoint.receive(datagram, now).ok()?;
+    let request = messages.into_iter().find_map(|message| {
+        let hello = Hello::parse(&message.bytes).ok()?;
+        (hello.role == 1
+            && hello.body_field == 3
+            && DidShort::parse(&hello.device.device_id).is_ok())
+        .then_some(hello)
+    })?;
+    Some((endpoint, request))
+}
+
+fn response_hello(identity: DidShort, name: &str) -> Hello {
+    let now = super::now_millis();
+    Hello {
+        message_id: now & u64::from(u32::MAX),
+        role: 2,
+        body_field: 4,
+        sent_at_ms: now,
+        device: DeviceInfo {
+            device_id: identity.to_text(),
+            marker: 1,
+            account_hash: "0000".to_owned(),
+            device_type: u64::from(mc_proto::discovery::TYPE_COMPUTER),
+            name: name.to_owned(),
+            app_version: super::VERSION.to_owned(),
+            extras: vec![
+                (9, Field::Varint(262_274)),
+                (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                (12, Field::Bytes(vec![0x08, 0x01])),
+                (13, Field::Varint(256)),
+            ],
+            ..DeviceInfo::default()
+        },
+        advert: Vec::new(),
+        extras: vec![
+            (3, Field::Varint(256)),
+            (6, Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
+            (6, Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
+            (7, Field::Bytes(Vec::new())),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_the_phone_initiated_hello_and_acks_its_sequence() {
+        let request = Hello {
+            role: 1,
+            body_field: 3,
+            device: DeviceInfo {
+                device_id: "12345678".to_owned(),
+                ..DeviceInfo::default()
+            },
+            ..Hello::default()
+        };
+        let mut phone = Endpoint::new();
+        let packet = phone.send(&request.to_bytes(), 10).unwrap();
+        let (mut mac, decoded) = incoming_hello(&packet, 15).unwrap();
+        assert_eq!(decoded, request);
+        let identity = DidShort::parse("11223344").unwrap();
+        let answer = response_hello(identity, "Test Mac");
+        let answer = phone
+            .receive(&mac.send(&answer.to_bytes(), 20).unwrap(), 25)
+            .unwrap();
+        let answer = Hello::parse(&answer[0].bytes).unwrap();
+        assert_eq!((answer.role, answer.body_field), (2, 4));
+        assert_eq!(answer.device.device_id, identity.to_text());
+        assert_eq!(answer.device.account_hash, "0000");
+        assert_eq!(phone.session().in_flight(), 0);
+    }
+}
