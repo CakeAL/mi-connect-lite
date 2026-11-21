@@ -148,6 +148,16 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "express-records" => {
+            let result = match args.get(1) {
+                Some(path) => show_express_records(path),
+                None => Err("express-records needs a reassembled TCP stream".to_owned()),
+            };
+            if let Err(error) = result {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "listen" => {
             if let Err(error) = listen(args) {
                 eprintln!("mcl: {error}");
@@ -298,6 +308,8 @@ fn print_help() {
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
+    println!("    express-records <file> inspect a reassembled Express TCP stream");
+    println!("    listen      capture Express TCP records [--port N] [--dir PATH]");
     println!("    passport    dry-run the service-token exchange for a sid");
     println!("    token <sid> do the real exchange (needs --really)");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
@@ -1842,10 +1854,26 @@ fn answer(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Accepts transfer data connections and stores what arrives.
-///
-/// The bodies are encrypted, so what lands on disk is ciphertext. The command says
-/// so when it stores something rather than implying it received a file.
+/// Reports the record boundaries of a reassembled data-plane stream.
+fn show_express_records(path: &str) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("{path}: {error}"))?;
+    let mut stream = mc_express::ingress::RecordReader::new(std::io::BufReader::new(file));
+    let mut offset = 0;
+    let mut count = 0;
+    while let Some(record) = stream
+        .next_record()
+        .map_err(|error| format!("{offset}: {error}"))?
+    {
+        let length = record.payload.len();
+        println!("{offset:>10}  {length:>8} payload bytes");
+        offset += record.header.len() + length;
+        count += 1;
+    }
+    println!("{count} record(s), {offset} framed bytes");
+    Ok(())
+}
+
+/// Captures Express data connections for offline analysis.
 fn listen(args: &[String]) -> Result<(), String> {
     let port: u16 = flag_value(args, "--port")
         .and_then(|text| text.parse().ok())
@@ -1869,9 +1897,9 @@ fn listen(args: &[String]) -> Result<(), String> {
     );
     loop {
         match receiver.accept() {
-            Ok(accepted) if accepted.carries_data => println!(
-                "data connection: header {} bytes, body {} bytes{} (encrypted)",
-                accepted.header_len,
+            Ok(accepted) if accepted.records > 0 => println!(
+                "data connection: {} record(s), {} encoded payload bytes{}",
+                accepted.records,
                 accepted.body_len,
                 accepted
                     .stored_at
@@ -1879,7 +1907,7 @@ fn listen(args: &[String]) -> Result<(), String> {
                     .map(|path| format!(" -> {}", path.display()))
                     .unwrap_or_default()
             ),
-            Ok(_) => println!("control connection: preamble only"),
+            Ok(_) => println!("connection contained no records"),
             Err(error) => println!("accept failed: {error}"),
         }
     }
