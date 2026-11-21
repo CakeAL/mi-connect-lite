@@ -224,7 +224,7 @@ impl Endpoint {
     /// Keepalives come back as ordinary messages; answering one is the caller's
     /// decision, because only the caller knows its own counter.
     pub fn receive(&mut self, datagram: &[u8], now: u32) -> Result<Vec<Message>, EndpointError> {
-        let incoming = Segment::parse_all(datagram, CONV);
+        let incoming = Segment::parse_all(datagram, self.session.conv());
         if incoming.is_empty() {
             return Ok(Vec::new());
         }
@@ -341,17 +341,30 @@ fn nest(inner: &[u8]) -> Vec<u8> {
 /// counter message the same way, with the value in its field 1.
 #[must_use]
 pub fn keepalive_counter(body: &[u8]) -> Option<u64> {
-    let variant = keepalive_variant(body)?;
+    pb::varint(&decode_keepalive_counter(body)?, 1)
+}
+
+/// Reads a keepalive request's counter. An answer never requires a reply.
+#[must_use]
+pub fn keepalive_request_counter(body: &[u8]) -> Option<u64> {
+    let counter = decode_keepalive_counter(body)?;
+    if pb::varint(&counter, ROLE_FIELD) == Some(REQUEST_ROLE) {
+        pb::varint(&counter, 1)
+    } else {
+        None
+    }
+}
+
+fn decode_keepalive_counter(body: &[u8]) -> Option<Vec<pb::DecodedField>> {
     let outer = pb::decode(body).ok()?;
     let level_one = pb::decode(pb::bytes(&outer, NESTING_FIELD)?).ok()?;
     let level_two = pb::decode(pb::bytes(&level_one, NESTING_FIELD)?).ok()?;
-    let counter_field = if variant == VARIANT_PONG {
-        PONG_COUNTER_FIELD
-    } else {
-        PING_COUNTER_FIELD
+    let counter_field = match pb::varint(&level_two, VARIANT_FIELD)? {
+        VARIANT_PING => PING_COUNTER_FIELD,
+        VARIANT_PONG => PONG_COUNTER_FIELD,
+        _ => return None,
     };
-    let counter = pb::decode(pb::bytes(&level_two, counter_field)?).ok()?;
-    pb::varint(&counter, 1)
+    pb::decode(pb::bytes(&level_two, counter_field)?).ok()
 }
 
 /// Reads the variant of a keepalive body.
@@ -463,6 +476,31 @@ mod tests {
         assert_eq!(keepalive_counter(&captured.body), Some(340_990_670));
         // A body that is not a keepalive yields nothing rather than a wrong number.
         assert_eq!(keepalive_counter(b"\x12\x00"), None);
+    }
+
+    #[test]
+    fn only_requests_produce_a_reply_counter() {
+        assert_eq!(
+            keepalive_request_counter(&Endpoint::build_ping(17)),
+            Some(17)
+        );
+        assert_eq!(
+            keepalive_request_counter(&Endpoint::build_pong(17, 9)),
+            None
+        );
+        assert_eq!(
+            keepalive_request_counter(&Endpoint::build_pong_v5(17, 9)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_custom_conversation_receives_its_own_segments() {
+        let mut sender = Endpoint::with_conv(12);
+        let mut receiver = Endpoint::with_conv(12);
+        let payload = Endpoint::keepalive_envelope(&Endpoint::build_ping(1));
+        let datagram = sender.send(&payload, 10).unwrap();
+        assert_eq!(receiver.receive(&datagram, 11).unwrap()[0].bytes, payload);
     }
 
     #[test]
