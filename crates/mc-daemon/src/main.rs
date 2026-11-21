@@ -1135,24 +1135,32 @@ fn install(args: &[String]) -> Result<(), String> {
     std::fs::write(&agent, text).map_err(|error| error.to_string())?;
     println!("wrote {}", agent.display());
 
-    // `launchctl bootstrap` is the modern spelling; fall back to `load`.
-    let status = std::process::Command::new("/bin/launchctl")
-        .args([
-            "bootstrap",
-            &format!("gui/{}", user_id()),
-            &agent.display().to_string(),
-        ])
+    let domain = format!("gui/{}", user_id());
+    // Remove an older copy first so `bootstrap` is deterministic. A missing
+    // job is expected on the first install, so its stderr is ignored.
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["bootout", &domain, &agent.display().to_string()])
+        .output();
+    let bootstrap = std::process::Command::new("/bin/launchctl")
+        .args(["bootstrap", &domain, &agent.display().to_string()])
         .status();
-    let bootstrapped = matches!(&status, Ok(exit) if exit.success());
-    if bootstrapped {
+    if matches!(&bootstrap, Ok(exit) if exit.success()) {
+        println!("launchctl bootstrap: ok");
+    } else {
+        // Older macOS versions only know `load`.
         let fallback = std::process::Command::new("/bin/launchctl")
             .args(["load", "-w", &agent.display().to_string()])
             .status();
-        let loaded = fallback.is_ok_and(|exit| exit.success());
-        println!("launchctl bootstrap failed, load: {loaded}");
-    } else {
-        println!("launchctl bootstrap: ok");
+        if !fallback.is_ok_and(|exit| exit.success()) {
+            return Err("launchctl could not load the agent".to_owned());
+        }
+        println!("launchctl load: ok");
     }
+    // `bootstrap` starts the job; `kickstart` also restarts one that was
+    // already loaded but stopped.
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["kickstart", "-k", &format!("{domain}/{}", service::LABEL)])
+        .status();
     println!("log         {}", service::log_path().display());
     Ok(())
 }
@@ -1200,11 +1208,28 @@ fn show_status() {
         agent.display(),
         if agent.exists() { "" } else { " (absent)" }
     );
-    let listed = std::process::Command::new("/bin/launchctl")
-        .args(["list", service::LABEL])
-        .output()
-        .is_ok_and(|out| out.status.success());
-    println!("loaded      {listed}");
+    // `launchctl list <label>` only searches the legacy domain; `print` on the
+    // gui domain is the reliable check for a user agent.
+    let label = format!("gui/{}/{}", user_id(), service::LABEL);
+    let printed = std::process::Command::new("/bin/launchctl")
+        .args(["print", &label])
+        .output();
+    let loaded = printed.as_ref().is_ok_and(|out| out.status.success());
+    println!("loaded      {loaded}");
+    if let Ok(out) = &printed {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let state = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("state = "))
+            .unwrap_or("-");
+        let pid = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("pid = "))
+            .unwrap_or("-");
+        if loaded {
+            println!("state       {state} (pid {pid})");
+        }
+    }
     let log = service::log_path();
     println!(
         "log         {}{}",
