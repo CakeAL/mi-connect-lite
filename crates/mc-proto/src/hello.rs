@@ -82,9 +82,9 @@ pub struct DeviceInfo {
 pub struct Hello {
     /// Inner field 1 — a message id.
     pub message_id: u64,
-    /// Inner field 2 — 1 when this Mac greets, 2 when the phone answers.
+    /// Inner field 2 — 1 for the initiator, 2 for the responder.
     pub role: u64,
-    /// Which inner field carried the body: 3 outbound, 4 inbound.
+    /// Which inner field carried the body: 3 for the request, 4 for the reply.
     pub body_field: u32,
     /// Body field 1 — when the message was built, in milliseconds.
     pub sent_at_ms: u64,
@@ -250,9 +250,11 @@ impl Hello {
             push_raw(&mut body, *field, raw);
         }
 
-        let mut advert_encoder = pb::Encoder::new();
-        advert_encoder.bytes(8, &self.advert);
-        body.extend_from_slice(advert_encoder.as_slice());
+        if !self.advert.is_empty() || self.role != 2 {
+            let mut advert_encoder = pb::Encoder::new();
+            advert_encoder.bytes(8, &self.advert);
+            body.extend_from_slice(advert_encoder.as_slice());
+        }
 
         let mut inner = Vec::new();
         let mut id = pb::Encoder::new();
