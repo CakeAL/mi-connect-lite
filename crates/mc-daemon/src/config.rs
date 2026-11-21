@@ -16,6 +16,11 @@
 //!
 //! [discovery]
 //! interval_ms = 2000
+//!
+//! [hyperconnect]
+//! enabled = true
+//! auto_accept = false
+//! send_timeout_seconds = 300
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -32,6 +37,9 @@ pub const DEFAULT_RECEIVE_DIR: &str = "~/Downloads";
 
 /// Default browse interval, matching the vendor stack's own cadence.
 pub const DEFAULT_INTERVAL_MS: u64 = 2000;
+
+/// Default timeout for one outgoing transfer.
+pub const DEFAULT_SEND_TIMEOUT_SECONDS: u64 = 300;
 
 /// Something that went wrong loading or checking the configuration.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +75,8 @@ pub struct Config {
     pub receiving: Receiving,
     /// Discovery settings.
     pub discovery: Discovery,
+    /// Vendor-SDK backend settings.
+    pub hyperconnect: Hyperconnect,
 }
 
 /// Who this daemon claims to be.
@@ -93,6 +103,21 @@ pub struct Discovery {
     pub interval_ms: u64,
 }
 
+/// How the transitional vendor-SDK backend behaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hyperconnect {
+    /// Whether `serve` starts the vendor backend at all.
+    pub enabled: bool,
+    /// Accept incoming transfers without waiting for `mcl accept`.
+    ///
+    /// Off by default: accepting a transfer from an unknown device is a trust
+    /// decision, and the vendor stack surfaces it to the user for a reason.
+    pub auto_accept: bool,
+    /// How long `mcl send` waits for a terminal state.
+    pub send_timeout_seconds: u64,
+}
+
 impl Default for Identity {
     fn default() -> Self {
         Self {
@@ -113,6 +138,16 @@ impl Default for Discovery {
     fn default() -> Self {
         Self {
             interval_ms: DEFAULT_INTERVAL_MS,
+        }
+    }
+}
+
+impl Default for Hyperconnect {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_accept: false,
+            send_timeout_seconds: DEFAULT_SEND_TIMEOUT_SECONDS,
         }
     }
 }
@@ -173,6 +208,11 @@ impl Config {
         if self.receiving.directory.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "receiving.directory must not be empty".to_owned(),
+            ));
+        }
+        if self.hyperconnect.send_timeout_seconds < 5 {
+            return Err(ConfigError::Invalid(
+                "hyperconnect.send_timeout_seconds must be at least 5".to_owned(),
             ));
         }
         Ok(())
@@ -250,6 +290,11 @@ mod tests {
                 directory: "/tmp/downloads".to_owned(),
             },
             discovery: Discovery { interval_ms: 500 },
+            hyperconnect: Hyperconnect {
+                enabled: false,
+                auto_accept: true,
+                send_timeout_seconds: 42,
+            },
         };
         let text = config.to_toml();
         assert!(text.starts_with("# mcl configuration"));
@@ -266,6 +311,29 @@ mod tests {
         assert_eq!(config.receiving.directory, "/tmp/x");
         assert_eq!(config.identity.did, DEFAULT_DID);
         assert_eq!(config.discovery.interval_ms, DEFAULT_INTERVAL_MS);
+    }
+
+    #[test]
+    fn the_hyperconnect_section_defaults_to_manual_acceptance() {
+        let hyperconnect = Hyperconnect::default();
+        assert!(hyperconnect.enabled);
+        assert!(!hyperconnect.auto_accept);
+        assert_eq!(
+            hyperconnect.send_timeout_seconds,
+            DEFAULT_SEND_TIMEOUT_SECONDS
+        );
+    }
+
+    #[test]
+    fn an_absurd_send_timeout_is_rejected() {
+        let config = Config {
+            hyperconnect: Hyperconnect {
+                send_timeout_seconds: 1,
+                ..Hyperconnect::default()
+            },
+            ..Config::default()
+        };
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
     }
 
     #[test]

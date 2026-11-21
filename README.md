@@ -32,6 +32,7 @@ in Rust so the whole thing can live in a background daemon.
 | M7 | `mc-daemon`: config, launchd agent, `serve` | launchd scaffold runs discovery. Transfer handling pending |
 | M8 | `mc-express`: send files to the phone | pending authenticated channel and transfer negotiation |
 | M9 | `mc-clipboard`: cross-device clipboard sync | topic identified. Clipboard transport and macOS integration pending |
+| M10 | `mc-hyperconnect`: transitional vendor-SDK backend | works locally (doctor/devices/receive/accept/send/serve); real-phone transfer acceptance pending |
 
 ## Layout
 
@@ -45,6 +46,7 @@ crates/
   mc-express/     file transfer
   mc-clipboard/   universalClipboard bridge
   mc-ble/         CoreBluetooth scanning of FC66 advertisements
+  mc-hyperconnect/ transitional backend: supervises the vendor Node-API addon
   mc-daemon/      the `mcl` binary
 ```
 
@@ -69,7 +71,17 @@ cargo test --workspace
 ./target/debug/mcl serve --once               # one discovery pass
 ./target/debug/mcl install                    # install the launchd agent
 ./target/debug/mcl bind --really --listen 30  # mint a token, bind, read messages
+./target/debug/mcl doctor                     # check the vendor-SDK backend
+./target/debug/mcl devices                    # phones the backend can send to
+./target/debug/mcl receive                    # receive through the vendor SDK
+./target/debug/mcl send --to <device-id> FILE # send through the vendor SDK
 ```
+
+The `doctor`/`devices`/`receive`/`accept`/`send` commands use the installed
+`小米互联服务.app` through a small Node bridge while the Rust protocol stack is
+still being finished. They are documented in
+[`docs/hyperconnect-addon-backend.md`](docs/hyperconnect-addon-backend.md); the
+same document records what still needs a real phone to verify.
 
 ## Research
 

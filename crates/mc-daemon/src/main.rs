@@ -6,6 +6,8 @@
 //! `serve` subcommands on top of the same skeleton.
 
 mod config;
+mod control;
+mod hyperconnect;
 mod receive_probe;
 mod service;
 
@@ -35,6 +37,7 @@ const CRATES: &[(&str, &str)] = &[
     (mc_express::CRATE, mc_express::ROLE),
     (mc_clipboard::CRATE, mc_clipboard::ROLE),
     (mc_ble::CRATE, mc_ble::ROLE),
+    (mc_hyperconnect::CRATE, mc_hyperconnect::ROLE),
 ];
 
 /// Milestone roadmap, mirroring the plan the daemon is being built against.
@@ -52,6 +55,10 @@ const MILESTONES: &[(&str, &str)] = &[
     ("M7", "mc-daemon: launchd background service"),
     ("M8", "mc-express: send files to the phone"),
     ("M9", "mc-clipboard: cross-device clipboard sync"),
+    (
+        "M10",
+        "mc-hyperconnect: transitional vendor-SDK backend for real share-list transfers",
+    ),
 ];
 
 fn main() -> ExitCode {
@@ -280,6 +287,48 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "doctor" => {
+            if let Err(error) = hyperconnect::doctor(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "devices" => {
+            if let Err(error) = hyperconnect::devices(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "receive" => {
+            if let Err(error) = hyperconnect::receive(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "accept" => {
+            if let Err(error) = hyperconnect::respond(args, true) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "reject" => {
+            if let Err(error) = hyperconnect::respond(args, false) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "pending" => {
+            if let Err(error) = hyperconnect::pending(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "send" => {
+            if let Err(error) = hyperconnect::send(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "help" | "--help" | "-h" => print_help(),
         other => {
             eprintln!("mcl: unknown command `{other}`");
@@ -306,6 +355,15 @@ fn print_help() {
     println!("    status      show service state");
     println!("    uninstall   unload and remove the launchd agent");
     println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
+    println!("    doctor      check the vendor-SDK backend and the account gate");
+    println!("    devices     list phones the SDK can send to");
+    println!("    receive     receive files through the vendor SDK (Ctrl-C to stop)");
+    println!("                --auto-accept    accept arrivals without asking");
+    println!("                --seconds N      stop after N seconds");
+    println!("    accept <id> accept a pending incoming transfer");
+    println!("    reject <id> reject a pending incoming transfer");
+    println!("    pending     list transfers the running receiver has not finished");
+    println!("    send --to <device-id> <file>... send files through the vendor SDK");
     println!("    crates      list workspace crates and their responsibilities");
     println!("    discover    browse for lyra peers [--seconds N]");
     println!("    bind        mint a token and bind the relay (needs --really)");
@@ -1159,73 +1217,198 @@ fn show_status() {
 
 /// Runs the background service.
 ///
-/// Without the link keys this cannot receive files yet, so a pass advertises this
-/// Mac, browses for peers, and reports what it sees. That is the honest amount of
-/// work this build can do unattended.
+/// The vendor-SDK receiver is the part that can actually move a file today, so
+/// it owns the main thread. The pure-Rust mDNS browser keeps running in a side
+/// thread and logs what it sees, which is how the replacement stack is
+/// exercised while the transitional path carries real transfers. A dead SDK
+/// child is restarted with backoff, and a stop signal tears both halves down so
+/// no orphan keeps advertising on the network.
 fn serve(args: &[String]) -> Result<(), String> {
-    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     let config = load_config(args).map_err(|error| error.to_string())?;
     let once = args.iter().any(|arg| arg == "--once");
-    let interval = config.interval();
+    let verbose = args.iter().any(|arg| arg == "--verbose");
     let device_id = config.device_id().map_err(|error| error.to_string())?;
 
-    let log_path = service::log_path();
-    if let Some(parent) = log_path.parent() {
+    let log = open_log()?;
+    log_line(
+        &log,
+        &format!(
+            "serve start device={} receive={} interval={}ms hyperconnect={} auto_accept={}",
+            device_id,
+            config.receive_directory().display(),
+            config.discovery.interval_ms,
+            config.hyperconnect.enabled,
+            config.hyperconnect.auto_accept
+        ),
+    );
+
+    let stop = hyperconnect::install_signal_flag()?;
+
+    if once {
+        run_discovery_once(&log)?;
+        log_line(&log, "serve stop (--once)");
+        return Ok(());
+    }
+
+    let discovery = start_discovery(Arc::clone(&stop), Arc::clone(&log), config.interval())?;
+    if config.hyperconnect.enabled {
+        run_backend(&config, verbose, &log, &stop);
+    } else {
+        log_line(&log, "hyperconnect disabled in the configuration");
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = discovery.join();
+    log_line(&log, "serve stop");
+    Ok(())
+}
+
+/// Runs one discovery pass and logs the peers it saw.
+fn run_discovery_once(log: &Log) -> Result<(), String> {
+    let mut browser = mc_discovery::browser::Browser::new()
+        .map_err(|error| format!("cannot start discovery: {error}"))?;
+    browser.query_if_due().map_err(|error| error.to_string())?;
+    browser.poll().map_err(|error| error.to_string())?;
+    for peer in browser.peers().iter() {
+        log_peer(log, peer);
+    }
+    Ok(())
+}
+
+/// Starts the pure-Rust browser in its own thread.
+///
+/// `poll()` blocks for up to its socket timeout, so this thread costs little
+/// and leaves the main thread free for the vendor receiver.
+fn start_discovery(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    log: Log,
+    interval: Duration,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    use std::sync::atomic::Ordering;
+
+    std::thread::Builder::new()
+        .name("mcl-discovery".to_owned())
+        .spawn(move || {
+            let mut browser = match mc_discovery::browser::Browser::new()
+                .map(|browser| browser.with_interval(interval))
+            {
+                Ok(browser) => browser,
+                Err(error) => {
+                    log_line(&log, &format!("discovery unavailable: {error}"));
+                    return;
+                }
+            };
+            log_line(
+                &log,
+                &format!("discovery on {} interface(s)", browser.interfaces().len()),
+            );
+            let mut reported: Vec<mc_proto::did::DidShort> = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                if let Err(error) = browser.query_if_due() {
+                    log_line(&log, &format!("discovery query failed: {error}"));
+                    break;
+                }
+                if let Err(error) = browser.poll() {
+                    log_line(&log, &format!("discovery poll failed: {error}"));
+                    break;
+                }
+                for peer in browser.peers().iter() {
+                    if reported.contains(&peer.did) {
+                        continue;
+                    }
+                    log_peer(&log, peer);
+                    reported.push(peer.did);
+                }
+            }
+            log_line(&log, "discovery stop");
+        })
+        .map_err(|error| format!("cannot start the discovery thread: {error}"))
+}
+
+/// Logs one discovered peer.
+fn log_peer(log: &Log, peer: &mc_discovery::peer::PeerRecord) {
+    log_line(
+        log,
+        &format!(
+            "peer {} model={:?} host={:?} link_port={:?} reachable={}",
+            peer.did,
+            peer.model_name(),
+            peer.host,
+            peer.link_port(),
+            peer.is_reachable()
+        ),
+    );
+}
+
+/// Runs the vendor receiver, restarting the SDK child with backoff.
+fn run_backend(
+    config: &config::Config,
+    verbose: bool,
+    log: &Log,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let emit_log = Arc::clone(log);
+    let options = hyperconnect::ReceiverOptions {
+        auto_accept: config.hyperconnect.auto_accept,
+        seconds: None,
+        verbose,
+        json: false,
+        stop: Arc::clone(stop),
+        emit: Some(Arc::new(move |line: &str| log_line(&emit_log, line))
+            as mc_hyperconnect::host::DiagnosticSink),
+    };
+    let mut backoff = 1_u64;
+    loop {
+        match hyperconnect::run_receiver(&options) {
+            Ok(()) => break,
+            Err(error) => {
+                log_line(log, &format!("sdk backend stopped: {error}"));
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(backoff));
+                backoff = (backoff * 2).min(30);
+            }
+        }
+    }
+}
+
+/// The daemon log handle shared by the discovery and SDK threads.
+type Log = std::sync::Arc<std::sync::Mutex<std::fs::File>>;
+
+/// Opens the daemon log for appending.
+fn open_log() -> Result<Log, String> {
+    let path = service::log_path();
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let mut log = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)
+        .open(&path)
         .map_err(|error| error.to_string())?;
-    let stamp = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs())
-    };
-    let mut note = |line: &str| {
-        let _ = writeln!(log, "[{}] {line}", stamp());
-        let _ = log.flush();
-    };
+    Ok(std::sync::Arc::new(std::sync::Mutex::new(file)))
+}
 
-    note(&format!(
-        "serve start device={} receive={} interval={}ms",
-        device_id,
-        config.receive_directory().display(),
-        config.discovery.interval_ms
-    ));
+/// Writes one timestamped line to the daemon log.
+fn log_line(log: &Log, line: &str) {
+    use std::io::Write as _;
 
-    let mut browser = mc_discovery::browser::Browser::new()
-        .map_err(|error| format!("cannot start discovery: {error}"))?
-        .with_interval(interval);
-    note(&format!(
-        "discovery on {} interface(s)",
-        browser.interfaces().len()
-    ));
-
-    let mut reported: Vec<mc_proto::did::DidShort> = Vec::new();
-    loop {
-        browser.query_if_due().map_err(|error| error.to_string())?;
-        browser.poll().map_err(|error| error.to_string())?;
-        for peer in browser.peers().iter() {
-            if reported.contains(&peer.did) {
-                continue;
-            }
-            note(&format!(
-                "peer {} model={:?} host={:?} link_port={:?} reachable={}",
-                peer.did,
-                peer.model_name(),
-                peer.host,
-                peer.link_port(),
-                peer.is_reachable()
-            ));
-            reported.push(peer.did);
-        }
-        if once {
-            note("serve stop (--once)");
-            return Ok(());
-        }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    if let Ok(mut file) = log.lock() {
+        let _ = writeln!(file, "[{stamp}] {line}");
+        let _ = file.flush();
     }
 }
 
