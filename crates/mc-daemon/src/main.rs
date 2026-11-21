@@ -268,7 +268,7 @@ fn run_command(args: &[String]) -> ExitCode {
             };
             let clone = flag_value(args, "--clone").map(std::path::PathBuf::from);
             let name = flag_value(args, "--name").unwrap_or_else(|| "mcl".to_owned());
-            if let Err(error) = advertise(did, template, clone.as_deref(), &name) {
+            if let Err(error) = advertise(did, template, clone.as_deref(), &name, args) {
                 eprintln!("mcl: advertise failed: {error}");
                 return ExitCode::FAILURE;
             }
@@ -320,6 +320,7 @@ fn print_help() {
     println!("OPTIONS:");
     println!("    --did <id>          device id to advertise (default 0F1E2D3C)");
     println!("    --clone <file>      publish a computer advert cloned from a captured one");
+    println!("    --link-port <port>  replace the KCP port in the cloned advert");
     println!("    --name <name>       name to publish with --clone (default mcl)");
     println!("    --from-appdata <b64> rebadge a captured peer's advert instead of a placeholder");
     println!("    --seconds <n>   how long to browse (default 10)");
@@ -453,45 +454,69 @@ fn discover(seconds: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Builds a computer TXT record using the local identity and listener port.
+fn computer_txt(
+    path: &std::path::Path,
+    did: DidShort,
+    name: &str,
+    link_port: Option<u16>,
+) -> std::io::Result<TxtRecord> {
+    use base64::Engine as _;
+    use std::io::{Error, ErrorKind::InvalidData};
+    let text = std::fs::read_to_string(path)?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .map_err(|error| Error::new(InvalidData, error))?;
+    let mut computer =
+        ComputerAdvert::parse(&raw).map_err(|error| Error::new(InvalidData, error))?;
+    if let Some(port) = link_port {
+        computer
+            .set_link_port(port)
+            .map_err(|error| Error::new(InvalidData, error))?;
+    }
+    let mut record = TxtRecord {
+        appdata_base64: Some(computer.to_base64(did, name)),
+        medium_type: Some(MEDIUM_TYPE_OBSERVED),
+        ..TxtRecord::default()
+    };
+    record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:probe}");
+    record.insert(TXT_KEY_TIMESTAMP, &now_millis().to_string());
+    Ok(record)
+}
+
 /// Publishes this Mac on mDNS and answers questions until interrupted.
 fn advertise(
     did: DidShort,
     template: Option<Advert>,
     clone_file: Option<&std::path::Path>,
     name: &str,
+    args: &[String],
 ) -> std::io::Result<()> {
-    // The account hash and the undecoded capability bytes are still unknown, so
-    // the advert is synthetic: correct framing, correct device id, everything
-    // else zero. Good enough to exercise the responder; not yet good enough to
-    // expect a phone to list this Mac.
-    // The account hash is only ours if the template came from a same-account
-    // peer; otherwise the placeholder is used. Either way the advert says so.
-    // Cloning a captured computer advert is the only way to publish the shape a phone
-    // expects: its capability block is not decoded, so it has to be carried over from a
-    // real one rather than invented.
     if let Some(path) = clone_file {
-        use base64::Engine as _;
-        let text = std::fs::read_to_string(path)?;
-        let text = text.trim();
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let computer = ComputerAdvert::parse(&raw)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let encoded = computer.to_base64(did, name);
-        let mut record = TxtRecord {
-            appdata_base64: Some(encoded),
-            medium_type: Some(MEDIUM_TYPE_OBSERVED),
-            ..TxtRecord::default()
+        let port = if args.iter().any(|arg| arg == "--link-port") {
+            Some(
+                flag_value(args, "--link-port")
+                    .and_then(|value| value.parse::<std::num::NonZeroU16>().ok())
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "--link-port needs a nonzero UDP port",
+                        )
+                    })?
+                    .get(),
+            )
+        } else {
+            None
         };
-        record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:probe}");
-        record.insert(TXT_KEY_TIMESTAMP, &now_millis().to_string());
-        println!(
-            "advertising {did} \"{name}\" cloned from {} ({} capability bytes kept)",
-            path.display(),
-            computer.capabilities.len()
-        );
+        let record = computer_txt(path, did, name, port)?;
+        println!("advertising {did} {name:?}, KCP port override {port:?}");
         return serve_advert(did, record);
+    }
+    if args.iter().any(|arg| arg == "--link-port") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--link-port requires --clone",
+        ));
     }
 
     let (advert, shape) = match template {

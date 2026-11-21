@@ -111,7 +111,7 @@ pub const TYPE_COMPUTER: u8 = 14;
 /// 0e           device type, 14 for a computer
 /// 02 f7 2d 77  device id
 /// 00 08        reserved
-/// <17 bytes>   capability block
+/// <17 bytes>   capabilities, including the link port at offsets 20..22
 /// 17           name length
 /// "…"          device name, UTF-8
 /// ```
@@ -145,14 +145,13 @@ pub enum ComputerAdvertError {
 impl ComputerAdvert {
     /// Bytes before the capability block.
     pub const HEAD_LEN: usize = 9;
+    const LINK_PORT_IN_CAPABILITIES: std::ops::Range<usize> = 11..13;
 
     /// Parses a computer advert.
     pub fn parse(bytes: &[u8]) -> Result<Self, ComputerAdvertError> {
-        if bytes.len() < Self::HEAD_LEN + 1 || bytes[0] == 0x02 {
+        if !bytes.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
             return Err(ComputerAdvertError::NotComputer);
         }
-        let mut did_bytes = [0_u8; 4];
-        did_bytes.copy_from_slice(&bytes[3..7]);
         let name_len = usize::from(
             *bytes
                 .get(Self::HEAD_LEN + 17)
@@ -163,6 +162,8 @@ impl ComputerAdvert {
             .checked_add(name_len)
             .filter(|end| *end <= bytes.len())
             .ok_or(ComputerAdvertError::Truncated)?;
+        let mut did_bytes = [0_u8; 4];
+        did_bytes.copy_from_slice(&bytes[3..7]);
         Ok(Self {
             device_type: bytes[2],
             did: crate::did::DidShort::from_bytes(did_bytes),
@@ -171,10 +172,16 @@ impl ComputerAdvert {
         })
     }
 
-    /// Re-emits the advert for another device, keeping the capability block.
-    ///
-    /// The capabilities are the part that is not understood, so they are carried over
-    /// rather than invented: an advert with zeroed capabilities is what a peer ignores.
+    /// Updates the KCP listener port in the computer's capability block.
+    pub fn set_link_port(&mut self, port: u16) -> Result<(), ComputerAdvertError> {
+        self.capabilities
+            .get_mut(Self::LINK_PORT_IN_CAPABILITIES)
+            .ok_or(ComputerAdvertError::Truncated)?
+            .copy_from_slice(&port.to_be_bytes());
+        Ok(())
+    }
+
+    /// Re-emits the advert for another device, preserving the supplied capabilities.
     #[must_use]
     pub fn rebadge(&self, did: crate::did::DidShort, name: &str) -> Vec<u8> {
         let raw_name = name.as_bytes();
@@ -288,7 +295,7 @@ impl Advert {
         &self.raw
     }
 
-    /// Offset of the link port inside the advert.
+    /// KCP listener port inside the advert.
     ///
     /// Confirmed against three separate captures: the two bytes here are 35863 in
     /// every one, and 35863 is the port the phone's lyra link was running on at the
@@ -301,8 +308,12 @@ impl Advert {
     /// phone publishes in the clear.
     #[must_use]
     pub fn link_port(&self) -> Option<u16> {
-        let start = LINK_PORT_OFFSET;
-        let bytes = self.raw.get(start..start + 2)?;
+        let offset = if self.raw.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
+            ComputerAdvert::HEAD_LEN + ComputerAdvert::LINK_PORT_IN_CAPABILITIES.start
+        } else {
+            LINK_PORT_OFFSET
+        };
+        let bytes = self.raw.get(offset..offset + 2)?;
         let port = u16::from_be_bytes([bytes[0], bytes[1]]);
         // Port 0 is not something a peer listens on; treat it as absent.
         (port != 0).then_some(port)
@@ -488,6 +499,21 @@ mod tests {
                 .expect("valid base64")
         };
         assert_eq!(ComputerAdvert::parse(&decoded).expect("parses").name, "mcl");
+        assert_eq!(
+            Advert::from_bytes(decoded).unwrap().link_port(),
+            Some(0xdaf2)
+        );
+
+        let mut patched = advert;
+        patched.set_link_port(60731).unwrap();
+        let patched = patched.rebadge(other, "mcl");
+        assert_eq!(&patched[20..22], &[0xed, 0x3b]);
+        assert_eq!(&patched[7..20], &rebadged[7..20]);
+        assert_eq!(&patched[22..], &rebadged[22..]);
+        assert_eq!(
+            Advert::from_bytes(patched).unwrap().link_port(),
+            Some(60731)
+        );
     }
 
     #[test]
