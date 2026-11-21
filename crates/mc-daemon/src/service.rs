@@ -20,8 +20,14 @@ pub fn agent_path() -> PathBuf {
 }
 
 /// Path of the daemon log file.
+///
+/// `MCL_LOG_DIR` relocates it, which lets a checkout run the service without
+/// writing into the user's real `~/Library/Logs/mcl`.
 #[must_use]
 pub fn log_path() -> PathBuf {
+    if let Some(directory) = std::env::var_os("MCL_LOG_DIR") {
+        return PathBuf::from(directory).join("mcl.log");
+    }
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
     home.join("Library")
         .join("Logs")

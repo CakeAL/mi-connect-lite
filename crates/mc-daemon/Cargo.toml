@@ -15,6 +15,7 @@ path = "src/main.rs"
 mc-proto.workspace = true
 base64.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 mc-discovery.workspace = true
@@ -24,6 +25,9 @@ mc-channel.workspace = true
 mc-express.workspace = true
 mc-clipboard.workspace = true
 mc-ble.workspace = true
+mc-hyperconnect.workspace = true
+sha2.workspace = true
+signal-hook.workspace = true
 
 [lints]
 workspace = true
