@@ -20,13 +20,14 @@
 //! measured once the `appdata` payload is understood.
 
 use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType};
-use hickory_proto::rr::{Name, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use mc_proto::did::DidShort;
-use mc_proto::discovery::{ADVERTISED_PORT, TxtRecord};
+use mc_proto::discovery::{ADVERTISED_PORT, SERVICE_TYPE, TxtRecord};
 
 use crate::socket::{MDNS_PORT, MdnsSocket};
 use crate::wire;
@@ -189,6 +190,54 @@ impl Responder {
         reply
     }
 
+    fn lyra_browse_reply(&self, from: SocketAddr) -> io::Result<Message> {
+        let id = self.did.to_text();
+        let instance = Name::from_str(&format!("{id}.{SERVICE_TYPE}.")).map_err(to_io)?;
+        let host = Name::from_str(&format!("{id}.local.")).map_err(to_io)?;
+        let mut reply = Message::response(0, hickory_proto::op::OpCode::Query);
+        reply.metadata.authoritative = true;
+        reply.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+
+        let mut txt = self.txt.clone();
+        txt.capability_hash.get_or_insert(0);
+        let addresses = route_addresses(from)?;
+        if let Some((name, _)) = &addresses {
+            txt.debug_info = Some(format!("{{msg:reply, ifname:{name}}}"));
+        }
+        let mut records = vec![
+            wire::srv_record(
+                instance.clone(),
+                host.clone(),
+                ADVERTISED_PORT,
+                wire::RECORD_TTL,
+            ),
+            wire::txt_record(instance, &txt, wire::RECORD_TTL),
+        ];
+        if let Some((_, addresses)) = addresses {
+            for address in addresses {
+                records.push(match address {
+                    IpAddr::V4(v4) => wire::a_record(host.clone(), v4, wire::RECORD_TTL),
+                    IpAddr::V6(v6) => Record::from_rdata(
+                        host.clone(),
+                        wire::RECORD_TTL,
+                        RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)),
+                    ),
+                });
+            }
+        } else {
+            records.extend(
+                self.addresses
+                    .iter()
+                    .map(|ip| wire::a_record(host.clone(), *ip, wire::RECORD_TTL)),
+            );
+        }
+        for mut record in records {
+            record.mdns_cache_flush = true;
+            reply.add_additional(record);
+        }
+        Ok(reply)
+    }
+
     /// Reads one datagram and answers it if it is a question we can serve.
     ///
     /// Returns how many records were sent in reply.
@@ -201,6 +250,15 @@ impl Responder {
         };
         if message.metadata.message_type != MessageType::Query {
             return Ok(0);
+        }
+
+        // Xiaomi's ephemeral-port QU browser expects a zero-ID mDNS response
+        // with a PTR answer and the target records in the additional section.
+        if from.port() != MDNS_PORT && is_lyra_browse(&message) {
+            let response = self.lyra_browse_reply(from)?;
+            let sent = response.answers.len() + response.additionals.len();
+            self.socket.send_to(&encode(&response)?, from)?;
+            return Ok(sent);
         }
 
         let mut reply = self.reply_for(&message);
@@ -225,6 +283,32 @@ impl Responder {
         }
         Ok(sent)
     }
+}
+
+fn is_lyra_browse(message: &Message) -> bool {
+    message.metadata.id == 0
+        && message.queries.len() == 1
+        && message.queries[0].mdns_unicast_response()
+        && message.queries[0].query_type() == RecordType::PTR
+        && wire::normalise(message.queries[0].name()) == SERVICE_TYPE
+}
+
+fn route_addresses(peer: SocketAddr) -> io::Result<Option<(String, Vec<IpAddr>)>> {
+    let route = UdpSocket::bind("0.0.0.0:0")?;
+    route.connect(peer)?;
+    let source = route.local_addr()?.ip();
+    let adapters = if_addrs::get_if_addrs()?;
+    let Some(adapter) = adapters.iter().find(|adapter| adapter.ip() == source) else {
+        return Ok(None);
+    };
+    let mut addresses = vec![source];
+    if let Some(v6) = adapters
+        .iter()
+        .find(|other| other.name == adapter.name && other.ip().is_ipv6())
+    {
+        addresses.push(v6.ip());
+    }
+    Ok(Some((adapter.name.clone(), addresses)))
 }
 
 /// Formats a unicast reply to an ephemeral-port DNS client (RFC 6762 § 6.7).
@@ -320,6 +404,35 @@ mod tests {
         assert_eq!(response.answers.len(), 1);
         assert_eq!(response.answers[0].ttl, 10);
         assert!(!response.answers[0].mdns_cache_flush);
+    }
+
+    #[test]
+    fn a_lyra_qu_browse_reply_has_target_records_in_the_additional_section() {
+        let Some(responder) = responder() else { return };
+        let mut query = wire::query(&wire::service_name(), RecordType::PTR);
+        query.metadata.id = 0;
+        query.queries[0].set_mdns_unicast_response(true);
+        let query = Message::from_vec(&encode(&query).unwrap()).unwrap();
+        assert!(is_lyra_browse(&query));
+        let reply = responder
+            .lyra_browse_reply("127.0.0.1:35500".parse().unwrap())
+            .unwrap();
+        let reply = Message::from_vec(&encode(&reply).unwrap()).unwrap();
+        assert_eq!(reply.metadata.id, 0);
+        assert_eq!(reply.queries.len(), 0);
+        assert_eq!(reply.answers.len(), 1);
+        assert_eq!(reply.answers[0].record_type(), RecordType::PTR);
+        assert_eq!(reply.answers[0].ttl, 120);
+        assert!(!reply.answers[0].mdns_cache_flush);
+        assert_eq!(reply.additionals[0].record_type(), RecordType::SRV);
+        assert_eq!(reply.additionals[1].record_type(), RecordType::TXT);
+        assert_eq!(reply.additionals[2].record_type(), RecordType::A);
+        assert!(
+            reply
+                .additionals
+                .iter()
+                .all(|record| record.mdns_cache_flush && record.ttl == 120)
+        );
     }
 
     #[test]
