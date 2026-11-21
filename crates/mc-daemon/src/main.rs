@@ -2172,10 +2172,13 @@ fn device(args: &[String]) -> Result<(), String> {
                         .filter(|_| !no_pong)
                     {
                         let own = endpoint.take_counter();
-                        let body = if args.iter().any(|arg| arg == "--pong-v5") {
-                            mc_transport::endpoint::Endpoint::build_pong_v5(own, counter)
-                        } else {
+                        // Variant 5 is the answer that ends the exchange; keeping the
+                        // request's variant turns it into a storm, so it is not the
+                        // default.
+                        let body = if args.iter().any(|arg| arg == "--pong-v4") {
                             mc_transport::endpoint::Endpoint::build_pong(own, counter)
+                        } else {
+                            mc_transport::endpoint::Endpoint::build_pong_v5(own, counter)
                         };
                         let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
                         if let Ok(reply) = endpoint.send(&envelope, now) {
