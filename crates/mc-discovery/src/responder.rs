@@ -28,7 +28,7 @@ use hickory_proto::rr::{Name, RecordType};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::{ADVERTISED_PORT, TxtRecord};
 
-use crate::socket::MdnsSocket;
+use crate::socket::{MDNS_PORT, MdnsSocket};
 use crate::wire;
 
 /// Largest mDNS datagram this responder will read.
@@ -53,7 +53,12 @@ pub struct Responder {
 impl Responder {
     /// Publishes `did` with the given `appdata` payload.
     pub fn new(did: DidShort, txt: TxtRecord) -> io::Result<Self> {
-        let socket = MdnsSocket::bind()?;
+        Self::with_timeout(did, txt, Duration::from_millis(500))
+    }
+
+    /// Publishes a device with a custom socket read timeout for shared event loops.
+    pub fn with_timeout(did: DidShort, txt: TxtRecord, timeout: Duration) -> io::Result<Self> {
+        let socket = MdnsSocket::bind_with_timeout(timeout)?;
         let addresses = crate::socket::local_ipv4();
         Self::with_socket(socket, did, txt, addresses)
     }
@@ -188,7 +193,7 @@ impl Responder {
     ///
     /// Returns how many records were sent in reply.
     pub fn poll(&mut self) -> io::Result<usize> {
-        let Some((length, _from)) = self.socket.recv(&mut self.buffer)? else {
+        let Some((length, from)) = self.socket.recv(&mut self.buffer)? else {
             return Ok(0);
         };
         let Ok(message) = Message::from_vec(&self.buffer[..length]) else {
@@ -198,16 +203,36 @@ impl Responder {
             return Ok(0);
         }
 
-        let reply = self.reply_for(&message);
+        let mut reply = self.reply_for(&message);
         if reply.answers.is_empty() {
             return Ok(0);
         }
         let sent = reply.answers.len();
+        let legacy = from.port() != MDNS_PORT;
+        if legacy {
+            format_legacy_reply(&message, &mut reply);
+        }
         let bytes = encode(&reply)?;
-        // Answer to the group, which reaches every listener; a unicast answer
-        // would be delivered to one arbitrary socket among the port sharers.
-        self.socket.send_multicast(&bytes)?;
+        if legacy
+            || message
+                .queries
+                .iter()
+                .all(hickory_proto::op::Query::mdns_unicast_response)
+        {
+            self.socket.send_to(&bytes, from)?;
+        } else {
+            self.socket.send_multicast(&bytes)?;
+        }
         Ok(sent)
+    }
+}
+
+/// Formats a unicast reply to an ephemeral-port DNS client (RFC 6762 § 6.7).
+fn format_legacy_reply(query: &Message, reply: &mut Message) {
+    reply.queries.clone_from(&query.queries);
+    for record in &mut reply.answers {
+        record.ttl = record.ttl.min(10);
+        record.mdns_cache_flush = false;
     }
 }
 
@@ -277,6 +302,24 @@ mod tests {
                 .iter()
                 .any(|r| r.record_type() == RecordType::PTR)
         );
+    }
+
+    #[test]
+    fn a_legacy_reply_echoes_the_question_with_a_short_ttl() {
+        let Some(responder) = responder() else { return };
+        let mut instance = responder.instance.clone();
+        instance.set_fqdn(true);
+        let mut question = wire::query(&instance, RecordType::TXT);
+        question.metadata.id = 1729;
+        let mut reply = responder.reply_for(&question);
+        format_legacy_reply(&question, &mut reply);
+
+        let response = Message::from_vec(&encode(&reply).unwrap()).unwrap();
+        assert_eq!(response.metadata.id, 1729);
+        assert_eq!(response.queries, question.queries);
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].ttl, 10);
+        assert!(!response.answers[0].mdns_cache_flush);
     }
 
     #[test]
