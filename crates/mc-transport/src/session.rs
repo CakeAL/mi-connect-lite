@@ -73,7 +73,7 @@ pub struct Session {
     pending: BTreeMap<u32, Pending>,
     out_of_order: BTreeMap<u32, (u8, Vec<u8>)>,
     delivered: VecDeque<(u8, Vec<u8>)>,
-    ack_due: bool,
+    acknowledgements: Vec<(u32, u32)>,
     srtt: f64,
     rttvar: f64,
     rto: u32,
@@ -93,7 +93,7 @@ impl Session {
             pending: BTreeMap::new(),
             out_of_order: BTreeMap::new(),
             delivered: VecDeque::new(),
-            ack_due: false,
+            acknowledgements: Vec::new(),
             srtt: 0.0,
             rttvar: 0.0,
             rto: RTO_INITIAL,
@@ -165,7 +165,7 @@ impl Session {
                     window: WINDOW,
                     timestamp: 0,
                     sequence,
-                    unacknowledged: self.snd_una,
+                    unacknowledged: self.rcv_nxt,
                     payload: payload.to_vec(),
                 },
                 last_sent: 0,
@@ -181,12 +181,10 @@ impl Session {
     /// a pending acknowledgement are all returned together, because a datagram
     /// carries as many segments as fit.
     pub fn flush(&mut self, now: u32) -> Result<Vec<Segment>, SessionError> {
-        let mut out = Vec::new();
-
-        if self.ack_due {
-            self.ack_due = false;
-            out.push(self.ack_segment());
-        }
+        let mut out: Vec<Segment> = std::mem::take(&mut self.acknowledgements)
+            .into_iter()
+            .map(|(sequence, timestamp)| self.ack_segment(sequence, timestamp))
+            .collect();
 
         let due: Vec<u32> = self
             .pending
@@ -208,7 +206,7 @@ impl Session {
             pending.last_sent = now;
             let mut segment = pending.segment.clone();
             segment.timestamp = now;
-            segment.unacknowledged = self.snd_una;
+            segment.unacknowledged = self.rcv_nxt;
             segment.window = WINDOW;
             out.push(segment);
         }
@@ -216,14 +214,14 @@ impl Session {
     }
 
     /// Builds the acknowledgement for what has been received so far.
-    fn ack_segment(&self) -> Segment {
+    fn ack_segment(&self, sequence: u32, timestamp: u32) -> Segment {
         Segment {
             conv: self.conv,
             command: Command::Ack,
             fragment: 0,
             window: WINDOW,
-            timestamp: 0,
-            sequence: self.rcv_nxt.wrapping_sub(1),
+            timestamp,
+            sequence,
             unacknowledged: self.rcv_nxt,
             payload: Vec::new(),
         }
@@ -240,8 +238,21 @@ impl Session {
                 Command::Push => self.on_push(segment),
                 _ => {}
             }
+            self.acknowledge_before(segment.unacknowledged);
         }
         Ok(())
+    }
+
+    /// Applies the receive cursor carried by every segment from the peer.
+    fn acknowledge_before(&mut self, receive_cursor: u32) {
+        if sequence_after(receive_cursor, self.snd_una)
+            && !sequence_after(receive_cursor, self.snd_nxt)
+        {
+            self.pending.retain(|&sequence, pending| {
+                pending.attempts == 0 || !sequence_after(receive_cursor, sequence)
+            });
+            self.snd_una = receive_cursor;
+        }
     }
 
     /// Handles an acknowledgement, updating the round-trip estimate.
@@ -252,14 +263,17 @@ impl Session {
                 self.observe_rtt(u32_to_f64(now.wrapping_sub(pending.last_sent)));
             }
         }
-        if sequence_after(segment.unacknowledged, self.snd_una) {
-            self.snd_una = segment.unacknowledged;
-        }
     }
 
     /// Handles a push, buffering out-of-order payloads until the gap closes.
     fn on_push(&mut self, segment: &Segment) {
-        self.ack_due = true;
+        if sequence_after(segment.sequence, self.rcv_nxt)
+            && segment.sequence.wrapping_sub(self.rcv_nxt) >= u32::from(WINDOW)
+        {
+            return;
+        }
+        self.acknowledgements
+            .push((segment.sequence, segment.timestamp));
         if segment.sequence == self.rcv_nxt {
             self.delivered
                 .push_back((segment.fragment, segment.payload.clone()));
@@ -398,6 +412,33 @@ mod tests {
         server.input(&segments[..1], 101).expect("input");
         assert_eq!(server.poll(), Some(b"first".to_vec()));
         assert_eq!(server.poll(), Some(b"second".to_vec()));
+    }
+
+    #[test]
+    fn replies_echo_each_push_and_advertise_the_receive_cursor() {
+        let mut sender = Session::new(CONV);
+        let mut receiver = Session::new(CONV);
+        sender.send(b"first").unwrap();
+        let first = sender.flush(80).unwrap().pop().unwrap();
+        sender.send(b"second").unwrap();
+        let second = sender.flush(100).unwrap().pop().unwrap();
+
+        receiver.input(&[second], 101).unwrap();
+        let ack = receiver.flush(101).unwrap().pop().unwrap();
+        assert_eq!(
+            (ack.sequence, ack.timestamp, ack.unacknowledged),
+            (1, 100, 0)
+        );
+        receiver.input(&[first], 102).unwrap();
+        receiver.send(b"response").unwrap();
+        let replies = receiver.flush(102).unwrap();
+        assert_eq!((replies[0].sequence, replies[0].timestamp), (0, 80));
+        assert!(replies.iter().all(|segment| segment.unacknowledged == 2));
+
+        // Drop both individual ACKs. The response's cursor confirms both sends.
+        sender.input(&replies[1..], 103).unwrap();
+        assert_eq!(sender.in_flight(), 0);
+        assert_eq!(sender.poll(), Some(b"response".to_vec()));
     }
 
     #[test]
