@@ -1226,7 +1226,7 @@ fn show_tokens() -> Result<(), mc_identity::tokens::CacheError> {
 #[allow(clippy::too_many_lines)]
 fn probe_link(args: &[String]) -> Result<(), String> {
     use std::net::UdpSocket;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
     let seconds: u64 = flag_value(args, "--seconds")
         .and_then(|text| text.parse().ok())
@@ -1265,13 +1265,8 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .map_err(|error| error.to_string())?;
 
-    let now = u32::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_millis(),
-    )
-    .unwrap_or(u32::MAX);
+    let started = Instant::now();
+    let now = link_tick(started);
 
     let mut endpoint = mc_transport::endpoint::Endpoint::new();
     // A link opens with the plaintext greeting, not a keepalive.
@@ -1365,13 +1360,7 @@ fn probe_link(args: &[String]) -> Result<(), String> {
     let counter = endpoint.take_counter();
     let body = mc_transport::endpoint::Endpoint::build_ping(counter);
     let envelope = mc_transport::endpoint::Endpoint::keepalive_envelope(&body);
-    let now = u32::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_millis(),
-    )
-    .unwrap_or(u32::MAX);
+    let now = link_tick(started);
     let datagram = endpoint
         .send(&envelope, now)
         .map_err(|error| error.to_string())?;
@@ -1389,6 +1378,7 @@ fn probe_link(args: &[String]) -> Result<(), String> {
     let mut datagrams_in = 0_u64;
     let mut next_ping = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
+        let now = link_tick(started);
         // Keep talking: a peer that recognises us may start its own keepalive.
         if Instant::now() >= next_ping {
             let counter = endpoint.take_counter();
@@ -1404,7 +1394,8 @@ fn probe_link(args: &[String]) -> Result<(), String> {
             next_ping = Instant::now() + Duration::from_secs(5);
         }
         match socket.recv_from(&mut buffer) {
-            Ok((length, from)) => {
+            Ok((length, from)) if from == address => {
+                let now = link_tick(started);
                 datagrams_in += 1;
                 bytes_in += length as u64;
                 println!(
@@ -1462,10 +1453,10 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                                     if let Some(counter) = message
                                         .keepalive_body()
                                         .as_deref()
-                                        .and_then(mc_transport::endpoint::keepalive_counter)
+                                        .and_then(mc_transport::endpoint::keepalive_request_counter)
                                     {
                                         let own = endpoint.take_counter();
-                                        let body = mc_transport::endpoint::Endpoint::build_pong(
+                                        let body = mc_transport::endpoint::Endpoint::build_pong_v5(
                                             own, counter,
                                         );
                                         let envelope =
@@ -1496,10 +1487,10 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                                     if let Some(counter) = message
                                         .keepalive_body()
                                         .as_deref()
-                                        .and_then(mc_transport::endpoint::keepalive_counter)
+                                        .and_then(mc_transport::endpoint::keepalive_request_counter)
                                     {
                                         let own = endpoint.take_counter();
-                                        let body = mc_transport::endpoint::Endpoint::build_pong(
+                                        let body = mc_transport::endpoint::Endpoint::build_pong_v5(
                                             own, counter,
                                         );
                                         let envelope =
@@ -1518,6 +1509,7 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                     Err(error) => println!("   cannot parse: {error}"),
                 }
             }
+            Ok(_) => {}
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut => {}
@@ -1529,6 +1521,12 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         println!("no reply — an existing session is likely bound to the vendor app's port");
     }
     Ok(())
+}
+
+/// Milliseconds since this link started, modulo the KCP clock width.
+#[allow(clippy::cast_possible_truncation)]
+fn link_tick(started: Instant) -> u32 {
+    started.elapsed().as_millis() as u32
 }
 
 /// Milliseconds since the Unix epoch.
@@ -1735,7 +1733,8 @@ fn answer(args: &[String]) -> Result<(), String> {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .map_err(|error| error.to_string())?;
 
-    let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
+    let started = Instant::now();
+    let now = link_tick(started);
     let mut endpoint = mc_transport::endpoint::Endpoint::new();
     let greeting = mc_proto::hello::Hello {
         message_id: now_millis(),
@@ -1774,7 +1773,8 @@ fn answer(args: &[String]) -> Result<(), String> {
     let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
     while Instant::now() < deadline {
         match socket.recv_from(&mut buffer) {
-            Ok((length, from)) => {
+            Ok((length, from)) if from == address => {
+                let now = link_tick(started);
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
@@ -1840,6 +1840,7 @@ fn answer(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            Ok(_) => {}
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut => {}
@@ -1989,8 +1990,9 @@ fn device(args: &[String]) -> Result<(), String> {
     );
     println!("public key {}…", hex_head(&point, 4));
 
+    let started = Instant::now();
     let greet = |endpoint: &mut mc_transport::endpoint::Endpoint| {
-        let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
+        let now = link_tick(started);
         let hello = mc_proto::hello::Hello {
             message_id: now_millis(),
             role: 1,
@@ -2060,16 +2062,14 @@ fn device(args: &[String]) -> Result<(), String> {
     let mut last_report = Instant::now();
     let mut kinds: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
     loop {
-        let now = u32::try_from(now_millis()).unwrap_or(u32::MAX);
         match socket.recv_from(&mut buffer) {
-            Ok((length, from)) => {
-                // Any datagram counts: an acknowledgement proves the peer is in a
-                // session with us, and greeting it again would reset that session.
-                heard_from_peer = true;
-                last_heard = Instant::now();
+            Ok((length, from)) if from == address => {
+                let now = link_tick(started);
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
+                heard_from_peer = true;
+                last_heard = Instant::now();
                 if let Ok(reply) = endpoint.flush(now) {
                     if !reply.is_empty() {
                         let _ = socket.send_to(&reply, from);
@@ -2116,7 +2116,7 @@ fn device(args: &[String]) -> Result<(), String> {
                     if let Some(counter) = message
                         .keepalive_body()
                         .as_deref()
-                        .and_then(mc_transport::endpoint::keepalive_counter)
+                        .and_then(mc_transport::endpoint::keepalive_request_counter)
                         .filter(|_| !no_pong)
                     {
                         let own = endpoint.take_counter();
@@ -2193,23 +2193,28 @@ fn device(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            Ok(_) => {}
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut => {}
             Err(error) => return Err(error.to_string()),
         }
-        // Greet again only while the peer has not answered. Repeating a greeting at
-        // a peer that is already in a session with us restarts its side of it, which
-        // looks exactly like the peer going quiet.
-        // Greet when nothing has been heard for a while: a peer that is in a session
-        // resets it on a fresh greeting, but a peer that has gone quiet needs one to
-        // stay in its list of nearby computers.
-        let quiet = if heard_from_peer {
+        // Drive retransmissions even when recv_from timed out.
+        if let Ok(datagram) = endpoint.flush(link_tick(started)) {
+            if !datagram.is_empty() {
+                let _ = socket.send_to(&datagram, address);
+            }
+        }
+        // A fresh greeting resets the peer's side. Wait for a period of silence.
+        let idle = if heard_from_peer {
             last_heard.elapsed() > Duration::from_secs(60)
         } else {
             last_greeting.elapsed() > Duration::from_secs(20)
         };
-        if quiet {
+        if idle {
+            endpoint = mc_transport::endpoint::Endpoint::new();
+            announced = false;
+            answered_offer = false;
             if let Some(datagram) = greet(&mut endpoint) {
                 let _ = socket.send_to(&datagram, address);
                 greets_sent += 1;
