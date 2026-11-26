@@ -440,11 +440,11 @@ mod tests {
             assert_eq!(segments.len(), 1);
             assert_eq!(usize::from(segments[0].fragment), 3 - index);
             if index != 1 {
-                assert!(phone.receive(bytes, 110).unwrap().is_empty());
+                assert_eq!(phone.receive(bytes, 110).unwrap(), []);
             }
         }
         for ack in phone.flush_datagrams(111).unwrap() {
-            assert!(mac.receive(&ack, 120).unwrap().is_empty());
+            assert_eq!(mac.receive(&ack, 120).unwrap(), []);
         }
         let retry = mac.flush_datagrams(1000).unwrap();
         assert_eq!(retry.len(), 1);

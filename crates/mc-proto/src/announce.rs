@@ -82,17 +82,55 @@ pub struct ServiceKey {
     pub value: Vec<u8>,
 }
 
+/// Requests observed in the phone-initiated file-offer exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAuthRequest {
+    /// The phone's initial request, after the offer acknowledgement.
+    Status,
+    /// The phone's public-key message, after the signed-out response.
+    Key,
+}
+
+fn parse_file_auth(bytes: &[u8]) -> Option<FileAuthRequest> {
+    let wrapper = pb::decode(bytes).ok()?;
+    let auth = pb::decode(pb::bytes(&wrapper, 2)?).ok()?;
+    match (pb::varint(&auth, 1)?, pb::varint(&auth, 2)?) {
+        (6, 4) => {
+            let request = pb::decode(pb::bytes(&auth, 6)?).ok()?;
+            (pb::varint(&request, 1) == Some(1)).then_some(FileAuthRequest::Status)
+        }
+        (5, 6) => {
+            let exchange = pb::decode(pb::bytes(&auth, 8)?).ok()?;
+            let initiation = pb::decode(pb::bytes(&exchange, 2)?).ok()?;
+            let material = pb::decode(pb::bytes(&initiation, 1)?).ok()?;
+            let key = pb::decode(pb::bytes(&material, 5)?).ok()?;
+            let point = pb::bytes(&key, 2)?;
+            (pb::varint(&exchange, 1) == Some(1)
+                && pb::varint(&key, 1) == Some(1)
+                && point.len() == EC_POINT_LEN
+                && point.first() == Some(&EC_UNCOMPRESSED))
+            .then_some(FileAuthRequest::Key)
+        }
+        _ => None,
+    }
+}
+
 /// A parsed announcement message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Announcement {
     /// The message category, field 1 of the wrapper.
     pub category: u64,
-    /// The timestamp the wrapper carries.
+    /// Wrapper field 3. In the phone-initiated file exchange all replies echo
+    /// the same value, so that path treats it as a transaction identifier.
     pub sent_at: u64,
     /// Field 1 of the inner wrapper.
     pub sequence: u64,
     /// Services carried by this message.
     pub services: Vec<Service>,
+    /// A recognized file-offer authentication request.
+    pub file_auth_request: Option<FileAuthRequest>,
+    /// Size of opaque body field 5 when wrapper field 4 marks it protected.
+    pub protected_body_len: Option<usize>,
     /// The message as received, for the parts that are not decoded into fields.
     pub raw: Vec<u8>,
 }
@@ -201,10 +239,14 @@ impl Announcement {
                 .ok_or(AnnouncementError::NotProtobuf)?;
             let body =
                 pb::decode(&as_bytes(&nested.value)).map_err(|_| AnnouncementError::NotProtobuf)?;
+            let protected = pb::varint(&body, 4) == Some(1);
             for inner in &body {
                 match inner.number {
                     1 => announcement.sequence = as_varint(&inner.value),
                     3 => announcement.sent_at = as_varint(&inner.value),
+                    5 if protected => {
+                        announcement.protected_body_len = pb::bytes(&body, 5).map(<[u8]>::len);
+                    }
                     5 => {
                         let group = pb::decode(&as_bytes(&inner.value))
                             .map_err(|_| AnnouncementError::NotProtobuf)?;
@@ -215,6 +257,10 @@ impl Announcement {
                                     announcement
                                         .services
                                         .push(Service::parse(&as_bytes(&entry.value))?);
+                                }
+                                7 => {
+                                    announcement.file_auth_request =
+                                        parse_file_auth(&as_bytes(&entry.value));
                                 }
                                 _ => {}
                             }
@@ -278,6 +324,25 @@ impl Announcement {
 /// app sends alongside the key, and the 65-byte uncompressed public key itself.
 #[must_use]
 pub fn build_key_reply(digest: &[u8; 32], point: &[u8; EC_POINT_LEN], sent_at: u64) -> Vec<u8> {
+    build_key_message(digest, point, sent_at, 8)
+}
+
+/// Builds the responder's public-key message in the phone-initiated file exchange.
+#[must_use]
+pub fn build_file_key_response(
+    digest: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    transaction: u64,
+) -> Vec<u8> {
+    build_key_message(digest, point, transaction, 4)
+}
+
+fn build_key_message(
+    digest: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    sent_at: u64,
+    key_index: u64,
+) -> Vec<u8> {
     let mut key = pb::Encoder::new();
     key.varint(1, 1).bytes(2, point);
     let key = key.into_vec();
@@ -304,7 +369,7 @@ pub fn build_key_reply(digest: &[u8; 32], point: &[u8; EC_POINT_LEN], sent_at: u
     let eight = eight.into_vec();
 
     let mut seven = pb::Encoder::new();
-    seven.varint(1, 8).bytes(2, &eight);
+    seven.varint(1, key_index).bytes(2, &eight);
     let seven = seven.into_vec();
 
     let mut five = pb::Encoder::new();
@@ -358,6 +423,16 @@ pub fn build_offer_ack(sent_at: u64) -> Vec<u8> {
 /// client that pretends to be signed in when it is not would be lying to the phone.
 #[must_use]
 pub fn build_status_reply(sent_at: u64, logged_in: bool) -> Vec<u8> {
+    build_status_message(sent_at, logged_in, 8)
+}
+
+/// Builds the signed-out response for a phone-initiated file offer on the native link.
+#[must_use]
+pub fn build_file_signed_out_response(transaction: u64) -> Vec<u8> {
+    build_status_message(transaction, false, 4)
+}
+
+fn build_status_message(sent_at: u64, logged_in: bool, key_index: u64) -> Vec<u8> {
     let mut status = pb::Encoder::new();
     status.varint(1, if logged_in { 1 } else { 203 });
     let text = if logged_in {
@@ -373,7 +448,7 @@ pub fn build_status_reply(sent_at: u64, logged_in: bool) -> Vec<u8> {
     let inner = inner.into_vec();
 
     let mut seven = pb::Encoder::new();
-    seven.varint(1, 8).bytes(2, &inner);
+    seven.varint(1, key_index).bytes(2, &inner);
     let seven = seven.into_vec();
 
     let mut five = pb::Encoder::new();
@@ -577,6 +652,57 @@ mod tests {
             text.contains("device not logged in"),
             "the phone is told the truth about the login state"
         );
+    }
+
+    #[test]
+    fn distinguishes_first_auth_request_from_protected_payload() {
+        let transaction = 700_231_156;
+        let mut request = pb::Encoder::new();
+        request.varint(1, 1).bytes(2, &[0x42; 16]);
+        let mut auth = pb::Encoder::new();
+        auth.varint(1, 6).varint(2, 4).bytes(6, request.as_slice());
+        let mut wrapper = pb::Encoder::new();
+        wrapper.varint(1, 86).bytes(2, auth.as_slice());
+        let mut group = pb::Encoder::new();
+        group.varint(1, 6).bytes(7, wrapper.as_slice());
+        let parsed = Announcement::parse(&wrap(transaction, group.as_slice())).unwrap();
+        assert_eq!(parsed.sent_at, transaction);
+        assert_eq!(parsed.file_auth_request, Some(FileAuthRequest::Status));
+
+        let mut body = pb::Encoder::new();
+        body.varint(1, 1)
+            .varint(2, 1)
+            .varint(3, transaction)
+            .varint(4, 1)
+            .bytes(5, &[0; 395]);
+        let mut wrapper = pb::Encoder::new();
+        wrapper.bytes(1, body.as_slice());
+        let mut outer = pb::Encoder::new();
+        outer.bytes(2, wrapper.as_slice());
+        let mut protected = vec![KIND, VERSION, 1, 164];
+        protected.extend(outer.into_vec());
+        let parsed = Announcement::parse(&protected).unwrap();
+        assert_eq!(parsed.sent_at, transaction);
+        assert_eq!(parsed.protected_body_len, Some(395));
+        assert_eq!(parsed.file_auth_request, None);
+    }
+
+    #[test]
+    fn native_responses_preserve_transaction_and_match_the_reference_sizes() {
+        let transaction = 700_231_156;
+        for (response, length) in [
+            (build_offer_ack(transaction), 31),
+            (build_file_signed_out_response(transaction), 59),
+            (
+                build_file_key_response(&[0; 32], &[EC_UNCOMPRESSED; EC_POINT_LEN], transaction),
+                154,
+            ),
+        ] {
+            assert_eq!(response.len(), length);
+            let parsed = Announcement::parse(&response).unwrap();
+            assert_eq!(parsed.sent_at, transaction);
+            assert_eq!(parsed.file_auth_request, None);
+        }
     }
 
     #[test]
