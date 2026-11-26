@@ -1,9 +1,9 @@
 //! TCP record framing for the `ExpressChannel` data plane.
 //!
 //! The sender writes a ten-byte header for each record. Its final four bytes
-//! give the big-endian payload length. The meaning of the first six bytes
-//! remains unknown. A captured transfer has records of 2,097,248, 2,097,248,
-//! 636,836 and 96 bytes, each preceded by this header.
+//! give the big-endian payload length. The examined macOS sender emits six
+//! zero bytes before this length. A captured transfer has records of 2,097,248,
+//! 2,097,248, 636,836 and 96 bytes, each preceded by this header.
 
 use std::io::{self, Read};
 
