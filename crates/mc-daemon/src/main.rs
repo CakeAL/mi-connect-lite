@@ -162,10 +162,23 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        "express-records" => {
+        "express-frame" => {
             let result = match args.get(1) {
-                Some(path) => show_express_records(path),
-                None => Err("express-records needs a reassembled TCP stream".to_owned()),
+                Some(path) => show_express_frame(path),
+                None => Err("express-frame needs a plaintext TLV frame file".to_owned()),
+            };
+            if let Err(error) = result {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "express-records" => {
+            let result = match &args[1..] {
+                [path] => show_express_records(path, None),
+                [path, option, key_path] if option == "--key-file" => {
+                    show_express_records(path, Some(key_path.as_str()))
+                }
+                _ => Err("usage: express-records <stream> [--key-file FILE]".to_owned()),
             };
             if let Err(error) = result {
                 eprintln!("mcl: {error}");
@@ -375,7 +388,8 @@ fn print_help() {
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
     println!("    receive-probe --did ID --peer IP [--clone FILE] [--port N] [--seconds N]");
-    println!("    express-records <file> inspect a reassembled Express TCP stream");
+    println!("    express-frame <file>   inspect a plaintext Express TLV frame");
+    println!("    express-records <file> [--key-file FILE] inspect a reassembled Express stream");
     println!("    listen      capture Express TCP records [--port N] [--dir PATH]");
     println!("    passport    dry-run the service-token exchange for a sid");
     println!("    token <sid> do the real exchange (needs --really)");
@@ -2123,8 +2137,55 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     )
 }
 
+/// Reports the selector and immediate field layout of one plaintext frame.
+fn show_express_frame(path: &str) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let limit = mc_express::ingress::MAX_RECORD_LEN;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("{path}: {error}"))?;
+    if bytes.len() > limit {
+        return Err(format!("{path}: frame exceeds {limit} bytes"));
+    }
+    describe_express_frame(&bytes).map_err(|error| format!("{path}: {error}"))
+}
+
+fn describe_express_frame(bytes: &[u8]) -> Result<(), mc_proto::express_frame::FrameError> {
+    let frame = mc_proto::express_frame::Frame::decode(bytes)?;
+    let operation = match frame.selector {
+        1 => " (handshake)",
+        3 => " (stream-send)",
+        4 => " (stream-receive-begin)",
+        5 => " (stream-receive-end)",
+        256 => " (streamlet)",
+        _ => "",
+    };
+    println!("selector {}{operation}", frame.selector);
+    if let Some(body) = frame.body {
+        println!(
+            "  tag {} type {:#06x} length {}",
+            body.tag,
+            body.kind,
+            body.value.len()
+        );
+        for field in body.fields() {
+            let field = field?;
+            println!(
+                "    tag {} type {:#06x} length {}",
+                field.tag,
+                field.kind,
+                field.value.len()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Reports the record boundaries of a reassembled data-plane stream.
-fn show_express_records(path: &str) -> Result<(), String> {
+fn show_express_records(path: &str, key_path: Option<&str>) -> Result<(), String> {
+    let decoder = key_path.map(read_express_key).transpose()?;
     let file = std::fs::File::open(path).map_err(|error| format!("{path}: {error}"))?;
     let mut stream = mc_express::ingress::RecordReader::new(std::io::BufReader::new(file));
     let mut offset = 0;
@@ -2135,11 +2196,28 @@ fn show_express_records(path: &str) -> Result<(), String> {
     {
         let length = record.payload.len();
         println!("{offset:>10}  {length:>8} payload bytes");
+        if let Some(decoder) = &decoder {
+            let plaintext = decoder
+                .decode(&record.payload)
+                .map_err(|error| format!("record at {offset}: {error}"))?;
+            describe_express_frame(&plaintext)
+                .map_err(|error| format!("record at {offset}: {error}"))?;
+        }
         offset += record.header.len() + length;
         count += 1;
     }
     println!("{count} record(s), {offset} framed bytes");
     Ok(())
+}
+
+fn read_express_key(path: &str) -> Result<mc_express::crypto::PayloadDecoder, String> {
+    use std::io::Read as _;
+
+    let mut raw_key = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(33).read_to_end(&mut raw_key))
+        .map_err(|error| format!("{path}: {error}"))?;
+    mc_express::crypto::PayloadDecoder::new(&raw_key).map_err(|error| format!("{path}: {error}"))
 }
 
 /// Captures Express data connections for offline analysis.
