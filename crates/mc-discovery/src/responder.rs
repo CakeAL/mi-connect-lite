@@ -124,10 +124,20 @@ impl Responder {
     /// Sends an unsolicited announcement of every record.
     pub fn announce(&mut self) -> io::Result<()> {
         self.last_announce = Some(Instant::now());
+        self.multicast_records(wire::RECORD_TTL)
+    }
+
+    /// Sends TTL-zero records when the advertised listener shuts down.
+    pub fn withdraw(&self) -> io::Result<()> {
+        self.multicast_records(0)
+    }
+
+    fn multicast_records(&self, ttl: u32) -> io::Result<()> {
         let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
         message.metadata.authoritative = true;
         let records = self.records();
-        for record in records {
+        for mut record in records {
+            record.ttl = ttl;
             message.add_answer(record);
         }
         self.socket.send_multicast(&encode(&message)?)?;
