@@ -162,6 +162,18 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "express-extract" => {
+            let result = match &args[1..] {
+                [key, id, output, captures @ ..] if !captures.is_empty() => {
+                    extract_express_stream(key, id, output, captures)
+                }
+                _ => Err("usage: express-extract KEY_FILE STREAM_ID OUTPUT CAPTURE ...".to_owned()),
+            };
+            if let Err(error) = result {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "express-frame" => {
             let result = match args.get(1) {
                 Some(path) => show_express_frame(path),
@@ -388,6 +400,7 @@ fn print_help() {
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
     println!("    receive-probe --did ID --peer IP [--clone FILE] [--port N] [--seconds N]");
+    println!("    express-extract KEY_FILE STREAM_ID OUTPUT CAPTURE ... recover a captured file");
     println!("    express-frame <file>   inspect a plaintext Express TLV frame");
     println!("    express-records <file> [--key-file FILE] inspect a reassembled Express stream");
     println!("    listen      capture Express TCP records [--port N] [--dir PATH]");
@@ -2218,6 +2231,45 @@ fn read_express_key(path: &str) -> Result<mc_express::crypto::PayloadDecoder, St
         .and_then(|file| file.take(33).read_to_end(&mut raw_key))
         .map_err(|error| format!("{path}: {error}"))?;
     mc_express::crypto::PayloadDecoder::new(&raw_key).map_err(|error| format!("{path}: {error}"))
+}
+
+fn extract_express_stream(
+    key: &str,
+    id: &str,
+    output: &str,
+    captures: &[String],
+) -> Result<(), String> {
+    use std::io::BufReader;
+    use std::path::Path;
+
+    let decoder = read_express_key(key)?;
+    let id = id.parse::<i32>().map_err(|_| "invalid Express stream ID")?;
+    let captures = captures
+        .iter()
+        .map(|path| {
+            std::fs::File::open(path)
+                .map(BufReader::new)
+                .map_err(|error| format!("{path}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let target = Path::new(output);
+    let directory = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged =
+        tempfile::NamedTempFile::new_in(directory).map_err(|error| format!("{output}: {error}"))?;
+    let length = mc_express::stream::assemble(captures, &decoder, id, staged.as_file_mut())
+        .map_err(|error| error.to_string())?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    staged
+        .persist_noclobber(target)
+        .map_err(|error| format!("{output}: {}", error.error))?;
+    println!("recovered stream {id}: {length} bytes -> {output}");
+    Ok(())
 }
 
 /// Captures Express data connections for offline analysis.
