@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use mc_discovery::responder::Responder;
 use mc_proto::did::DidShort;
+use mc_proto::discovery::ComputerAdvert;
 use mc_proto::hello::{DeviceInfo, Hello};
 use mc_proto::pb::Field;
 use mc_transport::endpoint::{Endpoint, keepalive_request_counter};
@@ -16,7 +17,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Binds the listener before advertising its assigned port.
 pub fn run(
-    template: &Path,
+    template: Option<&Path>,
     identity: DidShort,
     name: &str,
     phone: IpAddr,
@@ -26,7 +27,12 @@ pub fn run(
     let socket = UdpSocket::bind(("0.0.0.0", port))?;
     socket.set_read_timeout(Some(POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
-    let record = super::computer_txt(template, identity, name, Some(port))?;
+    let record = if let Some(template) = template {
+        super::computer_txt(template, identity, name, Some(port))?
+    } else {
+        let advert = ComputerAdvert::without_account(identity, name, port);
+        super::computer_record(&advert, identity, name)
+    };
     let mut responder = Responder::with_timeout(identity, record, POLL_INTERVAL)?;
     responder.announce()?;
     println!("Advertising {name:?} ({identity}); listening on UDP {port} for {phone}");

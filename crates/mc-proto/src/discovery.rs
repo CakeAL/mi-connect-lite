@@ -147,6 +147,25 @@ impl ComputerAdvert {
     pub const HEAD_LEN: usize = 9;
     const LINK_PORT_IN_CAPABILITIES: std::ops::Range<usize> = 11..13;
 
+    /// Constructs the observed computer advert without an account hash.
+    ///
+    /// The capability bytes other than the KCP port retain the values observed
+    /// in the reference Mac advertisement.
+    #[must_use]
+    pub fn without_account(did: crate::did::DidShort, name: &str, link_port: u16) -> Self {
+        let mut capabilities = vec![
+            0xd9, 0x25, 0x37, 0x01, 0x03, 0x00, 0x02, 0x00, 0x0a, 0x03, 0x01, 0, 0, 0x01, 0x01,
+            0x80, 0x02,
+        ];
+        capabilities[Self::LINK_PORT_IN_CAPABILITIES].copy_from_slice(&link_port.to_be_bytes());
+        Self {
+            device_type: TYPE_COMPUTER,
+            did,
+            capabilities,
+            name: name.to_owned(),
+        }
+    }
+
     /// Parses a computer advert.
     pub fn parse(bytes: &[u8]) -> Result<Self, ComputerAdvertError> {
         if !bytes.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
@@ -185,7 +204,10 @@ impl ComputerAdvert {
     #[must_use]
     pub fn rebadge(&self, did: crate::did::DidShort, name: &str) -> Vec<u8> {
         let raw_name = name.as_bytes();
-        let keep = raw_name.len().min(u8::MAX as usize);
+        let mut keep = raw_name.len().min(u8::MAX as usize);
+        while !name.is_char_boundary(keep) {
+            keep -= 1;
+        }
         let mut out = Vec::with_capacity(Self::HEAD_LEN + 17 + 1 + keep);
         out.push(0x00);
         out.push(0x40);
@@ -454,6 +476,26 @@ mod tests {
 
     /// Captured verbatim from the phone on this network.
     const SAMPLE_B64: &str = "AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=";
+
+    #[test]
+    fn independent_computer_advert_carries_its_identity_and_listener() {
+        let did = crate::did::DidShort::from_bytes([0x11, 0x22, 0x33, 0x44]);
+        let name = format!("x{}", "相机".repeat(50));
+        let advert = ComputerAdvert::without_account(did, &name, 0xdaf2);
+        let raw = advert.rebadge(advert.did, &advert.name);
+        assert_eq!(
+            &raw[..9],
+            &[0, 0x40, TYPE_COMPUTER, 0x11, 0x22, 0x33, 0x44, 0, 8]
+        );
+        assert_eq!(
+            &raw[9..26],
+            &[
+                0xd9, 0x25, 0x37, 0x01, 0x03, 0x00, 0x02, 0x00, 0x0a, 0x03, 0x01, 0xda, 0xf2, 0x01,
+                0x01, 0x80, 0x02,
+            ]
+        );
+        assert_eq!(ComputerAdvert::parse(&raw).unwrap().name, &name[..253]);
+    }
 
     #[test]
     fn a_computer_advert_parses_and_rebadges() {

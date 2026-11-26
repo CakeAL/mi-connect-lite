@@ -374,7 +374,7 @@ fn print_help() {
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
-    println!("    receive-probe --clone FILE --did ID --peer IP [--port N] [--seconds N]");
+    println!("    receive-probe --did ID --peer IP [--clone FILE] [--port N] [--seconds N]");
     println!("    express-records <file> inspect a reassembled Express TCP stream");
     println!("    listen      capture Express TCP records [--port N] [--dir PATH]");
     println!("    passport    dry-run the service-token exchange for a sid");
@@ -541,6 +541,10 @@ fn computer_txt(
             .set_link_port(port)
             .map_err(|error| Error::new(InvalidData, error))?;
     }
+    Ok(computer_record(&computer, did, name))
+}
+
+fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> TxtRecord {
     let mut record = TxtRecord {
         appdata_base64: Some(computer.to_base64(did, name)),
         medium_type: Some(MEDIUM_TYPE_OBSERVED),
@@ -548,7 +552,7 @@ fn computer_txt(
     };
     record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:probe}");
     record.insert(TXT_KEY_TIMESTAMP, &now_millis().to_string());
-    Ok(record)
+    record
 }
 
 /// Publishes this Mac on mDNS and answers questions until interrupted.
@@ -2100,15 +2104,17 @@ fn answer(args: &[String]) -> Result<(), String> {
 
 /// Starts the discovery and physical-link receiver for a bounded test.
 fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let template =
-        flag_value(args, "--clone").ok_or("--clone <computer AppData file> is required")?;
+    let template = flag_value(args, "--clone");
+    if template.is_none() && args.iter().any(|arg| arg == "--clone") {
+        return Err("--clone needs a computer AppData file".into());
+    }
     let did = flag_value(args, "--did").ok_or("--did <local device id> is required")?;
     let peer = flag_value(args, "--peer").ok_or("--peer <phone IPv4 address> is required")?;
     let name = flag_value(args, "--name").unwrap_or_else(|| "mcl".to_owned());
     let port = flag_value(args, "--port").map_or(Ok(0), |value| value.parse::<u16>())?;
     let duration = Duration::from_secs(flag_seconds(args)?);
     receive_probe::run(
-        std::path::Path::new(&template),
+        template.as_deref().map(std::path::Path::new),
         DidShort::parse(&did)?,
         &name,
         std::net::IpAddr::V4(peer.parse()?),
