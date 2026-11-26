@@ -23,9 +23,9 @@
 //!
 //! Messages that span several segments are reassembled: the head carries the
 //! envelope header (and so the total length) and arrives first with the highest
-//! `frg`, and the follow-on fragments complete it. Sending such a message is not
-//! implemented yet, so [`Endpoint::send`] refuses anything that does not fit one
-//! segment rather than guessing at the fragment numbering.
+//! `frg`, and the follow-on fragments complete it. [`Endpoint::send_datagrams`]
+//! uses the same numbering and returns MTU-sized UDP datagrams. Call
+//! [`Endpoint::flush_datagrams`] for its acknowledgements and retransmissions.
 
 use mc_proto::kcp::{CONV, HEADER_LEN, Segment};
 use mc_proto::pb::{self, Encoder};
@@ -104,8 +104,11 @@ pub enum EndpointError {
     #[error("session: {0}")]
     Session(#[from] crate::session::SessionError),
     /// The message does not fit one segment.
-    #[error("message of {0} bytes does not fit one segment yet")]
+    #[error("message of {0} bytes does not fit a single segment")]
     TooLarge(usize),
+    /// A message spanning segments has no complete version-4 Lyra envelope.
+    #[error("a fragmented message needs a version-4 envelope with the full message length")]
+    InvalidFragmentEnvelope,
     /// A fragmented message could not be reassembled.
     #[error("reassembly: {0}")]
     Fragment(String),
@@ -298,6 +301,49 @@ impl Endpoint {
         Ok(out)
     }
 
+    /// Queues one message and returns UDP datagrams limited to the observed MTU.
+    ///
+    /// A fragmented message needs a complete Lyra envelope so its receiver can
+    /// read the total length in the first segment.
+    pub fn send_datagrams(
+        &mut self,
+        message: &[u8],
+        now: u32,
+    ) -> Result<Vec<Vec<u8>>, EndpointError> {
+        if message.len() <= MAX_MESSAGE {
+            self.session.send(message)?;
+        } else {
+            if !Envelope::peek_header(message).is_some_and(|(_, version, total)| {
+                version == crate::link::VERSION && total == message.len()
+            }) {
+                return Err(EndpointError::InvalidFragmentEnvelope);
+            }
+            let mut chunks = message.chunks(MAX_MESSAGE);
+            while let Some(chunk) = chunks.next() {
+                // An envelope length is u16, so it spans at most 48 segments.
+                let remaining = u8::try_from(chunks.len()).expect("envelope fragment count");
+                self.session.send_fragment(chunk, remaining)?;
+            }
+        }
+        self.flush_datagrams(now)
+    }
+
+    /// Packs due acknowledgements and segments into MTU-sized UDP datagrams.
+    pub fn flush_datagrams(&mut self, now: u32) -> Result<Vec<Vec<u8>>, EndpointError> {
+        let mut packets = Vec::new();
+        let mut packet = Vec::new();
+        for segment in self.session.flush(now)? {
+            if packet.len() + HEADER_LEN + segment.payload.len() > MAX_PAYLOAD {
+                packets.push(std::mem::take(&mut packet));
+            }
+            packet.extend_from_slice(&segment.to_vec());
+        }
+        if !packet.is_empty() {
+            packets.push(packet);
+        }
+        Ok(packets)
+    }
+
     /// Collects everything the session owes the peer — acknowledgements,
     /// retransmissions and new data — as one datagram.
     ///
@@ -380,6 +426,49 @@ pub fn keepalive_variant(body: &[u8]) -> Option<u64> {
 mod tests {
     use super::*;
     use mc_proto::kcp::Command;
+
+    #[test]
+    fn sends_capture_sized_control_message_and_retransmits_only_the_missing_piece() {
+        let original = Envelope::new(41, vec![0x77; 4330]).to_vec();
+        let mut mac = Endpoint::new();
+        let mut phone = Endpoint::new();
+        let packets = mac.send_datagrams(&original, 100).unwrap();
+        assert_eq!(packets.len(), 4);
+        for (index, bytes) in packets.iter().enumerate() {
+            assert!(bytes.len() <= MAX_PAYLOAD);
+            let segments = Segment::parse_all(bytes, CONV);
+            assert_eq!(segments.len(), 1);
+            assert_eq!(usize::from(segments[0].fragment), 3 - index);
+            if index != 1 {
+                assert!(phone.receive(bytes, 110).unwrap().is_empty());
+            }
+        }
+        for ack in phone.flush_datagrams(111).unwrap() {
+            assert!(mac.receive(&ack, 120).unwrap().is_empty());
+        }
+        let retry = mac.flush_datagrams(1000).unwrap();
+        assert_eq!(retry.len(), 1);
+        let segments = Segment::parse_all(&retry[0], CONV);
+        assert_eq!((segments[0].sequence, segments[0].fragment), (1, 2));
+        let decoded = phone.receive(&retry[0], 1010).unwrap();
+        assert_eq!(
+            decoded,
+            [Message {
+                kind: Some(41),
+                bytes: original
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_an_unframed_fragmented_message_before_queuing_any_data() {
+        let mut endpoint = Endpoint::new();
+        assert!(matches!(
+            endpoint.send_datagrams(&vec![0; MAX_MESSAGE + 1], 100),
+            Err(EndpointError::InvalidFragmentEnvelope)
+        ));
+        assert_eq!(endpoint.session().in_flight(), 0);
+    }
 
     /// Captured from the phone: a variant-4 keepalive, envelope included.
     const CAPTURED_PING: &str = "09040014120e120c1004320808ceb5cca2011001";

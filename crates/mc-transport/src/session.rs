@@ -146,10 +146,16 @@ impl Session {
 
     /// Queues a payload for delivery, returning its sequence number.
     ///
-    /// The payload must fit one segment; KCP can fragment larger messages but
-    /// nothing captured so far has needed it, so splitting is left to the caller
-    /// rather than half-implemented here.
+    /// The payload must fit one segment.
     pub fn send(&mut self, payload: &[u8]) -> Result<u32, SessionError> {
+        self.send_fragment(payload, 0)
+    }
+
+    pub(crate) fn send_fragment(
+        &mut self,
+        payload: &[u8],
+        fragment: u8,
+    ) -> Result<u32, SessionError> {
         if payload.len() > self.mtu.saturating_sub(HEADER_LEN) {
             return Err(SessionError::PayloadTooLarge(payload.len()));
         }
@@ -161,7 +167,7 @@ impl Session {
                 segment: Segment {
                     conv: self.conv,
                     command: Command::Push,
-                    fragment: 0,
+                    fragment,
                     window: WINDOW,
                     timestamp: 0,
                     sequence,
