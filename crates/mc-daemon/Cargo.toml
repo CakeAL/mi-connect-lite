@@ -28,6 +28,7 @@ mc-ble.workspace = true
 mc-hyperconnect.workspace = true
 sha2.workspace = true
 signal-hook.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -6,6 +6,7 @@
 pub mod crypto;
 pub mod ingress;
 pub mod receiver;
+pub mod stream;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
 pub const CRATE: &str = "mc-express";

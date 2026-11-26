@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mc-proto.workspace = true
 ring.workspace = true
 thiserror.workspace = true
 
