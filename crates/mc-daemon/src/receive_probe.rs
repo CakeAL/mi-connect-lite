@@ -3,6 +3,7 @@
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mc_discovery::responder::Responder;
@@ -20,7 +21,7 @@ pub fn run(
     template: Option<&Path>,
     identity: DidShort,
     name: &str,
-    phone: IpAddr,
+    phone: Option<IpAddr>,
     port: u16,
     duration: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -34,15 +35,17 @@ pub fn run(
         super::computer_record(&advert, identity, name)
     };
     let mut responder = Responder::with_timeout(identity, record, POLL_INTERVAL)?;
+    let stop = super::hyperconnect::install_signal_flag().map_err(io::Error::other)?;
     responder.announce()?;
-    println!("Advertising {name:?} ({identity}); listening on UDP {port} for {phone}");
+    let peer = phone.map_or_else(|| "a phone greeting".to_owned(), |phone| phone.to_string());
+    println!("Advertising {name:?} ({identity}); listening on UDP {port} for {peer}");
 
     let started = Instant::now();
     let mut link = None;
     let mut greeted = 0_u32;
     let mut control = 0_u32;
     let mut buffer = [0; 4096];
-    while started.elapsed() < duration {
+    while started.elapsed() < duration && !stop.load(Ordering::Relaxed) {
         responder.announce_if_due()?;
         responder.poll()?;
         if let Some(session) = &mut link {
@@ -60,23 +63,32 @@ pub fn run(
             }
             Err(error) => return Err(error.into()),
         };
-        if from.ip() != phone {
+        if phone.is_some_and(|phone| from.ip() != phone)
+            || link
+                .as_ref()
+                .is_some_and(|session| from.ip() != session.remote.ip())
+        {
             continue;
         }
         let datagram = &buffer[..length];
         let now = super::link_tick(started);
 
         if let Some(session) = link.as_mut().filter(|session| session.remote == from) {
-            for message in session.endpoint.receive(datagram, now)? {
-                if let Some(counter) = message
-                    .keepalive_body()
-                    .as_deref()
-                    .and_then(keepalive_request_counter)
-                {
-                    let own = session.endpoint.take_counter();
-                    let reply =
-                        Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(own, counter));
-                    send(&socket, from, session.endpoint.send_datagrams(&reply, now)?)?;
+            let messages = match session.endpoint.receive(datagram, now) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    eprintln!("<- ignored an invalid transport packet from {from}: {error}");
+                    continue;
+                }
+            };
+            for message in messages {
+                if let Some(keepalive) = message.keepalive_body() {
+                    if let Some(counter) = keepalive_request_counter(&keepalive) {
+                        let own = session.endpoint.take_counter();
+                        let reply =
+                            Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(own, counter));
+                        send(&socket, from, session.endpoint.send_datagrams(&reply, now)?)?;
+                    }
                 } else if message.kind == Some(mc_proto::announce::KIND) {
                     control += 1;
                     if let Ok(frame) = mc_proto::announce::Announcement::parse(&message.bytes) {
@@ -85,10 +97,18 @@ pub fn run(
                             frame.category,
                             frame.names()
                         );
+                    } else {
+                        println!("<- kind 17 control, {} bytes", message.bytes.len());
                     }
                 } else if message.kind == Some(41) {
                     println!(
                         "<- kind 41 encrypted control, {} bytes",
+                        message.bytes.len()
+                    );
+                } else {
+                    println!(
+                        "<- link message kind={:?}, {} bytes",
+                        message.kind,
                         message.bytes.len()
                     );
                 }
@@ -114,6 +134,7 @@ pub fn run(
             });
         }
     }
+    responder.withdraw()?;
     println!("{greeted} phone-initiated link(s), {control} kind-17 control message(s)");
     Ok(())
 }

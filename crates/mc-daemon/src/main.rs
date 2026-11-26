@@ -399,7 +399,7 @@ fn print_help() {
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
-    println!("    receive-probe --did ID --peer IP [--clone FILE] [--port N] [--seconds N]");
+    println!("    receive-probe --did ID [--peer IP] [--clone FILE] [--port N] [--seconds N]");
     println!("    express-extract KEY_FILE STREAM_ID OUTPUT CAPTURE ... recover a captured file");
     println!("    express-frame <file>   inspect a plaintext Express TLV frame");
     println!("    express-records <file> [--key-file FILE] inspect a reassembled Express stream");
@@ -2136,7 +2136,11 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         return Err("--clone needs a computer AppData file".into());
     }
     let did = flag_value(args, "--did").ok_or("--did <local device id> is required")?;
-    let peer = flag_value(args, "--peer").ok_or("--peer <phone IPv4 address> is required")?;
+    let peer = flag_value(args, "--peer");
+    if peer.is_none() && args.iter().any(|arg| arg == "--peer") {
+        return Err("--peer needs a phone IPv4 address".into());
+    }
+    let peer = peer.map(|value| value.parse()).transpose()?;
     let name = flag_value(args, "--name").unwrap_or_else(|| "mcl".to_owned());
     let port = flag_value(args, "--port").map_or(Ok(0), |value| value.parse::<u16>())?;
     let duration = Duration::from_secs(flag_seconds(args)?);
@@ -2144,7 +2148,7 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         template.as_deref().map(std::path::Path::new),
         DidShort::parse(&did)?,
         &name,
-        std::net::IpAddr::V4(peer.parse()?),
+        peer.map(std::net::IpAddr::V4),
         port,
         duration,
     )
