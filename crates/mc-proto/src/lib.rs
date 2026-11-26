@@ -29,6 +29,7 @@ pub mod checksum;
 pub mod did;
 pub mod discovery;
 pub mod express;
+pub mod express_frame;
 pub mod hello;
 pub mod kcp;
 pub mod pb;
