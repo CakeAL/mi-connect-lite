@@ -7,11 +7,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mc_discovery::responder::Responder;
+use mc_identity::device_key::DeviceKey;
+use mc_proto::announce::{self, Announcement, FileAuthRequest};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::ComputerAdvert;
 use mc_proto::hello::{DeviceInfo, Hello};
 use mc_proto::pb::Field;
-use mc_transport::endpoint::{Endpoint, keepalive_request_counter};
+use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,6 +26,7 @@ pub fn run(
     phone: Option<IpAddr>,
     port: u16,
     duration: Duration,
+    reply_offer: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind(("0.0.0.0", port))?;
     socket.set_read_timeout(Some(POLL_INTERVAL))?;
@@ -82,36 +85,8 @@ pub fn run(
                 }
             };
             for message in messages {
-                if let Some(keepalive) = message.keepalive_body() {
-                    if let Some(counter) = keepalive_request_counter(&keepalive) {
-                        let own = session.endpoint.take_counter();
-                        let reply =
-                            Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(own, counter));
-                        send(&socket, from, session.endpoint.send_datagrams(&reply, now)?)?;
-                    }
-                } else if message.kind == Some(mc_proto::announce::KIND) {
-                    control += 1;
-                    if let Ok(frame) = mc_proto::announce::Announcement::parse(&message.bytes) {
-                        println!(
-                            "<- kind 17 category={} services={:?}",
-                            frame.category,
-                            frame.names()
-                        );
-                    } else {
-                        println!("<- kind 17 control, {} bytes", message.bytes.len());
-                    }
-                } else if message.kind == Some(41) {
-                    println!(
-                        "<- kind 41 encrypted control, {} bytes",
-                        message.bytes.len()
-                    );
-                } else {
-                    println!(
-                        "<- link message kind={:?}, {} bytes",
-                        message.kind,
-                        message.bytes.len()
-                    );
-                }
+                control +=
+                    u32::from(session.handle_message(&socket, now, &message, reply_offer)?);
             }
             session.last_seen = Instant::now();
             session.flush(&socket, started)?;
@@ -131,6 +106,7 @@ pub fn run(
                 endpoint,
                 remote: from,
                 last_seen: Instant::now(),
+                offer: OfferStage::Idle,
             });
         }
     }
@@ -143,9 +119,119 @@ struct Link {
     endpoint: Endpoint,
     remote: SocketAddr,
     last_seen: Instant,
+    offer: OfferStage,
+}
+
+enum OfferStage {
+    Idle,
+    WaitingStatus(u64),
+    WaitingKey(u64),
+    WaitingProtectedRequest,
 }
 
 impl Link {
+    fn handle_message(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        message: &Message,
+        reply_offer: bool,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if let Some(keepalive) = message.keepalive_body() {
+            if let Some(counter) = keepalive_request_counter(&keepalive) {
+                let own = self.endpoint.take_counter();
+                let reply = Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(own, counter));
+                send(
+                    socket,
+                    self.remote,
+                    self.endpoint.send_datagrams(&reply, now)?,
+                )?;
+            }
+        } else if message.kind == Some(announce::KIND) {
+            if let Ok(frame) = Announcement::parse(&message.bytes) {
+                if let Some(length) = frame.protected_body_len {
+                    println!("<- kind 17 protected body, {length} bytes");
+                } else {
+                    println!(
+                        "<- kind 17 category={} services={:?}",
+                        frame.category,
+                        frame.names()
+                    );
+                }
+                if reply_offer {
+                    self.advance_offer(socket, now, &frame)?;
+                }
+            } else {
+                println!("<- kind 17 control, {} bytes", message.bytes.len());
+            }
+            return Ok(true);
+        } else if message.kind == Some(41) {
+            println!(
+                "<- kind 41 encrypted control, {} bytes",
+                message.bytes.len()
+            );
+        } else {
+            println!(
+                "<- link message kind={:?}, {} bytes",
+                message.kind,
+                message.bytes.len()
+            );
+        }
+        Ok(false)
+    }
+
+    fn advance_offer(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        frame: &Announcement,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let transaction = frame.sent_at;
+        let (next, label, reply) = match self.offer {
+            OfferStage::Idle if is_file_offer(frame) => (
+                OfferStage::WaitingStatus(transaction),
+                "offer acknowledgement",
+                announce::build_offer_ack(transaction),
+            ),
+            OfferStage::WaitingStatus(expected)
+                if expected == transaction
+                    && frame.category == 6
+                    && frame.file_auth_request == Some(FileAuthRequest::Status) =>
+            {
+                (
+                    OfferStage::WaitingKey(transaction),
+                    "signed-out status",
+                    announce::build_file_signed_out_response(transaction),
+                )
+            }
+            OfferStage::WaitingKey(expected)
+                if expected == transaction
+                    && frame.category == 6
+                    && frame.file_auth_request == Some(FileAuthRequest::Key) =>
+            {
+                let key = DeviceKey::generate();
+                (
+                    OfferStage::WaitingProtectedRequest,
+                    "fresh public key",
+                    announce::build_file_key_response(
+                        &key.public_digest(),
+                        &key.public_point(),
+                        transaction,
+                    ),
+                )
+            }
+            _ => return Ok(()),
+        };
+        send(
+            socket,
+            self.remote,
+            self.endpoint.send_datagrams(&reply, now)?,
+        )?;
+        self.offer = next;
+        println!("-> {label} ({} bytes)", reply.len());
+        Ok(())
+    }
+
     fn flush(
         &mut self,
         socket: &UdpSocket,
@@ -165,6 +251,17 @@ fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Resu
         socket.send_to(&datagram, to)?;
     }
     Ok(())
+}
+
+fn is_file_offer(frame: &Announcement) -> bool {
+    use mc_proto::express::{AppId, FILE_TRANSFER_SERVICE};
+
+    frame.category == 5
+        && frame.services.iter().any(|service| {
+            service.service_name().is_some_and(|name| {
+                name.app() == AppId::HyperConnect && name.service() == FILE_TRANSFER_SERVICE
+            })
+        })
 }
 
 fn incoming_hello(datagram: &[u8], now: u32) -> Option<(Endpoint, Hello)> {
