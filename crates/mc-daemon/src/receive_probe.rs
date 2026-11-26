@@ -76,7 +76,7 @@ pub fn run(
                     let own = session.endpoint.take_counter();
                     let reply =
                         Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(own, counter));
-                    send(&socket, from, &session.endpoint.send(&reply, now)?)?;
+                    send(&socket, from, session.endpoint.send_datagrams(&reply, now)?)?;
                 } else if message.kind == Some(mc_proto::announce::KIND) {
                     control += 1;
                     if let Ok(frame) = mc_proto::announce::Announcement::parse(&message.bytes) {
@@ -102,7 +102,11 @@ pub fn run(
                 hello.device.device_id
             );
             let response = response_hello(identity, name);
-            send(&socket, from, &endpoint.send(&response.to_bytes(), now)?)?;
+            send(
+                &socket,
+                from,
+                endpoint.send_datagrams(&response.to_bytes(), now)?,
+            )?;
             link = Some(Link {
                 endpoint,
                 remote: from,
@@ -129,15 +133,15 @@ impl Link {
         send(
             socket,
             self.remote,
-            &self.endpoint.flush(super::link_tick(started))?,
+            self.endpoint.flush_datagrams(super::link_tick(started))?,
         )?;
         Ok(())
     }
 }
 
-fn send(socket: &UdpSocket, to: SocketAddr, datagram: &[u8]) -> io::Result<()> {
-    if !datagram.is_empty() {
-        socket.send_to(datagram, to)?;
+fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Result<()> {
+    for datagram in datagrams {
+        socket.send_to(&datagram, to)?;
     }
     Ok(())
 }
