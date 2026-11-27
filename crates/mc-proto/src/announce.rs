@@ -88,7 +88,16 @@ pub enum FileAuthRequest {
     /// The phone's initial request, after the offer acknowledgement.
     Status,
     /// The phone's public-key message, after the signed-out response.
-    Key,
+    Key(FileKeyMaterial),
+}
+
+/// Public inputs to the phone-initiated key agreement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileKeyMaterial {
+    /// The initiator's random contribution to the key derivation.
+    pub random: [u8; 32],
+    /// The initiator's uncompressed P-256 public point.
+    pub point: [u8; EC_POINT_LEN],
 }
 
 fn parse_file_auth(bytes: &[u8]) -> Option<FileAuthRequest> {
@@ -104,12 +113,15 @@ fn parse_file_auth(bytes: &[u8]) -> Option<FileAuthRequest> {
             let initiation = pb::decode(pb::bytes(&exchange, 2)?).ok()?;
             let material = pb::decode(pb::bytes(&initiation, 1)?).ok()?;
             let key = pb::decode(pb::bytes(&material, 5)?).ok()?;
-            let point = pb::bytes(&key, 2)?;
+            let random = pb::bytes(&material, 2)?.try_into().ok()?;
+            let point: [u8; EC_POINT_LEN] = pb::bytes(&key, 2)?.try_into().ok()?;
             (pb::varint(&exchange, 1) == Some(1)
+                && pb::varint(&material, 1) == Some(1)
+                && pb::varint(&material, 3) == Some(32)
+                && pb::varint(&material, 4) == Some(2)
                 && pb::varint(&key, 1) == Some(1)
-                && point.len() == EC_POINT_LEN
-                && point.first() == Some(&EC_UNCOMPRESSED))
-            .then_some(FileAuthRequest::Key)
+                && point[0] == EC_UNCOMPRESSED)
+                .then_some(FileAuthRequest::Key(FileKeyMaterial { random, point }))
         }
         _ => None,
     }
@@ -129,8 +141,8 @@ pub struct Announcement {
     pub services: Vec<Service>,
     /// A recognized file-offer authentication request.
     pub file_auth_request: Option<FileAuthRequest>,
-    /// Size of opaque body field 5 when wrapper field 4 marks it protected.
-    pub protected_body_len: Option<usize>,
+    /// Opaque body field 5 when wrapper field 4 marks it protected.
+    pub protected_body: Option<Vec<u8>>,
     /// The message as received, for the parts that are not decoded into fields.
     pub raw: Vec<u8>,
 }
@@ -245,7 +257,7 @@ impl Announcement {
                     1 => announcement.sequence = as_varint(&inner.value),
                     3 => announcement.sent_at = as_varint(&inner.value),
                     5 if protected => {
-                        announcement.protected_body_len = pb::bytes(&body, 5).map(<[u8]>::len);
+                        announcement.protected_body = pb::bytes(&body, 5).map(<[u8]>::to_vec);
                     }
                     5 => {
                         let group = pb::decode(&as_bytes(&inner.value))
@@ -329,11 +341,11 @@ pub fn build_key_reply(digest: &[u8; 32], point: &[u8; EC_POINT_LEN], sent_at: u
 /// Builds the responder's public-key message in the phone-initiated file exchange.
 #[must_use]
 pub fn build_file_key_response(
-    digest: &[u8; 32],
+    random: &[u8; 32],
     point: &[u8; EC_POINT_LEN],
     transaction: u64,
 ) -> Vec<u8> {
-    build_key_message(digest, point, transaction, 4)
+    build_key_message(random, point, transaction, 4)
 }
 
 fn build_key_message(
@@ -682,7 +694,7 @@ mod tests {
         protected.extend(outer.into_vec());
         let parsed = Announcement::parse(&protected).unwrap();
         assert_eq!(parsed.sent_at, transaction);
-        assert_eq!(parsed.protected_body_len, Some(395));
+        assert_eq!(parsed.protected_body.as_deref(), Some([0; 395].as_slice()));
         assert_eq!(parsed.file_auth_request, None);
     }
 

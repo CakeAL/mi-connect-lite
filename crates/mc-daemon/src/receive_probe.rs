@@ -7,12 +7,12 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mc_discovery::responder::Responder;
-use mc_identity::device_key::DeviceKey;
+use mc_identity::logical_crypto::RecordKey;
 use mc_proto::announce::{self, Announcement, FileAuthRequest};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::ComputerAdvert;
 use mc_proto::hello::{DeviceInfo, Hello};
-use mc_proto::pb::Field;
+use mc_proto::pb::{self, Field};
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -126,7 +126,10 @@ enum OfferStage {
     Idle,
     WaitingStatus(u64),
     WaitingKey(u64),
-    WaitingProtectedRequest,
+    WaitingProtectedRequest {
+        transaction: u64,
+        key: Box<RecordKey>,
+    },
 }
 
 impl Link {
@@ -149,8 +152,8 @@ impl Link {
             }
         } else if message.kind == Some(announce::KIND) {
             if let Ok(frame) = Announcement::parse(&message.bytes) {
-                if let Some(length) = frame.protected_body_len {
-                    println!("<- kind 17 protected body, {length} bytes");
+                if let Some(body) = &frame.protected_body {
+                    println!("<- kind 17 protected body, {} bytes", body.len());
                 } else {
                     println!(
                         "<- kind 17 category={} services={:?}",
@@ -187,16 +190,14 @@ impl Link {
         frame: &Announcement,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = frame.sent_at;
-        let (next, label, reply) = match self.offer {
-            OfferStage::Idle if is_file_offer(frame) => (
+        let (next, label, reply) = match (&self.offer, frame.file_auth_request) {
+            (OfferStage::Idle, _) if is_file_offer(frame) => (
                 OfferStage::WaitingStatus(transaction),
                 "offer acknowledgement",
                 announce::build_offer_ack(transaction),
             ),
-            OfferStage::WaitingStatus(expected)
-                if expected == transaction
-                    && frame.category == 6
-                    && frame.file_auth_request == Some(FileAuthRequest::Status) =>
+            (OfferStage::WaitingStatus(expected), Some(FileAuthRequest::Status))
+                if *expected == transaction && frame.category == 6 =>
             {
                 (
                     OfferStage::WaitingKey(transaction),
@@ -204,21 +205,54 @@ impl Link {
                     announce::build_file_signed_out_response(transaction),
                 )
             }
-            OfferStage::WaitingKey(expected)
-                if expected == transaction
-                    && frame.category == 6
-                    && frame.file_auth_request == Some(FileAuthRequest::Key) =>
+            (OfferStage::WaitingKey(expected), Some(FileAuthRequest::Key(peer)))
+                if *expected == transaction && frame.category == 6 =>
             {
-                let key = DeviceKey::generate();
+                let (response, key) = match RecordKey::respond(&peer) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        eprintln!("<- ignored file key exchange: {error}");
+                        return Ok(());
+                    }
+                };
                 (
-                    OfferStage::WaitingProtectedRequest,
+                    OfferStage::WaitingProtectedRequest {
+                        transaction,
+                        key: Box::new(key),
+                    },
                     "fresh public key",
                     announce::build_file_key_response(
-                        &key.public_digest(),
-                        &key.public_point(),
+                        &response.random,
+                        &response.point,
                         transaction,
                     ),
                 )
+            }
+            (
+                OfferStage::WaitingProtectedRequest {
+                    transaction: expected,
+                    key,
+                },
+                _,
+            ) if *expected == transaction => {
+                if let Some(body) = &frame.protected_body {
+                    match key.open(body) {
+                        Ok(plaintext) => match pb::decode(&plaintext) {
+                            Ok(fields) => println!(
+                                "<- authenticated logical frame, {} bytes, category {:?}",
+                                plaintext.len(),
+                                pb::varint(&fields, 1)
+                            ),
+                            Err(error) => {
+                                eprintln!("<- invalid authenticated logical frame: {error}");
+                            }
+                        },
+                        Err(error) => {
+                            eprintln!("<- could not open protected logical frame: {error}");
+                        }
+                    }
+                }
+                return Ok(());
             }
             _ => return Ok(()),
         };
