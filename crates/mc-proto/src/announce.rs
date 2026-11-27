@@ -85,9 +85,18 @@ pub struct ServiceKey {
 /// Requests observed in the phone-initiated file-offer exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileAuthRequest {
-    /// The phone's initial request, after the offer acknowledgement.
+    /// The initiator's initial status query, after the offer acknowledgement.
     Status,
-    /// The phone's public-key message, after the signed-out response.
+    /// The initiator's public-key message, after the signed-out response.
+    Key(FileKeyMaterial),
+}
+
+/// Responses observed in the file-offer authentication exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAuthResponse {
+    /// The responder's status reply code (`1` = logged in, `203` = not logged in).
+    Status(u64),
+    /// The responder's public-key message carrying its random and P-256 point.
     Key(FileKeyMaterial),
 }
 
@@ -100,30 +109,77 @@ pub struct FileKeyMaterial {
     pub point: [u8; EC_POINT_LEN],
 }
 
-fn parse_file_auth(bytes: &[u8]) -> Option<FileAuthRequest> {
-    let wrapper = pb::decode(bytes).ok()?;
-    let auth = pb::decode(pb::bytes(&wrapper, 2)?).ok()?;
-    match (pb::varint(&auth, 1)?, pb::varint(&auth, 2)?) {
+fn parse_file_auth(bytes: &[u8]) -> (Option<FileAuthRequest>, Option<FileAuthResponse>) {
+    let Ok(wrapper) = pb::decode(bytes) else {
+        return (None, None);
+    };
+    let Some(auth_bytes) = pb::bytes(&wrapper, 2) else {
+        return (None, None);
+    };
+    let Ok(auth) = pb::decode(auth_bytes) else {
+        return (None, None);
+    };
+    let (Some(a1), Some(a2)) = (pb::varint(&auth, 1), pb::varint(&auth, 2)) else {
+        return (None, None);
+    };
+    match (a1, a2) {
         (6, 4) => {
-            let request = pb::decode(pb::bytes(&auth, 6)?).ok()?;
-            (pb::varint(&request, 1) == Some(1)).then_some(FileAuthRequest::Status)
+            let ok = pb::bytes(&auth, 6)
+                .and_then(|b| pb::decode(b).ok())
+                .is_some_and(|req| pb::varint(&req, 1) == Some(1));
+            (ok.then_some(FileAuthRequest::Status), None)
+        }
+        (6, 1) => {
+            let code = pb::bytes(&auth, 3)
+                .and_then(|b| pb::decode(b).ok())
+                .and_then(|reply| pb::varint(&reply, 1));
+            (None, code.map(FileAuthResponse::Status))
         }
         (5, 6) => {
-            let exchange = pb::decode(pb::bytes(&auth, 8)?).ok()?;
-            let initiation = pb::decode(pb::bytes(&exchange, 2)?).ok()?;
-            let material = pb::decode(pb::bytes(&initiation, 1)?).ok()?;
-            let key = pb::decode(pb::bytes(&material, 5)?).ok()?;
-            let random = pb::bytes(&material, 2)?.try_into().ok()?;
-            let point: [u8; EC_POINT_LEN] = pb::bytes(&key, 2)?.try_into().ok()?;
-            (pb::varint(&exchange, 1) == Some(1)
-                && pb::varint(&material, 1) == Some(1)
+            let Some(exchange) = pb::bytes(&auth, 8).and_then(|b| pb::decode(b).ok()) else {
+                return (None, None);
+            };
+            let Some(role) = pb::varint(&exchange, 1) else {
+                return (None, None);
+            };
+            let container_field = match role {
+                1 => 2,
+                2 => 3,
+                _ => return (None, None),
+            };
+            let Some(material) = pb::bytes(&exchange, container_field)
+                .and_then(|b| pb::decode(b).ok())
+                .and_then(|c| pb::bytes(&c, 1).and_then(|b| pb::decode(b).ok()))
+            else {
+                return (None, None);
+            };
+            let Some(key) = pb::bytes(&material, 5).and_then(|b| pb::decode(b).ok()) else {
+                return (None, None);
+            };
+            let Some(random) = pb::bytes(&material, 2).and_then(|b| b.try_into().ok()) else {
+                return (None, None);
+            };
+            let Some(point): Option<[u8; EC_POINT_LEN]> =
+                pb::bytes(&key, 2).and_then(|b| b.try_into().ok())
+            else {
+                return (None, None);
+            };
+            let valid = pb::varint(&material, 1) == Some(1)
                 && pb::varint(&material, 3) == Some(32)
                 && pb::varint(&material, 4) == Some(2)
                 && pb::varint(&key, 1) == Some(1)
-                && point[0] == EC_UNCOMPRESSED)
-                .then_some(FileAuthRequest::Key(FileKeyMaterial { random, point }))
+                && point[0] == EC_UNCOMPRESSED;
+            if !valid {
+                return (None, None);
+            }
+            let km = FileKeyMaterial { random, point };
+            if role == 1 {
+                (Some(FileAuthRequest::Key(km)), None)
+            } else {
+                (None, Some(FileAuthResponse::Key(km)))
+            }
         }
-        _ => None,
+        _ => (None, None),
     }
 }
 
@@ -141,6 +197,8 @@ pub struct Announcement {
     pub services: Vec<Service>,
     /// A recognized file-offer authentication request.
     pub file_auth_request: Option<FileAuthRequest>,
+    /// A recognized file-offer authentication response.
+    pub file_auth_response: Option<FileAuthResponse>,
     /// Opaque body field 5 when wrapper field 4 marks it protected.
     pub protected_body: Option<Vec<u8>>,
     /// The message as received, for the parts that are not decoded into fields.
@@ -271,8 +329,9 @@ impl Announcement {
                                         .push(Service::parse(&as_bytes(&entry.value))?);
                                 }
                                 7 => {
-                                    announcement.file_auth_request =
-                                        parse_file_auth(&as_bytes(&entry.value));
+                                    let (req, resp) = parse_file_auth(&as_bytes(&entry.value));
+                                    announcement.file_auth_request = req;
+                                    announcement.file_auth_response = resp;
                                 }
                                 _ => {}
                             }
@@ -467,6 +526,89 @@ fn build_status_message(sent_at: u64, logged_in: bool, key_index: u64) -> Vec<u8
     let five = five.into_vec();
 
     wrap(sent_at, &five)
+}
+
+/// Builds the initiator's file-transfer service offer (category 5).
+#[must_use]
+pub fn build_service_offer(service_name: &str, transaction: u64) -> Vec<u8> {
+    let mut service = pb::Encoder::new();
+    service
+        .varint(1, 10_000)
+        .varint(2, 16)
+        .varint(3, 25)
+        .text(4, service_name);
+    let service = service.into_vec();
+
+    let mut five = pb::Encoder::new();
+    five.varint(1, 5).bytes(6, &service);
+    let five = five.into_vec();
+
+    wrap(transaction, &five)
+}
+
+/// Builds the initiator's status query in the file-offer exchange.
+#[must_use]
+pub fn build_file_status_request(transaction: u64) -> Vec<u8> {
+    let mut request = pb::Encoder::new();
+    request.varint(1, 1);
+    let request = request.into_vec();
+
+    let mut auth = pb::Encoder::new();
+    auth.varint(1, 6).varint(2, 4).bytes(6, &request);
+    let auth = auth.into_vec();
+
+    let mut seven = pb::Encoder::new();
+    seven.varint(1, 4).bytes(2, &auth);
+    let seven = seven.into_vec();
+
+    let mut five = pb::Encoder::new();
+    five.varint(1, 6).bytes(7, &seven);
+    let five = five.into_vec();
+
+    wrap(transaction, &five)
+}
+
+/// Builds the initiator's public-key message in the file-offer exchange.
+#[must_use]
+pub fn build_file_key_request(
+    random: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    transaction: u64,
+) -> Vec<u8> {
+    let mut key = pb::Encoder::new();
+    key.varint(1, 1).bytes(2, point);
+    let key = key.into_vec();
+
+    let mut inner = pb::Encoder::new();
+    inner
+        .varint(1, 1)
+        .bytes(2, random)
+        .varint(3, 32)
+        .varint(4, 2)
+        .bytes(5, &key);
+    let inner = inner.into_vec();
+
+    let mut level = pb::Encoder::new();
+    level.bytes(1, &inner);
+    let level = level.into_vec();
+
+    let mut block = pb::Encoder::new();
+    block.varint(1, 1).bytes(2, &level);
+    let block = block.into_vec();
+
+    let mut auth = pb::Encoder::new();
+    auth.varint(1, 5).varint(2, 6).bytes(8, &block);
+    let auth = auth.into_vec();
+
+    let mut seven = pb::Encoder::new();
+    seven.varint(1, 4).bytes(2, &auth);
+    let seven = seven.into_vec();
+
+    let mut five = pb::Encoder::new();
+    five.varint(1, 6).bytes(7, &seven);
+    let five = five.into_vec();
+
+    wrap(transaction, &five)
 }
 
 /// Wraps a body in the three levels of announcement nesting.

@@ -31,6 +31,7 @@ pub mod did;
 pub mod discovery;
 pub mod express;
 pub mod express_frame;
+pub mod file_send;
 pub mod hello;
 pub mod kcp;
 pub mod logical;
