@@ -28,6 +28,20 @@ pub struct ConnectionRequest {
 }
 
 impl ConnectionRequest {
+    /// Encodes a logical connection request matching the arm64 SDK serializer.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut inner = Encoder::new();
+        inner.varint(1, 1).text(2, &self.service);
+        if !self.private_data.is_empty() {
+            inner.bytes(3, &self.private_data);
+        }
+        inner.varint(4, 1).varint(5, 10_000).varint(7, 1);
+        let mut outer = Encoder::new();
+        outer.varint(1, 1).bytes(2, inner.as_slice());
+        outer.into_vec()
+    }
+
     /// Decodes a request after its protected record has authenticated.
     pub fn decode(plaintext: &[u8]) -> Result<Self, RequestError> {
         let fields = pb::decode(plaintext)?;
@@ -66,6 +80,31 @@ pub fn connection_response(status: u32, private_data: &[u8]) -> Vec<u8> {
     inner.into_vec()
 }
 
+/// Decodes the responder's status code and optional private data from a logical response.
+pub fn connection_response_status(plaintext: &[u8]) -> Result<(u32, Vec<u8>), RequestError> {
+    let fields = pb::decode(plaintext)?;
+    if pb::varint(&fields, 1) != Some(2) {
+        return Err(RequestError::WrongFrame);
+    }
+    let body = pb::decode(pb::bytes(&fields, 3).ok_or(RequestError::WrongFrame)?)?;
+    let status = u32::try_from(pb::varint(&body, 1).unwrap_or_default())
+        .map_err(|_| RequestError::WrongFrame)?;
+    let private_data = pb::bytes(&body, 2).unwrap_or_default().to_vec();
+    Ok((status, private_data))
+}
+
+/// Encodes the initiator's logical response acknowledgement (`status = 0` produces `08 03 22 00`).
+#[must_use]
+pub fn response_ack(status: u32) -> Vec<u8> {
+    let mut ack = Encoder::new();
+    if status != 0 {
+        ack.varint(1, u64::from(status));
+    }
+    let mut outer = Encoder::new();
+    outer.varint(1, 3).bytes(4, ack.as_slice());
+    outer.into_vec()
+}
+
 /// Extracts the status of a logical response acknowledgement.
 pub fn response_ack_status(plaintext: &[u8]) -> Result<u32, RequestError> {
     let fields = pb::decode(plaintext)?;
@@ -89,6 +128,7 @@ mod tests {
             "com.xiaomi.hyperConnect:miLyraShareTransfer"
         );
         assert_eq!(request.private_data, b"synthetic request");
+        assert_eq!(request.encode(), encoded);
         assert!(matches!(
             ConnectionRequest::decode(b"\x08\x03\x22\x00"),
             Err(RequestError::WrongFrame)
@@ -99,6 +139,11 @@ mod tests {
     fn matches_the_sdk_response_with_synthetic_service_data() {
         let expected = b"\x08\x02\x1a\x1a\x12\x12synthetic response\x18\x01\x22\x02\x08\x01";
         assert_eq!(connection_response(0, b"synthetic response"), expected);
+        assert_eq!(
+            connection_response_status(expected).unwrap(),
+            (0, b"synthetic response".to_vec())
+        );
+        assert_eq!(response_ack(0), b"\x08\x03\x22\x00");
         assert_eq!(response_ack_status(b"\x08\x03\x22\x00").unwrap(), 0);
     }
 }

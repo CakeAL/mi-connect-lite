@@ -14,8 +14,8 @@ use mc_proto::announce::FileKeyMaterial;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 
-// Public HKDF salt embedded in the type-5 peer key agreement.
-const KEY_AGREEMENT_SALT: [u8; 32] = [
+/// Public HKDF/SHA-256 salt embedded in Lyra peer key agreement and channel user keys.
+pub const KEY_AGREEMENT_SALT: [u8; 32] = [
     0x5e, 0xd5, 0xa3, 0xf8, 0x36, 0xf6, 0xb5, 0x4f, 0x7b, 0x1e, 0xfa, 0xd0, 0x27, 0x14, 0xd5, 0x17,
     0x7b, 0x8a, 0x1f, 0x0f, 0x19, 0xe3, 0x69, 0xcc, 0x0b, 0xe8, 0xd9, 0x8b, 0xa6, 0x29, 0x73, 0x17,
 ];
@@ -63,6 +63,22 @@ impl RecordKey {
         Ok((
             response,
             Self::from_agreement(&shared, &peer.random, &response.random),
+        ))
+    }
+
+    /// Completes an initiator-side key agreement using the responder's public inputs.
+    pub fn finish_initiator(
+        local: &DeviceKey,
+        initiator_random: &[u8; 32],
+        responder: &FileKeyMaterial,
+    ) -> Result<Self, RecordError> {
+        let shared = local
+            .shared_secret(&responder.point)
+            .map_err(|_| RecordError::PeerKey)?;
+        Ok(Self::from_agreement(
+            &shared,
+            initiator_random,
+            &responder.random,
         ))
     }
 

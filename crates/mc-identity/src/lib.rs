@@ -21,6 +21,7 @@ pub mod logical_crypto;
 pub mod pake;
 pub mod pake_message;
 pub mod passport;
+pub mod socket_crypto;
 pub mod tokens;
 pub mod weaver;
 
