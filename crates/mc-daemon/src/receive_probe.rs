@@ -11,12 +11,22 @@ use mc_identity::logical_crypto::RecordKey;
 use mc_proto::announce::{self, Announcement, FileAuthRequest};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::ComputerAdvert;
+use mc_proto::express::{AppId, FILE_TRANSFER_SERVICE, ServiceName};
 use mc_proto::hello::{DeviceInfo, Hello};
-use mc_proto::pb::{self, Field};
+use mc_proto::logical::{self, ConnectionRequest};
+use mc_proto::pb::Field;
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How far to advance the phone-initiated exchange.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OfferMode {
+    Observe,
+    ExchangeKeys,
+    ConfirmLink,
+}
 
 /// Binds the listener before advertising its assigned port.
 pub fn run(
@@ -26,7 +36,7 @@ pub fn run(
     phone: Option<IpAddr>,
     port: u16,
     duration: Duration,
-    reply_offer: bool,
+    offer_mode: OfferMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind(("0.0.0.0", port))?;
     socket.set_read_timeout(Some(POLL_INTERVAL))?;
@@ -85,8 +95,7 @@ pub fn run(
                 }
             };
             for message in messages {
-                control +=
-                    u32::from(session.handle_message(&socket, now, &message, reply_offer)?);
+                control += u32::from(session.handle_message(&socket, now, &message, offer_mode)?);
             }
             session.last_seen = Instant::now();
             session.flush(&socket, started)?;
@@ -126,9 +135,10 @@ enum OfferStage {
     Idle,
     WaitingStatus(u64),
     WaitingKey(u64),
-    WaitingProtectedRequest {
+    Protected {
         transaction: u64,
         key: Box<RecordKey>,
+        response_sent: bool,
     },
 }
 
@@ -138,7 +148,7 @@ impl Link {
         socket: &UdpSocket,
         now: u32,
         message: &Message,
-        reply_offer: bool,
+        offer_mode: OfferMode,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         if let Some(keepalive) = message.keepalive_body() {
             if let Some(counter) = keepalive_request_counter(&keepalive) {
@@ -161,8 +171,8 @@ impl Link {
                         frame.names()
                     );
                 }
-                if reply_offer {
-                    self.advance_offer(socket, now, &frame)?;
+                if offer_mode != OfferMode::Observe {
+                    self.advance_offer(socket, now, &frame, offer_mode)?;
                 }
             } else {
                 println!("<- kind 17 control, {} bytes", message.bytes.len());
@@ -188,9 +198,10 @@ impl Link {
         socket: &UdpSocket,
         now: u32,
         frame: &Announcement,
+        mode: OfferMode,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = frame.sent_at;
-        let (next, label, reply) = match (&self.offer, frame.file_auth_request) {
+        let (next, label, reply) = match (&mut self.offer, frame.file_auth_request) {
             (OfferStage::Idle, _) if is_file_offer(frame) => (
                 OfferStage::WaitingStatus(transaction),
                 "offer acknowledgement",
@@ -216,9 +227,10 @@ impl Link {
                     }
                 };
                 (
-                    OfferStage::WaitingProtectedRequest {
+                    OfferStage::Protected {
                         transaction,
                         key: Box::new(key),
+                        response_sent: false,
                     },
                     "fresh public key",
                     announce::build_file_key_response(
@@ -229,28 +241,31 @@ impl Link {
                 )
             }
             (
-                OfferStage::WaitingProtectedRequest {
+                OfferStage::Protected {
                     transaction: expected,
                     key,
+                    response_sent,
                 },
                 _,
             ) if *expected == transaction => {
-                if let Some(body) = &frame.protected_body {
-                    match key.open(body) {
-                        Ok(plaintext) => match pb::decode(&plaintext) {
-                            Ok(fields) => println!(
-                                "<- authenticated logical frame, {} bytes, category {:?}",
-                                plaintext.len(),
-                                pb::varint(&fields, 1)
-                            ),
-                            Err(error) => {
-                                eprintln!("<- invalid authenticated logical frame: {error}");
-                            }
-                        },
-                        Err(error) => {
-                            eprintln!("<- could not open protected logical frame: {error}");
-                        }
-                    }
+                if frame
+                    .protected_body
+                    .as_deref()
+                    .is_some_and(|body| inspect_protected(key, body, *response_sent))
+                    && mode == OfferMode::ConfirmLink
+                {
+                    let response = key.seal(&logical::connection_response(0, &[]))?;
+                    let reply = announce::wrap_protected(transaction, &response);
+                    send(
+                        socket,
+                        self.remote,
+                        self.endpoint.send_datagrams(&reply, now)?,
+                    )?;
+                    *response_sent = true;
+                    println!(
+                        "-> protected logical connection response ({} bytes)",
+                        reply.len()
+                    );
                 }
                 return Ok(());
             }
@@ -280,6 +295,37 @@ impl Link {
     }
 }
 
+fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> bool {
+    let plaintext = match key.open(body) {
+        Ok(plaintext) => plaintext,
+        Err(error) => {
+            eprintln!("<- could not open protected logical frame: {error}");
+            return false;
+        }
+    };
+    if response_sent {
+        match logical::response_ack_status(&plaintext) {
+            Ok(status) => println!("<- authenticated logical acknowledgement, status {status}"),
+            Err(error) => eprintln!("<- unexpected authenticated frame: {error}"),
+        }
+        return false;
+    }
+    let request = match ConnectionRequest::decode(&plaintext) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!("<- invalid authenticated logical request: {error}");
+            return false;
+        }
+    };
+    println!(
+        "<- authenticated logical request for {:?}, {} bytes ({} bytes of service data)",
+        request.service,
+        plaintext.len(),
+        request.private_data.len()
+    );
+    ServiceName::parse(&request.service).is_some_and(|name| is_file_service(&name))
+}
+
 fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Result<()> {
     for datagram in datagrams {
         socket.send_to(&datagram, to)?;
@@ -288,14 +334,16 @@ fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Resu
 }
 
 fn is_file_offer(frame: &Announcement) -> bool {
-    use mc_proto::express::{AppId, FILE_TRANSFER_SERVICE};
-
     frame.category == 5
         && frame.services.iter().any(|service| {
-            service.service_name().is_some_and(|name| {
-                name.app() == AppId::HyperConnect && name.service() == FILE_TRANSFER_SERVICE
-            })
+            service
+                .service_name()
+                .is_some_and(|name| is_file_service(&name))
         })
+}
+
+fn is_file_service(name: &ServiceName) -> bool {
+    name.app() == AppId::HyperConnect && name.service() == FILE_TRANSFER_SERVICE
 }
 
 fn incoming_hello(datagram: &[u8], now: u32) -> Option<(Endpoint, Hello)> {

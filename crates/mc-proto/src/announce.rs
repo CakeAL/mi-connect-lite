@@ -471,11 +471,22 @@ fn build_status_message(sent_at: u64, logged_in: bool, key_index: u64) -> Vec<u8
 
 /// Wraps a body in the three levels of announcement nesting.
 fn wrap(sent_at: u64, five: &[u8]) -> Vec<u8> {
+    encode_envelope(sent_at, five, false)
+}
+
+/// Wraps an authenticated-encryption record in its kind-17 envelope.
+#[must_use]
+pub fn wrap_protected(transaction: u64, record: &[u8]) -> Vec<u8> {
+    encode_envelope(transaction, record, true)
+}
+
+fn encode_envelope(sent_at: u64, five: &[u8], protected: bool) -> Vec<u8> {
     let mut body = pb::Encoder::new();
-    body.varint(1, 1)
-        .varint(2, 1)
-        .varint(3, sent_at)
-        .bytes(5, five);
+    body.varint(1, 1).varint(2, 1).varint(3, sent_at);
+    if protected {
+        body.varint(4, 1);
+    }
+    body.bytes(5, five);
     let body = body.into_vec();
 
     let mut first = pb::Encoder::new();

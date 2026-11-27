@@ -32,6 +32,7 @@ pub mod express;
 pub mod express_frame;
 pub mod hello;
 pub mod kcp;
+pub mod logical;
 pub mod pb;
 pub mod trust;
 
