@@ -8,7 +8,7 @@ use mc_proto::express_frame::{Frame, FrameError, Node};
 use crate::crypto::{CryptoError, PayloadDecoder};
 use crate::ingress::{IngressError, RecordReader};
 
-const STREAMLET: u16 = 256;
+pub(crate) const STREAMLET: u16 = 256;
 
 /// Failure recovering a complete Express byte stream.
 #[derive(Debug, thiserror::Error)]
@@ -44,15 +44,15 @@ pub enum AssemblyError {
     Output(#[from] std::io::Error),
 }
 
-struct Streamlet<'a> {
-    id: i32,
-    offset: u64,
-    status: i32,
-    bytes: &'a [u8],
+pub(crate) struct Streamlet<'a> {
+    pub(crate) id: i32,
+    pub(crate) offset: u64,
+    pub(crate) status: i32,
+    pub(crate) bytes: &'a [u8],
 }
 
 impl<'a> Streamlet<'a> {
-    fn parse(body: Option<Node<'a>>) -> Result<Self, AssemblyError> {
+    pub(crate) fn parse(body: Option<Node<'a>>) -> Result<Self, AssemblyError> {
         let mut known = [None; 4];
         for field in body.ok_or(AssemblyError::Streamlet)?.fields() {
             let field = field?;
@@ -129,14 +129,22 @@ pub fn assemble(
 }
 
 #[derive(Default)]
-struct Ranges {
+pub(crate) struct Ranges {
     contiguous: u64,
     pending: BTreeMap<u64, u64>,
     end: Option<u64>,
 }
 
 impl Ranges {
-    fn accept(
+    pub(crate) fn is_complete(&self) -> bool {
+        self.end == Some(self.contiguous) && self.pending.is_empty()
+    }
+
+    pub(crate) const fn contiguous(&self) -> u64 {
+        self.contiguous
+    }
+
+    pub(crate) fn accept(
         &mut self,
         streamlet: &Streamlet<'_>,
         output: &mut (impl Seek + Write),

@@ -1,0 +1,697 @@
+//! Live multi-connection TCP data plane for `ExpressChannel` file transfers.
+//!
+//! `ExpressDataServer` listens on an ephemeral TCP port advertised in
+//! `TlvHandshake`, decrypts framed `TlvStreamlet` records arriving in any
+//! order across up to 8 parallel connections, reassembles each `stream_id`
+//! into a temporary file, and atomically publishes completed files without
+//! overwriting existing files.
+//!
+//! `ExpressDataClient` connects to a peer's `ExpressDataServer`, encrypts
+//! `TlvStreamlet` chunks (plus the EOF marker), and streams them across one
+//! or more TCP connections.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use mc_proto::express_frame::{Frame, encode_streamlet};
+use ring::digest::{Context, SHA256};
+use ring::rand::{SecureRandom as _, SystemRandom};
+
+use crate::crypto::{CryptoError, PayloadDecoder, PayloadEncoder};
+use crate::ingress::{IngressError, RecordReader};
+use crate::stream::{AssemblyError, Ranges, STREAMLET, Streamlet};
+
+/// Default chunk size used by `ExpressDataClient` (2 MiB, matching the
+/// `0x200060` Express record envelope).
+pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+
+/// Maximum chunk size accepted by `ExpressDataClient` so each encrypted
+/// record stays comfortably below `MAX_RECORD_LEN`.
+pub const MAX_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PENDING_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
+const MAX_PENDING_STREAMS: usize = 16;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Error from the live Express TCP data plane.
+#[derive(Debug, thiserror::Error)]
+pub enum LiveError {
+    /// I/O failure binding, connecting, reading, or writing files/sockets.
+    #[error("express I/O: {0}")]
+    Io(#[from] io::Error),
+    /// AES-GCM key or cipher error.
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    /// Framed record error.
+    #[error(transparent)]
+    Ingress(#[from] IngressError),
+    /// Streamlet reassembly error.
+    #[error(transparent)]
+    Assembly(#[from] AssemblyError),
+    /// Stream ID was registered twice or invalid parameters were provided.
+    #[error("invalid express stream state: {0}")]
+    State(&'static str),
+}
+
+/// Completion or failure notification for one received Express stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// All bytes arrived contiguously, verified, and published to `path`.
+    Completed {
+        /// Express stream identifier from `StreamSnd`.
+        stream_id: i32,
+        /// Final published file path inside the inbox directory.
+        path: PathBuf,
+        /// Total file size in bytes.
+        bytes: u64,
+        /// SHA-256 digest of the published file.
+        sha256: [u8; 32],
+    },
+    /// Stream could not be completed.
+    Failed {
+        /// Express stream identifier.
+        stream_id: i32,
+        /// Human-readable reason.
+        error: String,
+    },
+}
+
+/// Generates a fresh 16-byte random AES-128-GCM transfer key for `TlvHandshake`.
+pub fn generate_transfer_key() -> Result<[u8; 16], LiveError> {
+    let mut key = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| LiveError::Crypto(CryptoError::Encryption))?;
+    Ok(key)
+}
+
+struct OwnedStreamlet {
+    offset: u64,
+    status: i32,
+    bytes: Vec<u8>,
+}
+
+struct ActiveStream {
+    temp_path: PathBuf,
+    file: File,
+    ranges: Ranges,
+    filename: String,
+    inbox_dir: PathBuf,
+}
+
+impl ActiveStream {
+    fn abort(self) {
+        drop(self.file);
+        let _ = fs::remove_file(self.temp_path);
+    }
+}
+
+struct ServerState {
+    streams: HashMap<i32, ActiveStream>,
+    pending: HashMap<i32, Vec<OwnedStreamlet>>,
+    events_tx: mpsc::Sender<StreamEvent>,
+}
+
+impl ServerState {
+    fn register_stream(
+        &mut self,
+        stream_id: i32,
+        filename: &str,
+        inbox_dir: &Path,
+    ) -> Result<(), LiveError> {
+        if self.streams.contains_key(&stream_id) {
+            return Err(LiveError::State("stream_id already registered"));
+        }
+        fs::create_dir_all(inbox_dir)?;
+        let (temp_path, file) = create_temp_file(inbox_dir, stream_id)?;
+        let active = ActiveStream {
+            temp_path,
+            file,
+            ranges: Ranges::default(),
+            filename: sanitize_filename(filename),
+            inbox_dir: inbox_dir.to_path_buf(),
+        };
+        self.streams.insert(stream_id, active);
+
+        if let Some(buffered) = self.pending.remove(&stream_id) {
+            for item in buffered {
+                self.apply_streamlet(stream_id, item.offset, item.status, &item.bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn accept_streamlet(&mut self, streamlet: &Streamlet<'_>) {
+        if self.streams.contains_key(&streamlet.id) {
+            self.apply_streamlet(
+                streamlet.id,
+                streamlet.offset,
+                streamlet.status,
+                streamlet.bytes,
+            );
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_STREAMS && !self.pending.contains_key(&streamlet.id) {
+            return;
+        }
+        let queue = self.pending.entry(streamlet.id).or_default();
+        let queued_bytes: usize = queue.iter().map(|entry| entry.bytes.len()).sum();
+        if queued_bytes.saturating_add(streamlet.bytes.len()) <= MAX_PENDING_BYTES_PER_STREAM {
+            queue.push(OwnedStreamlet {
+                offset: streamlet.offset,
+                status: streamlet.status,
+                bytes: streamlet.bytes.to_vec(),
+            });
+        }
+    }
+
+    fn apply_streamlet(&mut self, stream_id: i32, offset: u64, status: i32, bytes: &[u8]) {
+        let Some(active) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        let piece = Streamlet {
+            id: stream_id,
+            offset,
+            status,
+            bytes,
+        };
+        if let Err(error) = active.ranges.accept(&piece, &mut active.file) {
+            if let Some(removed) = self.streams.remove(&stream_id) {
+                removed.abort();
+            }
+            let _ = self.events_tx.send(StreamEvent::Failed {
+                stream_id,
+                error: error.to_string(),
+            });
+            return;
+        }
+
+        if active.ranges.is_complete()
+            && let Some(finished) = self.streams.remove(&stream_id)
+        {
+            match publish_stream(finished) {
+                Ok((path, bytes, sha256)) => {
+                    let _ = self.events_tx.send(StreamEvent::Completed {
+                        stream_id,
+                        path,
+                        bytes,
+                        sha256,
+                    });
+                }
+                Err(error) => {
+                    let _ = self.events_tx.send(StreamEvent::Failed {
+                        stream_id,
+                        error: error.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn cleanup_all(&mut self) {
+        for (_, active) in self.streams.drain() {
+            active.abort();
+        }
+        self.pending.clear();
+    }
+}
+
+/// Multi-connection TCP server receiving encrypted `TlvStreamlet` records.
+pub struct ExpressDataServer {
+    port: u16,
+    key: Vec<u8>,
+    inbox_dir: PathBuf,
+    state: Arc<Mutex<ServerState>>,
+    events_rx: mpsc::Receiver<StreamEvent>,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl ExpressDataServer {
+    /// Starts a live Express TCP data server bound to `bind_addr` (e.g. `"0.0.0.0:0"`).
+    pub fn start(bind_addr: &str, key: &[u8], inbox_dir: PathBuf) -> Result<Self, LiveError> {
+        let decoder = PayloadDecoder::new(key)?;
+        fs::create_dir_all(&inbox_dir)?;
+        let listener = TcpListener::bind(bind_addr)?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+
+        let (events_tx, events_rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(ServerState {
+            streams: HashMap::new(),
+            pending: HashMap::new(),
+            events_tx,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let accept_state = Arc::clone(&state);
+        let accept_stop = Arc::clone(&stop);
+        let accept_thread = thread::spawn(move || {
+            accept_loop(&listener, &decoder, &accept_state, &accept_stop);
+        });
+
+        Ok(Self {
+            port,
+            key: key.to_vec(),
+            inbox_dir,
+            state,
+            events_rx,
+            stop,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// TCP port bound by this server, to be advertised in `TlvHandshake`.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Transfer key configured for this server.
+    #[must_use]
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    /// Registers an incoming stream announced by `TlvStreamSnd`.
+    pub fn start_receive(&self, stream_id: i32, filename: &str) -> Result<(), LiveError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| LiveError::State("server state lock poisoned"))?;
+        guard.register_stream(stream_id, filename, &self.inbox_dir)
+    }
+
+    /// Non-blocking poll for completed or failed streams.
+    #[must_use]
+    pub fn try_recv_event(&self) -> Option<StreamEvent> {
+        self.events_rx.try_recv().ok()
+    }
+
+    /// Waits up to `timeout` for the next stream event.
+    #[must_use]
+    pub fn recv_event_timeout(&self, timeout: Duration) -> Option<StreamEvent> {
+        self.events_rx.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for ExpressDataServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cleanup_all();
+        }
+    }
+}
+
+fn accept_loop(
+    listener: &TcpListener,
+    decoder: &PayloadDecoder,
+    state: &Arc<Mutex<ServerState>>,
+    stop: &Arc<AtomicBool>,
+) {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let worker_decoder = decoder.clone();
+                let worker_state = Arc::clone(state);
+                let worker_stop = Arc::clone(stop);
+                workers.push(thread::spawn(move || {
+                    connection_worker(stream, &worker_decoder, &worker_state, &worker_stop);
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL);
+            }
+            Err(_) => break,
+        }
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
+fn connection_worker(
+    stream: TcpStream,
+    decoder: &PayloadDecoder,
+    state: &Arc<Mutex<ServerState>>,
+    stop: &Arc<AtomicBool>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let mut reader = RecordReader::new(stream);
+    while !stop.load(Ordering::Relaxed) {
+        let record = match reader.next_record() {
+            Ok(Some(record)) => record,
+            Err(IngressError::Read { source, .. })
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Ok(None) | Err(_) => break,
+        };
+        let Ok(plaintext) = decoder.decode(&record.payload) else {
+            continue;
+        };
+        let Ok(frame) = Frame::decode(&plaintext) else {
+            continue;
+        };
+        if frame.selector != STREAMLET {
+            continue;
+        }
+        let Ok(streamlet) = Streamlet::parse(frame.body) else {
+            continue;
+        };
+        if let Ok(mut guard) = state.lock() {
+            guard.accept_streamlet(&streamlet);
+        }
+    }
+}
+
+/// Multi-connection TCP client sending encrypted `TlvStreamlet` records.
+pub struct ExpressDataClient {
+    encoder: PayloadEncoder,
+    streams: Vec<TcpStream>,
+    used: Vec<bool>,
+    next_socket: usize,
+}
+
+impl ExpressDataClient {
+    /// Connects `connections.clamp(1, 8)` TCP data sockets to `addr`.
+    pub fn connect(addr: SocketAddr, key: &[u8], connections: usize) -> Result<Self, LiveError> {
+        let encoder = PayloadEncoder::new(key)?;
+        let count = connections.clamp(1, 8);
+        let mut streams = Vec::with_capacity(count);
+        for _ in 0..count {
+            let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+            let _ = stream.set_nodelay(true);
+            stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+            streams.push(stream);
+        }
+        Ok(Self {
+            encoder,
+            used: vec![false; count],
+            streams,
+            next_socket: 0,
+        })
+    }
+
+    /// Streams `reader` as encrypted `TlvStreamlet` records followed by an EOF marker.
+    ///
+    /// Returns the total byte count sent.
+    pub fn send_stream(
+        &mut self,
+        stream_id: i32,
+        reader: &mut impl Read,
+        chunk_size: usize,
+    ) -> Result<u64, LiveError> {
+        let chunk_len = chunk_size.clamp(1024, MAX_CHUNK_SIZE);
+        let mut buffer = vec![0_u8; chunk_len];
+        let mut offset: u64 = 0;
+
+        loop {
+            let read = read_full_chunk(reader, &mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let status = i32::try_from(read).map_err(|_| LiveError::State("chunk exceeds i32"))?;
+            let signed_offset =
+                i64::try_from(offset).map_err(|_| LiveError::State("offset exceeds i64"))?;
+            let frame = encode_streamlet(stream_id, signed_offset, status, &buffer[..read]);
+            let record = self.encoder.encode_record(&frame)?;
+            self.write_record(&record)?;
+            offset = offset
+                .checked_add(read as u64)
+                .ok_or(LiveError::State("stream size overflow"))?;
+        }
+
+        let signed_end =
+            i64::try_from(offset).map_err(|_| LiveError::State("final offset exceeds i64"))?;
+        let eof_frame = encode_streamlet(stream_id, signed_end, 0, &[]);
+        let eof_record = self.encoder.encode_record(&eof_frame)?;
+        self.write_record(&eof_record)?;
+
+        for (index, stream) in self.streams.iter_mut().enumerate() {
+            if self.used[index] {
+                stream.flush()?;
+            }
+        }
+        Ok(offset)
+    }
+
+    /// Closes all connections cleanly, sending the 6-zero-byte idle stub on
+    /// unused sockets to match `ExpressDataSocket` teardown.
+    pub fn close(mut self) {
+        for (index, stream) in self.streams.iter_mut().enumerate() {
+            if !self.used[index] {
+                let _ = stream.write_all(&[0_u8; 6]);
+                let _ = stream.flush();
+            }
+        }
+    }
+
+    fn write_record(&mut self, record: &[u8]) -> Result<(), LiveError> {
+        let index = self.next_socket % self.streams.len();
+        self.next_socket = self.next_socket.wrapping_add(1);
+        self.used[index] = true;
+        self.streams[index].write_all(record)?;
+        Ok(())
+    }
+}
+
+fn read_full_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn create_temp_file(inbox_dir: &Path, stream_id: i32) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    loop {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = inbox_dir.join(format!(".mcl-part-{pid}-{stream_id}-{seq}"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn publish_stream(mut active: ActiveStream) -> Result<(PathBuf, u64, [u8; 32]), io::Error> {
+    let total_bytes = active.ranges.contiguous();
+    active.file.flush()?;
+    active.file.sync_data()?;
+    active.file.seek(SeekFrom::Start(0))?;
+    let sha256 = sha256_of_reader(&mut active.file)?;
+    drop(active.file);
+
+    let result = publish_no_clobber(&active.temp_path, &active.inbox_dir, &active.filename);
+    if result.is_err() {
+        let _ = fs::remove_file(&active.temp_path);
+    }
+    let destination = result?;
+    Ok((destination, total_bytes, sha256))
+}
+
+fn sha256_of_reader(reader: &mut impl Read) -> io::Result<[u8; 32]> {
+    let mut context = Context::new(&SHA256);
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        context.update(&buffer[..read]);
+    }
+    let digest = context.finish();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
+}
+
+/// Sanitizes a peer-supplied filename into a single safe basename.
+#[must_use]
+pub fn sanitize_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|&ch| !ch.is_control() && ch != '\0')
+        .collect::<String>();
+    let trimmed = base.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "received-file".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn publish_no_clobber(temp_path: &Path, inbox_dir: &Path, filename: &str) -> io::Result<PathBuf> {
+    let (stem, ext) = split_name(filename);
+    for attempt in 0_u32..10_000 {
+        let candidate_name = if attempt == 0 {
+            filename.to_owned()
+        } else if ext.is_empty() {
+            format!("{stem} ({attempt})")
+        } else {
+            format!("{stem} ({attempt}).{ext}")
+        };
+        let candidate = inbox_dir.join(candidate_name);
+        match fs::hard_link(temp_path, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(temp_path);
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique output filename",
+    ))
+}
+
+fn split_name(filename: &str) -> (&str, &str) {
+    if let Some((stem, ext)) = filename.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        return (stem, ext);
+    }
+    (filename, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mcl-express-live-{}-{}-{seq}",
+            label,
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sanitizes_hostile_filenames() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("C:\\Users\\a\\pic.jpg"), "pic.jpg");
+        assert_eq!(sanitize_filename(".."), "received-file");
+        assert_eq!(sanitize_filename("\0\r\n"), "received-file");
+        assert_eq!(sanitize_filename("照片 01.heic"), "照片 01.heic");
+    }
+
+    #[test]
+    fn multi_connection_round_trip_preserves_sha256_and_never_clobbers() {
+        let dir = temp_dir("roundtrip");
+        let key = generate_transfer_key().unwrap();
+        let server = ExpressDataServer::start("127.0.0.1:0", &key, dir.clone()).unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{}", server.port()).parse().unwrap();
+
+        let payload: Vec<u8> = (0..(150 * 1024))
+            .map(|i| u8::try_from((i * 31 + 7) % 251).unwrap())
+            .collect();
+        let expected_sha = sha256_of_reader(&mut payload.as_slice()).unwrap();
+
+        let mut client = ExpressDataClient::connect(addr, &key, 4).unwrap();
+
+        // First transfer
+        server.start_receive(1, "report.bin").unwrap();
+        let sent = client
+            .send_stream(1, &mut payload.as_slice(), 16 * 1024)
+            .unwrap();
+        assert_eq!(sent, payload.len() as u64);
+
+        let event1 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        match event1 {
+            StreamEvent::Completed {
+                stream_id,
+                path,
+                bytes,
+                sha256,
+            } => {
+                assert_eq!(stream_id, 1);
+                assert_eq!(path, dir.join("report.bin"));
+                assert_eq!(bytes, payload.len() as u64);
+                assert_eq!(sha256, expected_sha);
+                assert_eq!(fs::read(&path).unwrap(), payload);
+            }
+            StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
+        }
+
+        // Second transfer with identical filename must not overwrite the first.
+        server.start_receive(2, "../dir/report.bin").unwrap();
+        let sent2 = client
+            .send_stream(2, &mut payload.as_slice(), 32 * 1024)
+            .unwrap();
+        assert_eq!(sent2, payload.len() as u64);
+
+        let event2 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        match event2 {
+            StreamEvent::Completed {
+                stream_id,
+                path,
+                bytes,
+                sha256,
+            } => {
+                assert_eq!(stream_id, 2);
+                assert_eq!(path, dir.join("report (1).bin"));
+                assert_eq!(bytes, payload.len() as u64);
+                assert_eq!(sha256, expected_sha);
+            }
+            StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
+        }
+
+        // Empty (0-byte) file transfer
+        server.start_receive(3, "empty.txt").unwrap();
+        assert_eq!(client.send_stream(3, &mut &[][..], 4096).unwrap(), 0);
+        let event3 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            event3,
+            StreamEvent::Completed {
+                stream_id: 3,
+                bytes: 0,
+                ..
+            }
+        ));
+
+        client.close();
+        drop(server);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

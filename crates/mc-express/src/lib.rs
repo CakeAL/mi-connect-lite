@@ -5,6 +5,7 @@
 
 pub mod crypto;
 pub mod ingress;
+pub mod live;
 pub mod receiver;
 pub mod stream;
 
