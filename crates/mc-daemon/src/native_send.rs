@@ -294,11 +294,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     // 7. Secondary UDP/KCP channel: SocketNegotiation -> selector 4 + TlvHandshake
     let channel_addr = SocketAddr::new(options.peer.ip(), port_response.local_port);
     let transport_key = RecordKey::new(&transport_key_bytes);
-    let user_key = RecordKey::new(&socket_crypto::derive_user_key(
-        &channel_random,
-        &port_response.responder_random,
-    ));
-    let mut channel = ChannelClient::open(channel_addr, transport_key, user_key, started)?;
+    let mut channel = ChannelClient::open(channel_addr, transport_key, started)?;
 
     let negotiation = SocketNegotiation {
         target_channel: port_response.local_channel,
@@ -648,11 +644,7 @@ fn negotiate_service_channel(
 
     let channel_addr = SocketAddr::new(peer.ip(), port_response.local_port);
     let transport_key = RecordKey::new(&transport_key_bytes);
-    let user_key = RecordKey::new(&socket_crypto::derive_user_key(
-        &channel_random,
-        &port_response.responder_random,
-    ));
-    let mut channel = ChannelClient::open(channel_addr, transport_key, user_key, started)?;
+    let mut channel = ChannelClient::open(channel_addr, transport_key, started)?;
     let negotiation = SocketNegotiation {
         target_channel: port_response.local_channel,
         sync_send: true,
@@ -754,7 +746,6 @@ struct ChannelClient {
     peer: SocketAddr,
     endpoint: Endpoint,
     transport_key: RecordKey,
-    user_key: RecordKey,
     peer_mtu: usize,
     reassembler: FragmentReassembler,
     byte_stream: ByteStreamReassembler,
@@ -762,12 +753,7 @@ struct ChannelClient {
 }
 
 impl ChannelClient {
-    fn open(
-        peer: SocketAddr,
-        transport_key: RecordKey,
-        user_key: RecordKey,
-        started: Instant,
-    ) -> io::Result<Self> {
+    fn open(peer: SocketAddr, transport_key: RecordKey, started: Instant) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(POLL_INTERVAL))?;
         Ok(Self {
@@ -775,7 +761,6 @@ impl ChannelClient {
             peer,
             endpoint: Endpoint::new(),
             transport_key,
-            user_key,
             peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
             reassembler: FragmentReassembler::new(),
             byte_stream: ByteStreamReassembler::new(),
@@ -795,6 +780,25 @@ impl ChannelClient {
         Ok(())
     }
 
+    fn send_channel_frame(&mut self, cf: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        if cf.len() + 32 <= self.peer_mtu.min(usize::from(u16::MAX)) {
+            let outer = socket_crypto::seal(&self.transport_key, cf)?;
+            for dgram in self.endpoint.send_datagrams(&outer, now)? {
+                self.socket.send_to(&dgram, self.peer)?;
+            }
+        } else {
+            let fragments =
+                socket_crypto::seal_channel_fragments(&self.transport_key, cf, self.peer_mtu)?;
+            for frag in fragments {
+                for dgram in self.endpoint.send_datagrams(&frag, now)? {
+                    self.socket.send_to(&dgram, self.peer)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn send_message(
         &mut self,
         message_type: u16,
@@ -805,28 +809,12 @@ impl ChannelClient {
             message_type,
         }
         .encode();
-        let fragments = socket_crypto::seal_channel_fragments(&self.user_key, &cf, self.peer_mtu)?;
-        let now = super::link_tick(self.started);
-        for frag in fragments {
-            let outer = socket_crypto::seal(&self.transport_key, &frag)?;
-            for dgram in self.endpoint.send_datagrams(&outer, now)? {
-                self.socket.send_to(&dgram, self.peer)?;
-            }
-        }
-        Ok(())
+        self.send_channel_frame(&cf)
     }
 
     fn send_express(&mut self, express_bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         let cf = ChannelPayload::Bytes(express_bytes.to_vec()).encode();
-        let fragments = socket_crypto::seal_channel_fragments(&self.user_key, &cf, self.peer_mtu)?;
-        let now = super::link_tick(self.started);
-        for frag in fragments {
-            let outer = socket_crypto::seal(&self.transport_key, &frag)?;
-            for dgram in self.endpoint.send_datagrams(&outer, now)? {
-                self.socket.send_to(&dgram, self.peer)?;
-            }
-        }
-        Ok(())
+        self.send_channel_frame(&cf)
     }
 
     fn send_byte_stream(
@@ -867,14 +855,14 @@ impl ChannelClient {
         &mut self,
         raw: &[u8],
     ) -> Result<Option<ChannelPayload>, Box<dyn std::error::Error>> {
-        let inner = if raw.get(..2) == Some(&[0x81, 0x04]) {
+        let channel_bytes = if raw.get(..2) == Some(&[0x81, 0x04]) {
             socket_crypto::open(&self.transport_key, raw)?
         } else {
-            raw.to_vec()
-        };
-        let frag = socket_crypto::open_channel_fragment(&self.user_key, &inner)?;
-        let Some(channel_bytes) = self.reassembler.push(frag)? else {
-            return Ok(None);
+            let frag = socket_crypto::open_channel_fragment(&self.transport_key, raw)?;
+            let Some(assembled) = self.reassembler.push(frag)? else {
+                return Ok(None);
+            };
+            assembled
         };
         Ok(ChannelPayload::decode(&channel_bytes))
     }

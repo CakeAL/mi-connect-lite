@@ -294,10 +294,10 @@ struct ChannelSocket {
     socket: UdpSocket,
     endpoint: Endpoint,
     transport_key: RecordKey,
-    user_key: RecordKey,
     remote: Option<SocketAddr>,
     service_kind: ServiceKind,
     negotiated: bool,
+    pending_handshake_at: Option<Instant>,
     peer_mtu: usize,
     receive_files: bool,
     auto_accept: bool,
@@ -318,7 +318,26 @@ impl ChannelSocket {
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let mut activity = false;
 
-        // 1. Drain completed/failed TCP file streams and emit StreamRcvEnd.
+        // 1. Send deferred Express TlvHandshake once the peer has installed SocketPacket.
+        if let Some(peer) = self.remote
+            && let Some(due) = self.pending_handshake_at
+            && Instant::now() >= due
+        {
+            self.pending_handshake_at = None;
+            let trans_key = generate_transfer_key()?;
+            let server = ExpressDataServer::start("0.0.0.0:0", &trans_key, self.inbox_dir.clone())?;
+            let data_port = server.port();
+            let handshake =
+                ExpressHandshake::server(data_port, trans_key, EXPRESS_DATA_CONNECTIONS);
+            self.send_express_frame(peer, now, &handshake.encode())?;
+            println!(
+                "-> express handshake (TCP data port {data_port}, {EXPRESS_DATA_CONNECTIONS} connections)"
+            );
+            self.express_server = Some(server);
+            activity = true;
+        }
+
+        // 2. Drain completed/failed TCP file streams and emit StreamRcvEnd.
         if let Some(peer) = self.remote {
             let mut events = Vec::new();
             if let Some(server) = &self.express_server {
@@ -431,23 +450,16 @@ impl ChannelSocket {
             println!("-> channel negotiation response ({} bytes)", reply.len());
 
             if self.receive_files && self.service_kind == ServiceKind::FileTransfer {
-                let trans_key = generate_transfer_key()?;
-                let server =
-                    ExpressDataServer::start("0.0.0.0:0", &trans_key, self.inbox_dir.clone())?;
-                let data_port = server.port();
-                let handshake =
-                    ExpressHandshake::server(data_port, trans_key, EXPRESS_DATA_CONNECTIONS);
-                self.send_express_frame(peer, now, &handshake.encode())?;
-                println!(
-                    "-> express handshake (TCP data port {data_port}, {EXPRESS_DATA_CONNECTIONS} connections)"
-                );
-                self.express_server = Some(server);
+                // Give the peer's callback thread a brief window to install SetSocketPacket
+                // before sending the first encrypted 81 04 Express handshake.
+                self.pending_handshake_at = Some(Instant::now() + Duration::from_millis(60));
             }
             return Ok(());
         }
 
-        // Unwrap outer 81 04 SocketPacket if present, else treat bytes as a bare channel fragment.
-        let inner = if bytes.get(..2) == Some(&[0x81, 0x04]) {
+        // SocketPacket::Unpack / FragmentUtils::Assemble uses a single transport_key layer:
+        // 81 04 for single-frame messages, 82 58 / 82 78 for fragmented messages.
+        let channel_bytes = if bytes.get(..2) == Some(&[0x81, 0x04]) {
             match socket_crypto::open(&self.transport_key, bytes) {
                 Ok(plaintext) => plaintext,
                 Err(error) => {
@@ -456,23 +468,21 @@ impl ChannelSocket {
                 }
             }
         } else {
-            bytes.to_vec()
-        };
-
-        let fragment = match socket_crypto::open_channel_fragment(&self.user_key, &inner) {
-            Ok(fragment) => fragment,
-            Err(error) => {
-                let header = inner.get(..4);
-                eprintln!(
-                    "<- channel message, {} bytes, inner header {header:02x?}: {error}",
-                    inner.len()
-                );
+            let fragment = match socket_crypto::open_channel_fragment(&self.transport_key, bytes) {
+                Ok(fragment) => fragment,
+                Err(error) => {
+                    let header = bytes.get(..4);
+                    eprintln!(
+                        "<- channel message, {} bytes, header {header:02x?}: {error}",
+                        bytes.len()
+                    );
+                    return Ok(());
+                }
+            };
+            let Some(assembled) = self.reassembler.push(fragment)? else {
                 return Ok(());
-            }
-        };
-
-        let Some(channel_bytes) = self.reassembler.push(fragment)? else {
-            return Ok(());
+            };
+            assembled
         };
         let Some(payload) = ChannelPayload::decode(&channel_bytes) else {
             eprintln!(
@@ -543,12 +553,17 @@ impl ChannelSocket {
             }
             SELECTOR_STREAM_SND => {
                 let send = StreamSend::decode(frame)?;
+                let filename = if send.filename.is_empty() {
+                    send.mime_type.as_str()
+                } else {
+                    send.filename.as_str()
+                };
                 println!(
                     "<- express stream {} ({:?}, {} bytes, mime {:?})",
-                    send.stream_id, send.filename, send.content_length, send.mime_type
+                    send.stream_id, filename, send.content_length, send.mime_type
                 );
                 if let Some(server) = &self.express_server {
-                    server.start_receive(send.stream_id, &send.filename)?;
+                    server.start_receive(send.stream_id, filename)?;
                     let begin = StreamRcvBegin {
                         stream_id: send.stream_id,
                         mode: 2,
@@ -645,6 +660,38 @@ impl ChannelSocket {
         Ok(())
     }
 
+    fn send_channel_frame(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        channel_frame: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Single-layer SocketPacket framing (matches SocketPacket::Pack + FragmentUtils::Assemble):
+        // use 81 04 when the ChannelFrame fits within peer_mtu, otherwise 82 58 fragments.
+        if channel_frame.len() + 32 <= self.peer_mtu.min(usize::from(u16::MAX)) {
+            let outer = socket_crypto::seal(&self.transport_key, channel_frame)?;
+            send(
+                &self.socket,
+                peer,
+                self.endpoint.send_datagrams(&outer, now)?,
+            )?;
+        } else {
+            let fragments = socket_crypto::seal_channel_fragments(
+                &self.transport_key,
+                channel_frame,
+                self.peer_mtu,
+            )?;
+            for fragment in fragments {
+                send(
+                    &self.socket,
+                    peer,
+                    self.endpoint.send_datagrams(&fragment, now)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn send_clip_packet(
         &mut self,
         peer: SocketAddr,
@@ -656,17 +703,7 @@ impl ChannelSocket {
             message_type: CLIP_MESSAGE_TYPE,
         }
         .encode();
-        let fragments =
-            socket_crypto::seal_channel_fragments(&self.user_key, &channel_frame, self.peer_mtu)?;
-        for fragment in fragments {
-            let outer = socket_crypto::seal(&self.transport_key, &fragment)?;
-            send(
-                &self.socket,
-                peer,
-                self.endpoint.send_datagrams(&outer, now)?,
-            )?;
-        }
-        Ok(())
+        self.send_channel_frame(peer, now, &channel_frame)
     }
 
     fn send_express_frame(
@@ -676,17 +713,7 @@ impl ChannelSocket {
         express_bytes: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let channel_frame = ChannelPayload::Bytes(express_bytes.to_vec()).encode();
-        let fragments =
-            socket_crypto::seal_channel_fragments(&self.user_key, &channel_frame, self.peer_mtu)?;
-        for fragment in fragments {
-            let outer = socket_crypto::seal(&self.transport_key, &fragment)?;
-            send(
-                &self.socket,
-                peer,
-                self.endpoint.send_datagrams(&outer, now)?,
-            )?;
-        }
-        Ok(())
+        self.send_channel_frame(peer, now, &channel_frame)
     }
 }
 
@@ -1019,15 +1046,14 @@ fn open_channel_socket(
     let mut body = vec![1, 1];
     body.extend_from_slice(&key.seal(&plaintext)?);
     let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-    let user_key_bytes = socket_crypto::derive_user_key(&request.initiator_random, &random);
     let channel = ChannelSocket {
         socket,
         endpoint: Endpoint::new(),
         transport_key: RecordKey::new(&request.transport_key),
-        user_key: RecordKey::new(&user_key_bytes),
         remote: None,
         service_kind,
         negotiated: false,
+        pending_handshake_at: None,
         peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
         receive_files,
         auto_accept,
@@ -1360,11 +1386,6 @@ mod tests {
             .unwrap();
         let mut phone_ch_ep = Endpoint::new();
         let transport_key = RecordKey::new(&port_req.transport_key);
-        let user_key = RecordKey::new(&socket_crypto::derive_user_key(
-            &port_req.initiator_random,
-            &port_resp.responder_random,
-        ));
-        let mut phone_frag_reasm = FragmentReassembler::new();
 
         let mut channel_pump = |outgoing: Option<&[u8]>, now: &mut u32| -> Vec<Vec<u8>> {
             *now += 10;
@@ -1408,13 +1429,21 @@ mod tests {
         }
         .encode();
         let ch_msgs = channel_pump(Some(&neg), &mut now);
-        assert_eq!(ch_msgs.len(), 2);
+        assert_eq!(ch_msgs.len(), 1);
         let neg_resp = SocketNegotiationResponse::decode(&ch_msgs[0]).unwrap();
         assert_eq!(neg_resp.channel_id, PROBE_CHANNEL_ID);
 
-        let hs_inner = socket_crypto::open(&transport_key, &ch_msgs[1]).unwrap();
-        let hs_frag = socket_crypto::open_channel_fragment(&user_key, &hs_inner).unwrap();
-        let hs_ch_bytes = phone_frag_reasm.push(hs_frag).unwrap().unwrap();
+        // Wait for deferred Express TlvHandshake (~60ms)
+        let mut hs_raw = None;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(15));
+            let msgs = channel_pump(None, &mut now);
+            if let Some(first) = msgs.into_iter().next() {
+                hs_raw = Some(first);
+                break;
+            }
+        }
+        let hs_ch_bytes = socket_crypto::open(&transport_key, &hs_raw.unwrap()).unwrap();
         let ChannelPayload::Bytes(hs_express) = ChannelPayload::decode(&hs_ch_bytes).unwrap()
         else {
             panic!("expected ChannelPayload::Bytes");
@@ -1425,15 +1454,11 @@ mod tests {
 
         let send_express_from_phone = |express_raw: &[u8]| -> Vec<u8> {
             let cf = ChannelPayload::Bytes(express_raw.to_vec()).encode();
-            let frags = socket_crypto::seal_channel_fragments(&user_key, &cf, 65_000).unwrap();
-            assert_eq!(frags.len(), 1);
-            socket_crypto::seal(&transport_key, &frags[0]).unwrap()
+            socket_crypto::seal(&transport_key, &cf).unwrap()
         };
 
         let decode_express_from_mac = |raw: &[u8]| -> ExpressFrame<'static> {
-            let inner = socket_crypto::open(&transport_key, raw).unwrap();
-            let frag = socket_crypto::open_channel_fragment(&user_key, &inner).unwrap();
-            let ch = FragmentReassembler::new().push(frag).unwrap().unwrap();
+            let ch = socket_crypto::open(&transport_key, raw).unwrap();
             let ChannelPayload::Bytes(eb) = ChannelPayload::decode(&ch).unwrap() else {
                 panic!("expected Bytes");
             };

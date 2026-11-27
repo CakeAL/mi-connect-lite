@@ -52,7 +52,36 @@ pub(crate) struct Streamlet<'a> {
 }
 
 impl<'a> Streamlet<'a> {
-    pub(crate) fn parse(body: Option<Node<'a>>) -> Result<Self, AssemblyError> {
+    /// Decodes a decrypted `ExpressDataSocket` record payload.
+    ///
+    /// Supports both the live vendor zero-copy trailer layout
+    /// (`raw_data || TlvStreamlet(tag0="") || be16(tlv_len)`) and the legacy
+    /// inline layout (`TlvStreamlet` with payload inside tag 0). Returns
+    /// `Ok(None)` for non-streamlet Express frames.
+    pub(crate) fn decode_plaintext(plaintext: &'a [u8]) -> Result<Option<Self>, AssemblyError> {
+        if let Some((body_and_tlv, trailer)) = plaintext.split_last_chunk::<2>() {
+            let tlv_len = usize::from(u16::from_be_bytes(*trailer));
+            if tlv_len >= 10
+                && let Some(data_len) = body_and_tlv.len().checked_sub(tlv_len)
+                && let Ok(frame) = Frame::decode(&body_and_tlv[data_len..])
+            {
+                if frame.selector != STREAMLET {
+                    return Ok(None);
+                }
+                return Self::parse_with_external(frame.body, &body_and_tlv[..data_len]).map(Some);
+            }
+        }
+        let frame = Frame::decode(plaintext)?;
+        if frame.selector != STREAMLET {
+            return Ok(None);
+        }
+        Self::parse_with_external(frame.body, &[]).map(Some)
+    }
+
+    pub(crate) fn parse_with_external(
+        body: Option<Node<'a>>,
+        external_bytes: &'a [u8],
+    ) -> Result<Self, AssemblyError> {
         let mut known = [None; 4];
         for field in body.ok_or(AssemblyError::Streamlet)?.fields() {
             let field = field?;
@@ -63,11 +92,16 @@ impl<'a> Streamlet<'a> {
             }
         }
 
-        let [bytes, id, offset, status] = known;
-        let bytes = bytes
+        let [tag0_bytes, id, offset, status] = known;
+        let tag0_bytes = tag0_bytes
             .filter(|field| field.kind == 5)
             .ok_or(AssemblyError::Streamlet)?
             .value;
+        let bytes = if tag0_bytes.is_empty() && !external_bytes.is_empty() {
+            external_bytes
+        } else {
+            tag0_bytes
+        };
         let id = i32::from_be_bytes(number(id, 3)?);
         let offset = u64::try_from(i64::from_be_bytes(number(offset, 4)?))
             .map_err(|_| AssemblyError::Streamlet)?;
@@ -107,11 +141,9 @@ pub fn assemble(
         let mut records = RecordReader::new(capture);
         while let Some(record) = records.next_record()? {
             let plaintext = decoder.decode(&record.payload)?;
-            let frame = Frame::decode(&plaintext)?;
-            if frame.selector != STREAMLET {
+            let Some(streamlet) = Streamlet::decode_plaintext(&plaintext)? else {
                 continue;
-            }
-            let streamlet = Streamlet::parse(frame.body)?;
+            };
             if streamlet.id == stream_id {
                 ranges.accept(&streamlet, output)?;
             }
@@ -248,5 +280,26 @@ mod tests {
             Err(AssemblyError::Range(0))
         ));
         assert_eq!(output.into_inner(), b"\0\0llo");
+    }
+
+    #[test]
+    fn decodes_both_zero_copy_trailer_and_inline_streamlets() {
+        let trailer = mc_proto::express_frame::encode_streamlet_payload(35, 0, 5, b"hello");
+        let parsed = Streamlet::decode_plaintext(&trailer).unwrap().unwrap();
+        assert_eq!(parsed.id, 35);
+        assert_eq!(parsed.offset, 0);
+        assert_eq!(parsed.status, 5);
+        assert_eq!(parsed.bytes, b"hello");
+
+        let eof = mc_proto::express_frame::encode_streamlet_payload(35, 5, 0, &[]);
+        let parsed_eof = Streamlet::decode_plaintext(&eof).unwrap().unwrap();
+        assert_eq!(parsed_eof.id, 35);
+        assert_eq!(parsed_eof.offset, 5);
+        assert_eq!(parsed_eof.status, 0);
+        assert_eq!(parsed_eof.bytes, []);
+
+        let inline = mc_proto::express_frame::encode_streamlet(35, 0, 5, b"hello");
+        let parsed_inline = Streamlet::decode_plaintext(&inline).unwrap().unwrap();
+        assert_eq!(parsed_inline.bytes, b"hello");
     }
 }

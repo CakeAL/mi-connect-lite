@@ -373,13 +373,15 @@ pub struct ByteStreamChunk {
 
 impl ByteStreamChunk {
     /// Serializes one chunk as a `TlvExpressFrame` with selector `2`.
+    ///
+    /// Wire tag 2 is `has_more` (`1` when more chunks follow, `0` on the final chunk).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut group = GroupBuilder::new();
         group
             .i32(0, self.sn)
             .bytes(1, &self.data)
-            .i8(2, i8::from(self.is_last));
+            .i8(2, i8::from(!self.is_last));
         group.finish_one_of(SELECTOR_BYTE_STREAM)
     }
 
@@ -425,7 +427,7 @@ impl ByteStreamChunk {
             match field.tag {
                 0 => sn = Some(field.as_i32().ok_or(FrameError::InvalidFields)?),
                 1 => data = Some(field.as_bytes().ok_or(FrameError::InvalidFields)?.to_vec()),
-                2 => is_last = Some(field.as_i8().ok_or(FrameError::InvalidFields)? != 0),
+                2 => is_last = Some(field.as_i8().ok_or(FrameError::InvalidFields)? == 0),
                 _ => {}
             }
         }
@@ -456,15 +458,12 @@ impl ByteStreamReassembler {
 
     /// Feeds one chunk and returns `(sn, complete_bytes)` once `is_last` arrives.
     pub fn push(&mut self, chunk: &ByteStreamChunk) -> Result<Option<(i32, Vec<u8>)>, FrameError> {
-        if self.active_sn != Some(chunk.sn) {
-            self.active_sn = Some(chunk.sn);
-            self.buffer.clear();
-        }
         if self.buffer.len().saturating_add(chunk.data.len()) > Self::MAX_BYTES {
             self.active_sn = None;
             self.buffer.clear();
             return Err(FrameError::InvalidFields);
         }
+        self.active_sn = Some(chunk.sn);
         self.buffer.extend_from_slice(&chunk.data);
         if chunk.is_last {
             let sn = chunk.sn;
@@ -494,6 +493,9 @@ pub struct StreamSend {
 
 impl StreamSend {
     /// Serializes as a `TlvExpressFrame` with selector `3`.
+    ///
+    /// Wire tags observed on `HyperOS` / `miexpress`: tag 3 is MIME/type metadata,
+    /// tag 4 is `pkt_filename`, and tag 5 is extra metadata.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut group = GroupBuilder::new();
@@ -501,8 +503,8 @@ impl StreamSend {
             .i32(0, self.reserved)
             .i32(1, self.stream_id)
             .i64(2, self.content_length)
-            .bytes(3, self.filename.as_bytes())
-            .bytes(4, self.mime_type.as_bytes())
+            .bytes(3, self.mime_type.as_bytes())
+            .bytes(4, self.filename.as_bytes())
             .bytes(5, self.extra.as_bytes());
         group.finish_one_of(SELECTOR_STREAM_SND)
     }
@@ -526,11 +528,11 @@ impl StreamSend {
                 2 => content_length = field.as_i64().ok_or(FrameError::InvalidFields)?,
                 3 => {
                     let bytes = field.as_bytes().ok_or(FrameError::InvalidFields)?;
-                    filename = String::from_utf8_lossy(bytes).into_owned();
+                    mime_type = String::from_utf8_lossy(bytes).into_owned();
                 }
                 4 => {
                     let bytes = field.as_bytes().ok_or(FrameError::InvalidFields)?;
-                    mime_type = String::from_utf8_lossy(bytes).into_owned();
+                    filename = String::from_utf8_lossy(bytes).into_owned();
                 }
                 5 => {
                     let bytes = field.as_bytes().ok_or(FrameError::InvalidFields)?;
@@ -630,7 +632,7 @@ impl StreamRcvEnd {
     }
 }
 
-/// Encodes one `TlvStreamlet` (selector 256) frame for the Express TCP data plane.
+/// Encodes one `TlvStreamlet` (selector 256) frame with inline bytes in tag 0.
 ///
 /// `status > 0` carries `bytes.len()`; `status == 0` marks EOF at `offset`.
 #[must_use]
@@ -642,6 +644,24 @@ pub fn encode_streamlet(stream_id: i32, offset: i64, status: i32, bytes: &[u8]) 
         .i64(2, offset)
         .i32(3, status);
     group.finish_one_of(SELECTOR_STREAMLET)
+}
+
+/// Encodes one `ExpressDataSocket` plaintext record in vendor zero-copy trailer format:
+/// `raw_data || TlvStreamlet(tag0="") || be16(tlv_len)`.
+///
+/// Matches `miexpress::channel::ExpressDataSocket::EncProc` / `DecProc`, where a
+/// 2 MiB chunk yields `2_097_152 + 66 + 2 = 2_097_220` plaintext bytes (+ 28B AES-GCM
+/// overhead = `0x200060` wire bytes) and an EOF marker yields `68` plaintext bytes
+/// (`96` wire bytes).
+#[must_use]
+pub fn encode_streamlet_payload(stream_id: i32, offset: i64, status: i32, bytes: &[u8]) -> Vec<u8> {
+    let tlv = encode_streamlet(stream_id, offset, status, &[]);
+    let tlv_len = u16::try_from(tlv.len()).expect("empty-data TlvStreamlet fits in u16");
+    let mut out = Vec::with_capacity(bytes.len() + tlv.len() + 2);
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(&tlv);
+    out.extend_from_slice(&tlv_len.to_be_bytes());
+    out
 }
 
 #[cfg(test)]
@@ -726,6 +746,19 @@ mod tests {
             assembled = reassembler.push(&chunk).unwrap();
         }
         assert_eq!(assembled, Some((1, payload)));
+    }
+
+    #[test]
+    fn encodes_vendor_zero_copy_streamlet_payload_sizes() {
+        // Observed in live Xiaomi 15 & macOS captures:
+        // 2 MiB chunk -> 2_097_152 + 66 + 2 = 2_097_220 plaintext (+28B GCM = 0x200060).
+        let chunk = encode_streamlet_payload(35, 0, 2 * 1024 * 1024, &vec![0xab; 2 * 1024 * 1024]);
+        assert_eq!(chunk.len(), 2_097_220);
+        assert_eq!(&chunk[chunk.len() - 2..], &66_u16.to_be_bytes());
+        // EOF marker -> 0 + 66 + 2 = 68 plaintext (+28B GCM = 96).
+        let eof = encode_streamlet_payload(35, 4_207_419, 0, &[]);
+        assert_eq!(eof.len(), 68);
+        assert_eq!(&eof[eof.len() - 2..], &66_u16.to_be_bytes());
     }
 
     #[test]
