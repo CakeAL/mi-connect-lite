@@ -163,6 +163,24 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "native-serve" => {
+            if let Err(error) = native_serve_command(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "native-send" => {
+            if let Err(error) = native_send_command(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "native-clipboard" => {
+            if let Err(error) = native_clipboard_command(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "express-extract" => {
             let result = match &args[1..] {
                 [key, id, output, captures @ ..] if !captures.is_empty() => {
@@ -401,7 +419,21 @@ fn print_help() {
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
     println!(
-        "    receive-probe --did ID [--peer IP] [--reply-offer | --confirm-link] [--clone FILE] [--port N] [--seconds N]"
+        "    native-serve [--dir PATH] [--did ID] [--name NAME] [--port N] [--peer IP] [--no-clipboard]"
+    );
+    println!(
+        "                run the independent native Lyra receiver + clipboard bridge (no Xiaomi app needed)"
+    );
+    println!(
+        "    native-send [--to <did|name|ip:port>] [--did ID] [--name NAME] [--timeout N] <file>..."
+    );
+    println!("                send files over native Lyra / miexpress without the Xiaomi app");
+    println!(
+        "    native-clipboard [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]"
+    );
+    println!("                run bidirectional native clipboard sync with a Lyra peer");
+    println!(
+        "    receive-probe --did ID [--peer IP] [--reply-offer | --confirm-link | --receive] [--dir PATH] [--clone FILE] [--port N] [--seconds N]"
     );
     println!("    express-extract KEY_FILE STREAM_ID OUTPUT CAPTURE ... recover a captured file");
     println!("    express-frame <file>   inspect a plaintext Express TLV frame");
@@ -2144,14 +2176,20 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         return Err("--peer needs a phone IPv4 address".into());
     }
     let peer = peer.map(|value| value.parse()).transpose()?;
-    let mode = if args.iter().any(|arg| arg == "--confirm-link") {
+    let mode = if args.iter().any(|arg| arg == "--receive") {
+        receive_probe::OfferMode::ReceiveFiles
+    } else if args.iter().any(|arg| arg == "--confirm-link") {
         receive_probe::OfferMode::ConfirmLink
     } else if args.iter().any(|arg| arg == "--reply-offer") {
         receive_probe::OfferMode::ExchangeKeys
     } else {
         receive_probe::OfferMode::Observe
     };
-    if mode != receive_probe::OfferMode::Observe && peer.is_none() {
+    if matches!(
+        mode,
+        receive_probe::OfferMode::ExchangeKeys | receive_probe::OfferMode::ConfirmLink
+    ) && peer.is_none()
+    {
         return Err(
             "--reply-offer and --confirm-link require an explicit --peer IPv4 address".into(),
         );
@@ -2159,14 +2197,154 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let name = flag_value(args, "--name").unwrap_or_else(|| "mcl".to_owned());
     let port = flag_value(args, "--port").map_or(Ok(0), |value| value.parse::<u16>())?;
     let duration = Duration::from_secs(flag_seconds(args)?);
-    receive_probe::run(
-        template.as_deref().map(std::path::Path::new),
-        DidShort::parse(&did)?,
-        &name,
-        peer.map(std::net::IpAddr::V4),
+    let inbox_dir = flag_value(args, "--dir").map_or_else(
+        || config::Config::default().receive_directory(),
+        std::path::PathBuf::from,
+    );
+    let auto_accept = !args.iter().any(|arg| arg == "--no-auto-accept");
+    let clipboard = !args.iter().any(|arg| arg == "--no-clipboard")
+        && mode == receive_probe::OfferMode::ReceiveFiles;
+    receive_probe::run_with_options(&receive_probe::ReceiveOptions {
+        template: template.as_deref().map(std::path::Path::new),
+        identity: DidShort::parse(&did)?,
+        name: &name,
+        phone: peer.map(std::net::IpAddr::V4),
+        port,
+        duration: Some(duration),
+        offer_mode: mode,
+        inbox_dir,
+        auto_accept,
+        clipboard,
+    })
+}
+
+/// Runs the standalone native Lyra file receiver and clipboard bridge without any vendor SDK.
+fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = load_config(args)?;
+    let did = match flag_value(args, "--did") {
+        Some(raw) => DidShort::parse(&raw)?,
+        None => config.device_id()?,
+    };
+    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let peer = flag_value(args, "--peer")
+        .map(|value| value.parse::<std::net::Ipv4Addr>())
+        .transpose()?
+        .map(std::net::IpAddr::V4);
+    let port = flag_value(args, "--port").map_or(Ok(0), |value| value.parse::<u16>())?;
+    let duration = flag_value(args, "--seconds")
+        .map(|raw| raw.parse::<u64>())
+        .transpose()?
+        .map(Duration::from_secs);
+    let inbox_dir = flag_value(args, "--dir")
+        .map_or_else(|| config.receive_directory(), std::path::PathBuf::from);
+    let auto_accept = !args.iter().any(|arg| arg == "--no-auto-accept");
+    let clipboard = !args.iter().any(|arg| arg == "--no-clipboard");
+    receive_probe::run_with_options(&receive_probe::ReceiveOptions {
+        template: None,
+        identity: did,
+        name: &name,
+        phone: peer,
         port,
         duration,
-        mode,
+        offer_mode: receive_probe::OfferMode::ReceiveFiles,
+        inbox_dir,
+        auto_accept,
+        clipboard,
+    })
+}
+
+/// Resolves `--to <did|name|ip:port>` either directly or via `_lyra-mdns._udp` discovery.
+fn resolve_native_peer(
+    identity: DidShort,
+    target: Option<&str>,
+    discovery_timeout: Duration,
+) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+    if let Some(raw) = target
+        && let Ok(addr) = raw.parse::<std::net::SocketAddr>()
+    {
+        return Ok(addr);
+    }
+    let (label, addr) = native_send::discover_peer(identity, target, discovery_timeout)?;
+    println!("Discovered Lyra peer {label} at {addr}");
+    Ok(addr)
+}
+
+/// Sends one or more local files over the independent native Lyra / miexpress stack.
+fn native_send_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = load_config(args)?;
+    let identity = match flag_value(args, "--did") {
+        Some(raw) => DidShort::parse(&raw)?,
+        None => config.device_id()?,
+    };
+    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let target = flag_value(args, "--to");
+    let timeout = Duration::from_secs(
+        flag_value(args, "--timeout")
+            .map(|raw| raw.parse::<u64>())
+            .transpose()?
+            .unwrap_or(120),
+    );
+
+    let mut files = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--to" | "--did" | "--name" | "--timeout" | "--config" => {
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option `{other}`").into());
+            }
+            path => {
+                files.push(std::path::PathBuf::from(path));
+                i += 1;
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(
+            "usage: mcl native-send [--to <did|name|ip:port>] [--timeout N] <file>...".into(),
+        );
+    }
+    let peer = resolve_native_peer(identity, target.as_deref(), Duration::from_secs(5))?;
+    let report = native_send::send_files(&native_send::SendOptions {
+        identity,
+        name,
+        peer,
+        files,
+        timeout,
+    })?;
+    println!(
+        "Sent {} file(s) ({} bytes, task {})",
+        report.files_sent, report.total_bytes, report.task_id
+    );
+    Ok(())
+}
+
+/// Runs native bidirectional clipboard synchronization with a discovered or pinned peer.
+fn native_clipboard_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = load_config(args)?;
+    let identity = match flag_value(args, "--did") {
+        Some(raw) => DidShort::parse(&raw)?,
+        None => config.device_id()?,
+    };
+    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let target = flag_value(args, "--to");
+    let duration = flag_value(args, "--seconds")
+        .map(|raw| raw.parse::<u64>())
+        .transpose()?
+        .map(Duration::from_secs);
+    let peer = resolve_native_peer(identity, target.as_deref(), Duration::from_secs(5))?;
+    let stop = hyperconnect::install_signal_flag().map_err(std::io::Error::other)?;
+    native_send::sync_clipboard(
+        &native_send::ClipboardSyncOptions {
+            identity,
+            name,
+            peer,
+            duration,
+            timeout: Duration::from_secs(15),
+        },
+        &stop,
     )
 }
 
