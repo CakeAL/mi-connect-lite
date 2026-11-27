@@ -17,6 +17,7 @@
 pub mod account;
 pub mod device_key;
 pub mod dm;
+pub mod logical_crypto;
 pub mod pake;
 pub mod pake_message;
 pub mod passport;

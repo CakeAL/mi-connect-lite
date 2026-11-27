@@ -800,6 +800,7 @@ dependencies = [
  "p256",
  "plist",
  "rand_core 0.6.4",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "security-framework",
