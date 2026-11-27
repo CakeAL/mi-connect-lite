@@ -9,13 +9,17 @@ use std::time::{Duration, Instant};
 use mc_discovery::responder::Responder;
 use mc_identity::logical_crypto::RecordKey;
 use mc_proto::announce::{self, Announcement, FileAuthRequest};
+use mc_proto::channel::{self, PortRequest};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::ComputerAdvert;
 use mc_proto::express::{AppId, FILE_TRANSFER_SERVICE, ServiceName};
 use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::kcp::Segment;
 use mc_proto::logical::{self, ConnectionRequest};
 use mc_proto::pb::Field;
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
+use mc_transport::link::{Envelope, KIND_ENCRYPTED};
+use ring::rand::{SecureRandom as _, SystemRandom};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,6 +71,8 @@ pub fn run(
                 || session.flush(&socket, started).is_err()
             {
                 link = None;
+            } else {
+                session.poll_channel_socket();
             }
         }
         let (length, from) = match socket.recv_from(&mut buffer) {
@@ -116,6 +122,7 @@ pub fn run(
                 remote: from,
                 last_seen: Instant::now(),
                 offer: OfferStage::Idle,
+                channel_socket: None,
             });
         }
     }
@@ -129,6 +136,7 @@ struct Link {
     remote: SocketAddr,
     last_seen: Instant,
     offer: OfferStage,
+    channel_socket: Option<UdpSocket>,
 }
 
 enum OfferStage {
@@ -139,6 +147,7 @@ enum OfferStage {
         transaction: u64,
         key: Box<RecordKey>,
         response_sent: bool,
+        port_request: Option<PortRequest>,
     },
 }
 
@@ -178,7 +187,7 @@ impl Link {
                 println!("<- kind 17 control, {} bytes", message.bytes.len());
             }
             return Ok(true);
-        } else if message.kind == Some(41) {
+        } else if message.kind == Some(KIND_ENCRYPTED) {
             println!(
                 "<- kind 41 encrypted control, {} bytes",
                 message.bytes.len()
@@ -231,6 +240,7 @@ impl Link {
                         transaction,
                         key: Box::new(key),
                         response_sent: false,
+                        port_request: None,
                     },
                     "fresh public key",
                     announce::build_file_key_response(
@@ -245,27 +255,43 @@ impl Link {
                     transaction: expected,
                     key,
                     response_sent,
+                    port_request,
                 },
                 _,
             ) if *expected == transaction => {
-                if frame
-                    .protected_body
-                    .as_deref()
-                    .is_some_and(|body| inspect_protected(key, body, *response_sent))
-                    && mode == OfferMode::ConfirmLink
-                {
-                    let response = key.seal(&logical::connection_response(0, &[]))?;
-                    let reply = announce::wrap_protected(transaction, &response);
-                    send(
-                        socket,
-                        self.remote,
-                        self.endpoint.send_datagrams(&reply, now)?,
-                    )?;
-                    *response_sent = true;
-                    println!(
-                        "-> protected logical connection response ({} bytes)",
-                        reply.len()
-                    );
+                let Some(body) = frame.protected_body.as_deref() else {
+                    return Ok(());
+                };
+                match inspect_protected(key, body, *response_sent) {
+                    ProtectedFrame::Request(request) if mode == OfferMode::ConfirmLink => {
+                        *port_request = inspect_port_request(&request.private_data);
+                        let response = key.seal(&logical::connection_response(0, &[]))?;
+                        let reply = announce::wrap_protected(transaction, &response);
+                        send(
+                            socket,
+                            self.remote,
+                            self.endpoint.send_datagrams(&reply, now)?,
+                        )?;
+                        *response_sent = true;
+                        println!(
+                            "-> protected logical connection response ({} bytes)",
+                            reply.len()
+                        );
+                    }
+                    ProtectedFrame::Accepted if let Some(request) = port_request.take() => {
+                        let (channel_socket, reply) = open_channel_socket(key, &request)?;
+                        send(
+                            socket,
+                            self.remote,
+                            self.endpoint.send_datagrams(&reply, now)?,
+                        )?;
+                        println!(
+                            "-> protected channel response, listening on UDP {}",
+                            channel_socket.local_addr()?.port()
+                        );
+                        self.channel_socket = Some(channel_socket);
+                    }
+                    _ => {}
                 }
                 return Ok(());
             }
@@ -293,28 +319,85 @@ impl Link {
         )?;
         Ok(())
     }
+
+    fn poll_channel_socket(&mut self) {
+        let Some(socket) = &self.channel_socket else {
+            return;
+        };
+        let mut buffer = [0; 4096];
+        match socket.recv_from(&mut buffer) {
+            Ok((len, peer)) if peer.ip() == self.remote.ip() => {
+                println!("<- phone sent {len} bytes on the negotiated UDP port");
+                if let Ok((segment, _)) = Segment::parse(&buffer[..len]) {
+                    println!("<- channel transport command {:?}", segment.command);
+                }
+                self.channel_socket = None;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => {
+                eprintln!("<- channel socket: {error}");
+                self.channel_socket = None;
+            }
+        }
+    }
 }
 
-fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> bool {
+enum ProtectedFrame {
+    Request(ConnectionRequest),
+    Accepted,
+    Ignore,
+}
+
+fn inspect_port_request(private_data: &[u8]) -> Option<PortRequest> {
+    match PortRequest::from_user_info(private_data) {
+        Ok(Some(request)) => {
+            println!(
+                "<- embedded port request for peer channel {}",
+                request.peer_channel
+            );
+            Some(request)
+        }
+        Ok(None) => {
+            println!("<- no embedded port request");
+            None
+        }
+        Err(error) => {
+            eprintln!("<- channel port request: {error}");
+            None
+        }
+    }
+}
+
+fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> ProtectedFrame {
     let plaintext = match key.open(body) {
         Ok(plaintext) => plaintext,
         Err(error) => {
             eprintln!("<- could not open protected logical frame: {error}");
-            return false;
+            return ProtectedFrame::Ignore;
         }
     };
     if response_sent {
-        match logical::response_ack_status(&plaintext) {
-            Ok(status) => println!("<- authenticated logical acknowledgement, status {status}"),
-            Err(error) => eprintln!("<- unexpected authenticated frame: {error}"),
-        }
-        return false;
+        return match logical::response_ack_status(&plaintext) {
+            Ok(status) => {
+                println!("<- authenticated logical acknowledgement, status {status}");
+                if status == 0 {
+                    ProtectedFrame::Accepted
+                } else {
+                    ProtectedFrame::Ignore
+                }
+            }
+            Err(error) => {
+                eprintln!("<- unexpected authenticated frame: {error}");
+                ProtectedFrame::Ignore
+            }
+        };
     }
     let request = match ConnectionRequest::decode(&plaintext) {
         Ok(request) => request,
         Err(error) => {
             eprintln!("<- invalid authenticated logical request: {error}");
-            return false;
+            return ProtectedFrame::Ignore;
         }
     };
     println!(
@@ -323,7 +406,33 @@ fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> bool 
         plaintext.len(),
         request.private_data.len()
     );
-    ServiceName::parse(&request.service).is_some_and(|name| is_file_service(&name))
+    if ServiceName::parse(&request.service).is_some_and(|name| is_file_service(&name)) {
+        ProtectedFrame::Request(request)
+    } else {
+        ProtectedFrame::Ignore
+    }
+}
+
+fn open_channel_socket(
+    key: &RecordKey,
+    request: &PortRequest,
+) -> Result<(UdpSocket, Vec<u8>), Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+    socket.set_nonblocking(true)?;
+    let mut random = [0; 32];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| io::Error::other("could not generate the channel random value"))?;
+    let plaintext = channel::port_response(
+        request.peer_channel,
+        1,
+        socket.local_addr()?.port(),
+        &random,
+    );
+    let mut body = vec![1, 1];
+    body.extend_from_slice(&key.seal(&plaintext)?);
+    let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+    Ok((socket, packet))
 }
 
 fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Result<()> {

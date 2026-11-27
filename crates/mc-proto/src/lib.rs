@@ -25,6 +25,7 @@
 //! ```
 
 pub mod announce;
+pub mod channel;
 pub mod checksum;
 pub mod did;
 pub mod discovery;

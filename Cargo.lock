@@ -749,6 +749,7 @@ dependencies = [
  "mc-identity",
  "mc-proto",
  "mc-transport",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
