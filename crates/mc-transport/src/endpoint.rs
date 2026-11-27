@@ -114,6 +114,14 @@ pub enum EndpointError {
     Fragment(String),
 }
 
+/// Headers that carry a big-endian 16-bit total frame length at bytes `2..4`:
+/// standard version-4 Lyra envelopes (including `81 04` `SocketPacket`) and
+/// `FragmentUtils` channel fragments (`82 58` / `82 78` / `82 18` / `82 38`).
+const fn is_fragmentable_header(kind: u8, version: u8) -> bool {
+    version == crate::link::VERSION
+        || (kind == 0x82 && matches!(version, 0x58 | 0x78 | 0x18 | 0x38))
+}
+
 /// One end of a link.
 #[derive(Debug)]
 pub struct Endpoint {
@@ -241,9 +249,9 @@ impl Endpoint {
             // Only the first fragment of a message can be a head, and a real
             // envelope carries version 4 — which keeps arbitrary continuation
             // bytes from being mistaken for one.
-            let declared_total = if self.reassembler.is_empty() {
+            let declared_total = if self.reassembler.is_empty() && fragment > 0 {
                 Envelope::peek_header(&payload)
-                    .filter(|(_, version, _)| *version == crate::link::VERSION)
+                    .filter(|(kind, version, _)| is_fragmentable_header(*kind, *version))
                     .map(|(_, _, total)| total)
                     .filter(|total| *total > payload.len())
             } else {
@@ -313,8 +321,8 @@ impl Endpoint {
         if message.len() <= MAX_MESSAGE {
             self.session.send(message)?;
         } else {
-            if !Envelope::peek_header(message).is_some_and(|(_, version, total)| {
-                version == crate::link::VERSION && total == message.len()
+            if !Envelope::peek_header(message).is_some_and(|(kind, version, total)| {
+                is_fragmentable_header(kind, version) && total == message.len()
             }) {
                 return Err(EndpointError::InvalidFragmentEnvelope);
             }

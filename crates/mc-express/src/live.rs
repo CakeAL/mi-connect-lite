@@ -20,13 +20,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use mc_proto::express_frame::{Frame, encode_streamlet};
+use mc_proto::express_frame::encode_streamlet_payload;
 use ring::digest::{Context, SHA256};
 use ring::rand::{SecureRandom as _, SystemRandom};
 
 use crate::crypto::{CryptoError, PayloadDecoder, PayloadEncoder};
 use crate::ingress::{IngressError, RecordReader};
-use crate::stream::{AssemblyError, Ranges, STREAMLET, Streamlet};
+use crate::stream::{AssemblyError, Ranges, Streamlet};
 
 /// Default chunk size used by `ExpressDataClient` (2 MiB, matching the
 /// `0x200060` Express record envelope).
@@ -365,19 +365,46 @@ fn connection_worker(
             {
                 continue;
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(IngressError::Read {
+                part: "header",
+                source,
+            }) if matches!(
+                source.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+            {
+                break;
+            }
+            Err(error) => {
+                eprintln!("<- express TCP record read error: {error}");
+                break;
+            }
         };
-        let Ok(plaintext) = decoder.decode(&record.payload) else {
-            continue;
+        let plaintext = match decoder.decode(&record.payload) {
+            Ok(plaintext) => plaintext,
+            Err(error) => {
+                eprintln!(
+                    "<- express TCP decrypt error ({} bytes, hdr {:02x?}): {error}",
+                    record.payload.len(),
+                    record.header
+                );
+                continue;
+            }
         };
-        let Ok(frame) = Frame::decode(&plaintext) else {
-            continue;
-        };
-        if frame.selector != STREAMLET {
-            continue;
-        }
-        let Ok(streamlet) = Streamlet::parse(frame.body) else {
-            continue;
+        let streamlet = match Streamlet::decode_plaintext(&plaintext) {
+            Ok(Some(streamlet)) => streamlet,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!(
+                    "<- express TCP streamlet decode error ({} bytes, head {:02x?}): {error}",
+                    plaintext.len(),
+                    plaintext.get(..16)
+                );
+                continue;
+            }
         };
         if let Ok(mut guard) = state.lock() {
             guard.accept_streamlet(&streamlet);
@@ -434,7 +461,7 @@ impl ExpressDataClient {
             let status = i32::try_from(read).map_err(|_| LiveError::State("chunk exceeds i32"))?;
             let signed_offset =
                 i64::try_from(offset).map_err(|_| LiveError::State("offset exceeds i64"))?;
-            let frame = encode_streamlet(stream_id, signed_offset, status, &buffer[..read]);
+            let frame = encode_streamlet_payload(stream_id, signed_offset, status, &buffer[..read]);
             let record = self.encoder.encode_record(&frame)?;
             self.write_record(&record)?;
             offset = offset
@@ -444,7 +471,7 @@ impl ExpressDataClient {
 
         let signed_end =
             i64::try_from(offset).map_err(|_| LiveError::State("final offset exceeds i64"))?;
-        let eof_frame = encode_streamlet(stream_id, signed_end, 0, &[]);
+        let eof_frame = encode_streamlet_payload(stream_id, signed_end, 0, &[]);
         let eof_record = self.encoder.encode_record(&eof_frame)?;
         self.write_record(&eof_record)?;
 
