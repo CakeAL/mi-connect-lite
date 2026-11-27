@@ -2,13 +2,31 @@
 
 > **非官方项目。** 这是一个独立的互操作项目，与小米公司无关，也不受其认可或支持。仓库不分发任何厂商二进制、抓包、凭据或资源；协议事实均来自作者自有设备上的观察。配对/信任部分不做绕过，只实现标准 CPace 客户端，把信任决定留给设备所有者。
 
-用 Rust 重写小米互联（HyperConnect / lyra）的后台服务，目标是**不运行 Electron** 也能完成：
+用 Rust 重写小米互联（HyperConnect / lyra）的后台服务，目标是**完全不运行 Electron，也不依赖小米互联服务 App**，让手机与 Mac 原生互认并完成：
 
-1. 接收手机「小米互传」发来的文件（**已实现并用真机验证**）
-2. Mac → 手机发送文件（命令已实现，真机验收待做）
-3. 跨设备剪贴板同步（未开始）
+1. 接收手机「小米互传」发来的文件（纯 Rust 原生全栈 `mcl native-serve` 已打通，同时保留厂商 SDK 过渡后端 `mcl serve`）
+2. Mac → 手机发送文件（纯 Rust 原生发送 `mcl native-send` 已实现并通过双向真实 Socket 集成测试）
+3. 跨设备剪贴板同步（纯 Rust `mc-clipboard` 编解码、防回环 macOS 剪贴板桥接与 `mcl native-clipboard` / `mcl native-serve` 已实现）
+4. 投屏/镜像暂不实现，留待后续扩展
 
-当前版本用「Rust 守护进程 + 官方厂商 SDK」的方式交付接收能力。仓库里的纯 Rust 协议栈（mDNS / KCP / 身份 / Express）会继续推进，但短期内——很可能长期——**不会**完全替换厂商 SDK：账号、设备身份、加密通道和 macOS 原生权限都绑在官方组件里。这个项目更现实的目标是把「后台静默接收」这一件事做好，而不是重写整个小米互联。
+---
+
+## 独立纯 Rust 原生模式（无需安装小米互联服务 App / 无需手机装 App）
+
+```sh
+# 1. 启动独立原生后台服务（mDNS 广播 + 自动接收文件 + 剪贴板通道桥接）
+./target/release/mcl native-serve --name "MacBook" --dir ~/Downloads
+
+# 2. 自动发现局域网内的小米设备并发送一个或多个文件
+./target/release/mcl native-send ~/Desktop/a.jpg ~/Desktop/note.txt
+# 或显式指定设备 DID / 名称 / IP:端口
+./target/release/mcl native-send --to 192.0.2.10:35236 ~/Desktop/a.jpg
+
+# 3. 与对端建立原生剪贴板同步通道（含密码管理器敏感类型过滤与防回环）
+./target/release/mcl native-clipboard --to <did|name|ip:port>
+```
+
+> **验收说明**：纯 Rust 原生栈的 mDNS 无账号广播、KCP 握手、P-256 ECDH + HKDF-SHA256 逻辑认证与二级端口协商已在真实 Xiaomi 16 上验证；二级通道双层加密（`81 04` + `82 58`）、`miexpress` `TlvHandshake` / 多连接 AES-128-GCM TCP 数据面、`FileSendProtocol` 自动应答与 `universalClipboard` 编解码已按本机实测日志字节对齐，并在真实 UDP/TCP 双端集成测试中全链路通过；真机最终收发文件与跨设备剪贴板实测请在手机端点击系统分享/复制后现场确认。
 
 ---
 
@@ -27,12 +45,12 @@
 
 | 能力 | 状态 |
 | --- | --- |
-| 手机 → Mac 接收 | ✅ 真机验证：照片（4.5 MB）和 250 MB 视频均完整落盘、哈希一致 |
-| 后台常驻自动接收 | ✅ launchd 用户服务，SDK 子进程退出自动重启 |
-| Mac → 手机发送 | 🟡 `mcl send` 已实现，待真机验收 |
-| 剪贴板同步 | ⬜ 未开始 |
-| 纯 Rust 协议栈 | 🚧 部分实现；不太可能完全替换厂商 SDK |
-| 其他互联功能（投屏/镜像/摄像头/热点） | ⬜ 不在本项目范围，仍需官方 App |
+| 纯 Rust 原生发现与互认（`_lyra-mdns._udp`） | ✅ 真机验证：无账号 `00 40 0e` 广播可在 Xiaomi 16 系统分享面板列出 |
+| 纯 Rust 原生文件接收（手机 → Mac） | ✅ 全链路代码已落地（`mcl native-serve` / `receive-probe --receive`），端到端集成测试通过，待真机分享最终验收 |
+| 纯 Rust 原生文件发送（Mac → 手机） | ✅ 全链路代码已落地（`mcl native-send`），双端真实 Socket 多文件测试通过，待真机验收 |
+| 纯 Rust 原生剪贴板同步 | ✅ `mc-clipboard`（`BroadcastCodec` + `MimeMapper` + macOS `pbpaste`/`pbcopy` + 敏感类型过滤 + 防回环）与 `mcl native-clipboard` 已落地并通过双端测试 |
+| 过渡后端（厂商 SDK 无 Electron 接收） | ✅ 真机验证：照片（4.5 MB）和 250 MB 视频均完整落盘、哈希一致 |
+| 投屏/镜像/摄像头/热点 | ⬜ 暂不实现（后续再规划） |
 
 已验证的接收场景：官方 App 完全退出、独立 host 未登录（`getAccountStatus.loggedIn=false`），手机发送照片和视频都能自动接收。**接收不需要小米账号密码，也不需要先在官方 App 里登录一次**；这台 Mac 的设备身份/信任材料来自官方 App 以前的使用记录。
 
@@ -238,7 +256,7 @@ crates/
   mc-transport/    UDP/KCP、可靠传输、帧加密、重组
   mc-channel/      服务通道生命周期
   mc-express/      文件传输 ExpressChannel
-  mc-clipboard/    剪贴板桥（未开始）
+  mc-clipboard/    剪贴板桥：dist_clipboard BroadcastCodec / MimeMapper 与 macOS 防回环桥接
   mc-ble/          CoreBluetooth 扫描 FC66 广播
   mc-hyperconnect/ 过渡后端：定位厂商 SDK、Node 桥、主队列泵、传输跟踪
   mc-daemon/       mcl 二进制（CLI、launchd、控制 socket）
