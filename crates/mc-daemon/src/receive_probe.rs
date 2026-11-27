@@ -1,20 +1,35 @@
-//! Native-share discovery and the phone-initiated physical link.
+//! Native-share discovery, phone-initiated physical link, and end-to-end
+//! native `miLyraShareTransfer` / `miexpress` file receiving.
 
+use std::fmt::Write as _;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mc_discovery::responder::Responder;
+use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
 use mc_identity::logical_crypto::RecordKey;
+use mc_identity::socket_crypto::{self, FragmentReassembler};
 use mc_proto::announce::{self, Announcement, FileAuthRequest};
-use mc_proto::channel::{self, PortRequest};
+use mc_proto::channel::{
+    self, ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, SocketNegotiation,
+    SocketNegotiationResponse,
+};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::ComputerAdvert;
 use mc_proto::express::{AppId, FILE_TRANSFER_SERVICE, ServiceName};
+use mc_proto::express_frame::{
+    ByteStreamChunk, ByteStreamReassembler, Frame as ExpressFrame, Handshake as ExpressHandshake,
+    SELECTOR_BYTE_STREAM, SELECTOR_STREAM_SND, StreamRcvBegin, StreamRcvEnd, StreamSend,
+};
+use mc_proto::file_send::{
+    FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
+    TYPE_SEND_COMPLETE, TYPE_SEND_COMPLETE_RESPONSE, TYPE_SEND_REQUEST, TYPE_SEND_REQUEST_RESPONSE,
+};
 use mc_proto::hello::{DeviceInfo, Hello};
-use mc_proto::kcp::Segment;
+use mc_proto::kcp::{CONV, Command, Segment};
 use mc_proto::logical::{self, ConnectionRequest};
 use mc_proto::pb::Field;
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
@@ -22,7 +37,9 @@ use mc_transport::link::{Envelope, KIND_ENCRYPTED};
 use ring::rand::{SecureRandom as _, SystemRandom};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_CHANNEL_ID: u32 = 1;
+const EXPRESS_DATA_CONNECTIONS: i8 = 8;
 
 /// How far to advance the phone-initiated exchange.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +47,42 @@ pub enum OfferMode {
     Observe,
     ExchangeKeys,
     ConfirmLink,
+    ReceiveFiles,
+}
+
+/// Summary of one file saved by the native receiver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedFile {
+    /// Express stream identifier.
+    pub stream_id: i32,
+    /// Saved destination path.
+    pub path: PathBuf,
+    /// Total file size in bytes.
+    pub bytes: u64,
+    /// SHA-256 digest of the saved file.
+    pub sha256: [u8; 32],
+}
+
+/// Runtime options for native receiving.
+pub struct ReceiveOptions<'a> {
+    /// Optional AppData template file (`--clone`).
+    pub template: Option<&'a Path>,
+    /// Local short device ID.
+    pub identity: DidShort,
+    /// Advertised device name shown in Xiaomi Share.
+    pub name: &'a str,
+    /// Optional peer IPv4/IPv6 filter.
+    pub phone: Option<IpAddr>,
+    /// UDP port to bind (`0` for ephemeral).
+    pub port: u16,
+    /// Optional duration limit (`None` runs until Ctrl-C / SIGTERM).
+    pub duration: Option<Duration>,
+    /// Stage to advance the offer to.
+    pub offer_mode: OfferMode,
+    /// Directory where received files are published.
+    pub inbox_dir: PathBuf,
+    /// Whether to accept incoming `FileSendRequest` offers automatically.
+    pub auto_accept: bool,
 }
 
 /// Binds the listener before advertising its assigned port.
@@ -42,37 +95,97 @@ pub fn run(
     duration: Duration,
     offer_mode: OfferMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let socket = UdpSocket::bind(("0.0.0.0", port))?;
+    let inbox_dir = super::config::Config::default().receive_directory();
+    run_with_options(ReceiveOptions {
+        template,
+        identity,
+        name,
+        phone,
+        port,
+        duration: Some(duration),
+        offer_mode,
+        inbox_dir,
+        auto_accept: true,
+    })
+}
+
+/// Runs the independent native Lyra receiver until `duration` expires or a stop signal arrives.
+pub fn run_with_options(options: ReceiveOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
     socket.set_read_timeout(Some(POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
-    let record = if let Some(template) = template {
-        super::computer_txt(template, identity, name, Some(port))?
+    let record = if let Some(template) = options.template {
+        super::computer_txt(template, options.identity, options.name, Some(port))?
     } else {
-        let advert = ComputerAdvert::without_account(identity, name, port);
-        super::computer_record(&advert, identity, name)
+        let advert = ComputerAdvert::without_account(options.identity, options.name, port);
+        super::computer_record(&advert, options.identity, options.name)
     };
-    let mut responder = Responder::with_timeout(identity, record, POLL_INTERVAL)?;
+    let mut responder = Responder::with_timeout(options.identity, record, POLL_INTERVAL)?;
     let stop = super::hyperconnect::install_signal_flag().map_err(io::Error::other)?;
     responder.announce()?;
-    let peer = phone.map_or_else(|| "a phone greeting".to_owned(), |phone| phone.to_string());
-    println!("Advertising {name:?} ({identity}); listening on UDP {port} for {peer}");
+    let peer = options
+        .phone
+        .map_or_else(|| "any Xiaomi device".to_owned(), |phone| phone.to_string());
+    println!(
+        "Advertising {:?} ({}); listening on UDP {port} for {peer} (inbox {})",
+        options.name,
+        options.identity,
+        options.inbox_dir.display()
+    );
 
+    let summary = run_udp_loop(&socket, Some(&mut responder), &options, &stop)?;
+    responder.withdraw()?;
+    println!(
+        "{} phone-initiated link(s), {} kind-17 control message(s), {} file(s) saved",
+        summary.greeted, summary.control, summary.saved_total
+    );
+    Ok(())
+}
+
+/// Summary counters returned by the native receiver loop.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopSummary {
+    pub(crate) greeted: u32,
+    pub(crate) control: u32,
+    pub(crate) saved_total: usize,
+}
+
+/// Core UDP receive loop shared by `run_with_options`, `native-serve`, and loopback tests.
+pub(crate) fn run_udp_loop(
+    socket: &UdpSocket,
+    mut responder: Option<&mut Responder>,
+    options: &ReceiveOptions<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<LoopSummary, Box<dyn std::error::Error>> {
     let started = Instant::now();
-    let mut link = None;
-    let mut greeted = 0_u32;
-    let mut control = 0_u32;
+    let mut link: Option<Link> = None;
+    let mut summary = LoopSummary::default();
     let mut buffer = [0; 4096];
-    while started.elapsed() < duration && !stop.load(Ordering::Relaxed) {
-        responder.announce_if_due()?;
-        responder.poll()?;
+    while options
+        .duration
+        .is_none_or(|limit| started.elapsed() < limit)
+        && !stop.load(Ordering::Relaxed)
+    {
+        if let Some(resp) = responder.as_deref_mut() {
+            resp.announce_if_due()?;
+            resp.poll()?;
+        }
         if let Some(session) = &mut link {
-            let session: &mut Link = session;
+            let now = super::link_tick(started);
+            let channel_active = session.poll_channel_socket(now);
+            if channel_active {
+                session.last_seen = Instant::now();
+            }
+            if let Some(ch) = &mut session.channel_socket
+                && !ch.received_files.is_empty()
+            {
+                summary.saved_total += ch.received_files.len();
+                ch.received_files.clear();
+            }
             if session.last_seen.elapsed() >= IDLE_TIMEOUT
-                || session.flush(&socket, started).is_err()
+                || session.flush(socket, started).is_err()
             {
                 link = None;
-            } else {
-                session.poll_channel_socket();
             }
         }
         let (length, from) = match socket.recv_from(&mut buffer) {
@@ -82,7 +195,7 @@ pub fn run(
             }
             Err(error) => return Err(error.into()),
         };
-        if phone.is_some_and(|phone| from.ip() != phone)
+        if options.phone.is_some_and(|phone| from.ip() != phone)
             || link
                 .as_ref()
                 .is_some_and(|session| from.ip() != session.remote.ip())
@@ -101,19 +214,26 @@ pub fn run(
                 }
             };
             for message in messages {
-                control += u32::from(session.handle_message(&socket, now, &message, offer_mode)?);
+                summary.control += u32::from(session.handle_message(
+                    socket,
+                    now,
+                    &message,
+                    options.offer_mode,
+                    &options.inbox_dir,
+                    options.auto_accept,
+                )?);
             }
             session.last_seen = Instant::now();
-            session.flush(&socket, started)?;
+            session.flush(socket, started)?;
         } else if let Some((mut endpoint, hello)) = incoming_hello(datagram, now) {
-            greeted += 1;
+            summary.greeted += 1;
             println!(
                 "<- phone initiated hello from {from} (id {})",
                 hello.device.device_id
             );
-            let response = response_hello(identity, name);
+            let response = response_hello(options.identity, options.name);
             send(
-                &socket,
+                socket,
                 from,
                 endpoint.send_datagrams(&response.to_bytes(), now)?,
             )?;
@@ -126,9 +246,7 @@ pub fn run(
             });
         }
     }
-    responder.withdraw()?;
-    println!("{greeted} phone-initiated link(s), {control} kind-17 control message(s)");
-    Ok(())
+    Ok(summary)
 }
 
 struct Link {
@@ -136,7 +254,352 @@ struct Link {
     remote: SocketAddr,
     last_seen: Instant,
     offer: OfferStage,
-    channel_socket: Option<UdpSocket>,
+    channel_socket: Option<ChannelSocket>,
+}
+
+struct ChannelSocket {
+    socket: UdpSocket,
+    endpoint: Endpoint,
+    transport_key: RecordKey,
+    user_key: RecordKey,
+    remote: Option<SocketAddr>,
+    negotiated: bool,
+    peer_mtu: usize,
+    receive_files: bool,
+    auto_accept: bool,
+    inbox_dir: PathBuf,
+    reassembler: FragmentReassembler,
+    byte_stream: ByteStreamReassembler,
+    express_server: Option<ExpressDataServer>,
+    received_files: Vec<ReceivedFile>,
+    completed_tasks: usize,
+}
+
+impl ChannelSocket {
+    fn poll(&mut self, allowed_peer: IpAddr, now: u32) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut activity = false;
+
+        // 1. Drain completed/failed TCP file streams and emit StreamRcvEnd.
+        if let Some(peer) = self.remote {
+            let mut events = Vec::new();
+            if let Some(server) = &self.express_server {
+                while let Some(event) = server.try_recv_event() {
+                    events.push(event);
+                }
+            }
+            for event in events {
+                activity = true;
+                match event {
+                    StreamEvent::Completed {
+                        stream_id,
+                        path,
+                        bytes,
+                        sha256,
+                    } => {
+                        println!(
+                            "<= saved {} ({bytes} bytes, sha256 {})",
+                            path.display(),
+                            hex_digest(&sha256)
+                        );
+                        let end = StreamRcvEnd {
+                            stream_id,
+                            result: 1,
+                        };
+                        self.send_express_frame(peer, now, &end.encode())?;
+                        self.received_files.push(ReceivedFile {
+                            stream_id,
+                            path,
+                            bytes,
+                            sha256,
+                        });
+                    }
+                    StreamEvent::Failed { stream_id, error } => {
+                        eprintln!("<- express stream {stream_id} failed: {error}");
+                        let end = StreamRcvEnd {
+                            stream_id,
+                            result: -1,
+                        };
+                        self.send_express_frame(peer, now, &end.encode())?;
+                    }
+                }
+            }
+            // Flush KCP timers/retransmissions on every tick.
+            send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
+        }
+
+        // 2. Drain all queued secondary UDP datagrams.
+        let mut buffer = [0; 4096];
+        loop {
+            let (len, peer) = match self.socket.recv_from(&mut buffer) {
+                Ok(packet) => packet,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            };
+            if peer.ip() != allowed_peer || self.remote.is_some_and(|remote| peer != remote) {
+                continue;
+            }
+            if self.remote.is_none() {
+                let Ok((segment, _)) = Segment::parse(&buffer[..len]) else {
+                    continue;
+                };
+                if segment.conv != CONV || segment.command != Command::Push || segment.sequence != 0
+                {
+                    continue;
+                }
+                println!("<- phone started KCP on the negotiated UDP port");
+                self.remote = Some(peer);
+            }
+            activity = true;
+            let messages = self.endpoint.receive(&buffer[..len], now)?;
+            send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
+            for message in messages {
+                self.handle_channel_message(peer, now, &message.bytes)?;
+            }
+        }
+        Ok(activity)
+    }
+
+    fn handle_channel_message(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.negotiated
+            && let Some(negotiation) = SocketNegotiation::decode(bytes)
+            && negotiation.target_channel == PROBE_CHANNEL_ID
+        {
+            self.negotiated = true;
+            self.peer_mtu = usize::try_from(negotiation.mtu)
+                .unwrap_or(65_280)
+                .clamp(1024, 65_000);
+            println!(
+                "<- channel {} negotiation, MTU {}, synchronous send {}",
+                negotiation.target_channel, negotiation.mtu, negotiation.sync_send
+            );
+            let reply = SocketNegotiationResponse {
+                channel_id: PROBE_CHANNEL_ID,
+                mtu: DEFAULT_CHANNEL_MTU,
+            }
+            .encode();
+            send(
+                &self.socket,
+                peer,
+                self.endpoint.send_datagrams(&reply, now)?,
+            )?;
+            println!("-> channel negotiation response ({} bytes)", reply.len());
+
+            if self.receive_files {
+                let trans_key = generate_transfer_key()?;
+                let server =
+                    ExpressDataServer::start("0.0.0.0:0", &trans_key, self.inbox_dir.clone())?;
+                let data_port = server.port();
+                let handshake =
+                    ExpressHandshake::server(data_port, trans_key, EXPRESS_DATA_CONNECTIONS);
+                self.send_express_frame(peer, now, &handshake.encode())?;
+                println!(
+                    "-> express handshake (TCP data port {data_port}, {EXPRESS_DATA_CONNECTIONS} connections)"
+                );
+                self.express_server = Some(server);
+            }
+            return Ok(());
+        }
+
+        // Unwrap outer 81 04 SocketPacket if present, else treat bytes as a bare channel fragment.
+        let inner = if bytes.get(..2) == Some(&[0x81, 0x04]) {
+            match socket_crypto::open(&self.transport_key, bytes) {
+                Ok(plaintext) => plaintext,
+                Err(error) => {
+                    eprintln!("<- failed to open 81 04 socket packet: {error}");
+                    return Ok(());
+                }
+            }
+        } else {
+            bytes.to_vec()
+        };
+
+        let fragment = match socket_crypto::open_channel_fragment(&self.user_key, &inner) {
+            Ok(fragment) => fragment,
+            Err(error) => {
+                let header = inner.get(..4);
+                eprintln!(
+                    "<- channel message, {} bytes, inner header {header:02x?}: {error}",
+                    inner.len()
+                );
+                return Ok(());
+            }
+        };
+
+        let Some(channel_bytes) = self.reassembler.push(fragment)? else {
+            return Ok(());
+        };
+        let Some(payload) = ChannelPayload::decode(&channel_bytes) else {
+            eprintln!(
+                "<- unrecognized channel payload ({} bytes)",
+                channel_bytes.len()
+            );
+            return Ok(());
+        };
+        match payload {
+            ChannelPayload::Bytes(express_bytes) => {
+                self.handle_express_control(peer, now, &express_bytes)?;
+            }
+            ChannelPayload::Message {
+                payload,
+                message_type,
+            } => {
+                println!(
+                    "<- channel message type={message_type}, {} bytes",
+                    payload.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_express_control(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let frame = match ExpressFrame::decode(bytes) {
+            Ok(frame) => frame,
+            Err(error) => {
+                eprintln!("<- invalid express control frame: {error}");
+                return Ok(());
+            }
+        };
+        match frame.selector {
+            SELECTOR_BYTE_STREAM => {
+                let chunk = ByteStreamChunk::decode(frame)?;
+                if let Some((sn, assembled)) = self.byte_stream.push(&chunk)? {
+                    self.handle_file_protocol(peer, now, sn, &assembled)?;
+                }
+            }
+            SELECTOR_STREAM_SND => {
+                let send = StreamSend::decode(frame)?;
+                println!(
+                    "<- express stream {} ({:?}, {} bytes, mime {:?})",
+                    send.stream_id, send.filename, send.content_length, send.mime_type
+                );
+                if let Some(server) = &self.express_server {
+                    server.start_receive(send.stream_id, &send.filename)?;
+                    let begin = StreamRcvBegin {
+                        stream_id: send.stream_id,
+                        mode: 2,
+                    };
+                    self.send_express_frame(peer, now, &begin.encode())?;
+                }
+            }
+            other => {
+                println!(
+                    "<- express control selector {other} ({} bytes)",
+                    bytes.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_file_protocol(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        sn: i32,
+        bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let protocol = match FileSendProtocol::decode(bytes) {
+            Ok(protocol) => protocol,
+            Err(error) => {
+                eprintln!(
+                    "<- invalid FileSendProtocol ({} bytes): {error}",
+                    bytes.len()
+                );
+                return Ok(());
+            }
+        };
+        match protocol.msg_type {
+            TYPE_SEND_REQUEST => {
+                let request = FileSendRequest::decode(&protocol.data)?;
+                let names: Vec<String> = request
+                    .files
+                    .iter()
+                    .map(|file| format!("{} ({} B)", file.name, file.size))
+                    .collect();
+                println!(
+                    "<- file offer from {:?} (task {}): {}",
+                    request.device_name,
+                    request.task_id,
+                    names.join(", ")
+                );
+                let reply = if self.auto_accept {
+                    println!("-> accepting file offer (version {})", request.version);
+                    FileSendRequestResponse::accept(request.version).encode_envelope()
+                } else {
+                    println!("-> rejecting file offer (auto_accept disabled)");
+                    FileSendRequestResponse::reject(request.version, 1).encode_envelope()
+                };
+                for chunk_frame in ByteStreamChunk::encode_all(sn, &reply) {
+                    self.send_express_frame(peer, now, &chunk_frame)?;
+                }
+            }
+            TYPE_SEND_COMPLETE => {
+                let complete = FileSendComplete::decode(&protocol.data)?;
+                println!(
+                    "<- file transfer complete (task {}, version {})",
+                    complete.task_id, complete.version
+                );
+                let reply = FileSendComplete {
+                    version: complete.version,
+                    task_id: String::new(),
+                }
+                .encode_response();
+                for chunk_frame in ByteStreamChunk::encode_all(sn, &reply) {
+                    self.send_express_frame(peer, now, &chunk_frame)?;
+                }
+                self.completed_tasks += 1;
+            }
+            TYPE_SEND_REQUEST_RESPONSE => {
+                let response = FileSendRequestResponse::decode(&protocol.data)?;
+                println!(
+                    "<- file request response (version {}, reject {})",
+                    response.version, response.reject_reason
+                );
+            }
+            TYPE_SEND_COMPLETE_RESPONSE => {
+                let response = FileSendComplete::decode(&protocol.data)?;
+                println!("<- file complete response (version {})", response.version);
+            }
+            kind => {
+                println!(
+                    "<- FileSendProtocol kind={kind}, {} bytes",
+                    protocol.data.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn send_express_frame(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        express_bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let channel_frame = ChannelPayload::Bytes(express_bytes.to_vec()).encode();
+        let fragments =
+            socket_crypto::seal_channel_fragments(&self.user_key, &channel_frame, self.peer_mtu)?;
+        for fragment in fragments {
+            let outer = socket_crypto::seal(&self.transport_key, &fragment)?;
+            send(
+                &self.socket,
+                peer,
+                self.endpoint.send_datagrams(&outer, now)?,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 enum OfferStage {
@@ -158,6 +621,8 @@ impl Link {
         now: u32,
         message: &Message,
         offer_mode: OfferMode,
+        inbox_dir: &Path,
+        auto_accept: bool,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         if let Some(keepalive) = message.keepalive_body() {
             if let Some(counter) = keepalive_request_counter(&keepalive) {
@@ -181,7 +646,7 @@ impl Link {
                     );
                 }
                 if offer_mode != OfferMode::Observe {
-                    self.advance_offer(socket, now, &frame, offer_mode)?;
+                    self.advance_offer(socket, now, &frame, offer_mode, inbox_dir, auto_accept)?;
                 }
             } else {
                 println!("<- kind 17 control, {} bytes", message.bytes.len());
@@ -208,6 +673,8 @@ impl Link {
         now: u32,
         frame: &Announcement,
         mode: OfferMode,
+        inbox_dir: &Path,
+        auto_accept: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = frame.sent_at;
         let (next, label, reply) = match (&mut self.offer, frame.file_auth_request) {
@@ -263,7 +730,9 @@ impl Link {
                     return Ok(());
                 };
                 match inspect_protected(key, body, *response_sent) {
-                    ProtectedFrame::Request(request) if mode == OfferMode::ConfirmLink => {
+                    ProtectedFrame::Request(request)
+                        if matches!(mode, OfferMode::ConfirmLink | OfferMode::ReceiveFiles) =>
+                    {
                         *port_request = inspect_port_request(&request.private_data);
                         let response = key.seal(&logical::connection_response(0, &[]))?;
                         let reply = announce::wrap_protected(transaction, &response);
@@ -279,7 +748,13 @@ impl Link {
                         );
                     }
                     ProtectedFrame::Accepted if let Some(request) = port_request.take() => {
-                        let (channel_socket, reply) = open_channel_socket(key, &request)?;
+                        let (channel_socket, reply) = open_channel_socket(
+                            key,
+                            &request,
+                            mode == OfferMode::ReceiveFiles,
+                            auto_accept,
+                            inbox_dir.to_path_buf(),
+                        )?;
                         send(
                             socket,
                             self.remote,
@@ -287,7 +762,7 @@ impl Link {
                         )?;
                         println!(
                             "-> protected channel response, listening on UDP {}",
-                            channel_socket.local_addr()?.port()
+                            channel_socket.socket.local_addr()?.port()
                         );
                         self.channel_socket = Some(channel_socket);
                     }
@@ -320,26 +795,17 @@ impl Link {
         Ok(())
     }
 
-    fn poll_channel_socket(&mut self) {
-        let Some(socket) = &self.channel_socket else {
-            return;
-        };
-        let mut buffer = [0; 4096];
-        match socket.recv_from(&mut buffer) {
-            Ok((len, peer)) if peer.ip() == self.remote.ip() => {
-                println!("<- phone sent {len} bytes on the negotiated UDP port");
-                if let Ok((segment, _)) = Segment::parse(&buffer[..len]) {
-                    println!("<- channel transport command {:?}", segment.command);
+    fn poll_channel_socket(&mut self, now: u32) -> bool {
+        if let Some(socket) = &mut self.channel_socket {
+            match socket.poll(self.remote.ip(), now) {
+                Ok(active) => return active,
+                Err(error) => {
+                    eprintln!("<- channel socket: {error}");
+                    self.channel_socket = None;
                 }
-                self.channel_socket = None;
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(error) => {
-                eprintln!("<- channel socket: {error}");
-                self.channel_socket = None;
             }
         }
+        false
     }
 }
 
@@ -416,7 +882,10 @@ fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> Prote
 fn open_channel_socket(
     key: &RecordKey,
     request: &PortRequest,
-) -> Result<(UdpSocket, Vec<u8>), Box<dyn std::error::Error>> {
+    receive_files: bool,
+    auto_accept: bool,
+    inbox_dir: PathBuf,
+) -> Result<(ChannelSocket, Vec<u8>), Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind(("0.0.0.0", 0))?;
     socket.set_nonblocking(true)?;
     let mut random = [0; 32];
@@ -425,14 +894,40 @@ fn open_channel_socket(
         .map_err(|_| io::Error::other("could not generate the channel random value"))?;
     let plaintext = channel::port_response(
         request.peer_channel,
-        1,
+        PROBE_CHANNEL_ID,
         socket.local_addr()?.port(),
         &random,
     );
     let mut body = vec![1, 1];
     body.extend_from_slice(&key.seal(&plaintext)?);
     let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-    Ok((socket, packet))
+    let user_key_bytes = socket_crypto::derive_user_key(&request.initiator_random, &random);
+    let channel = ChannelSocket {
+        socket,
+        endpoint: Endpoint::new(),
+        transport_key: RecordKey::new(&request.transport_key),
+        user_key: RecordKey::new(&user_key_bytes),
+        remote: None,
+        negotiated: false,
+        peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
+        receive_files,
+        auto_accept,
+        inbox_dir,
+        reassembler: FragmentReassembler::new(),
+        byte_stream: ByteStreamReassembler::new(),
+        express_server: None,
+        received_files: Vec::new(),
+        completed_tasks: 0,
+    };
+    Ok((channel, packet))
+}
+
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Result<()> {
@@ -503,6 +998,10 @@ fn response_hello(identity: DidShort, name: &str) -> Hello {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mc_express::live::ExpressDataClient;
+    use mc_identity::device_key::DeviceKey;
+    use mc_proto::channel::PortResponse;
+    use mc_proto::file_send::FileInfo;
 
     #[test]
     fn answers_the_phone_initiated_hello_and_acks_its_sequence() {
@@ -529,5 +1028,396 @@ mod tests {
         assert_eq!(answer.device.device_id, identity.to_text());
         assert_eq!(answer.device.account_hash, "0000");
         assert_eq!(phone.session().in_flight(), 0);
+    }
+
+    #[test]
+    fn full_loopback_native_file_receive_from_simulated_phone() {
+        let inbox = std::env::temp_dir().join(format!("mcl-native-recv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inbox);
+        std::fs::create_dir_all(&inbox).unwrap();
+
+        let mac_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mac_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mac_addr = mac_sock.local_addr().unwrap();
+
+        let phone_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let phone_addr = phone_sock.local_addr().unwrap();
+
+        let identity = DidShort::parse("0F1E2D3C").unwrap();
+        let mut phone_ep = Endpoint::new();
+        let mut now: u32 = 10;
+
+        // 1. Hello exchange
+        let hello = Hello {
+            role: 1,
+            body_field: 3,
+            device: DeviceInfo {
+                device_id: "12345678".to_owned(),
+                ..DeviceInfo::default()
+            },
+            ..Hello::default()
+        };
+        send(
+            &phone_sock,
+            mac_addr,
+            phone_ep.send_datagrams(&hello.to_bytes(), now).unwrap(),
+        )
+        .unwrap();
+
+        let mut buf = [0_u8; 4096];
+        let (len, from) = mac_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(from, phone_addr);
+        let (mut mac_ep, _) = incoming_hello(&buf[..len], now).unwrap();
+        send(
+            &mac_sock,
+            phone_addr,
+            mac_ep
+                .send_datagrams(&response_hello(identity, "MCL Native").to_bytes(), now)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut link = Link {
+            endpoint: mac_ep,
+            remote: phone_addr,
+            last_seen: Instant::now(),
+            offer: OfferStage::Idle,
+            channel_socket: None,
+        };
+
+        // Drain phone hello response
+        now += 10;
+        let (len, _) = phone_sock.recv_from(&mut buf).unwrap();
+        let msgs = phone_ep.receive(&buf[..len], now).unwrap();
+        assert!(Hello::parse(&msgs[0].bytes).is_ok());
+
+        // Helper to pump one primary round-trip from phone -> mac -> phone
+        let mut primary_exchange = |payload: &[u8], now: &mut u32| -> Vec<Message> {
+            *now += 10;
+            send(
+                &phone_sock,
+                mac_addr,
+                phone_ep.send_datagrams(payload, *now).unwrap(),
+            )
+            .unwrap();
+            loop {
+                match mac_sock.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        let incoming = link.endpoint.receive(&buf[..n], *now).unwrap();
+                        for msg in incoming {
+                            link.handle_message(
+                                &mac_sock,
+                                *now,
+                                &msg,
+                                OfferMode::ReceiveFiles,
+                                &inbox,
+                                true,
+                            )
+                            .unwrap();
+                        }
+                        send(
+                            &mac_sock,
+                            phone_addr,
+                            link.endpoint.flush_datagrams(*now).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        break;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let mut out = Vec::new();
+            loop {
+                match phone_sock.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        out.extend(phone_ep.receive(&buf[..n], *now).unwrap());
+                        send(
+                            &phone_sock,
+                            mac_addr,
+                            phone_ep.flush_datagrams(*now).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        break;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            out
+        };
+
+        // 2. File offer -> offer ack
+        let tx = 1_764_154_900_000_u64;
+        let offer =
+            announce::build_service_offer("com.xiaomi.hyperConnect:miLyraShareTransfer", tx);
+        let replies = primary_exchange(&offer, &mut now);
+        assert_eq!(Announcement::parse(&replies[0].bytes).unwrap().category, 5);
+
+        // 3. Status query -> signed-out status (203)
+        let replies = primary_exchange(&announce::build_file_status_request(tx), &mut now);
+        assert_eq!(
+            Announcement::parse(&replies[0].bytes)
+                .unwrap()
+                .file_auth_response,
+            Some(announce::FileAuthResponse::Status(203))
+        );
+
+        // 4. ECDH key exchange
+        let phone_key = DeviceKey::generate();
+        let phone_random = [0x3c_u8; 32];
+        let replies = primary_exchange(
+            &announce::build_file_key_request(&phone_random, &phone_key.public_point(), tx),
+            &mut now,
+        );
+        let key_resp = Announcement::parse(&replies[0].bytes).unwrap();
+        let peer_pub = match key_resp.file_auth_response {
+            Some(announce::FileAuthResponse::Key(peer)) => peer,
+            other => panic!("expected peer public key response, got {other:?}"),
+        };
+        let phone_record_key =
+            RecordKey::finish_initiator(&phone_key, &phone_random, &peer_pub).unwrap();
+
+        // 5. Protected logical connection request carrying PortRequest
+        let port_req = PortRequest {
+            peer_channel: 7,
+            transport_key: [0x2a; 32],
+            initiator_random: vec![0x1b; 32],
+        };
+        let logi_req = ConnectionRequest {
+            service: "com.xiaomi.hyperConnect:miLyraShareTransfer".to_owned(),
+            private_data: port_req.to_user_info(0),
+        }
+        .encode();
+        let protected_req =
+            announce::wrap_protected(tx, &phone_record_key.seal(&logi_req).unwrap());
+        let replies = primary_exchange(&protected_req, &mut now);
+        let mac_logi_resp = Announcement::parse(&replies[0].bytes).unwrap();
+        let opened_resp = phone_record_key
+            .open(mac_logi_resp.protected_body.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            logical::connection_response_status(&opened_resp).unwrap().0,
+            0
+        );
+
+        // 6. Protected logical ACK -> receives kind-41 PortResponse
+        let protected_ack = announce::wrap_protected(
+            tx,
+            &phone_record_key.seal(&logical::response_ack(0)).unwrap(),
+        );
+        let replies = primary_exchange(&protected_ack, &mut now);
+        assert_eq!(replies[0].kind, Some(KIND_ENCRYPTED));
+        let (env, _) = Envelope::parse(&replies[0].bytes).unwrap();
+        let port_resp_plain = phone_record_key.open(&env.body[2..]).unwrap();
+        let port_resp = PortResponse::decode(&port_resp_plain).unwrap();
+        assert_eq!(port_resp.peer_channel, 7);
+        assert_eq!(port_resp.local_channel, PROBE_CHANNEL_ID);
+        assert!(port_resp.local_port != 0);
+
+        // 7. Secondary UDP/KCP channel: SocketNegotiation -> selector 4 + TlvHandshake
+        let phone_ch_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone_ch_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mac_ch_addr: SocketAddr = format!("127.0.0.1:{}", port_resp.local_port)
+            .parse()
+            .unwrap();
+        let mut phone_ch_ep = Endpoint::new();
+        let transport_key = RecordKey::new(&port_req.transport_key);
+        let user_key = RecordKey::new(&socket_crypto::derive_user_key(
+            &port_req.initiator_random,
+            &port_resp.responder_random,
+        ));
+        let mut phone_frag_reasm = FragmentReassembler::new();
+
+        let mut channel_pump = |outgoing: Option<&[u8]>, now: &mut u32| -> Vec<Vec<u8>> {
+            *now += 10;
+            if let Some(raw) = outgoing {
+                send(
+                    &phone_ch_sock,
+                    mac_ch_addr,
+                    phone_ch_ep.send_datagrams(raw, *now).unwrap(),
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            link.poll_channel_socket(*now);
+            let mut out = Vec::new();
+            loop {
+                match phone_ch_sock.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        for msg in phone_ch_ep.receive(&buf[..n], *now).unwrap() {
+                            out.push(msg.bytes);
+                        }
+                        send(
+                            &phone_ch_sock,
+                            mac_ch_addr,
+                            phone_ch_ep.flush_datagrams(*now).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        break;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            out
+        };
+
+        let neg = SocketNegotiation {
+            target_channel: port_resp.local_channel,
+            sync_send: true,
+            mtu: DEFAULT_CHANNEL_MTU,
+        }
+        .encode();
+        let ch_msgs = channel_pump(Some(&neg), &mut now);
+        assert_eq!(ch_msgs.len(), 2);
+        let neg_resp = SocketNegotiationResponse::decode(&ch_msgs[0]).unwrap();
+        assert_eq!(neg_resp.channel_id, PROBE_CHANNEL_ID);
+
+        let hs_inner = socket_crypto::open(&transport_key, &ch_msgs[1]).unwrap();
+        let hs_frag = socket_crypto::open_channel_fragment(&user_key, &hs_inner).unwrap();
+        let hs_ch_bytes = phone_frag_reasm.push(hs_frag).unwrap().unwrap();
+        let ChannelPayload::Bytes(hs_express) = ChannelPayload::decode(&hs_ch_bytes).unwrap()
+        else {
+            panic!("expected ChannelPayload::Bytes");
+        };
+        let hs = ExpressHandshake::decode(ExpressFrame::decode(&hs_express).unwrap()).unwrap();
+        assert!(hs.data_port != 0);
+        assert_eq!(hs.trans_key.len(), 16);
+
+        let send_express_from_phone = |express_raw: &[u8]| -> Vec<u8> {
+            let cf = ChannelPayload::Bytes(express_raw.to_vec()).encode();
+            let frags = socket_crypto::seal_channel_fragments(&user_key, &cf, 65_000).unwrap();
+            assert_eq!(frags.len(), 1);
+            socket_crypto::seal(&transport_key, &frags[0]).unwrap()
+        };
+
+        let decode_express_from_mac = |raw: &[u8]| -> ExpressFrame<'static> {
+            let inner = socket_crypto::open(&transport_key, raw).unwrap();
+            let frag = socket_crypto::open_channel_fragment(&user_key, &inner).unwrap();
+            let ch = FragmentReassembler::new().push(frag).unwrap().unwrap();
+            let ChannelPayload::Bytes(eb) = ChannelPayload::decode(&ch).unwrap() else {
+                panic!("expected Bytes");
+            };
+            let leaked: &'static [u8] = Box::leak(eb.into_boxed_slice());
+            ExpressFrame::decode(leaked).unwrap()
+        };
+
+        // 8. Phone sends FileSendRequest -> Mac auto-accepts with 6-byte response
+        let file_bytes: Vec<u8> = (0..(96 * 1024))
+            .map(|i| u8::try_from((i * 19 + 3) % 251).unwrap())
+            .collect();
+        let req_pb = FileSendRequest {
+            version: 1,
+            device_name: "Xiaomi 16".to_owned(),
+            task_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+            thumbnail: Vec::new(),
+            files: vec![FileInfo {
+                name: "sunset.jpg".to_owned(),
+                size: file_bytes.len() as u64,
+                id: "1".to_owned(),
+                hash: String::new(),
+                mime_type: "image/jpeg".to_owned(),
+            }],
+        }
+        .encode_envelope();
+        let req_chunks = ByteStreamChunk::encode_all(0, &req_pb);
+        let ch_msgs = channel_pump(Some(&send_express_from_phone(&req_chunks[0])), &mut now);
+        assert_eq!(ch_msgs.len(), 1);
+        let accept_chunk = ByteStreamChunk::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
+        assert_eq!(accept_chunk.data.len(), 6);
+        let accept_proto = FileSendProtocol::decode(&accept_chunk.data).unwrap();
+        assert_eq!(accept_proto.msg_type, TYPE_SEND_REQUEST_RESPONSE);
+        assert_eq!(
+            FileSendRequestResponse::decode(&accept_proto.data)
+                .unwrap()
+                .reject_reason,
+            0
+        );
+
+        // 9. Phone sends StreamSend -> Mac replies StreamRcvBegin
+        let stream_send = StreamSend {
+            reserved: 0,
+            stream_id: 27,
+            content_length: i64::try_from(file_bytes.len()).unwrap(),
+            filename: "sunset.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            extra: String::new(),
+        }
+        .encode();
+        let ch_msgs = channel_pump(Some(&send_express_from_phone(&stream_send)), &mut now);
+        assert_eq!(ch_msgs.len(), 1);
+        let begin = StreamRcvBegin::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
+        assert_eq!(
+            begin,
+            StreamRcvBegin {
+                stream_id: 27,
+                mode: 2
+            }
+        );
+
+        // 10. Phone streams encrypted TCP streamlets over parallel connections
+        let data_addr: SocketAddr = format!("127.0.0.1:{}", hs.data_port).parse().unwrap();
+        let mut data_client = ExpressDataClient::connect(data_addr, &hs.trans_key, 4).unwrap();
+        assert_eq!(
+            data_client
+                .send_stream(27, &mut file_bytes.as_slice(), 16 * 1024)
+                .unwrap(),
+            file_bytes.len() as u64
+        );
+        data_client.close();
+
+        // Wait briefly for ExpressDataServer to finish writing & publish, then poll Mac
+        let mut rcv_end = None;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(20));
+            let msgs = channel_pump(None, &mut now);
+            if let Some(first) = msgs.first() {
+                rcv_end = Some(StreamRcvEnd::decode(decode_express_from_mac(first)).unwrap());
+                break;
+            }
+        }
+        assert_eq!(
+            rcv_end,
+            Some(StreamRcvEnd {
+                stream_id: 27,
+                result: 1
+            })
+        );
+
+        // 11. Phone sends FileSendComplete -> Mac replies 6-byte CompleteResponse
+        let complete_pb = FileSendComplete {
+            version: 1,
+            task_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+        }
+        .encode_complete();
+        let complete_chunks = ByteStreamChunk::encode_all(1, &complete_pb);
+        let ch_msgs = channel_pump(
+            Some(&send_express_from_phone(&complete_chunks[0])),
+            &mut now,
+        );
+        assert_eq!(ch_msgs.len(), 1);
+        let complete_ack = ByteStreamChunk::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
+        assert_eq!(complete_ack.data.len(), 6);
+        assert_eq!(
+            FileSendProtocol::decode(&complete_ack.data)
+                .unwrap()
+                .msg_type,
+            TYPE_SEND_COMPLETE_RESPONSE
+        );
+
+        // 12. Verify saved file content on disk matches byte-for-byte!
+        let saved = inbox.join("sunset.jpg");
+        assert_eq!(std::fs::read(&saved).unwrap(), file_bytes);
+        let _ = std::fs::remove_dir_all(&inbox);
     }
 }

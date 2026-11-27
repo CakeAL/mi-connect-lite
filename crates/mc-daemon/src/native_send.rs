@@ -1,0 +1,842 @@
+//! Independent native Lyra file sender (Mac -> Xiaomi phone / peer).
+//!
+//! Speaks the full native `miLyraShareTransfer` / `miexpress` initiator
+//! protocol over UDP/KCP + P-256 ECDH + secondary UDP/KCP service channel +
+//! multi-connection AES-GCM TCP `ExpressDataClient`, without depending on
+//! any Xiaomi macOS app or vendor SDK.
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use mc_discovery::browser::Browser;
+use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataClient};
+use mc_identity::device_key::DeviceKey;
+use mc_identity::logical_crypto::RecordKey;
+use mc_identity::socket_crypto::{self, FragmentReassembler};
+use mc_proto::announce::{self, Announcement, FileAuthResponse};
+use mc_proto::channel::{
+    ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, PortResponse, SocketNegotiation,
+    SocketNegotiationResponse,
+};
+use mc_proto::did::DidShort;
+use mc_proto::discovery::TYPE_COMPUTER;
+use mc_proto::express_frame::{
+    ByteStreamChunk, ByteStreamReassembler, Frame as ExpressFrame, Handshake as ExpressHandshake,
+    SELECTOR_BYTE_STREAM, SELECTOR_HANDSHAKE, SELECTOR_STREAM_RCV_BEGIN, SELECTOR_STREAM_RCV_END,
+    StreamRcvBegin, StreamRcvEnd, StreamSend,
+};
+use mc_proto::file_send::{
+    FileInfo, FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
+    TYPE_SEND_COMPLETE_RESPONSE, TYPE_SEND_REQUEST_RESPONSE,
+};
+use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::logical::{self, ConnectionRequest};
+use mc_proto::pb::Field;
+use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
+use mc_transport::link::{Envelope, KIND_ENCRYPTED};
+use ring::rand::{SecureRandom as _, SystemRandom};
+
+const SERVICE_FILE_TRANSFER: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const LOCAL_CHANNEL_ID: u32 = 1;
+
+/// Configuration for one native Mac -> peer file transfer.
+pub struct SendOptions {
+    /// Local short device ID.
+    pub identity: DidShort,
+    /// Display name shown to the receiving device.
+    pub name: String,
+    /// Target peer UDP address (`ip:port`).
+    pub peer: SocketAddr,
+    /// Local files to send.
+    pub files: Vec<PathBuf>,
+    /// Maximum time to wait for peer confirmation and transfer completion.
+    pub timeout: Duration,
+}
+
+/// Summary of a completed native send operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendReport {
+    /// Random UUID assigned to this transfer task.
+    pub task_id: String,
+    /// Number of files accepted and delivered.
+    pub files_sent: usize,
+    /// Total file payload bytes transmitted.
+    pub total_bytes: u64,
+}
+
+/// Discovers a nearby Xiaomi / Lyra peer on `_lyra-mdns._udp`.
+///
+/// If `filter` is provided, matches case-insensitively against the peer's short DID
+/// or advertised device name. Otherwise returns the first discovered non-self peer
+/// that advertises an IP address and UDP port.
+pub fn discover_peer(
+    self_did: DidShort,
+    filter: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, SocketAddr), Box<dyn std::error::Error>> {
+    let mut browser = Browser::new()?.with_interval(Duration::from_secs(2));
+    let _ = browser.query_if_due();
+    let deadline = Instant::now() + timeout;
+    let needle = filter.map(str::to_lowercase);
+    let self_text = self_did.to_text();
+
+    while Instant::now() < deadline {
+        let _ = browser.query_if_due();
+        let _ = browser.poll()?;
+        for peer in browser.peers().iter() {
+            let did = peer.did.to_text();
+            if did.eq_ignore_ascii_case(&self_text) {
+                continue;
+            }
+            let Some(ip) = peer.address() else {
+                continue;
+            };
+            let Some(port) = peer.link_port().filter(|p| *p != 0) else {
+                continue;
+            };
+            let display = peer.model_name().unwrap_or(&did).to_owned();
+            if let Some(needle) = &needle {
+                let matches =
+                    did.to_lowercase().contains(needle) || display.to_lowercase().contains(needle);
+                if !matches {
+                    continue;
+                }
+            }
+            return Ok((
+                format!("{display} ({did})"),
+                SocketAddr::new(IpAddr::V4(ip), port),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Err(match filter {
+        Some(target) => format!(
+            "no Lyra peer matching {target:?} discovered within {}s",
+            timeout.as_secs()
+        )
+        .into(),
+        None => format!(
+            "no Lyra peer discovered on _lyra-mdns._udp within {}s",
+            timeout.as_secs()
+        )
+        .into(),
+    })
+}
+
+/// Sends one or more files to a Lyra peer over the independent native stack.
+#[allow(clippy::too_many_lines)]
+pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::error::Error>> {
+    if options.files.is_empty() {
+        return Err("at least one file path is required".into());
+    }
+    let mut file_specs = Vec::with_capacity(options.files.len());
+    for (idx, path) in options.files.iter().enumerate() {
+        let meta = std::fs::metadata(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()).into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid UTF-8 filename: {}", path.display()))?
+            .to_owned();
+        let mime = guess_mime(path);
+        file_specs.push((
+            path.clone(),
+            FileInfo {
+                name,
+                size: meta.len(),
+                id: (idx + 1).to_string(),
+                hash: String::new(),
+                mime_type: mime.to_owned(),
+            },
+        ));
+    }
+
+    let started = Instant::now();
+    let deadline = started + options.timeout;
+
+    // 1. Primary UDP/KCP link + Hello handshake
+    let mut primary = PrimaryClient::open(options.peer, started)?;
+    let hello = initiator_hello(options.identity, &options.name);
+    primary.send(&hello.to_bytes())?;
+    println!("-> hello to {} ({})", options.peer, options.name);
+
+    let peer_hello = primary.wait_until(deadline, |msg| {
+        let h = Hello::parse(&msg.bytes).ok()?;
+        (h.role == 2 && h.body_field == 4).then_some(h)
+    })?;
+    println!(
+        "<- peer hello from {:?} (id {})",
+        peer_hello.device.name, peer_hello.device.device_id
+    );
+
+    // 2. Service offer -> offer ack
+    let tx = super::now_millis();
+    primary.send(&announce::build_service_offer(SERVICE_FILE_TRANSFER, tx))?;
+    primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        (ann.sent_at == tx && ann.category == 5).then_some(())
+    })?;
+    println!("<- service offer acknowledged");
+
+    // 3. Status request -> status reply
+    primary.send(&announce::build_file_status_request(tx))?;
+    let status_code = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        if ann.sent_at != tx {
+            return None;
+        }
+        match ann.file_auth_response {
+            Some(FileAuthResponse::Status(code)) => Some(code),
+            _ => None,
+        }
+    })?;
+    println!("<- peer auth status {status_code}");
+
+    // 4. P-256 ECDH + HKDF-SHA256 key agreement
+    let local_key = DeviceKey::generate();
+    let mut auth_random = [0_u8; 32];
+    fill_random(&mut auth_random)?;
+    primary.send(&announce::build_file_key_request(
+        &auth_random,
+        &local_key.public_point(),
+        tx,
+    ))?;
+    let peer_key_material = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        if ann.sent_at != tx {
+            return None;
+        }
+        match ann.file_auth_response {
+            Some(FileAuthResponse::Key(km)) => Some(km),
+            _ => None,
+        }
+    })?;
+    let record_key = RecordKey::finish_initiator(&local_key, &auth_random, &peer_key_material)?;
+    println!("<- logical record key established");
+
+    // 5. Protected logical connection request embedding PortRequest
+    let mut transport_key_bytes = [0_u8; 32];
+    let mut channel_random = [0_u8; 32];
+    fill_random(&mut transport_key_bytes)?;
+    fill_random(&mut channel_random)?;
+    let port_request = PortRequest {
+        peer_channel: LOCAL_CHANNEL_ID,
+        transport_key: transport_key_bytes,
+        initiator_random: channel_random.to_vec(),
+    };
+    let logi_req = ConnectionRequest {
+        service: SERVICE_FILE_TRANSFER.to_owned(),
+        private_data: port_request.to_user_info(0),
+    }
+    .encode();
+    primary.send(&announce::wrap_protected(tx, &record_key.seal(&logi_req)?))?;
+
+    let logi_status = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        if ann.sent_at != tx {
+            return None;
+        }
+        let body = ann.protected_body.as_deref()?;
+        let plain = record_key.open(body).ok()?;
+        let (status, _) = logical::connection_response_status(&plain).ok()?;
+        Some(status)
+    })?;
+    if logi_status != 0 {
+        return Err(format!("peer rejected logical connection with status {logi_status}").into());
+    }
+
+    // 6. Send logical ACK and await kind-41 PortResponse
+    primary.send(&announce::wrap_protected(
+        tx,
+        &record_key.seal(&logical::response_ack(0))?,
+    ))?;
+    let port_response = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(KIND_ENCRYPTED) {
+            return None;
+        }
+        let (env, _) = Envelope::parse(&msg.bytes).ok()?;
+        if env.body.len() <= 2 {
+            return None;
+        }
+        let plain = record_key.open(&env.body[2..]).ok()?;
+        PortResponse::decode(&plain).ok()
+    })?;
+    println!(
+        "<- negotiated secondary channel {} on UDP {}",
+        port_response.local_channel, port_response.local_port
+    );
+
+    // 7. Secondary UDP/KCP channel: SocketNegotiation -> selector 4 + TlvHandshake
+    let channel_addr = SocketAddr::new(options.peer.ip(), port_response.local_port);
+    let transport_key = RecordKey::new(&transport_key_bytes);
+    let user_key = RecordKey::new(&socket_crypto::derive_user_key(
+        &channel_random,
+        &port_response.responder_random,
+    ));
+    let mut channel = ChannelClient::open(channel_addr, transport_key, user_key, started)?;
+
+    let negotiation = SocketNegotiation {
+        target_channel: port_response.local_channel,
+        sync_send: true,
+        mtu: DEFAULT_CHANNEL_MTU,
+    }
+    .encode();
+    channel.send_plain(&negotiation)?;
+
+    let mut neg_acked = false;
+    let mut handshake: Option<ExpressHandshake> = None;
+    while !neg_acked || handshake.is_none() {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for Express handshake on secondary channel".into());
+        }
+        primary.tick()?;
+        for raw in channel.poll_raw()? {
+            if !neg_acked && let Some(resp) = SocketNegotiationResponse::decode(&raw) {
+                channel.set_mtu(resp.mtu);
+                neg_acked = true;
+                continue;
+            }
+            if let Some(express_bytes) = channel.decode_express_bytes(&raw)? {
+                let frame = ExpressFrame::decode(&express_bytes)?;
+                if frame.selector == SELECTOR_HANDSHAKE {
+                    handshake = Some(ExpressHandshake::decode(frame)?);
+                }
+            }
+        }
+    }
+    let handshake = handshake.expect("checked above");
+    println!(
+        "<- express handshake (peer TCP port {}, {} connections)",
+        handshake.data_port, handshake.data_conns
+    );
+
+    // 8. Connect TCP data sockets
+    let data_addr = SocketAddr::new(options.peer.ip(), handshake.data_port);
+    let conn_count = usize::try_from(handshake.data_conns)
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let mut data_client = ExpressDataClient::connect(data_addr, &handshake.trans_key, conn_count)?;
+
+    // 9. Send FileSendRequest and wait for peer acceptance
+    let task_id = random_uuid()?;
+    let request = FileSendRequest {
+        version: 1,
+        device_name: options.name.clone(),
+        task_id: task_id.clone(),
+        thumbnail: Vec::new(),
+        files: file_specs.iter().map(|(_, info)| info.clone()).collect(),
+    };
+    let mut next_sn = 0_i32;
+    channel.send_byte_stream(next_sn, &request.encode_envelope())?;
+    next_sn += 1;
+    println!(
+        "-> sent file offer ({} file(s), task {task_id}); waiting for acceptance",
+        file_specs.len()
+    );
+
+    let response = channel.wait_file_protocol(&mut primary, deadline, |proto| {
+        if proto.msg_type == TYPE_SEND_REQUEST_RESPONSE {
+            FileSendRequestResponse::decode(&proto.data).ok()
+        } else {
+            None
+        }
+    })?;
+    if response.reject_reason != 0 {
+        data_client.close();
+        return Err(format!(
+            "peer rejected file offer (reason {})",
+            response.reject_reason
+        )
+        .into());
+    }
+    println!("<- peer accepted file offer");
+
+    // 10. Stream each file: StreamSend -> StreamRcvBegin -> TCP streamlets -> StreamRcvEnd
+    let mut total_bytes = 0_u64;
+    for (index, (path, info)) in file_specs.iter().enumerate() {
+        let stream_id = i32::try_from(index + 1)?;
+        let stream_send = StreamSend {
+            reserved: 0,
+            stream_id,
+            content_length: i64::try_from(info.size).unwrap_or(-1),
+            filename: info.name.clone(),
+            mime_type: info.mime_type.clone(),
+            extra: String::new(),
+        };
+        channel.send_express(&stream_send.encode())?;
+
+        let begin = channel.wait_express(&mut primary, deadline, |frame| {
+            if frame.selector == SELECTOR_STREAM_RCV_BEGIN {
+                let b = StreamRcvBegin::decode(frame).ok()?;
+                (b.stream_id == stream_id).then_some(b)
+            } else {
+                None
+            }
+        })?;
+        println!(
+            "-> streaming {:?} ({} bytes, stream {}, mode {})",
+            info.name, info.size, begin.stream_id, begin.mode
+        );
+
+        let mut file = File::open(path)?;
+        let sent = data_client.send_stream(stream_id, &mut file, DEFAULT_CHUNK_SIZE)?;
+        total_bytes += sent;
+
+        let end = channel.wait_express(&mut primary, deadline, |frame| {
+            if frame.selector == SELECTOR_STREAM_RCV_END {
+                let e = StreamRcvEnd::decode(frame).ok()?;
+                (e.stream_id == stream_id).then_some(e)
+            } else {
+                None
+            }
+        })?;
+        if end.result != 1 {
+            data_client.close();
+            return Err(format!(
+                "peer reported failure for stream {} (result {})",
+                end.stream_id, end.result
+            )
+            .into());
+        }
+        println!("<- peer confirmed {:?} ({sent} bytes)", info.name);
+    }
+
+    // 11. FileSendComplete -> FileSendCompleteResponse
+    let complete = FileSendComplete {
+        version: 1,
+        task_id: task_id.clone(),
+    };
+    channel.send_byte_stream(next_sn, &complete.encode_complete())?;
+    let _ack = channel.wait_file_protocol(&mut primary, deadline, |proto| {
+        if proto.msg_type == TYPE_SEND_COMPLETE_RESPONSE {
+            FileSendComplete::decode(&proto.data).ok()
+        } else {
+            None
+        }
+    })?;
+    data_client.close();
+    println!(
+        "=> transfer complete (task {task_id}, {} file(s), {total_bytes} bytes)",
+        file_specs.len()
+    );
+
+    Ok(SendReport {
+        task_id,
+        files_sent: file_specs.len(),
+        total_bytes,
+    })
+}
+
+struct PrimaryClient {
+    socket: UdpSocket,
+    peer: SocketAddr,
+    endpoint: Endpoint,
+    started: Instant,
+}
+
+impl PrimaryClient {
+    fn open(peer: SocketAddr, started: Instant) -> io::Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_read_timeout(Some(POLL_INTERVAL))?;
+        Ok(Self {
+            socket,
+            peer,
+            endpoint: Endpoint::new(),
+            started,
+        })
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.send_datagrams(bytes, now)? {
+            self.socket.send_to(&dgram, self.peer)?;
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            self.socket.send_to(&dgram, self.peer)?;
+        }
+        let mut out = Vec::new();
+        let mut buf = [0_u8; 4096];
+        match self.socket.recv_from(&mut buf) {
+            Ok((len, from)) if from == self.peer => {
+                let messages = self.endpoint.receive(&buf[..len], now)?;
+                for dgram in self.endpoint.flush_datagrams(now)? {
+                    self.socket.send_to(&dgram, self.peer)?;
+                }
+                for msg in messages {
+                    if let Some(keepalive) = msg.keepalive_body()
+                        && let Some(counter) = keepalive_request_counter(&keepalive)
+                    {
+                        let own = self.endpoint.take_counter();
+                        let pong =
+                            Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(own, counter));
+                        self.send(&pong)?;
+                    } else {
+                        out.push(msg);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(out)
+    }
+
+    fn wait_until<T>(
+        &mut self,
+        deadline: Instant,
+        mut matcher: impl FnMut(&Message) -> Option<T>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        while Instant::now() < deadline {
+            for msg in self.tick()? {
+                if let Some(found) = matcher(&msg) {
+                    return Ok(found);
+                }
+            }
+        }
+        Err("timed out waiting for response on primary Lyra link".into())
+    }
+}
+
+struct ChannelClient {
+    socket: UdpSocket,
+    peer: SocketAddr,
+    endpoint: Endpoint,
+    transport_key: RecordKey,
+    user_key: RecordKey,
+    peer_mtu: usize,
+    reassembler: FragmentReassembler,
+    byte_stream: ByteStreamReassembler,
+    started: Instant,
+}
+
+impl ChannelClient {
+    fn open(
+        peer: SocketAddr,
+        transport_key: RecordKey,
+        user_key: RecordKey,
+        started: Instant,
+    ) -> io::Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_read_timeout(Some(POLL_INTERVAL))?;
+        Ok(Self {
+            socket,
+            peer,
+            endpoint: Endpoint::new(),
+            transport_key,
+            user_key,
+            peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
+            reassembler: FragmentReassembler::new(),
+            byte_stream: ByteStreamReassembler::new(),
+            started,
+        })
+    }
+
+    fn set_mtu(&mut self, mtu: u32) {
+        self.peer_mtu = usize::try_from(mtu).unwrap_or(65_280).clamp(1024, 65_000);
+    }
+
+    fn send_plain(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.send_datagrams(bytes, now)? {
+            self.socket.send_to(&dgram, self.peer)?;
+        }
+        Ok(())
+    }
+
+    fn send_express(&mut self, express_bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        let cf = ChannelPayload::Bytes(express_bytes.to_vec()).encode();
+        let fragments = socket_crypto::seal_channel_fragments(&self.user_key, &cf, self.peer_mtu)?;
+        let now = super::link_tick(self.started);
+        for frag in fragments {
+            let outer = socket_crypto::seal(&self.transport_key, &frag)?;
+            for dgram in self.endpoint.send_datagrams(&outer, now)? {
+                self.socket.send_to(&dgram, self.peer)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_byte_stream(
+        &mut self,
+        sn: i32,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for chunk in ByteStreamChunk::encode_all(sn, payload) {
+            self.send_express(&chunk)?;
+        }
+        Ok(())
+    }
+
+    fn poll_raw(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            self.socket.send_to(&dgram, self.peer)?;
+        }
+        let mut out = Vec::new();
+        let mut buf = [0_u8; 4096];
+        match self.socket.recv_from(&mut buf) {
+            Ok((len, from)) if from == self.peer => {
+                for msg in self.endpoint.receive(&buf[..len], now)? {
+                    out.push(msg.bytes);
+                }
+                for dgram in self.endpoint.flush_datagrams(now)? {
+                    self.socket.send_to(&dgram, self.peer)?;
+                }
+            }
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(out)
+    }
+
+    fn decode_express_bytes(
+        &mut self,
+        raw: &[u8],
+    ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+        let inner = if raw.get(..2) == Some(&[0x81, 0x04]) {
+            socket_crypto::open(&self.transport_key, raw)?
+        } else {
+            raw.to_vec()
+        };
+        let frag = socket_crypto::open_channel_fragment(&self.user_key, &inner)?;
+        let Some(channel_bytes) = self.reassembler.push(frag)? else {
+            return Ok(None);
+        };
+        match ChannelPayload::decode(&channel_bytes) {
+            Some(ChannelPayload::Bytes(bytes)) => Ok(Some(bytes)),
+            _ => Ok(None),
+        }
+    }
+
+    fn wait_express<T>(
+        &mut self,
+        primary: &mut PrimaryClient,
+        deadline: Instant,
+        mut matcher: impl FnMut(ExpressFrame<'_>) -> Option<T>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        while Instant::now() < deadline {
+            let _ = primary.tick()?;
+            for raw in self.poll_raw()? {
+                if let Some(express_bytes) = self.decode_express_bytes(&raw)?
+                    && let Ok(frame) = ExpressFrame::decode(&express_bytes)
+                    && let Some(found) = matcher(frame)
+                {
+                    return Ok(found);
+                }
+            }
+        }
+        Err("timed out waiting for Express control frame".into())
+    }
+
+    fn wait_file_protocol<T>(
+        &mut self,
+        primary: &mut PrimaryClient,
+        deadline: Instant,
+        mut matcher: impl FnMut(&FileSendProtocol) -> Option<T>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        while Instant::now() < deadline {
+            let _ = primary.tick()?;
+            for raw in self.poll_raw()? {
+                if let Some(express_bytes) = self.decode_express_bytes(&raw)?
+                    && let Ok(frame) = ExpressFrame::decode(&express_bytes)
+                    && frame.selector == SELECTOR_BYTE_STREAM
+                    && let Ok(chunk) = ByteStreamChunk::decode(frame)
+                    && let Some((_, assembled)) = self.byte_stream.push(&chunk)?
+                    && let Ok(proto) = FileSendProtocol::decode(&assembled)
+                    && let Some(found) = matcher(&proto)
+                {
+                    return Ok(found);
+                }
+            }
+        }
+        Err("timed out waiting for FileSendProtocol message".into())
+    }
+}
+
+fn initiator_hello(identity: DidShort, name: &str) -> Hello {
+    let now = super::now_millis();
+    Hello {
+        message_id: now & u64::from(u32::MAX),
+        role: 1,
+        body_field: 3,
+        sent_at_ms: now,
+        device: DeviceInfo {
+            device_id: identity.to_text(),
+            marker: 1,
+            account_hash: "0000".to_owned(),
+            device_type: u64::from(TYPE_COMPUTER),
+            name: name.to_owned(),
+            app_version: super::VERSION.to_owned(),
+            extras: vec![
+                (9, Field::Varint(262_274)),
+                (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                (12, Field::Bytes(vec![0x08, 0x01])),
+                (13, Field::Varint(256)),
+            ],
+            ..DeviceInfo::default()
+        },
+        advert: Vec::new(),
+        extras: vec![
+            (3, Field::Varint(256)),
+            (6, Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
+            (6, Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
+            (7, Field::Bytes(Vec::new())),
+        ],
+    }
+}
+
+fn fill_random(dest: &mut [u8]) -> io::Result<()> {
+    SystemRandom::new()
+        .fill(dest)
+        .map_err(|_| io::Error::other("system CSPRNG failed"))
+}
+
+fn random_uuid() -> io::Result<String> {
+    let mut b = [0_u8; 16];
+    fill_random(&mut b)?;
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
+    let mut out = String::with_capacity(36);
+    for (i, byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(&mut out, "{byte:02X}");
+    }
+    Ok(out)
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("heic" | "heif") => "image/heic",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "log" | "md") => "text/plain",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        Some("apk") => "application/vnd.android.package-archive",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receive_probe::{self, OfferMode, ReceiveOptions};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn native_sender_and_native_receiver_transfer_multiple_files_over_real_sockets() {
+        let root = std::env::temp_dir().join(format!("mcl-native-bidir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let inbox_dir = root.join("inbox");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+
+        let photo_bytes: Vec<u8> = (0..(180 * 1024))
+            .map(|i| u8::try_from((i * 41 + 13) % 251).unwrap())
+            .collect();
+        let note_bytes = b"Hello Xiaomi 16 from independent Rust mcl!\n".to_vec();
+        let photo_path = src_dir.join("holiday.jpg");
+        let note_path = src_dir.join("note.txt");
+        std::fs::write(&photo_path, &photo_bytes).unwrap();
+        std::fs::write(&note_path, &note_bytes).unwrap();
+
+        // Bind a real native receiver socket on localhost (no mDNS needed in unit test).
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let inbox_clone = inbox_dir.clone();
+
+        let receiver_handle = std::thread::spawn(move || {
+            let options = ReceiveOptions {
+                template: None,
+                identity: DidShort::parse("AABBCCDD").unwrap(),
+                name: "Test Receiver".into(),
+                phone: None,
+                port: 0,
+                duration: Some(Duration::from_secs(15)),
+                offer_mode: OfferMode::ReceiveFiles,
+                inbox_dir: inbox_clone,
+                auto_accept: true,
+            };
+            receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
+        });
+
+        // Run the full native sender against the live receiver thread.
+        let report = send_files(&SendOptions {
+            identity: DidShort::parse("0F1E2D3C").unwrap(),
+            name: "MacBook Pro".to_owned(),
+            peer: recv_addr,
+            files: vec![photo_path, note_path],
+            timeout: Duration::from_secs(15),
+        })
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        let summary = receiver_handle.join().unwrap();
+
+        assert_eq!(report.files_sent, 2);
+        assert_eq!(
+            report.total_bytes,
+            (photo_bytes.len() + note_bytes.len()) as u64
+        );
+        assert_eq!(summary.greeted, 1);
+        assert_eq!(summary.saved_total, 2);
+        assert_eq!(
+            std::fs::read(inbox_dir.join("holiday.jpg")).unwrap(),
+            photo_bytes
+        );
+        assert_eq!(
+            std::fs::read(inbox_dir.join("note.txt")).unwrap(),
+            note_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

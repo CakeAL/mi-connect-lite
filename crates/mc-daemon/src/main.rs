@@ -8,6 +8,7 @@
 mod config;
 mod control;
 mod hyperconnect;
+mod native_send;
 mod receive_probe;
 mod service;
 
