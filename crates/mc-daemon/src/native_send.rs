@@ -10,8 +10,12 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use mc_clipboard::codec::{ClipPacket, SERVICE_NAME as SERVICE_CLIPBOARD};
+use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
+use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::browser::Browser;
 use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataClient};
 use mc_identity::device_key::DeviceKey;
@@ -448,6 +452,227 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     })
 }
 
+/// Configuration for a native bidirectional clipboard sync session.
+pub struct ClipboardSyncOptions {
+    /// Local short device ID.
+    pub identity: DidShort,
+    /// Display name sent in the Lyra Hello greeting.
+    pub name: String,
+    /// Target peer UDP address (`ip:port`).
+    pub peer: SocketAddr,
+    /// Optional duration limit (`None` runs until `stop` is signaled).
+    pub duration: Option<Duration>,
+    /// Handshake timeout.
+    pub timeout: Duration,
+}
+
+/// Runs bidirectional clipboard sync with a peer over `com.milink.service:universalClipboard`
+/// using the macOS general pasteboard.
+pub fn sync_clipboard(
+    options: &ClipboardSyncOptions,
+    stop: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bridge = ClipboardBridge::new(options.identity.to_text(), MacPasteboard::new())?;
+    sync_clipboard_with_bridge(options, bridge, stop)
+}
+
+/// Runs bidirectional clipboard sync over an authenticated Lyra service channel.
+pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
+    options: &ClipboardSyncOptions,
+    mut bridge: ClipboardBridge<P>,
+    stop: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let handshake_deadline = started + options.timeout;
+
+    let (mut primary, mut channel) = negotiate_service_channel(
+        options.identity,
+        &options.name,
+        options.peer,
+        SERVICE_CLIPBOARD,
+        started,
+        handshake_deadline,
+    )?;
+    println!(
+        "Connected native clipboard channel to {} (Ctrl-C to stop)",
+        options.peer
+    );
+
+    let mut last_poll = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    while options
+        .duration
+        .is_none_or(|limit| started.elapsed() < limit)
+        && !stop.load(Ordering::Relaxed)
+    {
+        let _ = primary.tick()?;
+        for raw in channel.poll_raw()? {
+            if let Some(ChannelPayload::Message {
+                payload,
+                message_type,
+            }) = channel.decode_channel_payload(&raw)?
+                && message_type == super::receive_probe::CLIP_MESSAGE_TYPE
+                && let Ok(packet) = ClipPacket::decode(&payload)
+                && let Ok(Some(text)) = bridge.apply_remote_packet(&packet)
+            {
+                println!(
+                    "<= clipboard synced from {} ({} chars)",
+                    packet.source_did,
+                    text.chars().count()
+                );
+            }
+        }
+        if last_poll.elapsed() >= Duration::from_millis(200) {
+            last_poll = Instant::now();
+            if let Ok(Some(pkt)) = bridge.poll_local() {
+                channel.send_message(super::receive_probe::CLIP_MESSAGE_TYPE, &pkt.encode())?;
+                println!("-> pushed local clipboard update (seq {})", pkt.sequence);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn negotiate_service_channel(
+    identity: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    service_name: &str,
+    started: Instant,
+    deadline: Instant,
+) -> Result<(PrimaryClient, ChannelClient), Box<dyn std::error::Error>> {
+    let mut primary = PrimaryClient::open(peer, started)?;
+    let hello = initiator_hello(identity, name);
+    primary.send(&hello.to_bytes())?;
+
+    let _peer_hello = primary.wait_until(deadline, |msg| {
+        let h = Hello::parse(&msg.bytes).ok()?;
+        (h.role == 2 && h.body_field == 4).then_some(h)
+    })?;
+
+    let tx = super::now_millis();
+    primary.send(&announce::build_service_offer(service_name, tx))?;
+    primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        (ann.sent_at == tx && ann.category == 5).then_some(())
+    })?;
+
+    primary.send(&announce::build_file_status_request(tx))?;
+    primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        (ann.sent_at == tx && matches!(ann.file_auth_response, Some(FileAuthResponse::Status(_))))
+            .then_some(())
+    })?;
+
+    let local_key = DeviceKey::generate();
+    let mut auth_random = [0_u8; 32];
+    fill_random(&mut auth_random)?;
+    primary.send(&announce::build_file_key_request(
+        &auth_random,
+        &local_key.public_point(),
+        tx,
+    ))?;
+    let peer_key_material = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        if ann.sent_at != tx {
+            return None;
+        }
+        match ann.file_auth_response {
+            Some(FileAuthResponse::Key(km)) => Some(km),
+            _ => None,
+        }
+    })?;
+    let record_key = RecordKey::finish_initiator(&local_key, &auth_random, &peer_key_material)?;
+
+    let mut transport_key_bytes = [0_u8; 32];
+    let mut channel_random = [0_u8; 32];
+    fill_random(&mut transport_key_bytes)?;
+    fill_random(&mut channel_random)?;
+    let port_request = PortRequest {
+        peer_channel: LOCAL_CHANNEL_ID,
+        transport_key: transport_key_bytes,
+        initiator_random: channel_random.to_vec(),
+    };
+    let logi_req = ConnectionRequest {
+        service: service_name.to_owned(),
+        private_data: port_request.to_user_info(0),
+    }
+    .encode();
+    primary.send(&announce::wrap_protected(tx, &record_key.seal(&logi_req)?))?;
+
+    let logi_status = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        if ann.sent_at != tx {
+            return None;
+        }
+        let body = ann.protected_body.as_deref()?;
+        let plain = record_key.open(body).ok()?;
+        let (status, _) = logical::connection_response_status(&plain).ok()?;
+        Some(status)
+    })?;
+    if logi_status != 0 {
+        return Err(
+            format!("peer rejected {service_name} connection (status {logi_status})").into(),
+        );
+    }
+
+    primary.send(&announce::wrap_protected(
+        tx,
+        &record_key.seal(&logical::response_ack(0))?,
+    ))?;
+    let port_response = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(KIND_ENCRYPTED) {
+            return None;
+        }
+        let (env, _) = Envelope::parse(&msg.bytes).ok()?;
+        if env.body.len() <= 2 {
+            return None;
+        }
+        let plain = record_key.open(&env.body[2..]).ok()?;
+        PortResponse::decode(&plain).ok()
+    })?;
+
+    let channel_addr = SocketAddr::new(peer.ip(), port_response.local_port);
+    let transport_key = RecordKey::new(&transport_key_bytes);
+    let user_key = RecordKey::new(&socket_crypto::derive_user_key(
+        &channel_random,
+        &port_response.responder_random,
+    ));
+    let mut channel = ChannelClient::open(channel_addr, transport_key, user_key, started)?;
+    let negotiation = SocketNegotiation {
+        target_channel: port_response.local_channel,
+        sync_send: true,
+        mtu: DEFAULT_CHANNEL_MTU,
+    }
+    .encode();
+    channel.send_plain(&negotiation)?;
+
+    while Instant::now() < deadline {
+        let _ = primary.tick()?;
+        for raw in channel.poll_raw()? {
+            if let Some(resp) = SocketNegotiationResponse::decode(&raw) {
+                channel.set_mtu(resp.mtu);
+                return Ok((primary, channel));
+            }
+        }
+    }
+    Err("timed out waiting for secondary channel negotiation response".into())
+}
+
 struct PrimaryClient {
     socket: UdpSocket,
     peer: SocketAddr,
@@ -570,6 +795,27 @@ impl ChannelClient {
         Ok(())
     }
 
+    fn send_message(
+        &mut self,
+        message_type: u16,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cf = ChannelPayload::Message {
+            payload: payload.to_vec(),
+            message_type,
+        }
+        .encode();
+        let fragments = socket_crypto::seal_channel_fragments(&self.user_key, &cf, self.peer_mtu)?;
+        let now = super::link_tick(self.started);
+        for frag in fragments {
+            let outer = socket_crypto::seal(&self.transport_key, &frag)?;
+            for dgram in self.endpoint.send_datagrams(&outer, now)? {
+                self.socket.send_to(&dgram, self.peer)?;
+            }
+        }
+        Ok(())
+    }
+
     fn send_express(&mut self, express_bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         let cf = ChannelPayload::Bytes(express_bytes.to_vec()).encode();
         let fragments = socket_crypto::seal_channel_fragments(&self.user_key, &cf, self.peer_mtu)?;
@@ -617,10 +863,10 @@ impl ChannelClient {
         Ok(out)
     }
 
-    fn decode_express_bytes(
+    fn decode_channel_payload(
         &mut self,
         raw: &[u8],
-    ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<ChannelPayload>, Box<dyn std::error::Error>> {
         let inner = if raw.get(..2) == Some(&[0x81, 0x04]) {
             socket_crypto::open(&self.transport_key, raw)?
         } else {
@@ -630,7 +876,14 @@ impl ChannelClient {
         let Some(channel_bytes) = self.reassembler.push(frag)? else {
             return Ok(None);
         };
-        match ChannelPayload::decode(&channel_bytes) {
+        Ok(ChannelPayload::decode(&channel_bytes))
+    }
+
+    fn decode_express_bytes(
+        &mut self,
+        raw: &[u8],
+    ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+        match self.decode_channel_payload(raw)? {
             Some(ChannelPayload::Bytes(bytes)) => Ok(Some(bytes)),
             _ => Ok(None),
         }
@@ -797,13 +1050,14 @@ mod tests {
             let options = ReceiveOptions {
                 template: None,
                 identity: DidShort::parse("AABBCCDD").unwrap(),
-                name: "Test Receiver".into(),
+                name: "Test Receiver",
                 phone: None,
                 port: 0,
                 duration: Some(Duration::from_secs(15)),
                 offer_mode: OfferMode::ReceiveFiles,
                 inbox_dir: inbox_clone,
                 auto_accept: true,
+                clipboard: false,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
         });
@@ -838,5 +1092,120 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_bidirectional_clipboard_sync_over_real_sockets() {
+        use mc_clipboard::pasteboard::MemoryPasteboard;
+
+        #[derive(Clone)]
+        struct SharedPb(Arc<MemoryPasteboard>);
+        impl Pasteboard for SharedPb {
+            fn read_text(&self) -> io::Result<Option<String>> {
+                self.0.read_text()
+            }
+            fn write_text(&self, text: &str) -> io::Result<()> {
+                self.0.write_text(text)
+            }
+            fn is_sensitive(&self) -> bool {
+                self.0.is_sensitive()
+            }
+        }
+
+        let server_pb = Arc::new(MemoryPasteboard::new());
+        let client_pb = Arc::new(MemoryPasteboard::new());
+
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let stop_client = Arc::clone(&stop);
+        let mut server_bridge =
+            ClipboardBridge::new("AABBCCDD", SharedPb(Arc::clone(&server_pb))).unwrap();
+        let client_bridge =
+            ClipboardBridge::new("0F1E2D3C", SharedPb(Arc::clone(&client_pb))).unwrap();
+
+        let server_handle = std::thread::spawn(move || {
+            let options = ReceiveOptions {
+                template: None,
+                identity: DidShort::parse("AABBCCDD").unwrap(),
+                name: "Server Mac",
+                phone: None,
+                port: 0,
+                duration: Some(Duration::from_secs(10)),
+                offer_mode: OfferMode::ReceiveFiles,
+                inbox_dir: std::env::temp_dir(),
+                auto_accept: true,
+                clipboard: true,
+            };
+            receive_probe::run_udp_loop_with_clipboard(
+                &recv_sock,
+                None,
+                &options,
+                Some(&mut server_bridge),
+                &stop_server,
+            )
+            .unwrap();
+        });
+
+        let client_handle = std::thread::spawn(move || {
+            sync_clipboard_with_bridge(
+                &ClipboardSyncOptions {
+                    identity: DidShort::parse("0F1E2D3C").unwrap(),
+                    name: "Client Peer".to_owned(),
+                    peer: recv_addr,
+                    duration: Some(Duration::from_secs(10)),
+                    timeout: Duration::from_secs(5),
+                },
+                client_bridge,
+                &stop_client,
+            )
+            .unwrap();
+        });
+
+        // 1. Copy on client -> must arrive on server.
+        client_pb.set(Some("hello from phone clipboard"), false);
+        let mut synced_to_server = false;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            if server_pb.read_text().unwrap().as_deref() == Some("hello from phone clipboard") {
+                synced_to_server = true;
+                break;
+            }
+        }
+        assert!(
+            synced_to_server,
+            "client -> server clipboard sync timed out"
+        );
+
+        // 2. Copy on server -> must arrive on client.
+        server_pb.set(Some("来自 Mac 的剪贴板内容"), false);
+        let mut synced_to_client = false;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            if client_pb.read_text().unwrap().as_deref() == Some("来自 Mac 的剪贴板内容") {
+                synced_to_client = true;
+                break;
+            }
+        }
+        assert!(
+            synced_to_client,
+            "server -> client clipboard sync timed out"
+        );
+
+        // 3. Copy a concealed password on server -> must NOT propagate to client.
+        server_pb.set(Some("super-secret-password"), true);
+        std::thread::sleep(Duration::from_millis(450));
+        assert_eq!(
+            client_pb.read_text().unwrap().as_deref(),
+            Some("来自 Mac 的剪贴板内容")
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        client_handle.join().unwrap();
+        server_handle.join().unwrap();
     }
 }

@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use mc_clipboard::codec::{ClipPacket, SERVICE_NAME as CLIPBOARD_SERVICE};
+use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
+use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::responder::Responder;
 use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
 use mc_identity::logical_crypto::RecordKey;
@@ -40,6 +43,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_CHANNEL_ID: u32 = 1;
 const EXPRESS_DATA_CONNECTIONS: i8 = 8;
+/// `ChannelPayload::Message` type tag carrying a native `ClipPacket`.
+pub(crate) const CLIP_MESSAGE_TYPE: u16 = 1;
+const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Which Lyra service a negotiated channel serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceKind {
+    FileTransfer,
+    Clipboard,
+}
 
 /// How far to advance the phone-initiated exchange.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,7 +78,7 @@ pub struct ReceivedFile {
 
 /// Runtime options for native receiving.
 pub struct ReceiveOptions<'a> {
-    /// Optional AppData template file (`--clone`).
+    /// Optional `AppData` template file (`--clone`).
     pub template: Option<&'a Path>,
     /// Local short device ID.
     pub identity: DidShort,
@@ -83,34 +96,12 @@ pub struct ReceiveOptions<'a> {
     pub inbox_dir: PathBuf,
     /// Whether to accept incoming `FileSendRequest` offers automatically.
     pub auto_accept: bool,
-}
-
-/// Binds the listener before advertising its assigned port.
-pub fn run(
-    template: Option<&Path>,
-    identity: DidShort,
-    name: &str,
-    phone: Option<IpAddr>,
-    port: u16,
-    duration: Duration,
-    offer_mode: OfferMode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let inbox_dir = super::config::Config::default().receive_directory();
-    run_with_options(ReceiveOptions {
-        template,
-        identity,
-        name,
-        phone,
-        port,
-        duration: Some(duration),
-        offer_mode,
-        inbox_dir,
-        auto_accept: true,
-    })
+    /// Whether to serve `com.milink.service:universalClipboard` channels.
+    pub clipboard: bool,
 }
 
 /// Runs the independent native Lyra receiver until `duration` expires or a stop signal arrives.
-pub fn run_with_options(options: ReceiveOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
     socket.set_read_timeout(Some(POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
@@ -127,13 +118,28 @@ pub fn run_with_options(options: ReceiveOptions<'_>) -> Result<(), Box<dyn std::
         .phone
         .map_or_else(|| "any Xiaomi device".to_owned(), |phone| phone.to_string());
     println!(
-        "Advertising {:?} ({}); listening on UDP {port} for {peer} (inbox {})",
+        "Advertising {:?} ({}); listening on UDP {port} for {peer} (inbox {}, clipboard {})",
         options.name,
         options.identity,
-        options.inbox_dir.display()
+        options.inbox_dir.display(),
+        if options.clipboard { "on" } else { "off" }
     );
 
-    let summary = run_udp_loop(&socket, Some(&mut responder), &options, &stop)?;
+    let mut bridge = if options.clipboard {
+        Some(ClipboardBridge::new(
+            options.identity.to_text(),
+            MacPasteboard::new(),
+        )?)
+    } else {
+        None
+    };
+    let summary = run_udp_loop_with_clipboard(
+        &socket,
+        Some(&mut responder),
+        options,
+        bridge.as_mut(),
+        &stop,
+    )?;
     responder.withdraw()?;
     println!(
         "{} phone-initiated link(s), {} kind-17 control message(s), {} file(s) saved",
@@ -150,14 +156,28 @@ pub(crate) struct LoopSummary {
     pub(crate) saved_total: usize,
 }
 
-/// Core UDP receive loop shared by `run_with_options`, `native-serve`, and loopback tests.
+/// Core UDP receive loop without a clipboard bridge (used by file-transfer tests).
+#[cfg(test)]
 pub(crate) fn run_udp_loop(
     socket: &UdpSocket,
-    mut responder: Option<&mut Responder>,
+    responder: Option<&mut Responder>,
     options: &ReceiveOptions<'_>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
+    run_udp_loop_with_clipboard::<MacPasteboard>(socket, responder, options, None, stop)
+}
+
+/// Core UDP receive loop shared by `run_with_options`, `native-serve`, and loopback tests.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
+    socket: &UdpSocket,
+    mut responder: Option<&mut Responder>,
+    options: &ReceiveOptions<'_>,
+    mut clipboard: Option<&mut ClipboardBridge<P>>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<LoopSummary, Box<dyn std::error::Error>> {
     let started = Instant::now();
+    let mut last_clip_poll = Instant::now();
     let mut link: Option<Link> = None;
     let mut summary = LoopSummary::default();
     let mut buffer = [0; 4096];
@@ -172,7 +192,7 @@ pub(crate) fn run_udp_loop(
         }
         if let Some(session) = &mut link {
             let now = super::link_tick(started);
-            let channel_active = session.poll_channel_socket(now);
+            let channel_active = session.poll_channel_socket(now, clipboard.as_deref_mut());
             if channel_active {
                 session.last_seen = Instant::now();
             }
@@ -181,6 +201,19 @@ pub(crate) fn run_udp_loop(
             {
                 summary.saved_total += ch.received_files.len();
                 ch.received_files.clear();
+            }
+            if last_clip_poll.elapsed() >= CLIPBOARD_POLL_INTERVAL {
+                last_clip_poll = Instant::now();
+                if let Some(bridge) = clipboard.as_deref_mut()
+                    && let Some(ch) = &mut session.channel_socket
+                    && ch.service_kind == ServiceKind::Clipboard
+                    && ch.negotiated
+                    && let Some(peer) = ch.remote
+                    && let Ok(Some(pkt)) = bridge.poll_local()
+                    && let Err(error) = ch.send_clip_packet(peer, now, &pkt)
+                {
+                    eprintln!("-> failed to push local clipboard update: {error}");
+                }
             }
             if session.last_seen.elapsed() >= IDLE_TIMEOUT
                 || session.flush(socket, started).is_err()
@@ -263,6 +296,7 @@ struct ChannelSocket {
     transport_key: RecordKey,
     user_key: RecordKey,
     remote: Option<SocketAddr>,
+    service_kind: ServiceKind,
     negotiated: bool,
     peer_mtu: usize,
     receive_files: bool,
@@ -276,7 +310,12 @@ struct ChannelSocket {
 }
 
 impl ChannelSocket {
-    fn poll(&mut self, allowed_peer: IpAddr, now: u32) -> Result<bool, Box<dyn std::error::Error>> {
+    fn poll<P: Pasteboard>(
+        &mut self,
+        allowed_peer: IpAddr,
+        now: u32,
+        mut clipboard: Option<&mut ClipboardBridge<P>>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let mut activity = false;
 
         // 1. Drain completed/failed TCP file streams and emit StreamRcvEnd.
@@ -353,17 +392,19 @@ impl ChannelSocket {
             let messages = self.endpoint.receive(&buffer[..len], now)?;
             send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
             for message in messages {
-                self.handle_channel_message(peer, now, &message.bytes)?;
+                self.handle_channel_message(peer, now, &message.bytes, clipboard.as_deref_mut())?;
             }
         }
         Ok(activity)
     }
 
-    fn handle_channel_message(
+    #[allow(clippy::too_many_lines)]
+    fn handle_channel_message<P: Pasteboard>(
         &mut self,
         peer: SocketAddr,
         now: u32,
         bytes: &[u8],
+        clipboard: Option<&mut ClipboardBridge<P>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.negotiated
             && let Some(negotiation) = SocketNegotiation::decode(bytes)
@@ -389,7 +430,7 @@ impl ChannelSocket {
             )?;
             println!("-> channel negotiation response ({} bytes)", reply.len());
 
-            if self.receive_files {
+            if self.receive_files && self.service_kind == ServiceKind::FileTransfer {
                 let trans_key = generate_transfer_key()?;
                 let server =
                     ExpressDataServer::start("0.0.0.0:0", &trans_key, self.inbox_dir.clone())?;
@@ -448,10 +489,33 @@ impl ChannelSocket {
                 payload,
                 message_type,
             } => {
-                println!(
-                    "<- channel message type={message_type}, {} bytes",
-                    payload.len()
-                );
+                if message_type == CLIP_MESSAGE_TYPE
+                    && let Some(bridge) = clipboard
+                {
+                    match ClipPacket::decode(&payload) {
+                        Ok(packet) => match bridge.apply_remote_packet(&packet) {
+                            Ok(Some(text)) => {
+                                println!(
+                                    "<= clipboard synced from {} ({} chars)",
+                                    packet.source_did,
+                                    text.chars().count()
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("<- failed to apply remote clipboard: {error}");
+                            }
+                        },
+                        Err(error) => {
+                            eprintln!("<- invalid ClipPacket ({} bytes): {error}", payload.len());
+                        }
+                    }
+                } else {
+                    println!(
+                        "<- channel message type={message_type}, {} bytes",
+                        payload.len()
+                    );
+                }
             }
         }
         Ok(())
@@ -581,6 +645,30 @@ impl ChannelSocket {
         Ok(())
     }
 
+    fn send_clip_packet(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        packet: &ClipPacket,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let channel_frame = ChannelPayload::Message {
+            payload: packet.encode(),
+            message_type: CLIP_MESSAGE_TYPE,
+        }
+        .encode();
+        let fragments =
+            socket_crypto::seal_channel_fragments(&self.user_key, &channel_frame, self.peer_mtu)?;
+        for fragment in fragments {
+            let outer = socket_crypto::seal(&self.transport_key, &fragment)?;
+            send(
+                &self.socket,
+                peer,
+                self.endpoint.send_datagrams(&outer, now)?,
+            )?;
+        }
+        Ok(())
+    }
+
     fn send_express_frame(
         &mut self,
         peer: SocketAddr,
@@ -604,10 +692,17 @@ impl ChannelSocket {
 
 enum OfferStage {
     Idle,
-    WaitingStatus(u64),
-    WaitingKey(u64),
+    WaitingStatus {
+        transaction: u64,
+        service: ServiceKind,
+    },
+    WaitingKey {
+        transaction: u64,
+        service: ServiceKind,
+    },
     Protected {
         transaction: u64,
+        service: ServiceKind,
         key: Box<RecordKey>,
         response_sent: bool,
         port_request: Option<PortRequest>,
@@ -667,6 +762,7 @@ impl Link {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn advance_offer(
         &mut self,
         socket: &UdpSocket,
@@ -678,23 +774,35 @@ impl Link {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = frame.sent_at;
         let (next, label, reply) = match (&mut self.offer, frame.file_auth_request) {
-            (OfferStage::Idle, _) if is_file_offer(frame) => (
-                OfferStage::WaitingStatus(transaction),
+            (OfferStage::Idle, _) if let Some(service) = offered_service(frame) => (
+                OfferStage::WaitingStatus {
+                    transaction,
+                    service,
+                },
                 "offer acknowledgement",
                 announce::build_offer_ack(transaction),
             ),
-            (OfferStage::WaitingStatus(expected), Some(FileAuthRequest::Status))
-                if *expected == transaction && frame.category == 6 =>
-            {
-                (
-                    OfferStage::WaitingKey(transaction),
-                    "signed-out status",
-                    announce::build_file_signed_out_response(transaction),
-                )
-            }
-            (OfferStage::WaitingKey(expected), Some(FileAuthRequest::Key(peer)))
-                if *expected == transaction && frame.category == 6 =>
-            {
+            (
+                OfferStage::WaitingStatus {
+                    transaction: expected,
+                    service,
+                },
+                Some(FileAuthRequest::Status),
+            ) if *expected == transaction && frame.category == 6 => (
+                OfferStage::WaitingKey {
+                    transaction,
+                    service: *service,
+                },
+                "signed-out status",
+                announce::build_file_signed_out_response(transaction),
+            ),
+            (
+                OfferStage::WaitingKey {
+                    transaction: expected,
+                    service,
+                },
+                Some(FileAuthRequest::Key(peer)),
+            ) if *expected == transaction && frame.category == 6 => {
                 let (response, key) = match RecordKey::respond(&peer) {
                     Ok(response) => response,
                     Err(error) => {
@@ -705,6 +813,7 @@ impl Link {
                 (
                     OfferStage::Protected {
                         transaction,
+                        service: *service,
                         key: Box::new(key),
                         response_sent: false,
                         port_request: None,
@@ -720,6 +829,7 @@ impl Link {
             (
                 OfferStage::Protected {
                     transaction: expected,
+                    service,
                     key,
                     response_sent,
                     port_request,
@@ -730,9 +840,10 @@ impl Link {
                     return Ok(());
                 };
                 match inspect_protected(key, body, *response_sent) {
-                    ProtectedFrame::Request(request)
+                    ProtectedFrame::Request(request, req_service)
                         if matches!(mode, OfferMode::ConfirmLink | OfferMode::ReceiveFiles) =>
                     {
+                        *service = req_service;
                         *port_request = inspect_port_request(&request.private_data);
                         let response = key.seal(&logical::connection_response(0, &[]))?;
                         let reply = announce::wrap_protected(transaction, &response);
@@ -751,6 +862,7 @@ impl Link {
                         let (channel_socket, reply) = open_channel_socket(
                             key,
                             &request,
+                            *service,
                             mode == OfferMode::ReceiveFiles,
                             auto_accept,
                             inbox_dir.to_path_buf(),
@@ -761,7 +873,8 @@ impl Link {
                             self.endpoint.send_datagrams(&reply, now)?,
                         )?;
                         println!(
-                            "-> protected channel response, listening on UDP {}",
+                            "-> protected channel response ({:?}), listening on UDP {}",
+                            channel_socket.service_kind,
                             channel_socket.socket.local_addr()?.port()
                         );
                         self.channel_socket = Some(channel_socket);
@@ -795,9 +908,13 @@ impl Link {
         Ok(())
     }
 
-    fn poll_channel_socket(&mut self, now: u32) -> bool {
+    fn poll_channel_socket<P: Pasteboard>(
+        &mut self,
+        now: u32,
+        clipboard: Option<&mut ClipboardBridge<P>>,
+    ) -> bool {
         if let Some(socket) = &mut self.channel_socket {
-            match socket.poll(self.remote.ip(), now) {
+            match socket.poll(self.remote.ip(), now, clipboard) {
                 Ok(active) => return active,
                 Err(error) => {
                     eprintln!("<- channel socket: {error}");
@@ -810,7 +927,7 @@ impl Link {
 }
 
 enum ProtectedFrame {
-    Request(ConnectionRequest),
+    Request(ConnectionRequest, ServiceKind),
     Accepted,
     Ignore,
 }
@@ -872,8 +989,8 @@ fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> Prote
         plaintext.len(),
         request.private_data.len()
     );
-    if ServiceName::parse(&request.service).is_some_and(|name| is_file_service(&name)) {
-        ProtectedFrame::Request(request)
+    if let Some(kind) = classify_service(&request.service) {
+        ProtectedFrame::Request(request, kind)
     } else {
         ProtectedFrame::Ignore
     }
@@ -882,6 +999,7 @@ fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> Prote
 fn open_channel_socket(
     key: &RecordKey,
     request: &PortRequest,
+    service_kind: ServiceKind,
     receive_files: bool,
     auto_accept: bool,
     inbox_dir: PathBuf,
@@ -908,6 +1026,7 @@ fn open_channel_socket(
         transport_key: RecordKey::new(&request.transport_key),
         user_key: RecordKey::new(&user_key_bytes),
         remote: None,
+        service_kind,
         negotiated: false,
         peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
         receive_files,
@@ -937,17 +1056,26 @@ fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Resu
     Ok(())
 }
 
-fn is_file_offer(frame: &Announcement) -> bool {
-    frame.category == 5
-        && frame.services.iter().any(|service| {
-            service
-                .service_name()
-                .is_some_and(|name| is_file_service(&name))
-        })
+fn offered_service(frame: &Announcement) -> Option<ServiceKind> {
+    if frame.category != 5 {
+        return None;
+    }
+    frame
+        .services
+        .iter()
+        .find_map(|service| classify_service(&service.name))
 }
 
-fn is_file_service(name: &ServiceName) -> bool {
-    name.app() == AppId::HyperConnect && name.service() == FILE_TRANSFER_SERVICE
+fn classify_service(raw: &str) -> Option<ServiceKind> {
+    if raw == CLIPBOARD_SERVICE {
+        return Some(ServiceKind::Clipboard);
+    }
+    if ServiceName::parse(raw).is_some_and(|name| {
+        name.app() == AppId::HyperConnect && name.service() == FILE_TRANSFER_SERVICE
+    }) {
+        return Some(ServiceKind::FileTransfer);
+    }
+    None
 }
 
 fn incoming_hello(datagram: &[u8], now: u32) -> Option<(Endpoint, Hello)> {
@@ -1031,6 +1159,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn full_loopback_native_file_receive_from_simulated_phone() {
         let inbox = std::env::temp_dir().join(format!("mcl-native-recv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&inbox);
@@ -1248,7 +1377,7 @@ mod tests {
                 .unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            link.poll_channel_socket(*now);
+            link.poll_channel_socket::<MacPasteboard>(*now, None);
             let mut out = Vec::new();
             loop {
                 match phone_ch_sock.recv_from(&mut buf) {
