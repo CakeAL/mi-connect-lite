@@ -67,10 +67,27 @@ impl MdnsSocket {
         &self.interfaces
     }
 
-    /// Sends a message to the mDNS group.
+    /// Sends a message to the mDNS group across each joined IPv4 interface.
     pub fn send_multicast(&self, payload: &[u8]) -> io::Result<usize> {
-        self.socket
-            .send_to(payload, SocketAddrV4::new(MDNS_GROUP, MDNS_PORT))
+        let target = SocketAddrV4::new(MDNS_GROUP, MDNS_PORT);
+        if self.interfaces.is_empty() {
+            return self.socket.send_to(payload, target);
+        }
+        let mut last_ok = None;
+        let mut last_err = None;
+        let sock_ref = socket2::SockRef::from(&self.socket);
+        for &iface in &self.interfaces {
+            let _ = sock_ref.set_multicast_if_v4(&iface);
+            match self.socket.send_to(payload, target) {
+                Ok(n) => last_ok = Some(n),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        if let Some(n) = last_ok {
+            Ok(n)
+        } else {
+            Err(last_err.unwrap_or_else(|| io::Error::other("no multicast interface succeeded")))
+        }
     }
 
     /// Sends a message to a single peer.
