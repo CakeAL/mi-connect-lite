@@ -31,12 +31,22 @@ impl ConnectionRequest {
     /// Encodes a logical connection request matching the arm64 SDK serializer.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_confirm(true)
+    }
+
+    /// Encodes a logical connection request with explicit `further_confirm` control
+    /// (`false` is used by the `00150323` same-account mesh service).
+    #[must_use]
+    pub fn encode_with_confirm(&self, further_confirm: bool) -> Vec<u8> {
         let mut inner = Encoder::new();
         inner.varint(1, 1).text(2, &self.service);
         if !self.private_data.is_empty() {
             inner.bytes(3, &self.private_data);
         }
-        inner.varint(4, 1).varint(5, 10_000).varint(7, 1);
+        if further_confirm {
+            inner.varint(4, 1);
+        }
+        inner.varint(5, 10_000).varint(7, 1);
         let mut outer = Encoder::new();
         outer.varint(1, 1).bytes(2, inner.as_slice());
         outer.into_vec()
