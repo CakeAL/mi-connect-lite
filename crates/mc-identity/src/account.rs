@@ -75,6 +75,9 @@ pub const SERVICE_PASS_TOKEN: &str = "com.xiaomi.hyperConnect_MPPassTokenKey";
 /// The keychain service holding the account device id.
 pub const SERVICE_DEVICE_ID: &str = "com.xiaomi.hyperConnect_MPDeviceIdKey";
 
+/// The keychain service holding the encrypted `cUserId`.
+pub const SERVICE_C_USER_ID: &str = "com.xiaomi.hyperConnect_MPcUserIdKey";
+
 /// The keychain service holding the auxiliary storage blob.
 pub const SERVICE_STORAGE: &str = "com.xiaomi.hyperConnect.storage";
 
@@ -83,6 +86,8 @@ pub const SERVICE_STORAGE: &str = "com.xiaomi.hyperConnect.storage";
 pub struct AccountMaterial {
     /// Numeric account id.
     pub user_id: String,
+    /// Encrypted user id (`cUserId`) used in cloud API cookies.
+    pub c_user_id: Option<String>,
     /// Pass token, used to mint service tokens.
     pub pass_token: String,
     /// Account device id, used in signatures.
@@ -96,6 +101,13 @@ impl std::fmt::Debug for AccountMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountMaterial")
             .field("user_id", &redact(&self.user_id))
+            .field(
+                "c_user_id",
+                &self
+                    .c_user_id
+                    .as_deref()
+                    .map_or_else(|| "<absent>".to_owned(), redact),
+            )
             .field(
                 "pass_token",
                 &format_args!("<{} bytes>", self.pass_token.len()),
@@ -113,11 +125,16 @@ impl AccountMaterial {
     /// Imports the account material from the login keychain.
     pub fn import() -> Result<Self, AccountError> {
         let user_id = required(SERVICE_USER_ID)?;
+        let c_user_id = read_service(SERVICE_C_USER_ID)?
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
         let pass_token = required(SERVICE_PASS_TOKEN)?;
         let device_id = required(SERVICE_DEVICE_ID)?;
         let storage = read_service(SERVICE_STORAGE)?;
         Ok(Self {
             user_id: user_id.trim().to_owned(),
+            c_user_id,
             pass_token: pass_token.trim().to_owned(),
             device_id: device_id.trim().to_owned(),
             storage,
@@ -129,6 +146,33 @@ impl AccountMaterial {
     pub fn is_complete(&self) -> bool {
         !self.user_id.is_empty() && !self.pass_token.is_empty() && !self.device_id.is_empty()
     }
+
+    /// Two-byte account hash published in mDNS adverts and `Hello` messages.
+    #[must_use]
+    pub fn uid_hash(&self) -> [u8; 2] {
+        uid_hash(&self.user_id)
+    }
+
+    /// Uppercase four-character hex form of [`Self::uid_hash`].
+    #[must_use]
+    pub fn uid_hash_hex(&self) -> String {
+        uid_hash_hex(&self.user_id)
+    }
+}
+
+/// Computes the two-byte Lyra `uid_hash`: the first two bytes of `SHA-256(user_id)`.
+#[must_use]
+pub fn uid_hash(user_id: &str) -> [u8; 2] {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(user_id.as_bytes());
+    [digest[0], digest[1]]
+}
+
+/// Formats [`uid_hash`] as four uppercase hex characters (e.g. `"A1B2"`).
+#[must_use]
+pub fn uid_hash_hex(user_id: &str) -> String {
+    let [hi, lo] = uid_hash(user_id);
+    format!("{hi:02X}{lo:02X}")
 }
 
 /// Shows only the leading and trailing characters of an identifier.
@@ -168,6 +212,7 @@ mod tests {
     fn debug_output_hides_secrets() {
         let material = AccountMaterial {
             user_id: "2400000000".to_owned(),
+            c_user_id: Some("secret-c-user-id".to_owned()),
             pass_token: "super-secret-token".to_owned(),
             device_id: "12345678901234567890".to_owned(),
             storage: Some(vec![0; 10]),
@@ -176,6 +221,10 @@ mod tests {
         assert!(
             !rendered.contains("super-secret-token"),
             "the pass token must never appear in Debug output: {rendered}"
+        );
+        assert!(
+            !rendered.contains("secret-c-user-id"),
+            "c_user_id must be redacted in Debug output: {rendered}"
         );
         assert!(rendered.contains("<18 bytes>"), "token length is reported");
         assert!(
@@ -195,6 +244,7 @@ mod tests {
     fn completeness_requires_every_field() {
         let complete = AccountMaterial {
             user_id: "1".to_owned(),
+            c_user_id: None,
             pass_token: "t".to_owned(),
             device_id: "d".to_owned(),
             storage: None,
@@ -205,6 +255,17 @@ mod tests {
             ..complete
         };
         assert!(!missing.is_complete());
+    }
+
+    #[test]
+    fn uid_hash_takes_first_two_sha256_bytes() {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(b"2400000000");
+        assert_eq!(uid_hash("2400000000"), [digest[0], digest[1]]);
+        assert_eq!(
+            uid_hash_hex("2400000000"),
+            format!("{:02X}{:02X}", digest[0], digest[1])
+        );
     }
 
     /// Imports the real keychain entries. Ignored by default because the keychain

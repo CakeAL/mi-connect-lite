@@ -151,6 +151,18 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "cert-enroll" => {
+            if let Err(error) = cert_enroll_command(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "cert-status" => {
+            if let Err(error) = cert_status_command() {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "device" => {
             if let Err(error) = device(args) {
                 eprintln!("mcl: {error}");
@@ -393,6 +405,10 @@ fn print_help() {
     println!("COMMANDS:");
     println!("    account     show the imported Xiaomi account material (redacted)");
     println!("    tokens      list the service tokens the vendor app cached");
+    println!(
+        "    cert-enroll enroll our own P-256 keypair with Xiaomi cloud CA (--force to re-enroll)"
+    );
+    println!("    cert-status show the locally enrolled Xiaomi-signed certificate bundle");
     println!("    config      show the configuration (--init writes a default file)");
     println!("    install     install and load the launchd agent");
     println!("    serve       run the background service (--once for a single pass)");
@@ -699,6 +715,14 @@ fn serve_advert(did: DidShort, txt: TxtRecord) -> std::io::Result<()> {
 fn show_account() -> Result<(), mc_identity::account::AccountError> {
     let material = mc_identity::account::AccountMaterial::import()?;
     println!("user id     {}", mask(&material.user_id));
+    println!("uid hash    {}", material.uid_hash_hex());
+    println!(
+        "cUserId     {}",
+        material
+            .c_user_id
+            .as_deref()
+            .map_or_else(|| "absent".to_owned(), mask)
+    );
     println!("device id   {}", mask(&material.device_id));
     println!("pass token  {} bytes", material.pass_token.len());
     println!(
@@ -711,10 +735,67 @@ fn show_account() -> Result<(), mc_identity::account::AccountError> {
     println!("complete    {}", material.is_complete());
     println!();
     println!(
-        "next: mint a service token, then bind {}:{}",
-        mc_identity::dm::HOST,
-        mc_identity::dm::PORT
+        "next: run `mcl cert-enroll` to obtain Xiaomi-signed Cert2/Cert3 for same-account trust"
     );
+    Ok(())
+}
+
+/// Enrolls a fresh P-256 keypair with Xiaomi's cloud CA and saves `identity.json`.
+fn cert_enroll_command(args: &[String]) -> Result<(), String> {
+    let force = args.iter().any(|arg| arg == "--force");
+    let path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
+    if path.exists() && !force {
+        let existing = mc_identity::cloud_cert::IdentityCertBundle::load(&path)
+            .map_err(|error| error.to_string())?;
+        println!("already enrolled at {}", path.display());
+        println!("  uid_hash   {}", existing.uid_hash_hex);
+        println!("  did_short  {}", existing.did_short);
+        println!("  did_long   {}", existing.did_long);
+        println!("  cert2      {} bytes PEM", existing.cert2_pem.len());
+        println!("  cert3      {} bytes PEM", existing.cert3_pem.len());
+        println!("pass `--force` to enroll a fresh device keypair and certificate");
+        return Ok(());
+    }
+
+    let session = mc_identity::cloud_cert::CloudSession::from_local_keychain()
+        .map_err(|error| error.to_string())?;
+    let origin = mc_identity::cloud_cert::DEFAULT_CLOUD_ORIGIN;
+    let bundle = mc_identity::cloud_cert::enroll_device_certs(origin, &session)
+        .map_err(|error| error.to_string())?;
+    bundle.save(&path).map_err(|error| error.to_string())?;
+
+    println!(
+        "enrolled Xiaomi-signed Lyra certificates at {}",
+        path.display()
+    );
+    println!("  uid_hash   {}", bundle.uid_hash_hex);
+    println!("  did_short  {}", bundle.did_short);
+    println!("  did_long   {}", bundle.did_long);
+    println!("  cert2      {} bytes PEM", bundle.cert2_pem.len());
+    println!("  cert3      {} bytes PEM", bundle.cert3_pem.len());
+    Ok(())
+}
+
+/// Displays the locally enrolled Xiaomi-signed certificate bundle.
+fn cert_status_command() -> Result<(), String> {
+    let path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
+    let bundle = mc_identity::cloud_cert::IdentityCertBundle::load(&path)
+        .map_err(|error| error.to_string())?;
+    println!("bundle      {}", path.display());
+    println!("user id     {}", mask(&bundle.user_id));
+    println!("uid hash    {}", bundle.uid_hash_hex);
+    println!("did short   {}", bundle.did_short);
+    println!("did long    {}", bundle.did_long);
+    println!("device type {}", bundle.device_type);
+    println!(
+        "cert2       {} bytes DER",
+        bundle.cert2_der().map_err(|e| e.to_string())?.len()
+    );
+    println!(
+        "cert3       {} bytes DER",
+        bundle.cert3_der().map_err(|e| e.to_string())?.len()
+    );
+    println!("enrolled at {}", bundle.enrolled_at_unix);
     Ok(())
 }
 
