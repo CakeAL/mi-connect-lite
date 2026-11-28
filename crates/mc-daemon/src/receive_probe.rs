@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use mc_clipboard::codec::{ClipPacket, SERVICE_NAME as CLIPBOARD_SERVICE};
+use mc_clipboard::codec::{
+    BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as CLIPBOARD_SERVICE,
+    decode_message_center_clipboard, encode_message_center_clipboard,
+};
 use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::responder::Responder;
@@ -54,6 +57,7 @@ const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(300);
 enum ServiceKind {
     FileTransfer,
     Clipboard,
+    Mesh,
 }
 
 /// How far to advance the phone-initiated exchange.
@@ -222,15 +226,41 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
             }
             if last_clip_poll.elapsed() >= CLIPBOARD_POLL_INTERVAL {
                 last_clip_poll = Instant::now();
-                if let Some(bridge) = clipboard.as_deref_mut()
-                    && let Some(ch) = &mut session.channel_socket
-                    && ch.service_kind == ServiceKind::Clipboard
-                    && ch.negotiated
-                    && let Some(peer) = ch.remote
+                let mesh_ready = session.mesh.as_ref().is_some_and(|m| m.synced);
+                let clip_channel_ready = session.channel_socket.as_ref().is_some_and(|ch| {
+                    ch.service_kind == ServiceKind::Clipboard
+                        && ch.negotiated
+                        && ch.remote.is_some()
+                });
+                if (mesh_ready || clip_channel_ready)
+                    && let Some(bridge) = clipboard.as_deref_mut()
                     && let Ok(Some(pkt)) = bridge.poll_local()
-                    && let Err(error) = ch.send_clip_packet(peer, now, &pkt)
                 {
-                    eprintln!("-> failed to push local clipboard update: {error}");
+                    if let Some(mesh) = &mut session.mesh
+                        && mesh.synced
+                        && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
+                    {
+                        let payload = encode_message_center_clipboard(mesh.mc_seq, &msg);
+                        mesh.mc_seq = mesh.mc_seq.wrapping_add(1) & 0x0f;
+                        let mut body = vec![mesh.peer_seq, 1];
+                        if let Ok(sealed) = mesh.key.seal(&payload) {
+                            body.extend_from_slice(&sealed);
+                            let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+                            if let Ok(dgrams) = session.endpoint.send_datagrams(&packet, now)
+                                && let Err(error) = send(socket, session.remote, dgrams)
+                            {
+                                eprintln!("-> failed to push mesh clipboard update: {error}");
+                            }
+                        }
+                    }
+                    if let Some(ch) = &mut session.channel_socket
+                        && ch.service_kind == ServiceKind::Clipboard
+                        && ch.negotiated
+                        && let Some(peer) = ch.remote
+                        && let Err(error) = ch.send_clip_packet(peer, now, &pkt)
+                    {
+                        eprintln!("-> failed to push local clipboard update: {error}");
+                    }
                 }
             }
             if session.last_seen.elapsed() >= IDLE_TIMEOUT
@@ -269,10 +299,12 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
                     socket,
                     now,
                     &message,
+                    options.name,
                     options.offer_mode,
                     &options.inbox_dir,
                     options.auto_accept,
                     options.identity_bundle.as_ref(),
+                    clipboard.as_deref_mut(),
                 )?);
             }
             session.last_seen = Instant::now();
@@ -296,23 +328,34 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
             link = Some(Link {
                 endpoint,
                 remote: from,
+                peer_did: hello.device.device_id,
                 peer_account_hash: hello.device.account_hash,
                 last_seen: Instant::now(),
                 offer: OfferStage::Idle,
                 channel_socket: None,
+                mesh: None,
             });
         }
     }
     Ok(summary)
 }
 
+struct MeshChannel {
+    peer_seq: u8,
+    mc_seq: u8,
+    key: Box<RecordKey>,
+    synced: bool,
+}
+
 struct Link {
     endpoint: Endpoint,
     remote: SocketAddr,
+    peer_did: String,
     peer_account_hash: String,
     last_seen: Instant,
     offer: OfferStage,
     channel_socket: Option<ChannelSocket>,
+    mesh: Option<MeshChannel>,
 }
 
 struct ChannelSocket {
@@ -746,19 +789,23 @@ enum OfferStage {
     Idle,
     WaitingStatus {
         transaction: u64,
+        peer_seq: u8,
         service: ServiceKind,
     },
     WaitingAccountFinished {
         transaction: u64,
+        peer_seq: u8,
         service: ServiceKind,
         responder: Box<AccountPairResponder>,
     },
     WaitingKey {
         transaction: u64,
+        peer_seq: u8,
         service: ServiceKind,
     },
     Protected {
         transaction: u64,
+        peer_seq: u8,
         service: ServiceKind,
         key: Box<RecordKey>,
         response_sent: bool,
@@ -767,16 +814,18 @@ enum OfferStage {
 }
 
 impl Link {
-    #[allow(clippy::too_many_arguments)]
-    fn handle_message(
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_message<P: Pasteboard>(
         &mut self,
         socket: &UdpSocket,
         now: u32,
         message: &Message,
+        local_name: &str,
         offer_mode: OfferMode,
         inbox_dir: &Path,
         auto_accept: bool,
         identity_bundle: Option<&IdentityCertBundle>,
+        clipboard: Option<&mut ClipboardBridge<P>>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         if let Some(keepalive) = message.keepalive_body() {
             if let Some(counter) = keepalive_request_counter(&keepalive) {
@@ -815,10 +864,57 @@ impl Link {
             }
             return Ok(true);
         } else if message.kind == Some(KIND_ENCRYPTED) {
-            println!(
-                "<- kind 41 encrypted control, {} bytes",
-                message.bytes.len()
-            );
+            if let Some(mesh) = &mut self.mesh
+                && let Ok((env, _)) = Envelope::parse(&message.bytes)
+                && let Ok(plain) = super::native_send::decode_kind41_payload(&mesh.key, &env.body)
+            {
+                let module_id = plain.first().copied().unwrap_or(0xff);
+                if module_id == MODULE_ID_MESSAGE_CENTER {
+                    if let Ok(Some((seq, clip))) = decode_message_center_clipboard(&plain)
+                        && let Some(bridge) = clipboard
+                    {
+                        let (base, extend) = clip.encode();
+                        let pkt = ClipPacket {
+                            sequence: u64::from(seq),
+                            source_did: self.peer_did.clone(),
+                            base,
+                            extend,
+                            full_text: None,
+                        };
+                        if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
+                            println!(
+                                "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
+                                self.peer_did,
+                                text.chars().count()
+                            );
+                        }
+                    }
+                } else if module_id == 0
+                    && let Ok(outer) = mc_proto::pb::decode(&plain[1..])
+                    && mc_proto::pb::varint(&outer, 1) == Some(1)
+                    && let Some(bundle) = identity_bundle
+                {
+                    let reply = super::native_send::build_mesh_reply_sync_frame(local_name, bundle);
+                    let mut body = vec![mesh.peer_seq, 1];
+                    body.extend_from_slice(&mesh.key.seal(&reply)?);
+                    let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+                    send(
+                        socket,
+                        self.remote,
+                        self.endpoint.send_datagrams(&packet, now)?,
+                    )?;
+                    mesh.synced = true;
+                    println!(
+                        "-> mesh 00150323 sent ReplySyncFrame to peer_seq={}",
+                        mesh.peer_seq
+                    );
+                }
+            } else {
+                println!(
+                    "<- kind 41 encrypted control, {} bytes",
+                    message.bytes.len()
+                );
+            }
         } else {
             println!(
                 "<- link message kind={:?}, {} bytes",
@@ -844,6 +940,7 @@ impl Link {
         let current = std::mem::replace(&mut self.offer, OfferStage::Idle);
         let (next, label, reply) = match (current, frame.file_auth_request, &frame.account_pair) {
             (OfferStage::Idle, _, _) if let Some(service) = offered_service(frame) => {
+                let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
                 let uid_feature = identity_bundle
                     .filter(|b| self.peer_account_hash.eq_ignore_ascii_case(&b.uid_hash_hex))
                     .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
@@ -855,6 +952,7 @@ impl Link {
                 (
                     OfferStage::WaitingStatus {
                         transaction,
+                        peer_seq,
                         service,
                     },
                     "offer acknowledgement",
@@ -868,6 +966,7 @@ impl Link {
             (
                 OfferStage::WaitingStatus {
                     transaction: expected,
+                    peer_seq,
                     service,
                 },
                 _,
@@ -880,6 +979,7 @@ impl Link {
                     Ok((responder, server_km, encrypted_cred)) => (
                         OfferStage::WaitingAccountFinished {
                             transaction,
+                            peer_seq,
                             service,
                             responder: Box::new(responder),
                         },
@@ -898,6 +998,7 @@ impl Link {
                         (
                             OfferStage::WaitingKey {
                                 transaction,
+                                peer_seq,
                                 service,
                             },
                             "signed-out status",
@@ -909,6 +1010,7 @@ impl Link {
             (
                 OfferStage::WaitingAccountFinished {
                     transaction: expected,
+                    peer_seq,
                     service,
                     responder,
                 },
@@ -923,6 +1025,7 @@ impl Link {
                         (
                             OfferStage::Protected {
                                 transaction,
+                                peer_seq,
                                 service,
                                 key: Box::new(key),
                                 response_sent: false,
@@ -942,6 +1045,24 @@ impl Link {
             (
                 OfferStage::WaitingStatus {
                     transaction: expected,
+                    peer_seq,
+                    service: ServiceKind::Mesh,
+                },
+                None,
+                None,
+            ) if expected == transaction && frame.category == 6 => (
+                OfferStage::WaitingStatus {
+                    transaction: expected,
+                    peer_seq,
+                    service: ServiceKind::Mesh,
+                },
+                "signed-out fallback for mesh auth",
+                announce::build_file_signed_out_response(transaction),
+            ),
+            (
+                OfferStage::WaitingStatus {
+                    transaction: expected,
+                    peer_seq,
                     service,
                 },
                 Some(FileAuthRequest::Status),
@@ -949,6 +1070,7 @@ impl Link {
             ) if expected == transaction && frame.category == 6 => (
                 OfferStage::WaitingKey {
                     transaction,
+                    peer_seq,
                     service,
                 },
                 "signed-out status",
@@ -957,6 +1079,7 @@ impl Link {
             (
                 OfferStage::WaitingKey {
                     transaction: expected,
+                    peer_seq,
                     service,
                 },
                 Some(FileAuthRequest::Key(peer)),
@@ -968,6 +1091,7 @@ impl Link {
                         eprintln!("<- ignored file key exchange: {error}");
                         self.offer = OfferStage::WaitingKey {
                             transaction: expected,
+                            peer_seq,
                             service,
                         };
                         return Ok(());
@@ -976,6 +1100,7 @@ impl Link {
                 (
                     OfferStage::Protected {
                         transaction,
+                        peer_seq,
                         service,
                         key: Box::new(key),
                         response_sent: false,
@@ -992,6 +1117,7 @@ impl Link {
             (
                 OfferStage::Protected {
                     transaction: expected,
+                    peer_seq,
                     mut service,
                     key,
                     mut response_sent,
@@ -1003,6 +1129,7 @@ impl Link {
                 let Some(body) = frame.protected_body.as_deref() else {
                     self.offer = OfferStage::Protected {
                         transaction: expected,
+                        peer_seq,
                         service,
                         key,
                         response_sent,
@@ -1029,6 +1156,17 @@ impl Link {
                             reply.len()
                         );
                     }
+                    ProtectedFrame::Accepted if service == ServiceKind::Mesh => {
+                        println!("<- mesh 00150323 logical channel ready (peer_seq={peer_seq})");
+                        self.mesh = Some(MeshChannel {
+                            peer_seq,
+                            mc_seq: 1,
+                            key,
+                            synced: false,
+                        });
+                        self.offer = OfferStage::Idle;
+                        return Ok(());
+                    }
                     ProtectedFrame::Accepted if let Some(request) = port_request.take() => {
                         let (channel_socket, reply) = open_channel_socket(
                             &key,
@@ -1054,6 +1192,7 @@ impl Link {
                 }
                 self.offer = OfferStage::Protected {
                     transaction: expected,
+                    peer_seq,
                     service,
                     key,
                     response_sent,
@@ -1247,6 +1386,9 @@ fn offered_service(frame: &Announcement) -> Option<ServiceKind> {
 }
 
 fn classify_service(raw: &str) -> Option<ServiceKind> {
+    if raw == super::native_send::SERVICE_LYRA_MESH {
+        return Some(ServiceKind::Mesh);
+    }
     if raw == CLIPBOARD_SERVICE {
         return Some(ServiceKind::Clipboard);
     }
@@ -1397,10 +1539,12 @@ mod tests {
         let mut link = Link {
             endpoint: mac_ep,
             remote: phone_addr,
+            peer_did: "11223344".to_owned(),
             peer_account_hash: "0000".to_owned(),
             last_seen: Instant::now(),
             offer: OfferStage::Idle,
             channel_socket: None,
+            mesh: None,
         };
 
         // Drain phone hello response
@@ -1423,13 +1567,15 @@ mod tests {
                     Ok((n, _)) => {
                         let incoming = link.endpoint.receive(&buf[..n], *now).unwrap();
                         for msg in incoming {
-                            link.handle_message(
+                            link.handle_message::<MacPasteboard>(
                                 &mac_sock,
                                 *now,
                                 &msg,
+                                "MCL Native",
                                 OfferMode::ReceiveFiles,
                                 &inbox,
                                 true,
+                                None,
                                 None,
                             )
                             .unwrap();

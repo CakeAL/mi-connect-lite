@@ -13,12 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use mc_clipboard::codec::{ClipPacket, SERVICE_NAME as SERVICE_CLIPBOARD};
+use mc_clipboard::codec::{
+    BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as SERVICE_CLIPBOARD,
+    decode_message_center_clipboard, encode_message_center_clipboard,
+};
 use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::browser::Browser;
 use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataClient};
-use mc_identity::account_pair::AccountPairInitiator;
+use mc_identity::account_pair::{AccountPairInitiator, AccountPairResponder};
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_identity::device_key::DeviceKey;
 use mc_identity::logical_crypto::RecordKey;
@@ -497,6 +500,7 @@ pub fn sync_clipboard(
 }
 
 /// Runs bidirectional clipboard sync over an authenticated Lyra service channel.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
     options: &ClipboardSyncOptions,
     mut bridge: ClipboardBridge<P>,
@@ -504,6 +508,59 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let handshake_deadline = started + options.timeout;
+
+    // When enrolled for same-account trust, try opening the native 00150323 MessageCenter
+    // mesh link directly (used by HyperOS phones for topic.name:universalClipboard).
+    // Fall back to the com.milink.service:universalClipboard secondary channel for
+    // mcl-to-mcl peers or non-same-account sessions.
+    if let Some(bundle) = &options.identity_bundle
+        && let Ok((mut primary, mut mesh)) = open_mesh_initiator(
+            options.identity,
+            &options.name,
+            options.peer,
+            bundle,
+            started,
+            handshake_deadline,
+        )
+    {
+        println!(
+            "Connected native same-account clipboard mesh (00150323) to {} (Ctrl-C to stop)",
+            options.peer
+        );
+        let mut last_poll = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        while options
+            .duration
+            .is_none_or(|limit| started.elapsed() < limit)
+            && !stop.load(Ordering::Relaxed)
+        {
+            for msg in primary.tick()? {
+                if let Err(error) = mesh.handle_message(
+                    &mut primary,
+                    &msg,
+                    &options.name,
+                    Some(bundle),
+                    &mut bridge,
+                ) {
+                    eprintln!("<- mesh 00150323 error: {error}");
+                }
+            }
+            if last_poll.elapsed() >= Duration::from_millis(200) {
+                last_poll = Instant::now();
+                if let Ok(Some(pkt)) = bridge.poll_local()
+                    && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
+                {
+                    mesh.send_clipboard_broadcast(&mut primary, &msg)?;
+                    println!(
+                        "-> pushed local clipboard via 00150323 MessageCenter (seq {})",
+                        pkt.sequence
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
 
     let (mut primary, mut channel) = negotiate_service_channel(
         options.identity,
@@ -519,6 +576,17 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
         options.peer
     );
 
+    let mut mesh = MeshSession::new();
+    for msg in primary.take_queued() {
+        let _ = mesh.handle_message(
+            &mut primary,
+            &msg,
+            &options.name,
+            options.identity_bundle.as_ref(),
+            &mut bridge,
+        );
+    }
+
     let mut last_poll = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -527,7 +595,17 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
         .is_none_or(|limit| started.elapsed() < limit)
         && !stop.load(Ordering::Relaxed)
     {
-        let _ = primary.tick()?;
+        for msg in primary.tick()? {
+            if let Err(error) = mesh.handle_message(
+                &mut primary,
+                &msg,
+                &options.name,
+                options.identity_bundle.as_ref(),
+                &mut bridge,
+            ) {
+                eprintln!("<- mesh 00150323 error: {error}");
+            }
+        }
         for raw in channel.poll_raw()? {
             if let Some(ChannelPayload::Message {
                 payload,
@@ -547,12 +625,483 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
         if last_poll.elapsed() >= Duration::from_millis(200) {
             last_poll = Instant::now();
             if let Ok(Some(pkt)) = bridge.poll_local() {
+                if mesh.is_ready()
+                    && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
+                {
+                    mesh.send_clipboard_broadcast(&mut primary, &msg)?;
+                    println!(
+                        "-> pushed local clipboard via 00150323 MessageCenter (seq {})",
+                        pkt.sequence
+                    );
+                }
                 channel.send_message(super::receive_probe::CLIP_MESSAGE_TYPE, &pkt.encode())?;
                 println!("-> pushed local clipboard update (seq {})", pkt.sequence);
             }
         }
     }
     Ok(())
+}
+
+/// Proactively opens a same-account `00150323` logical connection to a peer and sends our
+/// initial `SyncFrame` so `MessageCenter` clipboard topics can flow immediately in both directions.
+#[allow(clippy::too_many_lines)]
+fn open_mesh_initiator(
+    identity: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    bundle: &IdentityCertBundle,
+    started: Instant,
+    deadline: Instant,
+) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
+    let mut primary = PrimaryClient::open(peer, started)?;
+    let hello = initiator_hello(identity, name, &bundle.uid_hash_hex);
+    primary.send(&hello.to_bytes())?;
+
+    let peer_hello = primary.wait_until(deadline, |msg| {
+        let h = Hello::parse(&msg.bytes).ok()?;
+        (h.role == 2 && h.body_field == 4).then_some(h)
+    })?;
+    if !peer_hello
+        .device
+        .account_hash
+        .eq_ignore_ascii_case(&bundle.uid_hash_hex)
+    {
+        return Err("peer account hash does not match local enrolled bundle".into());
+    }
+
+    let uid_feature = mc_identity::account_pair::build_uid_feature(&bundle.user_id);
+    let tx = random_tx_id()?;
+    primary.send(&announce::build_service_offer_with_trust(
+        SERVICE_LYRA_MESH,
+        announce::TRUST_LEVEL_SAME_ACCOUNT,
+        Some(&uid_feature),
+        tx,
+    ))?;
+    let peer_seq = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        (ann.sent_at == tx && ann.category == 5).then(|| u8::try_from(ann.sequence).unwrap_or(1))
+    })?;
+
+    let record_key =
+        authenticate_primary_link(&mut primary, &peer_hello, tx, Some(bundle), deadline)?;
+
+    let logi_req = ConnectionRequest {
+        service: SERVICE_LYRA_MESH.to_owned(),
+        private_data: Vec::new(),
+    }
+    .encode_with_confirm(false);
+    primary.send(&announce::wrap_protected_initiator(
+        tx,
+        &record_key.seal(&logi_req)?,
+    ))?;
+
+    let logi_status = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        if ann.sent_at != tx {
+            return None;
+        }
+        let body = ann.protected_body.as_deref()?;
+        let plain = record_key.open(body).ok()?;
+        let (status, _) = logical::connection_response_status(&plain).ok()?;
+        Some(status)
+    })?;
+    if logi_status != 0 {
+        return Err(
+            format!("peer rejected 00150323 mesh connection (status {logi_status})").into(),
+        );
+    }
+
+    primary.send(&announce::wrap_protected_initiator(
+        tx,
+        &record_key.seal(&logical::response_ack(0))?,
+    ))?;
+
+    // Send our initial SyncFrame (module_id = 0, type = 1, field 5 = SyncFrame)
+    let sync = build_mesh_sync_frame(name, bundle);
+    let mut body = vec![peer_seq, 1];
+    body.extend_from_slice(&record_key.seal(&sync)?);
+    primary.send(&Envelope::new(KIND_ENCRYPTED, body).to_vec())?;
+    println!(
+        "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} ({} bytes plaintext)",
+        sync.len()
+    );
+
+    let mesh = MeshSession {
+        stage: MeshStage::Protected {
+            tx,
+            peer_seq,
+            key: Box::new(record_key),
+            response_sent: true,
+            synced: true,
+        },
+        mc_seq: 1,
+        peer_did: peer_hello.device.device_id,
+    };
+    Ok((primary, mesh))
+}
+
+pub(crate) const SERVICE_LYRA_MESH: &str = "00150323";
+
+enum MeshStage {
+    Idle,
+    WaitingNotify {
+        tx: u64,
+        peer_seq: u8,
+    },
+    WaitingFinished {
+        tx: u64,
+        peer_seq: u8,
+        responder: Box<AccountPairResponder>,
+    },
+    Protected {
+        tx: u64,
+        peer_seq: u8,
+        key: Box<RecordKey>,
+        response_sent: bool,
+        synced: bool,
+    },
+}
+
+struct MeshSession {
+    stage: MeshStage,
+    mc_seq: u8,
+    peer_did: String,
+}
+
+impl MeshSession {
+    fn new() -> Self {
+        Self {
+            stage: MeshStage::Idle,
+            mc_seq: 1,
+            peer_did: String::new(),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(self.stage, MeshStage::Protected { synced: true, .. })
+    }
+
+    fn send_clipboard_broadcast(
+        &mut self,
+        primary: &mut PrimaryClient,
+        msg: &BroadcastMessage,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let MeshStage::Protected { peer_seq, key, .. } = &self.stage else {
+            return Ok(());
+        };
+        let payload = encode_message_center_clipboard(self.mc_seq, msg);
+        self.mc_seq = self.mc_seq.wrapping_add(1) & 0x0f;
+        let mut body = vec![*peer_seq, 1];
+        body.extend_from_slice(&key.seal(&payload)?);
+        let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+        primary.send(&packet)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_message<P: Pasteboard>(
+        &mut self,
+        primary: &mut PrimaryClient,
+        msg: &Message,
+        local_name: &str,
+        identity_bundle: Option<&IdentityCertBundle>,
+        bridge: &mut ClipboardBridge<P>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if msg.kind == Some(KIND_ENCRYPTED) {
+            if let MeshStage::Protected {
+                peer_seq,
+                key,
+                synced,
+                ..
+            } = &mut self.stage
+            {
+                let (env, _) = Envelope::parse(&msg.bytes)?;
+                let plain = decode_kind41_payload(key, &env.body)?;
+                let module_id = plain.first().copied().unwrap_or(0xff);
+                if module_id == MODULE_ID_MESSAGE_CENTER {
+                    match decode_message_center_clipboard(&plain) {
+                        Ok(Some((seq, clip))) => {
+                            let (base, extend) = clip.encode();
+                            let pkt = ClipPacket {
+                                sequence: u64::from(seq),
+                                source_did: self.peer_did.clone(),
+                                base,
+                                extend,
+                                full_text: None,
+                            };
+                            if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
+                                println!(
+                                    "<= clipboard synced from {} via MessageCenter ({} chars): {:?}",
+                                    self.peer_did,
+                                    text.chars().count(),
+                                    text
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            println!(
+                                "<- mesh kind-41 module=1 non-clipboard ({} bytes)",
+                                plain.len()
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("<- mesh MessageCenter decode error: {error}");
+                        }
+                    }
+                } else if module_id == 0
+                    && let Ok(outer) = mc_proto::pb::decode(&plain[1..])
+                {
+                    let sync_type = mc_proto::pb::varint(&outer, 1);
+                    if sync_type == Some(1)
+                        && let Some(bundle) = identity_bundle
+                    {
+                        let reply = build_mesh_reply_sync_frame(local_name, bundle);
+                        let mut body = vec![*peer_seq, 1];
+                        body.extend_from_slice(&key.seal(&reply)?);
+                        let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+                        primary.send(&packet)?;
+                        *synced = true;
+                        println!(
+                            "-> mesh 00150323 sent ReplySyncFrame to peer_seq={peer_seq} ({} bytes plaintext)",
+                            reply.len()
+                        );
+                    } else if sync_type == Some(2) {
+                        println!(
+                            "<- mesh 00150323 received ReplySyncFrame ({} bytes plaintext)",
+                            plain.len()
+                        );
+                    } else {
+                        println!(
+                            "<- mesh kind-41 module=0 sync_type={sync_type:?} ({} bytes)",
+                            plain.len()
+                        );
+                    }
+                } else {
+                    println!("<- mesh kind-41 module={module_id} ({} bytes)", plain.len());
+                }
+            }
+            return Ok(());
+        }
+        if msg.kind != Some(announce::KIND) {
+            return Ok(());
+        }
+        let Ok(frame) = Announcement::parse(&msg.bytes) else {
+            return Ok(());
+        };
+        let tx = frame.sent_at;
+        let current = std::mem::replace(&mut self.stage, MeshStage::Idle);
+        match (current, &frame.account_pair) {
+            (MeshStage::Idle, _)
+                if frame.category == 5
+                    && frame.services.iter().any(|s| s.name == SERVICE_LYRA_MESH)
+                    && let Some(bundle) = identity_bundle =>
+            {
+                let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
+                let uid_feature = mc_identity::account_pair::build_uid_feature(&bundle.user_id);
+                primary.send(&announce::build_offer_ack_with_trust(
+                    tx,
+                    announce::TRUST_LEVEL_SAME_ACCOUNT,
+                    Some(&uid_feature),
+                ))?;
+                println!(
+                    "<- mesh 00150323 offer (tx {tx}, peer_seq {peer_seq}); sent same-account ack"
+                );
+                self.stage = MeshStage::WaitingNotify { tx, peer_seq };
+            }
+            (
+                MeshStage::WaitingNotify {
+                    tx: expected,
+                    peer_seq,
+                },
+                Some(AccountPairMessage::ClientNotify(km)),
+            ) if expected == tx
+                && frame.category == 6
+                && let Some(bundle) = identity_bundle =>
+            {
+                let (responder, server_km, enc_cred) =
+                    AccountPairResponder::respond_client_notify(bundle, km)?;
+                primary.send(&announce::build_account_server_notify(
+                    &server_km.random,
+                    &server_km.point,
+                    &enc_cred,
+                    tx,
+                ))?;
+                println!("-> mesh 00150323 account pair server notify");
+                self.stage = MeshStage::WaitingFinished {
+                    tx,
+                    peer_seq,
+                    responder: Box::new(responder),
+                };
+            }
+            (
+                MeshStage::WaitingNotify {
+                    tx: expected,
+                    peer_seq,
+                },
+                None,
+            ) if expected == tx && frame.category == 6 => {
+                // Tell peer we do not have a cached session credential so it falls back
+                // to the second queued handshake (AccountPairHandshake).
+                primary.send(&announce::build_file_signed_out_response(tx))?;
+                println!("-> mesh 00150323 requested fallback to AccountPairHandshake");
+                self.stage = MeshStage::WaitingNotify {
+                    tx: expected,
+                    peer_seq,
+                };
+            }
+            (
+                MeshStage::WaitingFinished {
+                    tx: expected,
+                    peer_seq,
+                    responder,
+                },
+                Some(AccountPairMessage::ClientFinished { encrypted_cred, .. }),
+            ) if expected == tx && frame.category == 6 => {
+                let (proof, key, peer_did) = responder.finish_client_finished(encrypted_cred)?;
+                primary.send(&announce::build_account_server_finished(&proof, tx))?;
+                println!("<- mesh 00150323 mutual auth succeeded (peer did {peer_did})");
+                self.peer_did = peer_did;
+                self.stage = MeshStage::Protected {
+                    tx,
+                    peer_seq,
+                    key: Box::new(key),
+                    response_sent: false,
+                    synced: false,
+                };
+            }
+            (
+                MeshStage::Protected {
+                    tx: expected,
+                    peer_seq,
+                    key,
+                    mut response_sent,
+                    synced,
+                },
+                _,
+            ) if expected == tx => {
+                if let Some(body) = frame.protected_body.as_deref()
+                    && let Ok(plain) = key.open(body)
+                {
+                    if !response_sent && let Ok(req) = ConnectionRequest::decode(&plain) {
+                        println!(
+                            "<- mesh 00150323 logical request {:?} (private_data {} bytes)",
+                            req.service,
+                            req.private_data.len()
+                        );
+                        let resp = key.seal(&logical::connection_response(0, &[]))?;
+                        primary.send(&announce::wrap_protected(tx, &resp))?;
+                        response_sent = true;
+                    } else if let Ok(status) = logical::response_ack_status(&plain) {
+                        println!("<- mesh 00150323 logical ack (status {status})");
+                    }
+                }
+                self.stage = MeshStage::Protected {
+                    tx: expected,
+                    peer_seq,
+                    key,
+                    response_sent,
+                    synced,
+                };
+            }
+            (other, _) => {
+                self.stage = other;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Builds a `00150323` `module_id = 0` `SyncFrame` (`type = 1`, `field 5 = SyncFrame`)
+/// advertising this Mac as an online same-account computer device.
+pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
+    let dev = encode_trusted_device_info(local_name, bundle);
+    let mut sync = mc_proto::pb::Encoder::new();
+    sync.varint(1, 1).bytes(2, &dev);
+
+    let mut outer = mc_proto::pb::Encoder::new();
+    outer.varint(1, 1).bytes(5, sync.as_slice());
+
+    let mut payload = Vec::with_capacity(1 + outer.as_slice().len());
+    payload.push(0x00); // module_id = 0 (lyra-net-sync)
+    payload.extend_from_slice(outer.as_slice());
+    payload
+}
+
+/// Builds a `00150323` `module_id = 0` `ReplySyncFrame` (`type = 2`, `field 6 = ReplySyncFrame`)
+/// advertising this Mac as an online same-account computer device in the peer's `lyra-net-sync` `DevRepo`.
+pub(crate) fn build_mesh_reply_sync_frame(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+) -> Vec<u8> {
+    let dev = encode_trusted_device_info(local_name, bundle);
+    let mut reply_sync = mc_proto::pb::Encoder::new();
+    reply_sync.varint(1, 1).varint(2, 1).bytes(3, &dev);
+
+    let mut outer = mc_proto::pb::Encoder::new();
+    outer.varint(1, 2).bytes(6, reply_sync.as_slice());
+
+    let mut payload = Vec::with_capacity(1 + outer.as_slice().len());
+    payload.push(0x00); // module_id = 0 (lyra-net-sync)
+    payload.extend_from_slice(outer.as_slice());
+    payload
+}
+
+fn encode_service_info(app_name: &str, service_name: &str) -> Vec<u8> {
+    let mut svc = mc_proto::pb::Encoder::new();
+    svc.text(1, app_name).text(2, service_name).varint(4, 1);
+    svc.into_vec()
+}
+
+fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
+    use sha2::{Digest as _, Sha256};
+
+    let uid_sha = Sha256::digest(bundle.user_id.as_bytes());
+    let mut uid_hex = String::with_capacity(64);
+    for b in uid_sha {
+        let _ = write!(&mut uid_hex, "{b:02X}");
+    }
+    let mut full_did = format!("{:0<64}", bundle.did_short);
+    full_did.truncate(64);
+
+    let mut dev = mc_proto::pb::Encoder::new();
+    dev.text(1, local_name)
+        .varint(2, u64::from(TYPE_COMPUTER))
+        .text(3, &full_did)
+        .text(4, &uid_hex)
+        .varint(10, 1)
+        .text(12, "6.0.456.10.fullCnRelease.0905162")
+        .bytes(
+            14,
+            &encode_service_info("com.milink.service", "universalClipboard"),
+        )
+        .bytes(14, &encode_service_info("pcmanager", "universalClipboard"));
+    if let Ok(group_info) = mc_identity::account_pair::build_same_account_trusted_group_info(bundle)
+    {
+        dev.bytes(15, &group_info);
+    }
+    dev.varint(16, 1) // screen_state = 1 (on)
+        .varint(18, 16383)
+        .text(19, "cn")
+        .text(20, "MacBook")
+        .text(23, &bundle.did_short)
+        .text(24, "MacBook")
+        .varint(26, 1)
+        .varint(27, 1)
+        .varint(28, 1)
+        .varint(29, 1)
+        .text(32, &bundle.uni_did)
+        .varint(33, 1000)
+        .text(34, "macOS")
+        .text(37, local_name)
+        .text(39, &bundle.user_id)
+        .varint(40, 1);
+    dev.into_vec()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -829,7 +1378,7 @@ fn negotiate_service_channel(
     channel.send_plain(&negotiation)?;
 
     while Instant::now() < deadline {
-        let _ = primary.tick()?;
+        primary.tick_and_queue()?;
         for raw in channel.poll_raw()? {
             if let Some(mtu) = decode_negotiation_mtu(&raw) {
                 channel.set_mtu(mtu);
@@ -851,6 +1400,7 @@ struct PrimaryClient {
     peer: SocketAddr,
     endpoint: Endpoint,
     started: Instant,
+    queued: Vec<Message>,
 }
 
 impl PrimaryClient {
@@ -862,7 +1412,18 @@ impl PrimaryClient {
             peer,
             endpoint: Endpoint::new(),
             started,
+            queued: Vec::new(),
         })
+    }
+
+    fn take_queued(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.queued)
+    }
+
+    fn tick_and_queue(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let msgs = self.tick()?;
+        self.queued.extend(msgs);
+        Ok(())
     }
 
     fn send(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
@@ -916,6 +1477,7 @@ impl PrimaryClient {
                 if let Some(found) = matcher(&msg) {
                     return Ok(found);
                 }
+                self.queued.push(msg);
             }
         }
         Err("timed out waiting for response on primary Lyra link".into())
@@ -1142,7 +1704,7 @@ fn initiator_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello 
     }
 }
 
-fn decode_kind41_payload(
+pub(crate) fn decode_kind41_payload(
     record_key: &RecordKey,
     body: &[u8],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1510,5 +2072,152 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_same_account_mesh_clipboard_sync_over_real_sockets() {
+        use mc_identity::account::uid_hash_hex;
+        use mc_identity::cloud_cert::{build_ecdsa_p256_csr_der, cert3_subject_cn, der_to_pem};
+        use mc_proto::did::DidLong;
+        use std::fmt::Write as _;
+
+        fn test_bundle(user_id: &str, did_text: &str) -> IdentityCertBundle {
+            let key = DeviceKey::generate();
+            let did = DidLong::parse(did_text).unwrap();
+            let cn = cert3_subject_cn(&did, user_id, 14);
+            let der = build_ecdsa_p256_csr_der(&key, &cn).unwrap();
+            let cert_pem = der_to_pem(&der, "CERTIFICATE");
+            let mut private_key_hex = String::with_capacity(64);
+            for b in key.scalar() {
+                let _ = write!(&mut private_key_hex, "{b:02x}");
+            }
+            IdentityCertBundle {
+                user_id: user_id.to_owned(),
+                uid_hash_hex: uid_hash_hex(user_id),
+                did_long: did.to_text(),
+                did_short: did.short().to_text(),
+                uni_did: "mesh-test-unidid".to_owned(),
+                device_type: 14,
+                private_key_hex,
+                cert2_pem: cert_pem.clone(),
+                cert3_pem: cert_pem,
+                enrolled_at_unix: 1_700_000_000,
+            }
+        }
+
+        use mc_clipboard::pasteboard::MemoryPasteboard;
+
+        #[derive(Clone)]
+        struct SharedPb(Arc<MemoryPasteboard>);
+        impl Pasteboard for SharedPb {
+            fn read_text(&self) -> io::Result<Option<String>> {
+                self.0.read_text()
+            }
+            fn write_text(&self, text: &str) -> io::Result<()> {
+                self.0.write_text(text)
+            }
+            fn is_sensitive(&self) -> bool {
+                self.0.is_sensitive()
+            }
+        }
+
+        let server_bundle = test_bundle("1000000001", "Gis8TVpr");
+        let client_bundle = test_bundle("1000000001", "Dx4tPFpr");
+        let server_did = server_bundle.parsed_did_short().unwrap();
+        let client_did = client_bundle.parsed_did_short().unwrap();
+
+        let server_pb = Arc::new(MemoryPasteboard::new());
+        let client_pb = Arc::new(MemoryPasteboard::new());
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let server_pb_clone = Arc::clone(&server_pb);
+        let server_handle = std::thread::spawn(move || {
+            let mut bridge =
+                ClipboardBridge::new(server_did.to_text(), SharedPb(server_pb_clone)).unwrap();
+            let options = ReceiveOptions {
+                template: None,
+                identity: server_did,
+                name: "Mesh Receiver",
+                phone: None,
+                port: 0,
+                duration: Some(Duration::from_secs(15)),
+                offer_mode: OfferMode::ReceiveFiles,
+                inbox_dir: std::env::temp_dir(),
+                auto_accept: true,
+                clipboard: true,
+                identity_bundle: Some(server_bundle),
+            };
+            receive_probe::run_udp_loop_with_clipboard(
+                &recv_sock,
+                None,
+                &options,
+                Some(&mut bridge),
+                &stop_server,
+            )
+            .unwrap();
+        });
+
+        let stop_client = Arc::clone(&stop);
+        let client_pb_clone = Arc::clone(&client_pb);
+        let client_handle = std::thread::spawn(move || {
+            let bridge =
+                ClipboardBridge::new(client_did.to_text(), SharedPb(client_pb_clone)).unwrap();
+            sync_clipboard_with_bridge(
+                &ClipboardSyncOptions {
+                    identity: client_did,
+                    name: "Mesh Initiator".to_owned(),
+                    peer: recv_addr,
+                    duration: Some(Duration::from_secs(15)),
+                    timeout: Duration::from_secs(10),
+                    identity_bundle: Some(client_bundle),
+                },
+                bridge,
+                &stop_client,
+            )
+            .unwrap();
+        });
+
+        // 1. Client -> Server over 00150323 MessageCenter.
+        std::thread::sleep(Duration::from_millis(400));
+        client_pb.set(Some("mesh-from-initiator"), false);
+        let mut to_server = false;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(50));
+            if server_pb.read_text().unwrap().as_deref() == Some("mesh-from-initiator") {
+                to_server = true;
+                break;
+            }
+        }
+        assert!(
+            to_server,
+            "initiator -> responder 00150323 clipboard sync timed out"
+        );
+
+        // 2. Server -> Client over 00150323 MessageCenter.
+        server_pb.set(Some("来自 00150323 Mesh 的中文剪贴板"), false);
+        let mut to_client = false;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(50));
+            if client_pb.read_text().unwrap().as_deref() == Some("来自 00150323 Mesh 的中文剪贴板")
+            {
+                to_client = true;
+                break;
+            }
+        }
+        assert!(
+            to_client,
+            "responder -> initiator 00150323 clipboard sync timed out"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        client_handle.join().unwrap();
+        server_handle.join().unwrap();
     }
 }

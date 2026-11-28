@@ -67,6 +67,38 @@ pub fn build_uid_feature_with_random(user_id: &str, random: &[u8]) -> Vec<u8> {
     mc_proto::announce::encode_uid_feature(random, &digest)
 }
 
+/// Builds `lyra.continuity.networking.TrustedGroupInfoFrame` (field 15 of
+/// `TrustedDeviceInfoFrame`) carrying a signed same-account `CertCredFrame`
+/// (`trusted_types = 1`, field 3 = `CredFeature { type = 3, cert_cred = { random, cert3_der, sig } }`).
+pub fn build_same_account_trusted_group_info(
+    bundle: &IdentityCertBundle,
+) -> Result<Vec<u8>, AccountPairError> {
+    let cert3_key = bundle
+        .device_key()
+        .map_err(|error| AccountPairError::Key(error.to_string()))?;
+    let cert3_der = bundle
+        .cert3_der()
+        .map_err(|error| AccountPairError::Malformed(error.to_string()))?;
+    let mut random = [0_u8; 32];
+    rand_core::OsRng.fill_bytes(&mut random);
+    let signature = cert3_key
+        .sign_ecdsa_sha256_der(&random)
+        .map_err(|error| AccountPairError::Key(error.to_string()))?;
+
+    let mut cert_cred = mc_proto::pb::Encoder::new();
+    cert_cred
+        .bytes(1, &random)
+        .bytes(2, &cert3_der)
+        .bytes(3, &signature);
+
+    let mut cred_feature = mc_proto::pb::Encoder::new();
+    cred_feature.varint(1, 3).bytes(4, cert_cred.as_slice());
+
+    let mut group_info = mc_proto::pb::Encoder::new();
+    group_info.varint(1, 1).bytes(3, cred_feature.as_slice());
+    Ok(group_info.into_vec())
+}
+
 /// Errors encountered during `AccountPairHandshake`.
 #[derive(Debug, thiserror::Error)]
 pub enum AccountPairError {
