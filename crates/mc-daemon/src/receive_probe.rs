@@ -1097,7 +1097,8 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
         return Some(ServiceKind::Clipboard);
     }
     if ServiceName::parse(raw).is_some_and(|name| {
-        name.app() == AppId::HyperConnect && name.service() == FILE_TRANSFER_SERVICE
+        matches!(name.app(), AppId::HyperConnect | AppId::MiShareConnectivity)
+            && name.service() == FILE_TRANSFER_SERVICE
     }) {
         return Some(ServiceKind::FileTransfer);
     }

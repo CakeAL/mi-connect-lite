@@ -533,9 +533,9 @@ fn build_status_message(sent_at: u64, logged_in: bool, key_index: u64) -> Vec<u8
 pub fn build_service_offer(service_name: &str, transaction: u64) -> Vec<u8> {
     let mut service = pb::Encoder::new();
     service
-        .varint(1, 10_000)
-        .varint(2, 16)
-        .varint(3, 25)
+        .varint(1, 15_000)
+        .varint(2, 48)
+        .varint(3, 35)
         .text(4, service_name);
     let service = service.into_vec();
 
@@ -543,7 +543,7 @@ pub fn build_service_offer(service_name: &str, transaction: u64) -> Vec<u8> {
     five.varint(1, 5).bytes(6, &service);
     let five = five.into_vec();
 
-    wrap(transaction, &five)
+    wrap_initiator(transaction, &five)
 }
 
 /// Builds the initiator's status query in the file-offer exchange.
@@ -565,7 +565,7 @@ pub fn build_file_status_request(transaction: u64) -> Vec<u8> {
     five.varint(1, 6).bytes(7, &seven);
     let five = five.into_vec();
 
-    wrap(transaction, &five)
+    wrap_initiator(transaction, &five)
 }
 
 /// Builds the initiator's public-key message in the file-offer exchange.
@@ -608,23 +608,38 @@ pub fn build_file_key_request(
     five.varint(1, 6).bytes(7, &seven);
     let five = five.into_vec();
 
-    wrap(transaction, &five)
+    wrap_initiator(transaction, &five)
 }
 
-/// Wraps a body in the three levels of announcement nesting.
+/// Wraps a responder body in the three levels of announcement nesting.
 fn wrap(sent_at: u64, five: &[u8]) -> Vec<u8> {
-    encode_envelope(sent_at, five, false)
+    encode_envelope(sent_at, five, false, true)
 }
 
-/// Wraps an authenticated-encryption record in its kind-17 envelope.
+/// Wraps an initiator body in the three levels of announcement nesting.
+fn wrap_initiator(sent_at: u64, five: &[u8]) -> Vec<u8> {
+    encode_envelope(sent_at, five, false, false)
+}
+
+/// Wraps a responder's authenticated-encryption record in its kind-17 envelope.
 #[must_use]
 pub fn wrap_protected(transaction: u64, record: &[u8]) -> Vec<u8> {
-    encode_envelope(transaction, record, true)
+    encode_envelope(transaction, record, true, true)
 }
 
-fn encode_envelope(sent_at: u64, five: &[u8], protected: bool) -> Vec<u8> {
+/// Wraps an initiator's authenticated-encryption record in its kind-17 envelope.
+#[must_use]
+pub fn wrap_protected_initiator(transaction: u64, record: &[u8]) -> Vec<u8> {
+    encode_envelope(transaction, record, true, false)
+}
+
+fn encode_envelope(sent_at: u64, five: &[u8], protected: bool, responder: bool) -> Vec<u8> {
     let mut body = pb::Encoder::new();
-    body.varint(1, 1).varint(2, 1).varint(3, sent_at);
+    body.varint(1, 1);
+    if responder {
+        body.varint(2, 1);
+    }
+    body.varint(3, sent_at);
     if protected {
         body.varint(4, 1);
     }
@@ -879,6 +894,27 @@ mod tests {
             Announcement::parse(&[]),
             Err(AnnouncementError::NotAnnouncement)
         );
+    }
+
+    #[test]
+    fn initiator_and_responder_envelopes_distinguish_role_field() {
+        let tx = 700_231_156;
+        let offer = build_service_offer("com.miui.mishare.connectivity:miLyraShareTransfer", tx);
+        let ack = build_offer_ack(tx);
+
+        let extract_body = |msg: &[u8]| {
+            let outer = pb::decode(&msg[4..]).unwrap();
+            let first = pb::decode(pb::bytes(&outer, 2).unwrap()).unwrap();
+            pb::decode(pb::bytes(&first, 1).unwrap()).unwrap()
+        };
+
+        let offer_body = extract_body(&offer);
+        assert_eq!(pb::varint(&offer_body, 2), None);
+        assert_eq!(pb::varint(&offer_body, 3), Some(tx));
+
+        let ack_body = extract_body(&ack);
+        assert_eq!(pb::varint(&ack_body, 2), Some(1));
+        assert_eq!(pb::varint(&ack_body, 3), Some(tx));
     }
 
     #[test]

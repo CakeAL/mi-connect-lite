@@ -225,6 +225,18 @@ impl PortRequest {
     /// Encodes a quick-connect `PortRequest` embedded inside `UserInfo` field 10.
     #[must_use]
     pub fn to_user_info(&self, local_port: u16) -> Vec<u8> {
+        self.to_user_info_with_app(local_port, 0, "")
+    }
+
+    /// Encodes a quick-connect `PortRequest` embedded inside `UserInfo`,
+    /// including the initiator `platform_type` (field 1) and `app_id` (field 2).
+    #[must_use]
+    pub fn to_user_info_with_app(
+        &self,
+        local_port: u16,
+        platform_type: u32,
+        app_id: &str,
+    ) -> Vec<u8> {
         let mut request = Encoder::new();
         request
             .varint(1, u64::from(self.peer_channel))
@@ -233,6 +245,12 @@ impl PortRequest {
             .bytes(4, &self.transport_key)
             .bytes(5, &self.initiator_random);
         let mut user_info = Encoder::new();
+        if platform_type != 0 {
+            user_info.varint(1, u64::from(platform_type));
+        }
+        if !app_id.is_empty() {
+            user_info.text(2, app_id);
+        }
         user_info.bytes(10, request.as_slice());
         user_info.into_vec()
     }
@@ -369,6 +387,17 @@ mod tests {
         assert_eq!(request.transport_key, [0x42; 32]);
         assert_eq!(request.initiator_random, b"caps");
         assert_eq!(request.to_user_info(12_345), user_info.as_slice());
+        let with_app = request.to_user_info_with_app(12_345, 2, "com.xiaomi.hyperConnect");
+        let parsed = pb::decode(&with_app).unwrap();
+        assert_eq!(pb::varint(&parsed, 1), Some(2));
+        assert_eq!(
+            pb::bytes(&parsed, 2),
+            Some(b"com.xiaomi.hyperConnect".as_slice())
+        );
+        assert_eq!(
+            PortRequest::from_user_info(&with_app).unwrap(),
+            Some(request)
+        );
         assert!(PortRequest::from_user_info(&[]).unwrap().is_none());
     }
 
