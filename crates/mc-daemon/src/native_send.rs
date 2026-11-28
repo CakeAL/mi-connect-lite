@@ -44,7 +44,12 @@ use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 use mc_transport::link::{Envelope, KIND_ENCRYPTED};
 use ring::rand::{SecureRandom as _, SystemRandom};
 
-const SERVICE_FILE_TRANSFER: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
+const SERVICE_FILE_TRANSFER_MAC: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
+const SERVICE_FILE_TRANSFER_PHONE: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
+/// Desktop `UserInfo.platform_type` accepted by `HyperOS` `MiShare` (`checkConfirmValid`).
+const USER_INFO_PLATFORM_DESKTOP: u32 = 2;
+/// App identifier reported in `UserInfo.appId`.
+const USER_INFO_APP_ID: &str = "com.xiaomi.hyperConnect";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const LOCAL_CHANNEL_ID: u32 = 1;
 
@@ -157,7 +162,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
             FileInfo {
                 name,
                 size: meta.len(),
-                id: (idx + 1).to_string(),
+                id: format!("file_id_{idx}"),
                 hash: String::new(),
                 mime_type: mime.to_owned(),
             },
@@ -183,8 +188,13 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     );
 
     // 2. Service offer -> offer ack
-    let tx = super::now_millis();
-    primary.send(&announce::build_service_offer(SERVICE_FILE_TRANSFER, tx))?;
+    let target_service = if peer_hello.device.device_type == u64::from(TYPE_COMPUTER) {
+        SERVICE_FILE_TRANSFER_MAC
+    } else {
+        SERVICE_FILE_TRANSFER_PHONE
+    };
+    let tx = random_tx_id()?;
+    primary.send(&announce::build_service_offer(target_service, tx))?;
     primary.wait_until(deadline, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
@@ -247,11 +257,18 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         initiator_random: channel_random.to_vec(),
     };
     let logi_req = ConnectionRequest {
-        service: SERVICE_FILE_TRANSFER.to_owned(),
-        private_data: port_request.to_user_info(0),
+        service: target_service.to_owned(),
+        private_data: port_request.to_user_info_with_app(
+            0,
+            USER_INFO_PLATFORM_DESKTOP,
+            USER_INFO_APP_ID,
+        ),
     }
     .encode();
-    primary.send(&announce::wrap_protected(tx, &record_key.seal(&logi_req)?))?;
+    primary.send(&announce::wrap_protected_initiator(
+        tx,
+        &record_key.seal(&logi_req)?,
+    ))?;
 
     let logi_status = primary.wait_until(deadline, |msg| {
         if msg.kind != Some(announce::KIND) {
@@ -271,7 +288,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     }
 
     // 6. Send logical ACK and await kind-41 PortResponse
-    primary.send(&announce::wrap_protected(
+    primary.send(&announce::wrap_protected_initiator(
         tx,
         &record_key.seal(&logical::response_ack(0))?,
     ))?;
@@ -280,11 +297,8 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
             return None;
         }
         let (env, _) = Envelope::parse(&msg.bytes).ok()?;
-        if env.body.len() <= 2 {
-            return None;
-        }
-        let plain = record_key.open(&env.body[2..]).ok()?;
-        PortResponse::decode(&plain).ok()
+        let payload = decode_kind41_payload(&record_key, &env.body).ok()?;
+        PortResponse::decode(&payload).ok()
     })?;
     println!(
         "<- negotiated secondary channel {} on UDP {}",
@@ -370,7 +384,10 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         )
         .into());
     }
-    println!("<- peer accepted file offer");
+    println!(
+        "<- peer accepted file offer (version {}, task {:?})",
+        response.version, response.task_id
+    );
 
     // 10. Stream each file: StreamSend -> StreamRcvBegin -> TCP streamlets -> StreamRcvEnd
     let mut total_bytes = 0_u64;
@@ -381,10 +398,14 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
             stream_id,
             content_length: i64::try_from(info.size).unwrap_or(-1),
             filename: info.name.clone(),
-            mime_type: info.mime_type.clone(),
-            extra: String::new(),
+            mime_type: String::new(),
+            extra: info.id.clone(),
         };
         channel.send_express(&stream_send.encode())?;
+        println!(
+            "-> sent stream offer {:?} ({} bytes, stream {stream_id})",
+            info.name, info.size
+        );
 
         let begin = channel.wait_express(&mut primary, deadline, |frame| {
             if frame.selector == SELECTOR_STREAM_RCV_BEGIN {
@@ -548,7 +569,7 @@ fn negotiate_service_channel(
         (h.role == 2 && h.body_field == 4).then_some(h)
     })?;
 
-    let tx = super::now_millis();
+    let tx = random_tx_id()?;
     primary.send(&announce::build_service_offer(service_name, tx))?;
     primary.wait_until(deadline, |msg| {
         if msg.kind != Some(announce::KIND) {
@@ -602,10 +623,17 @@ fn negotiate_service_channel(
     };
     let logi_req = ConnectionRequest {
         service: service_name.to_owned(),
-        private_data: port_request.to_user_info(0),
+        private_data: port_request.to_user_info_with_app(
+            0,
+            USER_INFO_PLATFORM_DESKTOP,
+            USER_INFO_APP_ID,
+        ),
     }
     .encode();
-    primary.send(&announce::wrap_protected(tx, &record_key.seal(&logi_req)?))?;
+    primary.send(&announce::wrap_protected_initiator(
+        tx,
+        &record_key.seal(&logi_req)?,
+    ))?;
 
     let logi_status = primary.wait_until(deadline, |msg| {
         if msg.kind != Some(announce::KIND) {
@@ -626,7 +654,7 @@ fn negotiate_service_channel(
         );
     }
 
-    primary.send(&announce::wrap_protected(
+    primary.send(&announce::wrap_protected_initiator(
         tx,
         &record_key.seal(&logical::response_ack(0))?,
     ))?;
@@ -635,11 +663,8 @@ fn negotiate_service_channel(
             return None;
         }
         let (env, _) = Envelope::parse(&msg.bytes).ok()?;
-        if env.body.len() <= 2 {
-            return None;
-        }
-        let plain = record_key.open(&env.body[2..]).ok()?;
-        PortResponse::decode(&plain).ok()
+        let payload = decode_kind41_payload(&record_key, &env.body).ok()?;
+        PortResponse::decode(&payload).ok()
     })?;
 
     let channel_addr = SocketAddr::new(peer.ip(), port_response.local_port);
@@ -954,10 +979,31 @@ fn initiator_hello(identity: DidShort, name: &str) -> Hello {
     }
 }
 
+fn decode_kind41_payload(
+    record_key: &RecordKey,
+    body: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if body.len() <= 2 {
+        return Err("kind-41 body too short".into());
+    }
+    if body[1] == 0 {
+        Ok(body[2..].to_vec())
+    } else {
+        Ok(record_key.open(&body[2..])?)
+    }
+}
+
 fn fill_random(dest: &mut [u8]) -> io::Result<()> {
     SystemRandom::new()
         .fill(dest)
         .map_err(|_| io::Error::other("system CSPRNG failed"))
+}
+
+fn random_tx_id() -> io::Result<u64> {
+    let mut bytes = [0_u8; 4];
+    fill_random(&mut bytes)?;
+    let raw = u32::from_be_bytes(bytes) & 0x7fff_ffff;
+    Ok(u64::from(raw.max(1)))
 }
 
 fn random_uuid() -> io::Result<String> {
