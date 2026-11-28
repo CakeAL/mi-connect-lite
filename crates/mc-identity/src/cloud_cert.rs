@@ -38,7 +38,7 @@ use rand_core::RngCore as _;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest as _, Sha256};
 
-use crate::account::{AccountMaterial, uid_hash_hex};
+use crate::account::{AccountMaterial, AccountSource, StoredAccount, uid_hash_hex};
 use crate::device_key::DeviceKey;
 use crate::passport::{self, AccountCookies, PASSPORT_ORIGIN};
 use crate::tokens::{self, SID_LYRA};
@@ -157,6 +157,25 @@ impl std::fmt::Debug for CloudSession {
 }
 
 impl CloudSession {
+    /// Loads a `miconnect` cloud session from standalone `~/.config/mcl/account.json`
+    /// when present, otherwise falls back to the macOS login keychain.
+    pub fn from_local_or_keychain() -> Result<(Self, AccountSource), CloudCertError> {
+        let path = StoredAccount::default_path();
+        if path.exists() {
+            let session = Self::from_stored_account(&path)?;
+            return Ok((session, AccountSource::Standalone(path)));
+        }
+        let session = Self::from_local_keychain()?;
+        Ok((session, AccountSource::Keychain))
+    }
+
+    /// Loads a `miconnect` cloud session using standalone credentials saved by `mcl login`.
+    pub fn from_stored_account(path: &Path) -> Result<Self, CloudCertError> {
+        let stored = StoredAccount::load(path)
+            .map_err(|error| CloudCertError::Credentials(error.to_string()))?;
+        Self::mint_from_account(&stored.into_material())
+    }
+
     /// Loads a `miconnect` cloud session from the macOS login keychain, refreshing
     /// via Passport only if `cUserId` or the cached `miconnect` token is absent.
     pub fn from_local_keychain() -> Result<Self, CloudCertError> {

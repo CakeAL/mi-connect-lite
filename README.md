@@ -2,54 +2,54 @@
 
 > **非官方项目。** 这是一个独立的互操作项目，与小米公司无关，也不受其认可或支持。仓库不分发任何厂商二进制、抓包、凭据或资源；协议事实均来自作者自有设备上的观察。配对/信任部分不做绕过，只实现标准 CPace 客户端，把信任决定留给设备所有者。
 
-用 Rust 重写小米互联（HyperConnect / lyra）的后台服务，目标是**完全不运行 Electron，也不依赖小米互联服务 App**，让手机与 Mac 原生互认并完成：
+用 Rust 独立实现的小米互联（HyperConnect / Lyra）macOS 后台服务，核心目标是**完全不运行 Electron、不依赖官方「小米互联服务.app」，也不要求手机端安装任何第三方伴侣 App**，直接与 HyperOS 系统自带的「小米互传」与跨设备剪贴板互通：
 
-1. 接收手机「小米互传」发来的文件（纯 Rust 原生全栈 `mcl native-serve` 已打通，同时保留厂商 SDK 过渡后端 `mcl serve`）
-2. Mac → 手机发送文件（纯 Rust 原生发送 `mcl native-send` 已实现并通过双向真实 Socket 集成测试）
-3. 跨设备剪贴板同步（纯 Rust `mc-clipboard` 编解码、防回环 macOS 剪贴板桥接与 `mcl native-clipboard` / `mcl native-serve` 已实现）
-4. 投屏/镜像暂不实现，留待后续扩展
+1. **独立账号登录与云端证书签发**：支持 `mcl login` 通过小米 Passport 扫码独立登录并签发本机 P-256 设备的 `Cert2`/`Cert3`（亦兼容读取已安装官方 App 的 macOS 登录钥匙串），实现同账号免确认互认（`trust_level = 10`）。
+2. **双向原生文件收发**：支持手机 → Mac 自动接收（`mcl native-serve`）以及 Mac → 手机免确认发送（`mcl native-send`）。
+3. **跨设备剪贴板同步**：支持 `00150323` `MessageCenter`（`topic.name:universalClipboard`）与 `BroadcastCodec` 编解码，内置 macOS 密码管理器敏感类型过滤与 SHA-256 防回环（`mcl native-clipboard` 及内置于 `mcl native-serve`）。
+4. **投屏/镜像**：暂不实现，留待后续里程碑规划。
 
 ---
 
-## 独立纯 Rust 原生模式（无需安装小米互联服务 App / 无需手机装 App）
+## 快速开始：独立纯 Rust 原生模式（推荐，无需官方 App）
 
 ```sh
-# 1. 启动独立原生后台服务（mDNS 广播 + 自动接收文件 + 剪贴板通道桥接）
+# 1. 编译 Release 二进制
+cargo build --release --locked -p mc-daemon
+
+# 2. 独立扫码登录小米账号并自动签发本机 Cert2/Cert3（写入 ~/.config/mcl/account.json 与 identity.json，0600 权限）
+#    （如果本机已登录过官方「小米互联服务.app」，也可以直接运行 `./target/release/mcl cert-enroll` 复用钥匙串凭据）
+./target/release/mcl login --open
+
+# 3. 启动独立原生后台服务（同账号 00 41 0e mDNS 广播 + 自动收文件 + 00150323 剪贴板桥接）
 ./target/release/mcl native-serve --name "MacBook" --dir ~/Downloads
 
-# 2. 自动发现局域网内的小米设备并发送一个或多个文件
+# 4. 自动发现局域网内的小米设备并发送文件（同账号下手机端自动接收，无需手动点击确认）
 ./target/release/mcl native-send ~/Desktop/a.jpg ~/Desktop/note.txt
 # 或显式指定设备 DID / 名称 / IP:端口
-./target/release/mcl native-send --to 192.0.2.10:35236 ~/Desktop/a.jpg
+./target/release/mcl native-send --to 192.0.2.10:35863 ~/Desktop/a.jpg
 
-# 3. 与对端建立原生剪贴板同步通道（含密码管理器敏感类型过滤与防回环）
+# 5. 与对端建立原生跨设备剪贴板同步（含密码管理器敏感内容过滤与防回环）
 ./target/release/mcl native-clipboard --to <did|name|ip:port>
 ```
 
-> **验收说明**：纯 Rust 原生栈的 mDNS 无账号广播、KCP 握手、P-256 ECDH + HKDF-SHA256 逻辑认证与二级端口协商已在真实 Xiaomi 16 上验证；二级通道双层加密（`81 04` + `82 58`）、`miexpress` `TlvHandshake` / 多连接 AES-128-GCM TCP 数据面、`FileSendProtocol` 自动应答与 `universalClipboard` 编解码已按本机实测日志字节对齐，并在真实 UDP/TCP 双端集成测试中全链路通过；真机最终收发文件与跨设备剪贴板实测请在手机端点击系统分享/复制后现场确认。
+> **验收说明**：
+> - **已真机实测通过（HyperOS 手机）**：纯 Rust 原生发现（无账号 `00 40 0e` 与同账号 `00 41 0e`）、小米云端 `Cert2`/`Cert3` 签发、四步同账号 `AccountPairHandshake`（`trust_level = 10`）、手机 → Mac 原生文件接收（SHA-256 一致）、Mac → 手机同账号免确认文件发送（SHA-256 一致）、`00150323` `SyncFrame`/`TrustedGroupInfoFrame` 在线可信设备注册以及 Mac → 手机 `MessageCenter` `topic.name:universalClipboard` 剪贴板送达手机 `UniClipClient`。
+> - **单元测试 / 本地真实 Socket 双端闭环通过**：`mcl login` Passport 扫码接口拉取与解析、`00150323` 双向剪贴板回环同步、多文件加密收发与敏感剪贴板过滤（`mcl login` 完整手机扫码确认与手机主动复制 → Mac 方向可在亮屏解锁状态下现场复测）。
 
 ---
 
-## 为什么用它
-
-- **不再常驻 Electron。** 官方「小米互联服务」是 Electron 应用，常驻时约 24% CPU，大部分耗在 GPU/Renderer 进程；本项目后台只有 Rust 守护进程（~4 MB）+ 一个 Node 桥（~70 MB），空闲 CPU 接近 0%。
-- **后台静默接收。** launchd 登录自启，无窗口、无界面、无托盘；手机发来的照片/视频自动确认并保存到 `~/Downloads`，不需要打开任何 App。
-- **传输行为来自官方 SDK。** 发现、认证、通道、文件传输复用官方实现，和官方 App 的传输行为一致。
-- **CLI 可调试。** `doctor` / `devices` / `receive` / `pending` 等命令可以前台排查，不依赖 UI。
-
-**它只接管「接收文件」这一件事。** 投屏/镜像、摄像头、热点、同账号设备管理等功能仍然需要打开官方「小米互联服务」App；本项目不实现这些。剪贴板同步也还没做，短期不承诺。
-
----
-
-## 当前状态
+## 当前能力状态
 
 | 能力 | 状态 |
 | --- | --- |
-| 纯 Rust 原生发现与互认（`_lyra-mdns._udp`） | ✅ 真机验证：无账号 `00 40 0e` 广播可在 Xiaomi 16 系统分享面板列出 |
-| 纯 Rust 原生文件接收（手机 → Mac） | ✅ 全链路代码已落地（`mcl native-serve` / `receive-probe --receive`），端到端集成测试通过，待真机分享最终验收 |
-| 纯 Rust 原生文件发送（Mac → 手机） | ✅ 全链路代码已落地（`mcl native-send`），双端真实 Socket 多文件测试通过，待真机验收 |
-| 纯 Rust 原生剪贴板同步 | ✅ `mc-clipboard`（`BroadcastCodec` + `MimeMapper` + macOS `pbpaste`/`pbcopy` + 敏感类型过滤 + 防回环）与 `mcl native-clipboard` 已落地并通过双端测试 |
-| 过渡后端（厂商 SDK 无 Electron 接收） | ✅ 真机验证：照片（4.5 MB）和 250 MB 视频均完整落盘、哈希一致 |
+| 独立账号扫码登录（`mcl login`） | ✅ 支持 Passport 扫码登录并保存至 `~/.config/mcl/account.json`（`0600`），实时接口格式已核验，单元测试全通过 |
+| 云端证书签发（`mcl cert-enroll`） | ✅ 真机实测：独立生成 P-256 密钥并签发小米 CA `Cert2`/`Cert3` 存至 `~/.config/mcl/identity.json` |
+| 同账号设备互认（`00 41 0e` + `AccountPairHandshake`） | ✅ 真机实测：手机端识别为同账号可信设备（`trust_level = 10`） |
+| 纯 Rust 原生文件接收（手机 → Mac，`mcl native-serve`） | ✅ 真机实测：手机系统「小米互传」直传 Mac，落盘文件 SHA-256 一致 |
+| 纯 Rust 原生文件发送（Mac → 手机，`mcl native-send`） | ✅ 真机实测：同账号免确认发送至手机 `Download/MiShare/`，SHA-256 一致 |
+| 纯 Rust 原生跨设备剪贴板（`mcl native-clipboard` / `native-serve`） | ✅ 真机实测 Mac → 手机 `UniClipClient` 接收；双端真实 Socket 双向回环测试通过 |
+| 过渡后端（厂商 SDK 无 Electron 接收，`mcl serve`） | ✅ 保留兼容：照片和 250 MB 视频均完整落盘、哈希一致 |
 | 投屏/镜像/摄像头/热点 | ⬜ 暂不实现（后续再规划） |
 
 已验证的接收场景：官方 App 完全退出、独立 host 未登录（`getAccountStatus.loggedIn=false`），手机发送照片和视频都能自动接收。**接收不需要小米账号密码，也不需要先在官方 App 里登录一次**；这台 Mac 的设备身份/信任材料来自官方 App 以前的使用记录。
@@ -272,24 +272,13 @@ cargo test --workspace
 
 ---
 
-## 当前遇到的问题
+## 已知限制与待完善项
 
-- **账号登录拿不到。** 独立 host 的 `getAccountStatus` 始终 `loggedIn:false`；官方登录态在 app-group keychain 和加密的 `storage.lyra` 里，登录还要求原生 UI。接收不需要登录，但发送、同账号设备列表等能力可能因此受限。
-- **设备身份依赖官方 App 的历史记录。** 本机接收能成立，是因为官方 App 以前写入过设备身份/信任材料。全新 Mac 上没有这些材料时，手机是否愿意列出它还没有验证，大概率需要先用官方 App 完成一次绑定。
-- **异步事件靠主队列泵。** 厂商 SDK 把传输事件投到 main dispatch queue，我们用 CFRunLoop 切片消费；这是过渡方案，App/SDK 升级后事件行为可能变化，需要重新验证。
-- **钥匙串与文件夹权限弹窗。** 新进程会触发钥匙串读取弹窗（可以拒绝）；`~/Downloads` 受 macOS TCC 保护，后台服务首次写入可能需要授权，否则传输会在 0 字节处失败。
-- **没有通知/UI。** 接收成功只写日志和文件；没有系统通知、历史记录或设置界面。
-- **launchd 路径固定。** plist 指向执行 `mcl install` 时的绝对路径，移动或删除 release 二进制后需要重新安装。
-- **仅覆盖 macOS arm64。** 依赖 arm64 Node 和 arm64 addon，Intel Mac、Windows、Linux 未适配。
-- **长时间运行未 soak。** 睡眠唤醒、Wi-Fi 切换、App 升级后的恢复还没有系统验证。
-
-## 不太可能实现的部分
-
-- **完全脱离官方 App 的纯 Rust 全链路。** mDNS/KCP/身份/Express 已经有大量代码，但认证 transcript、会话密钥派生、channel open 等关键环节仍未完全闭环；把厂商 SDK 整体替换掉成本极高，短期内不现实，长期也不一定能做到。
-- **账号登录 / 扫码配对 / 同账号能力。** 需要官方原生 UI 和 entitlement，独立二进制无法复用；不打算逆向绕过。
-- **投屏/镜像、摄像头、热点、共享桌面等原生互联功能。** 这些依赖官方 App 的原生 UI、权限和渲染栈，本项目不做。
-- **跨设备剪贴板。** 协议方向已有调研，但传输与 macOS 集成未开始，不列入近期目标。
-- **Windows/Linux 版本。** 当前只面向 macOS arm64。
+- **`~/Downloads` TCC 权限**：macOS 的「文件与文件夹」隐私保护可能拦截后台进程写入 `~/Downloads`，如遇 0 字节写入失败需在系统设置授权或改用 `--dir ~/MiConnect`。
+- **无图形界面 / 系统通知**：当前为纯 CLI / 后台守护进程，收发记录输出到终端或日志。
+- **长文本/图片剪贴板拉取**：当前原生剪贴板已打通短文本（≤ 3072 B）通过 `00150323` `MessageCenter` 实时广播；超长文本/图片懒加载拉取（`com.milink.service:universalClipboard`）待后续补齐。
+- **平台范围**：当前主要面向 macOS；纯 Rust 原生协议层不依赖官方 App，但剪贴板桥接当前基于 macOS `pbpaste`/`pbcopy`。
+- **投屏/镜像/摄像头/热点**：依赖官方私有渲染与权限栈，当前不在范围内。
 
 ---
 

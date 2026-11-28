@@ -151,6 +151,12 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        "login" => {
+            if let Err(error) = login_command(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "cert-enroll" => {
             if let Err(error) = cert_enroll_command(args) {
                 eprintln!("mcl: {error}");
@@ -403,10 +409,14 @@ fn print_help() {
     println!("    mcl <COMMAND>");
     println!();
     println!("COMMANDS:");
-    println!("    account     show the imported Xiaomi account material (redacted)");
+    println!("    login       sign in to a Xiaomi account via QR code without the official app");
+    println!("                --open           open the QR image in the default browser");
+    println!("                --no-enroll      save account.json without enrolling Cert2/Cert3");
+    println!("                --force          re-enroll Cert2/Cert3 even if already present");
+    println!("    account     show the local Xiaomi account material (redacted)");
     println!("    tokens      list the service tokens the vendor app cached");
     println!(
-        "    cert-enroll enroll our own P-256 keypair with Xiaomi cloud CA (--force to re-enroll)"
+        "    cert-enroll enroll our own P-256 keypair with Xiaomi cloud CA (--force / --from-account / --from-keychain)"
     );
     println!("    cert-status show the locally enrolled Xiaomi-signed certificate bundle");
     println!("    config      show the configuration (--init writes a default file)");
@@ -713,7 +723,17 @@ fn serve_advert(did: DidShort, txt: TxtRecord) -> std::io::Result<()> {
 
 /// Imports the account material and prints what is needed to continue.
 fn show_account() -> Result<(), mc_identity::account::AccountError> {
-    let material = mc_identity::account::AccountMaterial::import()?;
+    let (material, source) =
+        mc_identity::account::AccountMaterial::import_standalone_or_keychain()?;
+    let source_label = match source {
+        mc_identity::account::AccountSource::Standalone(path) => {
+            format!("standalone ({})", path.display())
+        }
+        mc_identity::account::AccountSource::Keychain => {
+            "macOS login keychain (official app)".to_owned()
+        }
+    };
+    println!("source      {source_label}");
     println!("user id     {}", mask(&material.user_id));
     println!("uid hash    {}", material.uid_hash_hex());
     println!(
@@ -740,9 +760,98 @@ fn show_account() -> Result<(), mc_identity::account::AccountError> {
     Ok(())
 }
 
+/// Signs in to a Xiaomi account via Passport QR long-polling without the official app.
+fn login_command(args: &[String]) -> Result<(), String> {
+    let open_browser = args.iter().any(|arg| arg == "--open");
+    let no_enroll = args.iter().any(|arg| arg == "--no-enroll");
+    let force_enroll = args.iter().any(|arg| arg == "--force");
+
+    let session = mc_identity::passport::start_qr_login(
+        mc_identity::passport::PASSPORT_ORIGIN,
+        mc_identity::tokens::SID_LYRA,
+        "HyperConnect/1.0",
+    )
+    .map_err(|error| error.to_string())?;
+
+    println!(
+        "Xiaomi Passport QR login (expires in {}s):",
+        session.timeout_secs
+    );
+    if !session.qr_tips.is_empty() {
+        println!("  {}", session.qr_tips);
+    }
+    println!("  QR image : {}", session.qr_image_url);
+    println!("  Login URL: {}", session.login_url);
+    if open_browser {
+        let _ = std::process::Command::new("open")
+            .arg(&session.qr_image_url)
+            .status();
+    } else {
+        println!(
+            "  tip: open the QR image URL in a browser (or pass `--open`) and scan with your Xiaomi phone"
+        );
+    }
+    println!("Waiting for confirmation on your Xiaomi phone...");
+
+    let result = mc_identity::passport::poll_qr_login(&session, "HyperConnect/1.0")
+        .map_err(|error| error.to_string())?;
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stored = mc_identity::account::StoredAccount {
+        user_id: result.user_id,
+        c_user_id: result.c_user_id,
+        pass_token: result.pass_token,
+        device_id: mc_identity::passport::generate_passport_device_id(),
+        logged_in_at_unix: now_unix,
+    };
+    let account_path = mc_identity::account::StoredAccount::default_path();
+    stored
+        .save(&account_path)
+        .map_err(|error| error.to_string())?;
+    println!(
+        "saved standalone Xiaomi account to {} (user {}, uid_hash {})",
+        account_path.display(),
+        mask(&stored.user_id),
+        mc_identity::account::uid_hash_hex(&stored.user_id),
+    );
+
+    if no_enroll {
+        println!("next: run `mcl cert-enroll` to issue Xiaomi-signed Cert2/Cert3");
+        return Ok(());
+    }
+
+    let cert_path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
+    if cert_path.exists() && !force_enroll {
+        println!(
+            "certificate bundle already present at {} (pass `--force` to re-enroll)",
+            cert_path.display()
+        );
+        return Ok(());
+    }
+    let cloud_session = mc_identity::cloud_cert::CloudSession::from_stored_account(&account_path)
+        .map_err(|error| error.to_string())?;
+    let bundle = mc_identity::cloud_cert::enroll_device_certs(
+        mc_identity::cloud_cert::DEFAULT_CLOUD_ORIGIN,
+        &cloud_session,
+    )
+    .map_err(|error| error.to_string())?;
+    bundle.save(&cert_path).map_err(|error| error.to_string())?;
+    println!(
+        "enrolled Xiaomi-signed Lyra certificates at {} (did_short {}, uid_hash {})",
+        cert_path.display(),
+        bundle.did_short,
+        bundle.uid_hash_hex
+    );
+    Ok(())
+}
+
 /// Enrolls a fresh P-256 keypair with Xiaomi's cloud CA and saves `identity.json`.
 fn cert_enroll_command(args: &[String]) -> Result<(), String> {
     let force = args.iter().any(|arg| arg == "--force");
+    let from_account = args.iter().any(|arg| arg == "--from-account");
+    let from_keychain = args.iter().any(|arg| arg == "--from-keychain");
     let path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
     if path.exists() && !force {
         let existing = mc_identity::cloud_cert::IdentityCertBundle::load(&path)
@@ -757,15 +866,33 @@ fn cert_enroll_command(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let session = mc_identity::cloud_cert::CloudSession::from_local_keychain()
-        .map_err(|error| error.to_string())?;
+    let (session, source_label) = if from_account {
+        let account_path = mc_identity::account::StoredAccount::default_path();
+        let s = mc_identity::cloud_cert::CloudSession::from_stored_account(&account_path)
+            .map_err(|error| error.to_string())?;
+        (s, format!("standalone ({})", account_path.display()))
+    } else if from_keychain {
+        let s = mc_identity::cloud_cert::CloudSession::from_local_keychain()
+            .map_err(|error| error.to_string())?;
+        (s, "macOS login keychain".to_owned())
+    } else {
+        let (s, src) = mc_identity::cloud_cert::CloudSession::from_local_or_keychain()
+            .map_err(|error| error.to_string())?;
+        let label = match src {
+            mc_identity::account::AccountSource::Standalone(p) => {
+                format!("standalone ({})", p.display())
+            }
+            mc_identity::account::AccountSource::Keychain => "macOS login keychain".to_owned(),
+        };
+        (s, label)
+    };
     let origin = mc_identity::cloud_cert::DEFAULT_CLOUD_ORIGIN;
     let bundle = mc_identity::cloud_cert::enroll_device_certs(origin, &session)
         .map_err(|error| error.to_string())?;
     bundle.save(&path).map_err(|error| error.to_string())?;
 
     println!(
-        "enrolled Xiaomi-signed Lyra certificates at {}",
+        "enrolled Xiaomi-signed Lyra certificates at {} (source: {source_label})",
         path.display()
     );
     println!("  uid_hash   {}", bundle.uid_hash_hex);
