@@ -13,9 +13,11 @@ use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::responder::Responder;
 use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
+use mc_identity::account_pair::AccountPairResponder;
+use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_identity::logical_crypto::RecordKey;
 use mc_identity::socket_crypto::{self, FragmentReassembler};
-use mc_proto::announce::{self, Announcement, FileAuthRequest};
+use mc_proto::announce::{self, AccountPairMessage, Announcement, FileAuthRequest};
 use mc_proto::channel::{
     self, ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, SocketNegotiation,
     SocketNegotiationResponse,
@@ -98,6 +100,9 @@ pub struct ReceiveOptions<'a> {
     pub auto_accept: bool,
     /// Whether to serve `com.milink.service:universalClipboard` channels.
     pub clipboard: bool,
+    /// Optional Xiaomi-signed certificate bundle enabling `00 41 0e` advertising
+    /// and same-account `AccountPairHandshake` (`trust_level = 10`).
+    pub identity_bundle: Option<IdentityCertBundle>,
 }
 
 /// Runs the independent native Lyra receiver until `duration` expires or a stop signal arrives.
@@ -107,6 +112,14 @@ pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std:
     let port = socket.local_addr()?.port();
     let record = if let Some(template) = options.template {
         super::computer_txt(template, options.identity, options.name, Some(port))?
+    } else if let Some(bundle) = &options.identity_bundle {
+        let advert = ComputerAdvert::with_account(
+            options.identity,
+            bundle.uid_hash_bytes(),
+            options.name,
+            port,
+        );
+        super::computer_record(&advert, options.identity, options.name)
     } else {
         let advert = ComputerAdvert::without_account(options.identity, options.name, port);
         super::computer_record(&advert, options.identity, options.name)
@@ -117,10 +130,15 @@ pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std:
     let peer = options
         .phone
         .map_or_else(|| "any Xiaomi device".to_owned(), |phone| phone.to_string());
+    let account_label = options
+        .identity_bundle
+        .as_ref()
+        .map_or("off", |b| b.uid_hash_hex.as_str());
     println!(
-        "Advertising {:?} ({}); listening on UDP {port} for {peer} (inbox {}, clipboard {})",
+        "Advertising {:?} ({}, account {}); listening on UDP {port} for {peer} (inbox {}, clipboard {})",
         options.name,
         options.identity,
+        account_label,
         options.inbox_dir.display(),
         if options.clipboard { "on" } else { "off" }
     );
@@ -254,6 +272,7 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
                     options.offer_mode,
                     &options.inbox_dir,
                     options.auto_accept,
+                    options.identity_bundle.as_ref(),
                 )?);
             }
             session.last_seen = Instant::now();
@@ -261,10 +280,14 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
         } else if let Some((mut endpoint, hello)) = incoming_hello(datagram, now) {
             summary.greeted += 1;
             println!(
-                "<- phone initiated hello from {from} (id {})",
-                hello.device.device_id
+                "<- phone initiated hello from {from} (id {}, account {})",
+                hello.device.device_id, hello.device.account_hash
             );
-            let response = response_hello(options.identity, options.name);
+            let account_hash = options
+                .identity_bundle
+                .as_ref()
+                .map_or("0000", |b| b.uid_hash_hex.as_str());
+            let response = response_hello(options.identity, options.name, account_hash);
             send(
                 socket,
                 from,
@@ -273,6 +296,7 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
             link = Some(Link {
                 endpoint,
                 remote: from,
+                peer_account_hash: hello.device.account_hash,
                 last_seen: Instant::now(),
                 offer: OfferStage::Idle,
                 channel_socket: None,
@@ -285,6 +309,7 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
 struct Link {
     endpoint: Endpoint,
     remote: SocketAddr,
+    peer_account_hash: String,
     last_seen: Instant,
     offer: OfferStage,
     channel_socket: Option<ChannelSocket>,
@@ -723,6 +748,11 @@ enum OfferStage {
         transaction: u64,
         service: ServiceKind,
     },
+    WaitingAccountFinished {
+        transaction: u64,
+        service: ServiceKind,
+        responder: Box<AccountPairResponder>,
+    },
     WaitingKey {
         transaction: u64,
         service: ServiceKind,
@@ -737,6 +767,7 @@ enum OfferStage {
 }
 
 impl Link {
+    #[allow(clippy::too_many_arguments)]
     fn handle_message(
         &mut self,
         socket: &UdpSocket,
@@ -745,6 +776,7 @@ impl Link {
         offer_mode: OfferMode,
         inbox_dir: &Path,
         auto_accept: bool,
+        identity_bundle: Option<&IdentityCertBundle>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         if let Some(keepalive) = message.keepalive_body() {
             if let Some(counter) = keepalive_request_counter(&keepalive) {
@@ -768,7 +800,15 @@ impl Link {
                     );
                 }
                 if offer_mode != OfferMode::Observe {
-                    self.advance_offer(socket, now, &frame, offer_mode, inbox_dir, auto_accept)?;
+                    self.advance_offer(
+                        socket,
+                        now,
+                        &frame,
+                        offer_mode,
+                        inbox_dir,
+                        auto_accept,
+                        identity_bundle,
+                    )?;
                 }
             } else {
                 println!("<- kind 17 control, {} bytes", message.bytes.len());
@@ -789,7 +829,7 @@ impl Link {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn advance_offer(
         &mut self,
         socket: &UdpSocket,
@@ -798,27 +838,118 @@ impl Link {
         mode: OfferMode,
         inbox_dir: &Path,
         auto_accept: bool,
+        identity_bundle: Option<&IdentityCertBundle>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = frame.sent_at;
-        let (next, label, reply) = match (&mut self.offer, frame.file_auth_request) {
-            (OfferStage::Idle, _) if let Some(service) = offered_service(frame) => (
+        let current = std::mem::replace(&mut self.offer, OfferStage::Idle);
+        let (next, label, reply) = match (current, frame.file_auth_request, &frame.account_pair) {
+            (OfferStage::Idle, _, _) if let Some(service) = offered_service(frame) => {
+                let uid_feature = identity_bundle
+                    .filter(|b| self.peer_account_hash.eq_ignore_ascii_case(&b.uid_hash_hex))
+                    .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
+                let trust_level = if uid_feature.is_some() {
+                    announce::TRUST_LEVEL_SAME_ACCOUNT
+                } else {
+                    announce::TRUST_LEVEL_EVERY_ONE
+                };
+                (
+                    OfferStage::WaitingStatus {
+                        transaction,
+                        service,
+                    },
+                    "offer acknowledgement",
+                    announce::build_offer_ack_with_trust(
+                        transaction,
+                        trust_level,
+                        uid_feature.as_deref(),
+                    ),
+                )
+            }
+            (
                 OfferStage::WaitingStatus {
-                    transaction,
+                    transaction: expected,
                     service,
                 },
-                "offer acknowledgement",
-                announce::build_offer_ack(transaction),
-            ),
+                _,
+                Some(AccountPairMessage::ClientNotify(client_km)),
+            ) if expected == transaction
+                && frame.category == 6
+                && let Some(bundle) = identity_bundle =>
+            {
+                match AccountPairResponder::respond_client_notify(bundle, client_km) {
+                    Ok((responder, server_km, encrypted_cred)) => (
+                        OfferStage::WaitingAccountFinished {
+                            transaction,
+                            service,
+                            responder: Box::new(responder),
+                        },
+                        "account pair server notify",
+                        announce::build_account_server_notify(
+                            &server_km.random,
+                            &server_km.point,
+                            &encrypted_cred,
+                            transaction,
+                        ),
+                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "<- account pair notify failed ({error}); falling back to signed-out"
+                        );
+                        (
+                            OfferStage::WaitingKey {
+                                transaction,
+                                service,
+                            },
+                            "signed-out status",
+                            announce::build_file_signed_out_response(transaction),
+                        )
+                    }
+                }
+            }
+            (
+                OfferStage::WaitingAccountFinished {
+                    transaction: expected,
+                    service,
+                    responder,
+                },
+                _,
+                Some(AccountPairMessage::ClientFinished { encrypted_cred, .. }),
+            ) if expected == transaction && frame.category == 6 => {
+                match responder.finish_client_finished(encrypted_cred) {
+                    Ok((session_proof, key, peer_did)) => {
+                        println!(
+                            "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
+                        );
+                        (
+                            OfferStage::Protected {
+                                transaction,
+                                service,
+                                key: Box::new(key),
+                                response_sent: false,
+                                port_request: None,
+                            },
+                            "account pair server finished",
+                            announce::build_account_server_finished(&session_proof, transaction),
+                        )
+                    }
+                    Err(error) => {
+                        eprintln!("<- account pair verification failed: {error}");
+                        self.offer = OfferStage::Idle;
+                        return Ok(());
+                    }
+                }
+            }
             (
                 OfferStage::WaitingStatus {
                     transaction: expected,
                     service,
                 },
                 Some(FileAuthRequest::Status),
-            ) if *expected == transaction && frame.category == 6 => (
+                _,
+            ) if expected == transaction && frame.category == 6 => (
                 OfferStage::WaitingKey {
                     transaction,
-                    service: *service,
+                    service,
                 },
                 "signed-out status",
                 announce::build_file_signed_out_response(transaction),
@@ -829,18 +960,23 @@ impl Link {
                     service,
                 },
                 Some(FileAuthRequest::Key(peer)),
-            ) if *expected == transaction && frame.category == 6 => {
+                _,
+            ) if expected == transaction && frame.category == 6 => {
                 let (response, key) = match RecordKey::respond(&peer) {
                     Ok(response) => response,
                     Err(error) => {
                         eprintln!("<- ignored file key exchange: {error}");
+                        self.offer = OfferStage::WaitingKey {
+                            transaction: expected,
+                            service,
+                        };
                         return Ok(());
                     }
                 };
                 (
                     OfferStage::Protected {
                         transaction,
-                        service: *service,
+                        service,
                         key: Box::new(key),
                         response_sent: false,
                         port_request: None,
@@ -856,22 +992,30 @@ impl Link {
             (
                 OfferStage::Protected {
                     transaction: expected,
-                    service,
+                    mut service,
                     key,
-                    response_sent,
-                    port_request,
+                    mut response_sent,
+                    mut port_request,
                 },
                 _,
-            ) if *expected == transaction => {
+                _,
+            ) if expected == transaction => {
                 let Some(body) = frame.protected_body.as_deref() else {
+                    self.offer = OfferStage::Protected {
+                        transaction: expected,
+                        service,
+                        key,
+                        response_sent,
+                        port_request,
+                    };
                     return Ok(());
                 };
-                match inspect_protected(key, body, *response_sent) {
+                match inspect_protected(&key, body, response_sent) {
                     ProtectedFrame::Request(request, req_service)
                         if matches!(mode, OfferMode::ConfirmLink | OfferMode::ReceiveFiles) =>
                     {
-                        *service = req_service;
-                        *port_request = inspect_port_request(&request.private_data);
+                        service = req_service;
+                        port_request = inspect_port_request(&request.private_data);
                         let response = key.seal(&logical::connection_response(0, &[]))?;
                         let reply = announce::wrap_protected(transaction, &response);
                         send(
@@ -879,7 +1023,7 @@ impl Link {
                             self.remote,
                             self.endpoint.send_datagrams(&reply, now)?,
                         )?;
-                        *response_sent = true;
+                        response_sent = true;
                         println!(
                             "-> protected logical connection response ({} bytes)",
                             reply.len()
@@ -887,9 +1031,9 @@ impl Link {
                     }
                     ProtectedFrame::Accepted if let Some(request) = port_request.take() => {
                         let (channel_socket, reply) = open_channel_socket(
-                            key,
+                            &key,
                             &request,
-                            *service,
+                            service,
                             mode == OfferMode::ReceiveFiles,
                             auto_accept,
                             inbox_dir.to_path_buf(),
@@ -908,9 +1052,19 @@ impl Link {
                     }
                     _ => {}
                 }
+                self.offer = OfferStage::Protected {
+                    transaction: expected,
+                    service,
+                    key,
+                    response_sent,
+                    port_request,
+                };
                 return Ok(());
             }
-            _ => return Ok(()),
+            (other, _, _) => {
+                self.offer = other;
+                return Ok(());
+            }
         };
         send(
             socket,
@@ -1118,7 +1272,7 @@ fn incoming_hello(datagram: &[u8], now: u32) -> Option<(Endpoint, Hello)> {
     Some((endpoint, request))
 }
 
-fn response_hello(identity: DidShort, name: &str) -> Hello {
+fn response_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
     let now = super::now_millis();
     Hello {
         message_id: now & u64::from(u32::MAX),
@@ -1128,7 +1282,7 @@ fn response_hello(identity: DidShort, name: &str) -> Hello {
         device: DeviceInfo {
             device_id: identity.to_text(),
             marker: 1,
-            account_hash: "0000".to_owned(),
+            account_hash: account_hash.to_owned(),
             device_type: u64::from(mc_proto::discovery::TYPE_COMPUTER),
             name: name.to_owned(),
             app_version: super::VERSION.to_owned(),
@@ -1174,7 +1328,7 @@ mod tests {
         let (mut mac, decoded) = incoming_hello(&packet, 15).unwrap();
         assert_eq!(decoded, request);
         let identity = DidShort::parse("11223344").unwrap();
-        let answer = response_hello(identity, "Test Mac");
+        let answer = response_hello(identity, "Test Mac", "0000");
         let answer = phone
             .receive(&mac.send(&answer.to_bytes(), 20).unwrap(), 25)
             .unwrap();
@@ -1233,13 +1387,17 @@ mod tests {
             &mac_sock,
             phone_addr,
             mac_ep
-                .send_datagrams(&response_hello(identity, "MCL Native").to_bytes(), now)
+                .send_datagrams(
+                    &response_hello(identity, "MCL Native", "0000").to_bytes(),
+                    now,
+                )
                 .unwrap(),
         )
         .unwrap();
         let mut link = Link {
             endpoint: mac_ep,
             remote: phone_addr,
+            peer_account_hash: "0000".to_owned(),
             last_seen: Instant::now(),
             offer: OfferStage::Idle,
             channel_socket: None,
@@ -1272,6 +1430,7 @@ mod tests {
                                 OfferMode::ReceiveFiles,
                                 &inbox,
                                 true,
+                                None,
                             )
                             .unwrap();
                         }

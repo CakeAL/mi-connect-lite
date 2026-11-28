@@ -2296,15 +2296,32 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         inbox_dir,
         auto_accept,
         clipboard,
+        identity_bundle: None,
     })
+}
+
+/// Loads the locally enrolled Xiaomi-signed certificate bundle unless `--no-account` is set.
+fn load_identity_bundle(args: &[String]) -> Option<mc_identity::cloud_cert::IdentityCertBundle> {
+    if args.iter().any(|arg| arg == "--no-account") {
+        return None;
+    }
+    let path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
+    mc_identity::cloud_cert::IdentityCertBundle::load(&path).ok()
 }
 
 /// Runs the standalone native Lyra file receiver and clipboard bridge without any vendor SDK.
 fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = load_config(args)?;
+    let identity_bundle = load_identity_bundle(args);
     let did = match flag_value(args, "--did") {
         Some(raw) => DidShort::parse(&raw)?,
-        None => config.device_id()?,
+        None => match identity_bundle
+            .as_ref()
+            .and_then(|bundle| bundle.parsed_did_short().ok())
+        {
+            Some(enrolled) => enrolled,
+            None => config.device_id()?,
+        },
     };
     let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
     let peer = flag_value(args, "--peer")
@@ -2331,6 +2348,7 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         inbox_dir,
         auto_accept,
         clipboard,
+        identity_bundle,
     })
 }
 
@@ -2353,9 +2371,16 @@ fn resolve_native_peer(
 /// Sends one or more local files over the independent native Lyra / miexpress stack.
 fn native_send_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = load_config(args)?;
+    let identity_bundle = load_identity_bundle(args);
     let identity = match flag_value(args, "--did") {
         Some(raw) => DidShort::parse(&raw)?,
-        None => config.device_id()?,
+        None => match identity_bundle
+            .as_ref()
+            .and_then(|bundle| bundle.parsed_did_short().ok())
+        {
+            Some(enrolled) => enrolled,
+            None => config.device_id()?,
+        },
     };
     let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
     let target = flag_value(args, "--to");
@@ -2372,6 +2397,9 @@ fn native_send_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         match args[i].as_str() {
             "--to" | "--did" | "--name" | "--timeout" | "--config" => {
                 i += 2;
+            }
+            "--no-account" => {
+                i += 1;
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option `{other}`").into());
@@ -2394,6 +2422,7 @@ fn native_send_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         peer,
         files,
         timeout,
+        identity_bundle,
     })?;
     println!(
         "Sent {} file(s) ({} bytes, task {})",
@@ -2405,9 +2434,16 @@ fn native_send_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 /// Runs native bidirectional clipboard synchronization with a discovered or pinned peer.
 fn native_clipboard_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = load_config(args)?;
+    let identity_bundle = load_identity_bundle(args);
     let identity = match flag_value(args, "--did") {
         Some(raw) => DidShort::parse(&raw)?,
-        None => config.device_id()?,
+        None => match identity_bundle
+            .as_ref()
+            .and_then(|bundle| bundle.parsed_did_short().ok())
+        {
+            Some(enrolled) => enrolled,
+            None => config.device_id()?,
+        },
     };
     let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
     let target = flag_value(args, "--to");
@@ -2424,6 +2460,7 @@ fn native_clipboard_command(args: &[String]) -> Result<(), Box<dyn std::error::E
             peer,
             duration,
             timeout: Duration::from_secs(15),
+            identity_bundle,
         },
         &stop,
     )
