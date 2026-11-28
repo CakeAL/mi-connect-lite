@@ -116,6 +116,30 @@ impl DeviceKey {
             .unwrap_or([0_u8; 32]))
     }
 
+    /// Signs `message` with ECDSA-SHA256 and returns the ASN.1 DER signature.
+    pub fn sign_ecdsa_sha256_der(&self, message: &[u8]) -> Result<Vec<u8>, KeyError> {
+        use p256::ecdsa::signature::Signer as _;
+        let signing = p256::ecdsa::SigningKey::from(&self.secret);
+        let signature: p256::ecdsa::Signature = signing.sign(message);
+        Ok(signature.to_der().as_bytes().to_vec())
+    }
+
+    /// Verifies an ASN.1 DER ECDSA-SHA256 signature against a 65-byte uncompressed public point.
+    pub fn verify_ecdsa_sha256_der(
+        public_point: &[u8],
+        message: &[u8],
+        der_signature: &[u8],
+    ) -> Result<(), KeyError> {
+        use p256::ecdsa::signature::Verifier as _;
+        let verifying = p256::ecdsa::VerifyingKey::from_sec1_bytes(public_point)
+            .map_err(|_| KeyError::Invalid)?;
+        let signature =
+            p256::ecdsa::Signature::from_der(der_signature).map_err(|_| KeyError::Invalid)?;
+        verifying
+            .verify(message, &signature)
+            .map_err(|_| KeyError::Invalid)
+    }
+
     /// Loads the key from `path`, or creates and stores one when absent.
     pub fn load_or_create(path: &Path) -> Result<Self, KeyError> {
         match std::fs::read_to_string(path) {

@@ -15,6 +15,7 @@
 //! and binding the channel — is the next step and does not live here yet.
 
 pub mod account;
+pub mod cloud_cert;
 pub mod device_key;
 pub mod dm;
 pub mod logical_crypto;
