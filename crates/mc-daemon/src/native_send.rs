@@ -18,10 +18,12 @@ use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::browser::Browser;
 use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataClient};
+use mc_identity::account_pair::AccountPairInitiator;
+use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_identity::device_key::DeviceKey;
 use mc_identity::logical_crypto::RecordKey;
 use mc_identity::socket_crypto::{self, FragmentReassembler};
-use mc_proto::announce::{self, Announcement, FileAuthResponse};
+use mc_proto::announce::{self, AccountPairMessage, Announcement, FileAuthResponse};
 use mc_proto::channel::{
     ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, PortResponse, SocketNegotiation,
     SocketNegotiationResponse,
@@ -65,6 +67,8 @@ pub struct SendOptions {
     pub files: Vec<PathBuf>,
     /// Maximum time to wait for peer confirmation and transfer completion.
     pub timeout: Duration,
+    /// Optional Xiaomi-signed certificate bundle for same-account `AccountPairHandshake`.
+    pub identity_bundle: Option<IdentityCertBundle>,
 }
 
 /// Summary of a completed native send operation.
@@ -174,17 +178,24 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
 
     // 1. Primary UDP/KCP link + Hello handshake
     let mut primary = PrimaryClient::open(options.peer, started)?;
-    let hello = initiator_hello(options.identity, &options.name);
+    let account_hash = options
+        .identity_bundle
+        .as_ref()
+        .map_or("0000", |b| b.uid_hash_hex.as_str());
+    let hello = initiator_hello(options.identity, &options.name, account_hash);
     primary.send(&hello.to_bytes())?;
-    println!("-> hello to {} ({})", options.peer, options.name);
+    println!(
+        "-> hello to {} ({}, account {account_hash})",
+        options.peer, options.name
+    );
 
     let peer_hello = primary.wait_until(deadline, |msg| {
         let h = Hello::parse(&msg.bytes).ok()?;
         (h.role == 2 && h.body_field == 4).then_some(h)
     })?;
     println!(
-        "<- peer hello from {:?} (id {})",
-        peer_hello.device.name, peer_hello.device.device_id
+        "<- peer hello from {:?} (id {}, account {})",
+        peer_hello.device.name, peer_hello.device.device_id, peer_hello.device.account_hash
     );
 
     // 2. Service offer -> offer ack
@@ -193,8 +204,28 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     } else {
         SERVICE_FILE_TRANSFER_PHONE
     };
+    let uid_feature = options
+        .identity_bundle
+        .as_ref()
+        .filter(|b| {
+            peer_hello
+                .device
+                .account_hash
+                .eq_ignore_ascii_case(&b.uid_hash_hex)
+        })
+        .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
+    let trust_level = if uid_feature.is_some() {
+        announce::TRUST_LEVEL_SAME_ACCOUNT
+    } else {
+        announce::TRUST_LEVEL_EVERY_ONE
+    };
     let tx = random_tx_id()?;
-    primary.send(&announce::build_service_offer(target_service, tx))?;
+    primary.send(&announce::build_service_offer_with_trust(
+        target_service,
+        trust_level,
+        uid_feature.as_deref(),
+        tx,
+    ))?;
     primary.wait_until(deadline, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
@@ -202,49 +233,17 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         let ann = Announcement::parse(&msg.bytes).ok()?;
         (ann.sent_at == tx && ann.category == 5).then_some(())
     })?;
-    println!("<- service offer acknowledged");
+    println!("<- service offer acknowledged (trust_level {trust_level})");
 
-    // 3. Status request -> status reply
-    primary.send(&announce::build_file_status_request(tx))?;
-    let status_code = primary.wait_until(deadline, |msg| {
-        if msg.kind != Some(announce::KIND) {
-            return None;
-        }
-        let ann = Announcement::parse(&msg.bytes).ok()?;
-        if ann.sent_at != tx {
-            return None;
-        }
-        match ann.file_auth_response {
-            Some(FileAuthResponse::Status(code)) => Some(code),
-            _ => None,
-        }
-    })?;
-    println!("<- peer auth status {status_code}");
-
-    // 4. P-256 ECDH + HKDF-SHA256 key agreement
-    let local_key = DeviceKey::generate();
-    let mut auth_random = [0_u8; 32];
-    fill_random(&mut auth_random)?;
-    primary.send(&announce::build_file_key_request(
-        &auth_random,
-        &local_key.public_point(),
+    // 3 & 4. Authenticate link (same-account AccountPairHandshake when enrolled & matching,
+    //        otherwise KeyAgree fallback).
+    let record_key = authenticate_primary_link(
+        &mut primary,
+        &peer_hello,
         tx,
-    ))?;
-    let peer_key_material = primary.wait_until(deadline, |msg| {
-        if msg.kind != Some(announce::KIND) {
-            return None;
-        }
-        let ann = Announcement::parse(&msg.bytes).ok()?;
-        if ann.sent_at != tx {
-            return None;
-        }
-        match ann.file_auth_response {
-            Some(FileAuthResponse::Key(km)) => Some(km),
-            _ => None,
-        }
-    })?;
-    let record_key = RecordKey::finish_initiator(&local_key, &auth_random, &peer_key_material)?;
-    println!("<- logical record key established");
+        options.identity_bundle.as_ref(),
+        deadline,
+    )?;
 
     // 5. Protected logical connection request embedding PortRequest
     let mut transport_key_bytes = [0_u8; 32];
@@ -326,8 +325,8 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         }
         primary.tick()?;
         for raw in channel.poll_raw()? {
-            if !neg_acked && let Some(resp) = SocketNegotiationResponse::decode(&raw) {
-                channel.set_mtu(resp.mtu);
+            if !neg_acked && let Some(mtu) = decode_negotiation_mtu(&raw) {
+                channel.set_mtu(mtu);
                 neg_acked = true;
                 continue;
             }
@@ -335,6 +334,8 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
                 let frame = ExpressFrame::decode(&express_bytes)?;
                 if frame.selector == SELECTOR_HANDSHAKE {
                     handshake = Some(ExpressHandshake::decode(frame)?);
+                    // Some HyperOS builds proceed straight to encrypted Express frames.
+                    neg_acked = true;
                 }
             }
         }
@@ -481,6 +482,8 @@ pub struct ClipboardSyncOptions {
     pub duration: Option<Duration>,
     /// Handshake timeout.
     pub timeout: Duration,
+    /// Optional Xiaomi-signed certificate bundle for same-account `AccountPairHandshake`.
+    pub identity_bundle: Option<IdentityCertBundle>,
 }
 
 /// Runs bidirectional clipboard sync with a peer over `com.milink.service:universalClipboard`
@@ -507,6 +510,7 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
         &options.name,
         options.peer,
         SERVICE_CLIPBOARD,
+        options.identity_bundle.as_ref(),
         started,
         handshake_deadline,
     )?;
@@ -552,42 +556,134 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn negotiate_service_channel(
-    identity: DidShort,
-    name: &str,
-    peer: SocketAddr,
-    service_name: &str,
-    started: Instant,
+fn authenticate_primary_link(
+    primary: &mut PrimaryClient,
+    peer_hello: &Hello,
+    tx: u64,
+    identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
-) -> Result<(PrimaryClient, ChannelClient), Box<dyn std::error::Error>> {
-    let mut primary = PrimaryClient::open(peer, started)?;
-    let hello = initiator_hello(identity, name);
-    primary.send(&hello.to_bytes())?;
+) -> Result<RecordKey, Box<dyn std::error::Error>> {
+    enum Step2 {
+        ServerNotify {
+            key: announce::FileKeyMaterial,
+            encrypted_cred: Vec<u8>,
+        },
+        FallbackStatus(u64),
+    }
+    enum Step4 {
+        ServerFinished(Vec<u8>),
+        Alert(u64),
+    }
 
-    let _peer_hello = primary.wait_until(deadline, |msg| {
-        let h = Hello::parse(&msg.bytes).ok()?;
-        (h.role == 2 && h.body_field == 4).then_some(h)
-    })?;
+    if let Some(bundle) = identity_bundle
+        && peer_hello
+            .device
+            .account_hash
+            .eq_ignore_ascii_case(&bundle.uid_hash_hex)
+    {
+        let (mut initiator, client_km) = AccountPairInitiator::start(bundle)?;
+        primary.send(&announce::build_account_client_notify(
+            &client_km.random,
+            &client_km.point,
+            tx,
+        ))?;
+        println!(
+            "-> account pair client notify (uid_hash {})",
+            bundle.uid_hash_hex
+        );
 
-    let tx = random_tx_id()?;
-    primary.send(&announce::build_service_offer(service_name, tx))?;
-    primary.wait_until(deadline, |msg| {
-        if msg.kind != Some(announce::KIND) {
-            return None;
+        let step2 = primary.wait_until(deadline, |msg| {
+            if msg.kind != Some(announce::KIND) {
+                return None;
+            }
+            let ann = Announcement::parse(&msg.bytes).ok()?;
+            if ann.sent_at != tx {
+                return None;
+            }
+            if let Some(AccountPairMessage::ServerNotify {
+                key,
+                encrypted_cred,
+            }) = ann.account_pair
+            {
+                return Some(Step2::ServerNotify {
+                    key,
+                    encrypted_cred,
+                });
+            }
+            if let Some(FileAuthResponse::Status(code)) = ann.file_auth_response {
+                return Some(Step2::FallbackStatus(code));
+            }
+            None
+        })?;
+
+        match step2 {
+            Step2::ServerNotify {
+                key,
+                encrypted_cred,
+            } => {
+                let enc_client_cred = initiator.handle_server_notify(&key, &encrypted_cred)?;
+                primary.send(&announce::build_account_client_finished(
+                    &enc_client_cred,
+                    tx,
+                ))?;
+                println!("-> account pair client finished");
+
+                let step4 = primary.wait_until(deadline, |msg| {
+                    if msg.kind != Some(announce::KIND) {
+                        return None;
+                    }
+                    let ann = Announcement::parse(&msg.bytes).ok()?;
+                    if ann.sent_at != tx {
+                        return None;
+                    }
+                    if let Some(AccountPairMessage::ServerFinished { session_proof, .. }) =
+                        ann.account_pair
+                    {
+                        return Some(Step4::ServerFinished(session_proof));
+                    }
+                    if let Some(FileAuthResponse::Status(code)) = ann.file_auth_response {
+                        return Some(Step4::Alert(code));
+                    }
+                    None
+                })?;
+
+                let session_proof = match step4 {
+                    Step4::ServerFinished(proof) => proof,
+                    Step4::Alert(code) => {
+                        return Err(format!(
+                            "peer rejected AccountPairHandshake ClientFinished with alert status {code}"
+                        )
+                        .into());
+                    }
+                };
+
+                let (record_key, peer_did) = initiator.finish(&session_proof)?;
+                println!(
+                    "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
+                );
+                return Ok(record_key);
+            }
+            Step2::FallbackStatus(code) => {
+                println!("<- peer returned auth status {code}; falling back to key agreement");
+            }
         }
-        let ann = Announcement::parse(&msg.bytes).ok()?;
-        (ann.sent_at == tx && ann.category == 5).then_some(())
-    })?;
-
-    primary.send(&announce::build_file_status_request(tx))?;
-    primary.wait_until(deadline, |msg| {
-        if msg.kind != Some(announce::KIND) {
-            return None;
-        }
-        let ann = Announcement::parse(&msg.bytes).ok()?;
-        (ann.sent_at == tx && matches!(ann.file_auth_response, Some(FileAuthResponse::Status(_))))
-            .then_some(())
-    })?;
+    } else {
+        primary.send(&announce::build_file_status_request(tx))?;
+        let status_code = primary.wait_until(deadline, |msg| {
+            if msg.kind != Some(announce::KIND) {
+                return None;
+            }
+            let ann = Announcement::parse(&msg.bytes).ok()?;
+            if ann.sent_at != tx {
+                return None;
+            }
+            match ann.file_auth_response {
+                Some(FileAuthResponse::Status(code)) => Some(code),
+                _ => None,
+            }
+        })?;
+        println!("<- peer auth status {status_code}");
+    }
 
     let local_key = DeviceKey::generate();
     let mut auth_random = [0_u8; 32];
@@ -611,6 +707,60 @@ fn negotiate_service_channel(
         }
     })?;
     let record_key = RecordKey::finish_initiator(&local_key, &auth_random, &peer_key_material)?;
+    println!("<- logical record key established");
+    Ok(record_key)
+}
+
+#[allow(clippy::too_many_lines)]
+fn negotiate_service_channel(
+    identity: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    service_name: &str,
+    identity_bundle: Option<&IdentityCertBundle>,
+    started: Instant,
+    deadline: Instant,
+) -> Result<(PrimaryClient, ChannelClient), Box<dyn std::error::Error>> {
+    let mut primary = PrimaryClient::open(peer, started)?;
+    let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
+    let hello = initiator_hello(identity, name, account_hash);
+    primary.send(&hello.to_bytes())?;
+
+    let peer_hello = primary.wait_until(deadline, |msg| {
+        let h = Hello::parse(&msg.bytes).ok()?;
+        (h.role == 2 && h.body_field == 4).then_some(h)
+    })?;
+
+    let uid_feature = identity_bundle
+        .filter(|b| {
+            peer_hello
+                .device
+                .account_hash
+                .eq_ignore_ascii_case(&b.uid_hash_hex)
+        })
+        .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
+    let trust_level = if uid_feature.is_some() {
+        announce::TRUST_LEVEL_SAME_ACCOUNT
+    } else {
+        announce::TRUST_LEVEL_EVERY_ONE
+    };
+    let tx = random_tx_id()?;
+    primary.send(&announce::build_service_offer_with_trust(
+        service_name,
+        trust_level,
+        uid_feature.as_deref(),
+        tx,
+    ))?;
+    primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        (ann.sent_at == tx && ann.category == 5).then_some(())
+    })?;
+
+    let record_key =
+        authenticate_primary_link(&mut primary, &peer_hello, tx, identity_bundle, deadline)?;
 
     let mut transport_key_bytes = [0_u8; 32];
     let mut channel_random = [0_u8; 32];
@@ -681,13 +831,19 @@ fn negotiate_service_channel(
     while Instant::now() < deadline {
         let _ = primary.tick()?;
         for raw in channel.poll_raw()? {
-            if let Some(resp) = SocketNegotiationResponse::decode(&raw) {
-                channel.set_mtu(resp.mtu);
+            if let Some(mtu) = decode_negotiation_mtu(&raw) {
+                channel.set_mtu(mtu);
                 return Ok((primary, channel));
             }
         }
     }
     Err("timed out waiting for secondary channel negotiation response".into())
+}
+
+fn decode_negotiation_mtu(raw: &[u8]) -> Option<u32> {
+    SocketNegotiationResponse::decode(raw)
+        .map(|resp| resp.mtu)
+        .or_else(|| SocketNegotiation::decode(raw).map(|neg| neg.mtu))
 }
 
 struct PrimaryClient {
@@ -882,12 +1038,19 @@ impl ChannelClient {
     ) -> Result<Option<ChannelPayload>, Box<dyn std::error::Error>> {
         let channel_bytes = if raw.get(..2) == Some(&[0x81, 0x04]) {
             socket_crypto::open(&self.transport_key, raw)?
-        } else {
+        } else if raw.first() == Some(&0x82) {
             let frag = socket_crypto::open_channel_fragment(&self.transport_key, raw)?;
             let Some(assembled) = self.reassembler.push(frag)? else {
                 return Ok(None);
             };
             assembled
+        } else {
+            eprintln!(
+                "<- secondary channel non-encrypted frame ({} bytes, hex {:02x?})",
+                raw.len(),
+                &raw[..raw.len().min(64)]
+            );
+            return Ok(None);
         };
         Ok(ChannelPayload::decode(&channel_bytes))
     }
@@ -947,7 +1110,7 @@ impl ChannelClient {
     }
 }
 
-fn initiator_hello(identity: DidShort, name: &str) -> Hello {
+fn initiator_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
     let now = super::now_millis();
     Hello {
         message_id: now & u64::from(u32::MAX),
@@ -957,7 +1120,7 @@ fn initiator_hello(identity: DidShort, name: &str) -> Hello {
         device: DeviceInfo {
             device_id: identity.to_text(),
             marker: 1,
-            account_hash: "0000".to_owned(),
+            account_hash: account_hash.to_owned(),
             device_type: u64::from(TYPE_COMPUTER),
             name: name.to_owned(),
             app_version: super::VERSION.to_owned(),
@@ -1092,6 +1255,7 @@ mod tests {
                 inbox_dir: inbox_clone,
                 auto_accept: true,
                 clipboard: false,
+                identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
         });
@@ -1103,6 +1267,7 @@ mod tests {
             peer: recv_addr,
             files: vec![photo_path, note_path],
             timeout: Duration::from_secs(15),
+            identity_bundle: None,
         })
         .unwrap();
 
@@ -1129,6 +1294,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_bidirectional_clipboard_sync_over_real_sockets() {
         use mc_clipboard::pasteboard::MemoryPasteboard;
 
@@ -1174,6 +1340,7 @@ mod tests {
                 inbox_dir: std::env::temp_dir(),
                 auto_accept: true,
                 clipboard: true,
+                identity_bundle: None,
             };
             receive_probe::run_udp_loop_with_clipboard(
                 &recv_sock,
@@ -1193,6 +1360,7 @@ mod tests {
                     peer: recv_addr,
                     duration: Some(Duration::from_secs(10)),
                     timeout: Duration::from_secs(5),
+                    identity_bundle: None,
                 },
                 client_bridge,
                 &stop_client,
@@ -1241,5 +1409,106 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         client_handle.join().unwrap();
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_send_files_same_account_over_real_sockets() {
+        use mc_identity::account::uid_hash_hex;
+        use mc_identity::cloud_cert::{build_ecdsa_p256_csr_der, cert3_subject_cn, der_to_pem};
+        use mc_proto::did::DidLong;
+        use std::fmt::Write as _;
+
+        fn test_bundle(user_id: &str, did_text: &str) -> IdentityCertBundle {
+            let key = DeviceKey::generate();
+            let did = DidLong::parse(did_text).unwrap();
+            let cn = cert3_subject_cn(&did, user_id, 14);
+            let der = build_ecdsa_p256_csr_der(&key, &cn).unwrap();
+            let cert_pem = der_to_pem(&der, "CERTIFICATE");
+            let mut private_key_hex = String::with_capacity(64);
+            for b in key.scalar() {
+                let _ = write!(&mut private_key_hex, "{b:02x}");
+            }
+            IdentityCertBundle {
+                user_id: user_id.to_owned(),
+                uid_hash_hex: uid_hash_hex(user_id),
+                did_long: did.to_text(),
+                did_short: did.short().to_text(),
+                uni_did: "test-unidid".to_owned(),
+                device_type: 14,
+                private_key_hex,
+                cert2_pem: cert_pem.clone(),
+                cert3_pem: cert_pem,
+                enrolled_at_unix: 1_700_000_000,
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mcl-same-acct-loopback-{unique}"));
+        let src_dir = root.join("src");
+        let inbox_dir = root.join("inbox");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+
+        let payload = b"same-account verified payload\n".repeat(128);
+        let file_path = src_dir.join("same-account.txt");
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let server_bundle = test_bundle("1000000001", "Gis8TVpr");
+        let client_bundle = test_bundle("1000000001", "Dx4tPFpr");
+        let server_did = server_bundle.parsed_did_short().unwrap();
+        let client_did = client_bundle.parsed_did_short().unwrap();
+
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let inbox_clone = inbox_dir.clone();
+
+        let receiver_handle = std::thread::spawn(move || {
+            let options = ReceiveOptions {
+                template: None,
+                identity: server_did,
+                name: "SameAccount Receiver",
+                phone: None,
+                port: 0,
+                duration: Some(Duration::from_secs(15)),
+                offer_mode: OfferMode::ReceiveFiles,
+                inbox_dir: inbox_clone,
+                auto_accept: true,
+                clipboard: false,
+                identity_bundle: Some(server_bundle),
+            };
+            receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
+        });
+
+        let report = send_files(&SendOptions {
+            identity: client_did,
+            name: "SameAccount Sender".to_owned(),
+            peer: recv_addr,
+            files: vec![file_path],
+            timeout: Duration::from_secs(15),
+            identity_bundle: Some(client_bundle),
+        })
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        let summary = receiver_handle.join().unwrap();
+
+        assert_eq!(report.files_sent, 1);
+        assert_eq!(report.total_bytes, payload.len() as u64);
+        assert_eq!(summary.saved_total, 1);
+        assert_eq!(
+            std::fs::read(inbox_dir.join("same-account.txt")).unwrap(),
+            payload
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

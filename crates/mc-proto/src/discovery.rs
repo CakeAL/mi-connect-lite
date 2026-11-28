@@ -125,6 +125,8 @@ pub struct ComputerAdvert {
     pub device_type: u8,
     /// Device id.
     pub did: crate::did::DidShort,
+    /// Optional two-byte account hash (`00 41 0e` when present, `00 40 0e` when absent).
+    pub account_hash: Option<[u8; 2]>,
     /// The capability block, kept verbatim.
     pub capabilities: Vec<u8>,
     /// The device name.
@@ -143,16 +145,38 @@ pub enum ComputerAdvertError {
 }
 
 impl ComputerAdvert {
-    /// Bytes before the capability block.
+    /// Bytes before the capability block for the accountless `00 40 0e` layout.
     pub const HEAD_LEN: usize = 9;
+    /// Bytes before the capability block for the signed-in `00 41 0e` layout.
+    pub const ACCOUNT_HEAD_LEN: usize = 11;
     const LINK_PORT_IN_CAPABILITIES: std::ops::Range<usize> = 11..13;
 
-    /// Constructs the observed computer advert without an account hash.
+    /// Constructs the observed computer advert without an account hash (`00 40 0e`).
     ///
     /// The capability bytes other than the KCP port retain the values observed
     /// in the reference Mac advertisement.
     #[must_use]
     pub fn without_account(did: crate::did::DidShort, name: &str, link_port: u16) -> Self {
+        Self::build(did, None, name, link_port)
+    }
+
+    /// Constructs a signed-in computer advert carrying the two-byte `account_hash` (`00 41 0e`).
+    #[must_use]
+    pub fn with_account(
+        did: crate::did::DidShort,
+        account_hash: [u8; 2],
+        name: &str,
+        link_port: u16,
+    ) -> Self {
+        Self::build(did, Some(account_hash), name, link_port)
+    }
+
+    fn build(
+        did: crate::did::DidShort,
+        account_hash: Option<[u8; 2]>,
+        name: &str,
+        link_port: u16,
+    ) -> Self {
         let mut capabilities = vec![
             0xd9, 0x25, 0x37, 0x01, 0x03, 0x00, 0x02, 0x00, 0x0a, 0x03, 0x01, 0, 0, 0x01, 0x01,
             0x80, 0x02,
@@ -161,22 +185,30 @@ impl ComputerAdvert {
         Self {
             device_type: TYPE_COMPUTER,
             did,
+            account_hash,
             capabilities,
             name: name.to_owned(),
         }
     }
 
-    /// Parses a computer advert.
+    /// Parses a computer advert (`00 40 0e` or `00 41 0e`).
     pub fn parse(bytes: &[u8]) -> Result<Self, ComputerAdvertError> {
-        if !bytes.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
+        let (head_len, account_hash) = if bytes.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
+            (Self::HEAD_LEN, None)
+        } else if bytes.starts_with(&[0x00, 0x41, TYPE_COMPUTER]) {
+            if bytes.len() < Self::ACCOUNT_HEAD_LEN {
+                return Err(ComputerAdvertError::Truncated);
+            }
+            (Self::ACCOUNT_HEAD_LEN, Some([bytes[7], bytes[8]]))
+        } else {
             return Err(ComputerAdvertError::NotComputer);
-        }
+        };
         let name_len = usize::from(
             *bytes
-                .get(Self::HEAD_LEN + 17)
+                .get(head_len + 17)
                 .ok_or(ComputerAdvertError::Truncated)?,
         );
-        let name_start = Self::HEAD_LEN + 18;
+        let name_start = head_len + 18;
         let name_end = name_start
             .checked_add(name_len)
             .filter(|end| *end <= bytes.len())
@@ -186,7 +218,8 @@ impl ComputerAdvert {
         Ok(Self {
             device_type: bytes[2],
             did: crate::did::DidShort::from_bytes(did_bytes),
-            capabilities: bytes[Self::HEAD_LEN..Self::HEAD_LEN + 17].to_vec(),
+            account_hash,
+            capabilities: bytes[head_len..head_len + 17].to_vec(),
             name: String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned(),
         })
     }
@@ -200,7 +233,8 @@ impl ComputerAdvert {
         Ok(())
     }
 
-    /// Re-emits the advert for another device, preserving the supplied capabilities.
+    /// Re-emits the advert for another device, preserving the supplied capabilities
+    /// and account hash (if any).
     #[must_use]
     pub fn rebadge(&self, did: crate::did::DidShort, name: &str) -> Vec<u8> {
         let raw_name = name.as_bytes();
@@ -208,11 +242,23 @@ impl ComputerAdvert {
         while !name.is_char_boundary(keep) {
             keep -= 1;
         }
-        let mut out = Vec::with_capacity(Self::HEAD_LEN + 17 + 1 + keep);
+        let head_len = if self.account_hash.is_some() {
+            Self::ACCOUNT_HEAD_LEN
+        } else {
+            Self::HEAD_LEN
+        };
+        let mut out = Vec::with_capacity(head_len + 17 + 1 + keep);
         out.push(0x00);
-        out.push(0x40);
+        out.push(if self.account_hash.is_some() {
+            0x41
+        } else {
+            0x40
+        });
         out.push(self.device_type);
         out.extend_from_slice(did.as_bytes());
+        if let Some(hash) = self.account_hash {
+            out.extend_from_slice(&hash);
+        }
         out.push(0x00);
         out.push(0x08);
         out.extend_from_slice(&self.capabilities);
@@ -710,5 +756,23 @@ mod tests {
         record.insert(TXT_KEY_MEDIUM_TYPE, "256");
         record.insert("SomethingElse", "1");
         assert_eq!(record.medium_type, Some(256));
+    }
+
+    #[test]
+    fn computer_advert_with_account_round_trips_00_41_0e_layout() {
+        let did = crate::did::DidShort::parse("0F1E2D3C").unwrap();
+        let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "MacBook (mcl)", 60_868);
+        let bytes = advert.rebadge(did, "MacBook (mcl)");
+        assert_eq!(&bytes[..3], &[0x00, 0x41, TYPE_COMPUTER]);
+        assert_eq!(&bytes[3..7], &[0x0F, 0x1E, 0x2D, 0x3C]);
+        assert_eq!(&bytes[7..9], &[0xA1, 0xB2]);
+        assert_eq!(u16::from_be_bytes([bytes[22], bytes[23]]), 60_868);
+
+        let parsed = ComputerAdvert::parse(&bytes).expect("parses 00 41 0e");
+        assert_eq!(parsed, advert);
+        assert_eq!(
+            u16::from_be_bytes([parsed.capabilities[11], parsed.capabilities[12]]),
+            60_868
+        );
     }
 }

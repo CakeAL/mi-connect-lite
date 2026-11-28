@@ -109,77 +109,245 @@ pub struct FileKeyMaterial {
     pub point: [u8; EC_POINT_LEN],
 }
 
-fn parse_file_auth(bytes: &[u8]) -> (Option<FileAuthRequest>, Option<FileAuthResponse>) {
+/// One message in the four-step `AccountPairHandshake` (`HandshakeFrame` type 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountPairMessage {
+    /// Step 1 (`type = 1`): initiator ephemeral key + random.
+    ClientNotify(FileKeyMaterial),
+    /// Step 2 (`type = 2`): responder ephemeral key + random + encrypted `AccountCredMessage`.
+    ServerNotify {
+        /// Responder's ephemeral key material.
+        key: FileKeyMaterial,
+        /// `AES-256-GCM(ecdh_secret, AccountCredMessage)`.
+        encrypted_cred: Vec<u8>,
+    },
+    /// Step 3 (`type = 3`): initiator encrypted `AccountCredMessage` + optional private data.
+    ClientFinished {
+        /// `AES-256-GCM(ecdh_secret, AccountCredMessage)`.
+        encrypted_cred: Vec<u8>,
+        /// Optional encrypted private data.
+        private_data: Vec<u8>,
+    },
+    /// Step 4 (`type = 4`): responder encrypted session proof + optional private data.
+    ServerFinished {
+        /// `AES-256-GCM(session_key, ecdh_secret || server_eph_pub)`.
+        session_proof: Vec<u8>,
+        /// Optional encrypted private data.
+        private_data: Vec<u8>,
+    },
+}
+
+/// Encrypted credential payload carried inside `AccountServerNotifyFrame` and
+/// `AccountClientFinishedFrame` (`lyra.identity.device_auth_service.AccountCredMessage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountCredMessage {
+    /// Field 1: Xiaomi-signed leaf certificate (`Cert3`) in PEM format.
+    pub cert3_pem: Vec<u8>,
+    /// Field 2: ECDSA-P256-SHA256 DER signature over `local_eph_pub || peer_eph_pub`.
+    pub signature: Vec<u8>,
+}
+
+impl AccountCredMessage {
+    /// Serializes the credential message into protobuf wire bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = pb::Encoder::new();
+        enc.bytes(1, &self.cert3_pem).bytes(2, &self.signature);
+        enc.into_vec()
+    }
+
+    /// Decodes a credential message from protobuf wire bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, AnnouncementError> {
+        let fields = pb::decode(bytes).map_err(|_| AnnouncementError::NotProtobuf)?;
+        let cert3_pem = pb::bytes(&fields, 1)
+            .map(<[u8]>::to_vec)
+            .ok_or(AnnouncementError::NotProtobuf)?;
+        let signature = pb::bytes(&fields, 2)
+            .map(<[u8]>::to_vec)
+            .ok_or(AnnouncementError::NotProtobuf)?;
+        Ok(Self {
+            cert3_pem,
+            signature,
+        })
+    }
+}
+
+fn decode_cipher_suite_key_material(
+    bytes: &[u8],
+    expected_cipher_mask: u64,
+    expected_kdf_mask: u64,
+) -> Option<FileKeyMaterial> {
+    let material = pb::decode(bytes).ok()?;
+    let key = pb::bytes(&material, 5).and_then(|b| pb::decode(b).ok())?;
+    let random = pb::bytes(&material, 2).and_then(|b| b.try_into().ok())?;
+    let point: [u8; EC_POINT_LEN] = pb::bytes(&key, 2).and_then(|b| b.try_into().ok())?;
+    let valid = pb::varint(&material, 1) == Some(1)
+        && pb::varint(&material, 3).is_some_and(|v| (v & expected_cipher_mask) != 0)
+        && pb::varint(&material, 4).is_some_and(|v| (v & expected_kdf_mask) != 0)
+        && pb::varint(&key, 1) == Some(1)
+        && point[0] == EC_UNCOMPRESSED;
+    valid.then_some(FileKeyMaterial { random, point })
+}
+
+fn encode_cipher_suite_key_material(
+    random: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    cipher_suite: u64,
+    kdf_suite: u64,
+) -> Vec<u8> {
+    let mut key = pb::Encoder::new();
+    key.varint(1, 1).bytes(2, point);
+    let key = key.into_vec();
+
+    let mut inner = pb::Encoder::new();
+    inner
+        .varint(1, 1)
+        .bytes(2, random)
+        .varint(3, cipher_suite)
+        .varint(4, kdf_suite)
+        .bytes(5, &key);
+    inner.into_vec()
+}
+
+/// Cipher suite bit for `AccountPairHandshake` (`SupportedCipherSuites.field_3 = 16`).
+const ACCOUNT_PAIR_CIPHER_SUITE: u64 = 16;
+/// KDF / AEAD suite bit for `AccountPairHandshake` (`SupportedCipherSuites.field_4 = 8`).
+const ACCOUNT_PAIR_KDF_SUITE: u64 = 8;
+/// Cipher suite bit for signed-out `KeyAgreeHandshake` (`field_3 = 32`).
+const KEY_AGREE_CIPHER_SUITE: u64 = 32;
+/// KDF suite bit for signed-out `KeyAgreeHandshake` (`field_4 = 2`).
+const KEY_AGREE_KDF_SUITE: u64 = 2;
+
+#[allow(clippy::too_many_lines)]
+fn parse_file_auth(
+    bytes: &[u8],
+) -> (
+    Option<FileAuthRequest>,
+    Option<FileAuthResponse>,
+    Option<AccountPairMessage>,
+) {
     let Ok(wrapper) = pb::decode(bytes) else {
-        return (None, None);
+        return (None, None, None);
     };
     let Some(auth_bytes) = pb::bytes(&wrapper, 2) else {
-        return (None, None);
+        return (None, None, None);
     };
     let Ok(auth) = pb::decode(auth_bytes) else {
-        return (None, None);
+        return (None, None, None);
     };
     let (Some(a1), Some(a2)) = (pb::varint(&auth, 1), pb::varint(&auth, 2)) else {
-        return (None, None);
+        return (None, None, None);
     };
     match (a1, a2) {
-        (6, 4) => {
-            let ok = pb::bytes(&auth, 6)
-                .and_then(|b| pb::decode(b).ok())
-                .is_some_and(|req| pb::varint(&req, 1) == Some(1));
-            (ok.then_some(FileAuthRequest::Status), None)
+        (2 | 6, 4) => {
+            let Some(frame) = pb::bytes(&auth, 6).and_then(|b| pb::decode(b).ok()) else {
+                return (None, None, None);
+            };
+            match pb::varint(&frame, 1) {
+                Some(1) => {
+                    let pair = pb::bytes(&frame, 2)
+                        .and_then(|b| pb::decode(b).ok())
+                        .and_then(|cn| {
+                            pb::bytes(&cn, 1).and_then(|b| {
+                                decode_cipher_suite_key_material(
+                                    b,
+                                    ACCOUNT_PAIR_CIPHER_SUITE,
+                                    ACCOUNT_PAIR_KDF_SUITE,
+                                )
+                            })
+                        })
+                        .map(AccountPairMessage::ClientNotify);
+                    (Some(FileAuthRequest::Status), None, pair)
+                }
+                Some(2) => {
+                    let pair = pb::bytes(&frame, 3)
+                        .and_then(|b| pb::decode(b).ok())
+                        .and_then(|sn| {
+                            let key = pb::bytes(&sn, 1).and_then(|b| {
+                                decode_cipher_suite_key_material(
+                                    b,
+                                    ACCOUNT_PAIR_CIPHER_SUITE,
+                                    ACCOUNT_PAIR_KDF_SUITE,
+                                )
+                            })?;
+                            let encrypted_cred = pb::bytes(&sn, 2)?.to_vec();
+                            Some(AccountPairMessage::ServerNotify {
+                                key,
+                                encrypted_cred,
+                            })
+                        });
+                    (None, None, pair)
+                }
+                Some(3) => {
+                    let pair = pb::bytes(&frame, 4)
+                        .and_then(|b| pb::decode(b).ok())
+                        .and_then(|cf| {
+                            let encrypted_cred = pb::bytes(&cf, 1)?.to_vec();
+                            let private_data =
+                                pb::bytes(&cf, 2).map(<[u8]>::to_vec).unwrap_or_default();
+                            Some(AccountPairMessage::ClientFinished {
+                                encrypted_cred,
+                                private_data,
+                            })
+                        });
+                    (None, None, pair)
+                }
+                Some(4) => {
+                    let pair = pb::bytes(&frame, 5)
+                        .and_then(|b| pb::decode(b).ok())
+                        .and_then(|sf| {
+                            let session_proof = pb::bytes(&sf, 1)?.to_vec();
+                            let private_data =
+                                pb::bytes(&sf, 2).map(<[u8]>::to_vec).unwrap_or_default();
+                            Some(AccountPairMessage::ServerFinished {
+                                session_proof,
+                                private_data,
+                            })
+                        });
+                    (None, None, pair)
+                }
+                _ => (None, None, None),
+            }
         }
-        (6, 1) => {
+        (2 | 6, 1) => {
             let code = pb::bytes(&auth, 3)
                 .and_then(|b| pb::decode(b).ok())
                 .and_then(|reply| pb::varint(&reply, 1));
-            (None, code.map(FileAuthResponse::Status))
+            (None, code.map(FileAuthResponse::Status), None)
         }
         (5, 6) => {
             let Some(exchange) = pb::bytes(&auth, 8).and_then(|b| pb::decode(b).ok()) else {
-                return (None, None);
+                return (None, None, None);
             };
             let Some(role) = pb::varint(&exchange, 1) else {
-                return (None, None);
+                return (None, None, None);
             };
             let container_field = match role {
                 1 => 2,
                 2 => 3,
-                _ => return (None, None),
+                _ => return (None, None, None),
             };
-            let Some(material) = pb::bytes(&exchange, container_field)
+            let Some(km) = pb::bytes(&exchange, container_field)
                 .and_then(|b| pb::decode(b).ok())
-                .and_then(|c| pb::bytes(&c, 1).and_then(|b| pb::decode(b).ok()))
+                .and_then(|c| {
+                    pb::bytes(&c, 1).and_then(|b| {
+                        decode_cipher_suite_key_material(
+                            b,
+                            KEY_AGREE_CIPHER_SUITE,
+                            KEY_AGREE_KDF_SUITE,
+                        )
+                    })
+                })
             else {
-                return (None, None);
+                return (None, None, None);
             };
-            let Some(key) = pb::bytes(&material, 5).and_then(|b| pb::decode(b).ok()) else {
-                return (None, None);
-            };
-            let Some(random) = pb::bytes(&material, 2).and_then(|b| b.try_into().ok()) else {
-                return (None, None);
-            };
-            let Some(point): Option<[u8; EC_POINT_LEN]> =
-                pb::bytes(&key, 2).and_then(|b| b.try_into().ok())
-            else {
-                return (None, None);
-            };
-            let valid = pb::varint(&material, 1) == Some(1)
-                && pb::varint(&material, 3) == Some(32)
-                && pb::varint(&material, 4) == Some(2)
-                && pb::varint(&key, 1) == Some(1)
-                && point[0] == EC_UNCOMPRESSED;
-            if !valid {
-                return (None, None);
-            }
-            let km = FileKeyMaterial { random, point };
             if role == 1 {
-                (Some(FileAuthRequest::Key(km)), None)
+                (Some(FileAuthRequest::Key(km)), None, None)
             } else {
-                (None, Some(FileAuthResponse::Key(km)))
+                (None, Some(FileAuthResponse::Key(km)), None)
             }
         }
-        _ => (None, None),
+        _ => (None, None, None),
     }
 }
 
@@ -199,6 +367,8 @@ pub struct Announcement {
     pub file_auth_request: Option<FileAuthRequest>,
     /// A recognized file-offer authentication response.
     pub file_auth_response: Option<FileAuthResponse>,
+    /// A recognized same-account `AccountPairHandshake` message.
+    pub account_pair: Option<AccountPairMessage>,
     /// Opaque body field 5 when wrapper field 4 marks it protected.
     pub protected_body: Option<Vec<u8>>,
     /// The message as received, for the parts that are not decoded into fields.
@@ -329,9 +499,11 @@ impl Announcement {
                                         .push(Service::parse(&as_bytes(&entry.value))?);
                                 }
                                 7 => {
-                                    let (req, resp) = parse_file_auth(&as_bytes(&entry.value));
+                                    let (req, resp, pair) =
+                                        parse_file_auth(&as_bytes(&entry.value));
                                     announcement.file_auth_request = req;
                                     announcement.file_auth_response = resp;
+                                    announcement.account_pair = pair;
                                 }
                                 _ => {}
                             }
@@ -468,14 +640,42 @@ fn build_key_message(
     message
 }
 
+/// Trust level bit for same-account mutual authentication (`0x10 = 16`).
+pub const TRUST_LEVEL_SAME_ACCOUNT: u64 = 16;
+/// Trust level bit for everyone / unauthenticated fallback (`0x30 = 48`).
+pub const TRUST_LEVEL_EVERY_ONE: u64 = 48;
+
+/// Encodes `MiConnectProto.UidFeatureInfo` (`field 1 = random`, `field 2 = hash`)
+/// carried in `LogiConnSyncInfoFrame.field_5`.
+#[must_use]
+pub fn encode_uid_feature(random: &[u8], hash: &[u8; 32]) -> Vec<u8> {
+    let mut enc = pb::Encoder::new();
+    enc.bytes(1, random).bytes(2, hash);
+    enc.into_vec()
+}
+
 /// Builds the short acknowledgement the app sends first in reply to an offer.
 ///
 /// Captured as `5 { 1: 5, 6 { 1: 10000, 2: 48, 5: "" } }` with the same three levels
 /// of wrapping every announcement uses.
 #[must_use]
 pub fn build_offer_ack(sent_at: u64) -> Vec<u8> {
+    build_offer_ack_with_trust(sent_at, TRUST_LEVEL_EVERY_ONE, None)
+}
+
+/// Builds the responder's offer acknowledgement with an explicit `trust_level`
+/// (`TRUST_LEVEL_SAME_ACCOUNT` = 16, `TRUST_LEVEL_EVERY_ONE` = 48) and optional
+/// `UidFeatureInfo` bytes for same-account authentication.
+#[must_use]
+pub fn build_offer_ack_with_trust(
+    sent_at: u64,
+    trust_level: u64,
+    uid_feature: Option<&[u8]>,
+) -> Vec<u8> {
     let mut slot = pb::Encoder::new();
-    slot.varint(1, 10_000).varint(2, 48).bytes(5, &[]);
+    slot.varint(1, 10_000)
+        .varint(2, trust_level)
+        .bytes(5, uid_feature.unwrap_or(&[]));
     let slot = slot.into_vec();
 
     let mut five = pb::Encoder::new();
@@ -528,15 +728,32 @@ fn build_status_message(sent_at: u64, logged_in: bool, key_index: u64) -> Vec<u8
     wrap(sent_at, &five)
 }
 
-/// Builds the initiator's file-transfer service offer (category 5).
+/// Builds the initiator's file-transfer service offer (category 5) with default
+/// `TRUST_LEVEL_EVERY_ONE`.
 #[must_use]
 pub fn build_service_offer(service_name: &str, transaction: u64) -> Vec<u8> {
+    build_service_offer_with_trust(service_name, TRUST_LEVEL_EVERY_ONE, None, transaction)
+}
+
+/// Builds the initiator's service offer (category 5) with an explicit `trust_level`
+/// (`TRUST_LEVEL_SAME_ACCOUNT` = 16 for same-account mutual auth, `TRUST_LEVEL_EVERY_ONE` = 48
+/// for unauthenticated key agreement) and optional `UidFeatureInfo` bytes (`field 5`).
+#[must_use]
+pub fn build_service_offer_with_trust(
+    service_name: &str,
+    trust_level: u64,
+    uid_feature: Option<&[u8]>,
+    transaction: u64,
+) -> Vec<u8> {
     let mut service = pb::Encoder::new();
     service
         .varint(1, 15_000)
-        .varint(2, 48)
+        .varint(2, trust_level)
         .varint(3, 35)
         .text(4, service_name);
+    if let Some(feature) = uid_feature.filter(|f| !f.is_empty()) {
+        service.bytes(5, feature);
+    }
     let service = service.into_vec();
 
     let mut five = pb::Encoder::new();
@@ -609,6 +826,110 @@ pub fn build_file_key_request(
     let five = five.into_vec();
 
     wrap_initiator(transaction, &five)
+}
+
+fn wrap_account_pair(pair_frame: &[u8], transaction: u64, responder: bool) -> Vec<u8> {
+    let mut auth = pb::Encoder::new();
+    // HandshakeFrame.field_1 = 2 selects SAME_ACCOUNT (auth_type = 0x04);
+    // field_1 = 6 selects SHARED_ACCOUNT (auth_type = 0x20).
+    auth.varint(1, 2).varint(2, 4).bytes(6, pair_frame);
+    let auth = auth.into_vec();
+
+    let mut seven = pb::Encoder::new();
+    seven.varint(1, 4).bytes(2, &auth);
+    let seven = seven.into_vec();
+
+    let mut five = pb::Encoder::new();
+    five.varint(1, 6).bytes(7, &seven);
+    let five = five.into_vec();
+
+    encode_envelope(transaction, &five, false, responder)
+}
+
+fn flag_one_message() -> Vec<u8> {
+    let mut enc = pb::Encoder::new();
+    enc.varint(1, 1);
+    enc.into_vec()
+}
+
+/// Builds step 1 of `AccountPairHandshake`: initiator `AccountClientNotifyFrame`.
+#[must_use]
+pub fn build_account_client_notify(
+    random: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    transaction: u64,
+) -> Vec<u8> {
+    let suite = encode_cipher_suite_key_material(
+        random,
+        point,
+        ACCOUNT_PAIR_CIPHER_SUITE,
+        ACCOUNT_PAIR_KDF_SUITE,
+    );
+    let flag = flag_one_message();
+
+    let mut client_notify = pb::Encoder::new();
+    client_notify
+        .bytes(1, &suite)
+        .bytes(2, &flag)
+        .bytes(3, &flag);
+    let client_notify = client_notify.into_vec();
+
+    let mut pair_frame = pb::Encoder::new();
+    pair_frame.varint(1, 1).bytes(2, &client_notify);
+    wrap_account_pair(&pair_frame.into_vec(), transaction, false)
+}
+
+/// Builds step 2 of `AccountPairHandshake`: responder `AccountServerNotifyFrame`.
+#[must_use]
+pub fn build_account_server_notify(
+    random: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    encrypted_cred: &[u8],
+    transaction: u64,
+) -> Vec<u8> {
+    let suite = encode_cipher_suite_key_material(
+        random,
+        point,
+        ACCOUNT_PAIR_CIPHER_SUITE,
+        ACCOUNT_PAIR_KDF_SUITE,
+    );
+    let flag = flag_one_message();
+
+    let mut server_notify = pb::Encoder::new();
+    server_notify
+        .bytes(1, &suite)
+        .bytes(2, encrypted_cred)
+        .bytes(3, &flag)
+        .bytes(4, &flag);
+    let server_notify = server_notify.into_vec();
+
+    let mut pair_frame = pb::Encoder::new();
+    pair_frame.varint(1, 2).bytes(3, &server_notify);
+    wrap_account_pair(&pair_frame.into_vec(), transaction, true)
+}
+
+/// Builds step 3 of `AccountPairHandshake`: initiator `AccountClientFinishedFrame`.
+#[must_use]
+pub fn build_account_client_finished(encrypted_cred: &[u8], transaction: u64) -> Vec<u8> {
+    let mut client_finished = pb::Encoder::new();
+    client_finished.bytes(1, encrypted_cred);
+    let client_finished = client_finished.into_vec();
+
+    let mut pair_frame = pb::Encoder::new();
+    pair_frame.varint(1, 3).bytes(4, &client_finished);
+    wrap_account_pair(&pair_frame.into_vec(), transaction, false)
+}
+
+/// Builds step 4 of `AccountPairHandshake`: responder `AccountServerFinishedFrame`.
+#[must_use]
+pub fn build_account_server_finished(session_proof: &[u8], transaction: u64) -> Vec<u8> {
+    let mut server_finished = pb::Encoder::new();
+    server_finished.bytes(1, session_proof);
+    let server_finished = server_finished.into_vec();
+
+    let mut pair_frame = pb::Encoder::new();
+    pair_frame.varint(1, 4).bytes(5, &server_finished);
+    wrap_account_pair(&pair_frame.into_vec(), transaction, true)
 }
 
 /// Wraps a responder body in the three levels of announcement nesting.
@@ -926,5 +1247,64 @@ mod tests {
         let announcement = Announcement::parse(&bytes).expect("parses");
         assert_eq!(announcement.services.len(), 0);
         assert_eq!(announcement.names().len(), 0);
+    }
+
+    #[test]
+    fn account_pair_four_step_frames_round_trip() {
+        let tx = 42_000_001;
+        let random = [0x11_u8; 32];
+        let mut point = [0x22_u8; EC_POINT_LEN];
+        point[0] = EC_UNCOMPRESSED;
+
+        let cn = Announcement::parse(&build_account_client_notify(&random, &point, tx)).unwrap();
+        assert_eq!(cn.sent_at, tx);
+        assert_eq!(cn.file_auth_request, Some(FileAuthRequest::Status));
+        assert_eq!(
+            cn.account_pair,
+            Some(AccountPairMessage::ClientNotify(FileKeyMaterial {
+                random,
+                point
+            }))
+        );
+
+        let sn = Announcement::parse(&build_account_server_notify(
+            &random,
+            &point,
+            b"enc-server-cred",
+            tx,
+        ))
+        .unwrap();
+        assert_eq!(
+            sn.account_pair,
+            Some(AccountPairMessage::ServerNotify {
+                key: FileKeyMaterial { random, point },
+                encrypted_cred: b"enc-server-cred".to_vec(),
+            })
+        );
+
+        let cf =
+            Announcement::parse(&build_account_client_finished(b"enc-client-cred", tx)).unwrap();
+        assert_eq!(
+            cf.account_pair,
+            Some(AccountPairMessage::ClientFinished {
+                encrypted_cred: b"enc-client-cred".to_vec(),
+                private_data: Vec::new(),
+            })
+        );
+
+        let sf = Announcement::parse(&build_account_server_finished(b"session-proof", tx)).unwrap();
+        assert_eq!(
+            sf.account_pair,
+            Some(AccountPairMessage::ServerFinished {
+                session_proof: b"session-proof".to_vec(),
+                private_data: Vec::new(),
+            })
+        );
+
+        let cred = AccountCredMessage {
+            cert3_pem: b"-----BEGIN CERTIFICATE-----\n".to_vec(),
+            signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02],
+        };
+        assert_eq!(AccountCredMessage::decode(&cred.encode()).unwrap(), cred);
     }
 }
