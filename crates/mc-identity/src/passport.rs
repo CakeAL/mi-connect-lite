@@ -60,6 +60,9 @@ pub enum PassportError {
     /// The exchange completed but no service token came back.
     #[error("the account service returned no service token")]
     NoToken,
+    /// Passport QR login returned an error or expired before confirmation.
+    #[error("QR login failed or expired: {0}")]
+    QrLogin(String),
 }
 
 /// The cookie set the account service expects on every call.
@@ -591,4 +594,337 @@ fn cookie_value(header: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Dynamic `callback` and `qs` parameters returned by unauthenticated `serviceLogin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrLoginParams {
+    /// Service callback URL required by `longPolling/loginUrl`.
+    pub callback: String,
+    /// Encoded query-string parameter (`qs`) required by `longPolling/loginUrl`.
+    pub qs: String,
+}
+
+/// Active Xiaomi Passport QR login session waiting for mobile confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrLoginSession {
+    /// URL encoded inside the QR code (`https://*.account.xiaomi.com/longPolling/login?...`).
+    pub login_url: String,
+    /// Direct PNG QR image URL rendered by Xiaomi Passport.
+    pub qr_image_url: String,
+    /// Long-polling endpoint that resolves once the user scans and confirms.
+    pub lp_url: String,
+    /// Localized prompt text returned by Passport.
+    pub qr_tips: String,
+    /// Server-advertised QR expiry timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+/// Credentials returned by Passport once the user confirms a QR login on their phone.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QrLoginResult {
+    /// Numeric Xiaomi account id.
+    pub user_id: String,
+    /// Encrypted user id (`cUserId`), when returned.
+    pub c_user_id: Option<String>,
+    /// Passport `passToken` suitable for minting service tokens.
+    pub pass_token: String,
+    /// Optional `ssecurity` secret returned directly by the long-poll reply.
+    pub ssecurity: Option<String>,
+    /// Optional `nonce` returned directly by the long-poll reply.
+    pub nonce: Option<u64>,
+    /// Optional redirect `location` returned directly by the long-poll reply.
+    pub location: Option<String>,
+}
+
+impl std::fmt::Debug for QrLoginResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrLoginResult")
+            .field("user_id_len", &self.user_id.len())
+            .field("has_c_user_id", &self.c_user_id.is_some())
+            .field("pass_token_len", &self.pass_token.len())
+            .field("has_ssecurity", &self.ssecurity.is_some())
+            .field("has_location", &self.location.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parses `callback` and `qs` from an unauthenticated `serviceLogin?sid=<sid>&_json=true` reply.
+pub fn parse_qr_login_params(body: &str) -> Result<QrLoginParams, PassportError> {
+    let value: serde_json::Value = serde_json::from_str(strip_prefix(body))
+        .map_err(|error| PassportError::BadJson(error.to_string()))?;
+    let callback = value
+        .get("callback")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PassportError::QrLogin("missing `callback` in serviceLogin reply".to_owned())
+        })?;
+    let qs = value
+        .get("qs")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PassportError::QrLogin("missing `qs` in serviceLogin reply".to_owned()))?;
+    Ok(QrLoginParams {
+        callback: callback.to_owned(),
+        qs: qs.to_owned(),
+    })
+}
+
+/// Builds the `longPolling/loginUrl` URL from the service id and [`QrLoginParams`].
+pub fn qr_login_url(
+    origin: &str,
+    sid: &str,
+    params: &QrLoginParams,
+    now_ms: u64,
+) -> Result<String, PassportError> {
+    let base = format!("{}/longPolling/loginUrl", origin.trim_end_matches('/'));
+    let mut url = url::Url::parse(&base).map_err(|_| PassportError::BadLocation)?;
+    url.query_pairs_mut()
+        .append_pair("_group", "DEFAULT")
+        .append_pair("_qrsize", "240")
+        .append_pair("qs", &params.qs)
+        .append_pair("bizDeviceType", "")
+        .append_pair("callback", &params.callback)
+        .append_pair("_hasLogo", "false")
+        .append_pair("theme", "")
+        .append_pair("_dc", &now_ms.to_string())
+        .append_pair("sid", sid);
+    Ok(url.into())
+}
+
+/// Parses a `longPolling/loginUrl` reply into a [`QrLoginSession`].
+pub fn parse_qr_login_session(body: &str) -> Result<QrLoginSession, PassportError> {
+    let value: serde_json::Value = serde_json::from_str(strip_prefix(body))
+        .map_err(|error| PassportError::BadJson(error.to_string()))?;
+    let code = value
+        .get("code")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(-1);
+    if code != 0 {
+        let desc = value
+            .get("desc")
+            .or_else(|| value.get("description"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(PassportError::QrLogin(format!("code {code}: {desc}")));
+    }
+    let req = |key: &str| -> Result<String, PassportError> {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| PassportError::QrLogin(format!("missing `{key}` in loginUrl reply")))
+    };
+    Ok(QrLoginSession {
+        login_url: req("loginUrl")?,
+        qr_image_url: req("qr")?,
+        lp_url: req("lp")?,
+        qr_tips: value
+            .get("qrTips")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        timeout_secs: value
+            .get("timeout")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(300),
+    })
+}
+
+/// Parses the long-poll completion body returned by `session.lp_url`.
+pub fn parse_qr_login_result(body: &str) -> Result<QrLoginResult, PassportError> {
+    let value: serde_json::Value = serde_json::from_str(strip_prefix(body))
+        .map_err(|error| PassportError::BadJson(error.to_string()))?;
+    let code = value
+        .get("code")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(-1);
+    if code != 0 {
+        let desc = value
+            .get("desc")
+            .or_else(|| value.get("description"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("login not confirmed");
+        return Err(PassportError::QrLogin(format!("code {code}: {desc}")));
+    }
+    let user_id = match value.get("userId") {
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+        _ => {
+            return Err(PassportError::QrLogin(
+                "missing `userId` in long-poll reply".to_owned(),
+            ));
+        }
+    };
+    let pass_token = value
+        .get("passToken")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            PassportError::QrLogin("missing `passToken` in long-poll reply".to_owned())
+        })?;
+    let c_user_id = value
+        .get("cUserId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ssecurity = value
+        .get("ssecurity")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let nonce = match value.get("nonce") {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
+        _ => None,
+    };
+    let location = value
+        .get("location")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Ok(QrLoginResult {
+        user_id,
+        c_user_id,
+        pass_token,
+        ssecurity,
+        nonce,
+        location,
+    })
+}
+
+/// Generates a standalone Passport device id (`wb_<32 hex chars>`).
+#[must_use]
+pub fn generate_passport_device_id() -> String {
+    use rand_core::RngCore as _;
+    use std::fmt::Write as _;
+
+    let mut bytes = [0_u8; 16];
+    rand_core::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(35);
+    out.push_str("wb_");
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Starts a standalone Xiaomi Passport QR login session for `sid`.
+pub fn start_qr_login(
+    origin: &str,
+    sid: &str,
+    user_agent: &str,
+) -> Result<QrLoginSession, PassportError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .user_agent(user_agent)
+        .build()
+        .into();
+
+    let init_url = format!(
+        "{}/pass/serviceLogin?sid={sid}&_json=true",
+        origin.trim_end_matches('/')
+    );
+    let init_body = agent
+        .get(&init_url)
+        .call()
+        .map_err(|error| PassportError::Http(error.to_string()))?
+        .into_body()
+        .read_to_string()
+        .map_err(|error| PassportError::Http(error.to_string()))?;
+    let params = parse_qr_login_params(&init_body)?;
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let url = qr_login_url(origin, sid, &params, now_ms)?;
+    let qr_body = agent
+        .get(&url)
+        .call()
+        .map_err(|error| PassportError::Http(error.to_string()))?
+        .into_body()
+        .read_to_string()
+        .map_err(|error| PassportError::Http(error.to_string()))?;
+    parse_qr_login_session(&qr_body)
+}
+
+/// Waits on `session.lp_url` until the user scans and confirms the QR code on their phone.
+pub fn poll_qr_login(
+    session: &QrLoginSession,
+    user_agent: &str,
+) -> Result<QrLoginResult, PassportError> {
+    let timeout = std::time::Duration::from_secs(session.timeout_secs.clamp(30, 300) + 15);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .user_agent(user_agent)
+        .timeout_global(Some(timeout))
+        .build()
+        .into();
+    let body = agent
+        .get(&session.lp_url)
+        .call()
+        .map_err(|error| PassportError::Http(error.to_string()))?
+        .into_body()
+        .read_to_string()
+        .map_err(|error| PassportError::Http(error.to_string()))?;
+    parse_qr_login_result(&body)
+}
+
+#[cfg(test)]
+mod qr_tests {
+    use super::*;
+
+    #[test]
+    fn parses_service_login_qr_params_and_builds_url() {
+        let body = r#"&&&START&&&{"code":70016,"callback":"https://sts-idm.api.io.mi.com/sts","qs":"%3Fsid%3Dmiconnect%26_json%3Dtrue"}"#;
+        let params = parse_qr_login_params(body).expect("params");
+        assert_eq!(params.callback, "https://sts-idm.api.io.mi.com/sts");
+        assert_eq!(params.qs, "%3Fsid%3Dmiconnect%26_json%3Dtrue");
+
+        let url = qr_login_url(PASSPORT_ORIGIN, "miconnect", &params, 1_700_000_000_000).unwrap();
+        assert!(url.starts_with("https://account.xiaomi.com/longPolling/loginUrl?"));
+        assert!(url.contains("sid=miconnect"));
+        assert!(url.contains("callback=https%3A%2F%2Fsts-idm.api.io.mi.com%2Fsts"));
+    }
+
+    #[test]
+    fn parses_qr_login_session_and_rejects_error_codes() {
+        let ok = r#"&&&START&&&{"loginUrl":"https://c3.account.xiaomi.com/longPolling/login?ticket=t1","qr":"https://account.xiaomi.com/pass/qr/login?ticket=t1","qrTips":"scan with phone","lp":"https://c3.lp.account.xiaomi.com/lp/s?k=t1","timeout":300,"code":0,"result":"ok"}"#;
+        let session = parse_qr_login_session(ok).expect("session");
+        assert_eq!(session.timeout_secs, 300);
+        assert!(session.lp_url.contains("ticket=t1") || session.lp_url.contains("k=t1"));
+
+        let err = r#"&&&START&&&{"code":10025,"desc":"Callback连接不合法"}"#;
+        assert!(matches!(
+            parse_qr_login_session(err),
+            Err(PassportError::QrLogin(_))
+        ));
+    }
+
+    #[test]
+    fn parses_qr_login_result_with_numeric_or_string_user_id() {
+        let numeric = r#"&&&START&&&{"code":0,"userId":1000000001,"cUserId":"enc-uid","passToken":"tok-abc","ssecurity":"sec-xyz","nonce":42,"location":"https://sts-idm.api.io.mi.com/sts?a=1"}"#;
+        let res = parse_qr_login_result(numeric).expect("numeric result");
+        assert_eq!(res.user_id, "1000000001");
+        assert_eq!(res.c_user_id.as_deref(), Some("enc-uid"));
+        assert_eq!(res.pass_token, "tok-abc");
+        assert_eq!(res.nonce, Some(42));
+        let dbg = format!("{res:?}");
+        assert!(!dbg.contains("tok-abc"));
+
+        let expired = r#"&&&START&&&{"code":70016,"desc":"timeout"}"#;
+        assert!(matches!(
+            parse_qr_login_result(expired),
+            Err(PassportError::QrLogin(_))
+        ));
+    }
+
+    #[test]
+    fn generated_passport_device_id_has_expected_shape() {
+        let id = generate_passport_device_id();
+        assert!(id.starts_with("wb_"));
+        assert_eq!(id.len(), 35);
+    }
 }

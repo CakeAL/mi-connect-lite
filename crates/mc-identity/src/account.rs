@@ -48,7 +48,7 @@ mod platform {
     }
 }
 
-/// A keychain entry that could not be read.
+/// A keychain or local account storage entry that could not be read or saved.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AccountError {
     /// The platform does not expose this material.
@@ -57,13 +57,16 @@ pub enum AccountError {
     /// The keychain refused the lookup.
     #[error("keychain error: {0}")]
     Keychain(String),
-    /// A required entry is missing, which usually means the vendor app has never
-    /// been signed in on this machine.
-    #[error("the vendor app has no `{0}` entry; sign in to it once first")]
+    /// A required entry is missing, which usually means neither `mcl login` nor
+    /// the official app has signed in on this machine.
+    #[error("missing account entry `{0}`; run `mcl login` or sign in to the official app")]
     Missing(&'static str),
     /// An entry was present but not valid UTF-8.
     #[error("keychain entry `{0}` is not text")]
     NotText(&'static str),
+    /// Local standalone account file (`~/.config/mcl/account.json`) I/O or JSON error.
+    #[error("local account storage error: {0}")]
+    Storage(String),
 }
 
 /// The keychain service holding the numeric account id.
@@ -158,6 +161,149 @@ impl AccountMaterial {
     pub fn uid_hash_hex(&self) -> String {
         uid_hash_hex(&self.user_id)
     }
+
+    /// Loads standalone credentials from `~/.config/mcl/account.json` when present,
+    /// otherwise falls back to importing from the macOS login keychain.
+    pub fn import_standalone_or_keychain() -> Result<(Self, AccountSource), AccountError> {
+        let path = StoredAccount::default_path();
+        if path.exists() {
+            let stored = StoredAccount::load(&path)?;
+            return Ok((stored.into_material(), AccountSource::Standalone(path)));
+        }
+        let material = Self::import()?;
+        Ok((material, AccountSource::Keychain))
+    }
+}
+
+/// Where local Xiaomi account credentials were loaded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountSource {
+    /// Independent `mcl login` credentials stored at `~/.config/mcl/account.json`.
+    Standalone(std::path::PathBuf),
+    /// Imported from the macOS login keychain written by the official Xiaomi app.
+    Keychain,
+}
+
+/// Standalone Xiaomi account credentials obtained via `mcl login` and stored
+/// locally at `~/.config/mcl/account.json` with `0600` permissions.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredAccount {
+    /// Numeric Xiaomi account id.
+    pub user_id: String,
+    /// Encrypted user id (`cUserId`), when returned by Passport.
+    pub c_user_id: Option<String>,
+    /// Passport `passToken` used to mint `miconnect` service tokens.
+    pub pass_token: String,
+    /// Account device id used in Passport cookies and signatures.
+    pub device_id: String,
+    /// Unix timestamp (seconds) when the standalone login completed.
+    pub logged_in_at_unix: u64,
+}
+
+impl std::fmt::Debug for StoredAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredAccount")
+            .field("user_id", &redact(&self.user_id))
+            .field(
+                "c_user_id",
+                &self
+                    .c_user_id
+                    .as_deref()
+                    .map_or_else(|| "<absent>".to_owned(), redact),
+            )
+            .field(
+                "pass_token",
+                &format_args!("<{} bytes>", self.pass_token.len()),
+            )
+            .field("device_id", &redact(&self.device_id))
+            .field("logged_in_at_unix", &self.logged_in_at_unix)
+            .finish()
+    }
+}
+
+impl StoredAccount {
+    /// Default storage path: `~/.config/mcl/account.json`.
+    #[must_use]
+    pub fn default_path() -> std::path::PathBuf {
+        let home = std::env::var_os("HOME")
+            .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+        home.join(".config").join("mcl").join("account.json")
+    }
+
+    /// Loads standalone credentials from a JSON file on disk.
+    pub fn load(path: &std::path::Path) -> Result<Self, AccountError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| AccountError::Storage(format!("read {}: {error}", path.display())))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| AccountError::Storage(format!("parse {}: {error}", path.display())))?;
+        let req = |key: &str| -> Result<String, AccountError> {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    AccountError::Storage(format!("missing `{key}` in {}", path.display()))
+                })
+        };
+        let c_user_id = value
+            .get("c_user_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(Self {
+            user_id: req("user_id")?,
+            c_user_id,
+            pass_token: req("pass_token")?,
+            device_id: req("device_id")?,
+            logged_in_at_unix: value
+                .get("logged_in_at_unix")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        })
+    }
+
+    /// Saves standalone credentials to disk with owner-only (`0600`) permissions.
+    pub fn save(&self, path: &std::path::Path) -> Result<(), AccountError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                AccountError::Storage(format!("create {}: {error}", parent.display()))
+            })?;
+        }
+        let body = serde_json::json!({
+            "user_id": self.user_id,
+            "c_user_id": self.c_user_id,
+            "pass_token": self.pass_token,
+            "device_id": self.device_id,
+            "logged_in_at_unix": self.logged_in_at_unix,
+        });
+        let rendered = serde_json::to_string_pretty(&body)
+            .map_err(|error| AccountError::Storage(error.to_string()))?;
+        std::fs::write(path, rendered)
+            .map_err(|error| AccountError::Storage(format!("write {}: {error}", path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |error| AccountError::Storage(format!("chmod {}: {error}", path.display())),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Converts into an [`AccountMaterial`] usable with Passport and cloud enrollment.
+    #[must_use]
+    pub fn into_material(self) -> AccountMaterial {
+        AccountMaterial {
+            user_id: self.user_id,
+            c_user_id: self.c_user_id,
+            pass_token: self.pass_token,
+            device_id: self.device_id,
+            storage: None,
+        }
+    }
 }
 
 /// Computes the two-byte Lyra `uid_hash`: the first two bytes of `SHA-256(user_id)`.
@@ -238,6 +384,35 @@ mod tests {
         assert_eq!(redact(""), "<empty>");
         assert_eq!(redact("abc"), "<short>");
         assert_eq!(redact("1000000001"), "10..01");
+    }
+
+    #[test]
+    fn stored_account_round_trips_and_sets_0600_mode() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("mcl-account-test-{unique}.json"));
+        let account = StoredAccount {
+            user_id: "1000000001".to_owned(),
+            c_user_id: Some("example-c-user-id".to_owned()),
+            pass_token: "example-pass-token".to_owned(),
+            device_id: "wb_0123456789abcdef".to_owned(),
+            logged_in_at_unix: 1_700_000_000,
+        };
+        account.save(&path).expect("save account");
+        let loaded = StoredAccount::load(&path).expect("load account");
+        assert_eq!(loaded, account);
+        let debug_str = format!("{loaded:?}");
+        assert!(!debug_str.contains("example-pass-token"));
+        assert!(!debug_str.contains("example-c-user-id"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
