@@ -40,7 +40,6 @@ aes = "0.8"
 base64 = "0.23"
 cbc = { version = "0.1", features = ["alloc"] }
 p256 = { version = "0.13", features = ["ecdsa", "arithmetic", "ecdh"] }
-plist = "1"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
@@ -56,7 +55,6 @@ webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 sha1 = "0.11"
-security-framework = "3"
 hickory-proto = "0.26"
 if-addrs = "0.15"
 socket2 = { version = "0.6", features = ["all"] }

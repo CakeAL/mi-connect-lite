@@ -38,10 +38,10 @@ use rand_core::RngCore as _;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest as _, Sha256};
 
-use crate::account::{AccountMaterial, AccountSource, StoredAccount, uid_hash_hex};
+use crate::account::{AccountMaterial, StoredAccount, uid_hash_hex};
 use crate::device_key::DeviceKey;
 use crate::passport::{self, AccountCookies, PASSPORT_ORIGIN};
-use crate::tokens::{self, SID_LYRA};
+use crate::tokens::SID_LYRA;
 
 /// Default China-region Xiaomi Lyra cloud API origin.
 pub const DEFAULT_CLOUD_ORIGIN: &str = "https://idm.api.io.mi.com/app";
@@ -157,44 +157,11 @@ impl std::fmt::Debug for CloudSession {
 }
 
 impl CloudSession {
-    /// Loads a `miconnect` cloud session from standalone `~/.config/mcl/account.json`
-    /// when present, otherwise falls back to the macOS login keychain.
-    pub fn from_local_or_keychain() -> Result<(Self, AccountSource), CloudCertError> {
-        let path = StoredAccount::default_path();
-        if path.exists() {
-            let session = Self::from_stored_account(&path)?;
-            return Ok((session, AccountSource::Standalone(path)));
-        }
-        let session = Self::from_local_keychain()?;
-        Ok((session, AccountSource::Keychain))
-    }
-
     /// Loads a `miconnect` cloud session using standalone credentials saved by `mcl login`.
     pub fn from_stored_account(path: &Path) -> Result<Self, CloudCertError> {
         let stored = StoredAccount::load(path)
             .map_err(|error| CloudCertError::Credentials(error.to_string()))?;
         Self::mint_from_account(&stored.into_material())
-    }
-
-    /// Loads a `miconnect` cloud session from the macOS login keychain, refreshing
-    /// via Passport only if `cUserId` or the cached `miconnect` token is absent.
-    pub fn from_local_keychain() -> Result<Self, CloudCertError> {
-        let account = AccountMaterial::import()
-            .map_err(|error| CloudCertError::Credentials(error.to_string()))?;
-
-        if let (Some(c_user_id), Ok(cache)) = (&account.c_user_id, tokens::load())
-            && let Some(cached) = cache.get(SID_LYRA)
-            && cached.is_usable()
-        {
-            return Ok(Self {
-                user_id: account.user_id,
-                c_user_id: c_user_id.clone(),
-                service_token: cached.service_token.clone(),
-                ssecurity: cached.ssecurity.clone(),
-            });
-        }
-
-        Self::mint_from_account(&account)
     }
 
     /// Mints a fresh `miconnect` service token using `AccountMaterial::pass_token`.
