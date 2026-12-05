@@ -2,3 +2,5 @@
 .DS_Store
 *.swp
 .mcl-dev/
+macos/MiConnectBar/.build/
+macos/MiConnectBar/.swiftpm/

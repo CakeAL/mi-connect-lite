@@ -33,6 +33,20 @@ cargo build --release --locked -p mc-daemon
 ./target/release/mcl native-clipboard --to <did|name|ip:port>
 ```
 
+### macOS 菜单栏 App（SwiftUI + `mc-ffi` 静态库）
+
+提供纯原生 macOS 菜单栏客户端 `MiConnectBar.app`（通过 C-ABI 静态库 `crates/mc-ffi` 直接调用 Rust 原生协议栈），支持：
+
+- **小米账号扫码登录与凭据记录**：内嵌 Passport 二维码渲染，扫码后保存至 `~/.config/mcl/account.json`（`0600`）并自动签发 `Cert2`/`Cert3`。
+- **一键收发与设备发现**：后台常驻 `native-serve` 收文件、点击刷新附近小米设备并发送文件。
+- **跨设备剪贴板同步**：支持启用/断开原生 `00150323` 剪贴板同步与同步记录查看。
+- **拖拽文件自动弹出接收框**：在 Finder/桌面任意拖拽文件时，菜单栏顶部自动弹出悬浮接收框，松开即发送到所选（或自动发现的）小米手机。
+
+```sh
+./scripts/build-macos-app.sh
+open target/macos/MiConnectBar.app
+```
+
 > **验收说明**：
 > - **已真机实测通过（HyperOS 手机）**：纯 Rust 原生发现（无账号 `00 40 0e` 与同账号 `00 41 0e`）、小米云端 `Cert2`/`Cert3` 签发、四步同账号 `AccountPairHandshake`（`trust_level = 10`）、手机 → Mac 原生文件接收（SHA-256 一致）、Mac → 手机同账号免确认文件发送（SHA-256 一致）、`00150323` `SyncFrame`/`TrustedGroupInfoFrame` 在线可信设备注册以及 Mac → 手机 `MessageCenter` `topic.name:universalClipboard` 剪贴板送达手机 `UniClipClient`。
 > - **单元测试 / 本地真实 Socket 双端闭环通过**：`mcl login` Passport 扫码接口拉取与解析、`00150323` 双向剪贴板回环同步、多文件加密收发与敏感剪贴板过滤（`mcl login` 完整手机扫码确认与手机主动复制 → Mac 方向可在亮屏解锁状态下现场复测）。

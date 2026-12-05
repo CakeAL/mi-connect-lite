@@ -1,0 +1,170 @@
+import AppKit
+import MiConnectCore
+import SwiftUI
+
+@main
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let appModel = AppModel()
+    private lazy var dropShelf = DropShelfController(appModel: appModel)
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var dragMonitor: DragMonitor?
+    private var dropOverlay: StatusBarDropOverlayView?
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        setupStatusItem()
+        setupPopover()
+        setupDragMonitor()
+        appModel.bootstrap()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        dragMonitor?.stop()
+        appModel.shutdown()
+    }
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.image = NSImage(
+                systemSymbolName: "dot.radiowaves.left.and.right",
+                accessibilityDescription: "MiConnect"
+            )
+            button.image?.isTemplate = true
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
+            let overlay = StatusBarDropOverlayView(
+                frame: button.bounds,
+                onDragEnteredFiles: { [weak self] in
+                    self?.showDropShelf()
+                },
+                onFilesDropped: { [weak self] urls in
+                    self?.showDropShelf()
+                    self?.dropShelf.handleDroppedFiles(urls)
+                }
+            )
+            overlay.autoresizingMask = [.width, .height]
+            button.addSubview(overlay)
+            self.dropOverlay = overlay
+        }
+        self.statusItem = item
+    }
+
+    private func setupPopover() {
+        let pop = NSPopover()
+        pop.contentSize = NSSize(width: 390, height: 540)
+        pop.behavior = .transient
+        pop.animates = true
+        pop.contentViewController = NSHostingController(rootView: PopoverRootView(appModel: appModel))
+        self.popover = pop
+    }
+
+    private func setupDragMonitor() {
+        let monitor = DragMonitor(
+            isEnabled: { [weak self] in
+                self?.appModel.dragAutoPopupEnabled ?? false
+            },
+            onFileDragStarted: { [weak self] in
+                self?.showDropShelf()
+            },
+            onMouseUp: { [weak self] in
+                self?.dropShelf.notifyMouseUp()
+            }
+        )
+        monitor.start()
+        self.dragMonitor = monitor
+    }
+
+    private func showDropShelf() {
+        if popover?.isShown == true {
+            popover?.performClose(nil)
+        }
+        let anchorRect: NSRect?
+        if let button = statusItem?.button, let window = button.window {
+            let inWindow = button.convert(button.bounds, to: nil)
+            anchorRect = window.convertToScreen(inWindow)
+        } else {
+            anchorRect = nil
+        }
+        dropShelf.showForIncomingDrag(anchorScreenRect: anchorRect)
+    }
+
+    @objc
+    private func statusItemClicked(_ sender: AnyObject?) {
+        guard let event = NSApp.currentEvent else {
+            togglePopover()
+            return
+        }
+        if event.type == .rightMouseUp {
+            showContextMenu()
+        } else {
+            togglePopover()
+        }
+    }
+
+    private func togglePopover() {
+        guard let popover, let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            dropShelf.hideImmediately()
+            NSApp.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+
+    private func showContextMenu() {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "打开 MiConnect 面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "显示快速发送接收框", action: #selector(showShelfFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "刷新附近小米设备", action: #selector(refreshPeersFromMenu), keyEquivalent: "r")
+        menu.addItem(withTitle: "打开接收目录", action: #selector(openInboxFromMenu), keyEquivalent: "")
+        menu.addItem(.separator())
+        let serviceTitle = appModel.isServiceRunning ? "重启后台服务" : "启动后台服务"
+        menu.addItem(withTitle: serviceTitle, action: #selector(restartServiceFromMenu), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 MiConnect", action: #selector(quitApp), keyEquivalent: "q")
+        for item in menu.items {
+            item.target = self
+        }
+        statusItem?.menu = menu
+        statusItem?.button?.performClick(nil)
+        statusItem?.menu = nil
+    }
+
+    @objc private func openPopoverFromMenu() {
+        togglePopover()
+    }
+
+    @objc private func showShelfFromMenu() {
+        showDropShelf()
+    }
+
+    @objc private func refreshPeersFromMenu() {
+        appModel.refreshPeers()
+    }
+
+    @objc private func openInboxFromMenu() {
+        appModel.openInboxFolder()
+    }
+
+    @objc private func restartServiceFromMenu() {
+        appModel.restartService()
+    }
+
+    @objc private func quitApp() {
+        appModel.shutdown()
+        NSApp.terminate(nil)
+    }
+}
