@@ -1,0 +1,15 @@
+[package]
+name = "mc-mirror"
+description = "Pure-Rust HyperConnect LiveScreen (PhoneMirror) control codecs, MPEG-2 TS demuxer, and WFD RTSP client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mc-proto.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -721,6 +721,7 @@ dependencies = [
  "mc-express",
  "mc-hyperconnect",
  "mc-identity",
+ "mc-mirror",
  "mc-proto",
  "mc-transport",
  "ring",
@@ -759,6 +760,7 @@ version = "0.1.0"
 dependencies = [
  "mc-daemon",
  "mc-identity",
+ "mc-mirror",
  "mc-proto",
  "serde",
  "serde_json",
@@ -796,6 +798,14 @@ dependencies = [
  "url",
  "webpki-roots",
  "x25519-dalek",
+]
+
+[[package]]
+name = "mc-mirror"
+version = "0.1.0"
+dependencies = [
+ "mc-proto",
+ "thiserror",
 ]
 
 [[package]]

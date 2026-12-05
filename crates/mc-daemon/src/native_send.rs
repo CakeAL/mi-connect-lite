@@ -1245,7 +1245,10 @@ fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> 
             14,
             &encode_service_info("com.milink.service", "universalClipboard"),
         )
-        .bytes(14, &encode_service_info("pcmanager", "universalClipboard"));
+        .bytes(14, &encode_service_info("pcmanager", "universalClipboard"))
+        .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast"))
+        .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast-remote"))
+        .bytes(14, &encode_service_info("pcmanager", "synergy"));
     if let Ok(group_info) = mc_identity::account_pair::build_same_account_trusted_group_info(bundle)
     {
         dev.bytes(15, &group_info);
@@ -1426,7 +1429,7 @@ fn authenticate_primary_link(
 }
 
 #[allow(clippy::too_many_lines)]
-fn negotiate_service_channel(
+pub(crate) fn negotiate_service_channel(
     identity: DidShort,
     name: &str,
     peer: SocketAddr,
@@ -1560,18 +1563,18 @@ fn decode_negotiation_mtu(raw: &[u8]) -> Option<u32> {
         .or_else(|| SocketNegotiation::decode(raw).map(|neg| neg.mtu))
 }
 
-struct PrimaryClient {
-    socket: UdpSocket,
-    peer: SocketAddr,
-    endpoint: Endpoint,
-    started: Instant,
-    queued: Vec<Message>,
-    last_rx: Instant,
-    last_ping: Instant,
+pub(crate) struct PrimaryClient {
+    pub(crate) socket: UdpSocket,
+    pub(crate) peer: SocketAddr,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) started: Instant,
+    pub(crate) queued: Vec<Message>,
+    pub(crate) last_rx: Instant,
+    pub(crate) last_ping: Instant,
 }
 
 impl PrimaryClient {
-    fn open(peer: SocketAddr, started: Instant) -> io::Result<Self> {
+    pub(crate) fn open(peer: SocketAddr, started: Instant) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(POLL_INTERVAL))?;
         let now = Instant::now();
@@ -1586,7 +1589,7 @@ impl PrimaryClient {
         })
     }
 
-    fn send_keepalive_ping(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn send_keepalive_ping(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let own = self.endpoint.take_counter();
         let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(own));
         self.send(&ping)?;
@@ -1594,7 +1597,7 @@ impl PrimaryClient {
         Ok(())
     }
 
-    fn take_queued(&mut self) -> Vec<Message> {
+    pub(crate) fn take_queued(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.queued)
     }
 
@@ -1604,7 +1607,7 @@ impl PrimaryClient {
         Ok(())
     }
 
-    fn send(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn send(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.send_datagrams(bytes, now)? {
             self.socket.send_to(&dgram, self.peer)?;
@@ -1612,7 +1615,7 @@ impl PrimaryClient {
         Ok(())
     }
 
-    fn tick(&mut self) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
+    pub(crate) fn tick(&mut self) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
             self.socket.send_to(&dgram, self.peer)?;
@@ -1663,19 +1666,23 @@ impl PrimaryClient {
     }
 }
 
-struct ChannelClient {
-    socket: UdpSocket,
-    peer: SocketAddr,
-    endpoint: Endpoint,
-    transport_key: RecordKey,
-    peer_mtu: usize,
-    reassembler: FragmentReassembler,
-    byte_stream: ByteStreamReassembler,
-    started: Instant,
+pub(crate) struct ChannelClient {
+    pub(crate) socket: UdpSocket,
+    pub(crate) peer: SocketAddr,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) transport_key: RecordKey,
+    pub(crate) peer_mtu: usize,
+    pub(crate) reassembler: FragmentReassembler,
+    pub(crate) byte_stream: ByteStreamReassembler,
+    pub(crate) started: Instant,
 }
 
 impl ChannelClient {
-    fn open(peer: SocketAddr, transport_key: RecordKey, started: Instant) -> io::Result<Self> {
+    pub(crate) fn open(
+        peer: SocketAddr,
+        transport_key: RecordKey,
+        started: Instant,
+    ) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(POLL_INTERVAL))?;
         Ok(Self {
@@ -1734,7 +1741,10 @@ impl ChannelClient {
         self.send_channel_frame(&cf)
     }
 
-    fn send_express(&mut self, express_bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn send_express(
+        &mut self,
+        express_bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let cf = ChannelPayload::Bytes(express_bytes.to_vec()).encode();
         self.send_channel_frame(&cf)
     }
@@ -1750,7 +1760,7 @@ impl ChannelClient {
         Ok(())
     }
 
-    fn poll_raw(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+    pub(crate) fn poll_raw(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
             self.socket.send_to(&dgram, self.peer)?;
@@ -1773,7 +1783,7 @@ impl ChannelClient {
         Ok(out)
     }
 
-    fn decode_channel_payload(
+    pub(crate) fn decode_channel_payload(
         &mut self,
         raw: &[u8],
     ) -> Result<Option<ChannelPayload>, Box<dyn std::error::Error>> {

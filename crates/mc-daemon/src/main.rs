@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use mc_daemon::{
-    VERSION, computer_txt, config, flag_value, hyperconnect, link_tick, load_config, native_send,
-    now_millis, receive_probe,
+    VERSION, computer_txt, config, flag_value, hyperconnect, link_tick, load_config, native_mirror,
+    native_send, now_millis, receive_probe,
 };
 use mc_discovery::browser::Browser;
 use mc_discovery::responder::Responder;
@@ -34,6 +34,7 @@ const CRATES: &[(&str, &str)] = &[
     (mc_express::CRATE, mc_express::ROLE),
     (mc_clipboard::CRATE, mc_clipboard::ROLE),
     (mc_ble::CRATE, mc_ble::ROLE),
+    (mc_mirror::CRATE, mc_mirror::ROLE),
     (mc_hyperconnect::CRATE, mc_hyperconnect::ROLE),
 ];
 
@@ -184,6 +185,12 @@ fn run_command(args: &[String]) -> ExitCode {
         }
         "native-clipboard" => {
             if let Err(error) = native_clipboard_command(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "native-mirror" => {
+            if let Err(error) = native_mirror_command(args) {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
             }
@@ -443,6 +450,9 @@ fn print_help() {
     println!(
         "    native-clipboard [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]"
     );
+    println!("                run independent native bidirectional clipboard sync with a peer");
+    println!("    native-mirror [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]");
+    println!("                run independent native PhoneMirror (LiveScreen) probe with a peer");
     println!("                run bidirectional native clipboard sync with a Lyra peer");
     println!(
         "    receive-probe --did ID [--peer IP] [--reply-offer | --confirm-link | --receive] [--dir PATH] [--clone FILE] [--port N] [--seconds N]"
@@ -2440,6 +2450,56 @@ fn native_clipboard_command(args: &[String]) -> Result<(), Box<dyn std::error::E
             identity_bundle,
         },
         &stop,
+    )
+}
+
+/// Runs native `PhoneMirror` (`LiveScreen`) probing and prints stream/config events.
+fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = load_config(args)?;
+    let identity_bundle = load_identity_bundle(args);
+    let identity = match flag_value(args, "--did") {
+        Some(raw) => DidShort::parse(&raw)?,
+        None => match identity_bundle
+            .as_ref()
+            .and_then(|bundle| bundle.parsed_did_short().ok())
+        {
+            Some(enrolled) => enrolled,
+            None => config.device_id()?,
+        },
+    };
+    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let target = flag_value(args, "--to");
+    let duration = flag_value(args, "--seconds")
+        .map(|raw| raw.parse::<u64>())
+        .transpose()?
+        .map(Duration::from_secs);
+    let peer = resolve_native_peer(identity, target.as_deref(), Duration::from_secs(5))?;
+    let stop = hyperconnect::install_signal_flag().map_err(std::io::Error::other)?;
+    println!("Connecting native mirror to {peer} (Ctrl-C to stop)...");
+    native_mirror::run_mirror_blocking(
+        &native_mirror::MirrorOptions {
+            identity,
+            name,
+            peer,
+            identity_bundle,
+            width: 1080,
+            height: 2400,
+            duration,
+        },
+        &stop,
+        None,
+        |au| {
+            if au.is_keyframe {
+                println!(
+                    "<= mirror IDR keyframe ({:?}, {} bytes)",
+                    au.codec,
+                    au.annex_b.len()
+                );
+            }
+        },
+        |state| {
+            println!("* mirror state: {state:?}");
+        },
     )
 }
 

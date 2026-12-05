@@ -25,6 +25,7 @@ mc-channel.workspace = true
 mc-express.workspace = true
 mc-clipboard.workspace = true
 mc-ble.workspace = true
+mc-mirror.workspace = true
 mc-hyperconnect.workspace = true
 sha2.workspace = true
 ring.workspace = true
