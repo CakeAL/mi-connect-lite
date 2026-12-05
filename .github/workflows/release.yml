@@ -1,0 +1,132 @@
+name: Release MiConnectLite
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: x86_64
+            rust_target: x86_64-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VERSION="${GITHUB_REF_NAME}"
+          else
+            RAW_VERSION="${{ inputs.version || '0.1.0' }}"
+          fi
+          VERSION="${RAW_VERSION#v}"
+          VERSION="${VERSION#V}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.rust_target }}
+
+      - name: Run Rust checks and tests
+        if: matrix.arch == 'arm64'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
+      - name: Build MiConnectLite.app (${{ matrix.arch }})
+        run: |
+          ./scripts/build-macos-app.sh \
+            --arch "${{ matrix.arch }}" \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: Run Swift tests
+        if: matrix.arch == 'arm64'
+        env:
+          MC_FFI_LIB_DIR: ${{ github.workspace }}/target/aarch64-apple-darwin/release
+        run: |
+          swift test --package-path macos/MiConnectLite
+
+      - name: Verify bundle architecture, Bundle ID, and signature
+        run: |
+          APP_BUNDLE="${{ github.workspace }}/target/macos/MiConnectLite.app"
+          codesign --verify --deep --strict "${APP_BUNDLE}"
+          ACTUAL_ARCH="$(lipo -archs "${APP_BUNDLE}/Contents/MacOS/MiConnectLite")"
+          test "${ACTUAL_ARCH}" = "${{ matrix.arch }}"
+          ACTUAL_ID="$(defaults read "${APP_BUNDLE}/Contents/Info.plist" CFBundleIdentifier)"
+          test "${ACTUAL_ID}" = "com.cakeal.miconnectlite"
+          ACTUAL_VER="$(defaults read "${APP_BUNDLE}/Contents/Info.plist" CFBundleShortVersionString)"
+          test "${ACTUAL_VER}" = "${{ steps.meta.outputs.version }}"
+
+      - name: Package release archive (${{ matrix.arch }})
+        run: |
+          mkdir -p dist
+          ZIP_NAME="MiConnectLite-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent \
+            target/macos/MiConnectLite.app \
+            "dist/${ZIP_NAME}"
+          (cd dist && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+
+      - name: Upload build artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiConnectLite-macos-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          cat *.sha256 | sort > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/MiConnectLite-*-macos-arm64.zip
+            artifacts/MiConnectLite-*-macos-x86_64.zip
+            artifacts/SHA256SUMS.txt
