@@ -133,13 +133,6 @@ fn run_command(args: &[String]) -> ExitCode {
             }
         }
         "status" => show_status(),
-        "tokens" => match show_tokens() {
-            Ok(()) => {}
-            Err(error) => {
-                eprintln!("mcl: {error}");
-                return ExitCode::FAILURE;
-            }
-        },
         "account" => match show_account() {
             Ok(()) => {}
             Err(error) => {
@@ -286,9 +279,8 @@ fn run_command(args: &[String]) -> ExitCode {
             let listen = flag_value(args, "--listen")
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(0);
-            let cached = args.iter().any(|arg| arg == "--cached");
             let resource = flag_value(args, "--resource");
-            if let Err(error) = bind(really, &sid, listen, cached, resource) {
+            if let Err(error) = bind(really, &sid, listen, resource) {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
             }
@@ -410,9 +402,8 @@ fn print_help() {
     println!("                --no-enroll      save account.json without enrolling Cert2/Cert3");
     println!("                --force          re-enroll Cert2/Cert3 even if already present");
     println!("    account     show the local Xiaomi account material (redacted)");
-    println!("    tokens      list the service tokens the vendor app cached");
     println!(
-        "    cert-enroll enroll our own P-256 keypair with Xiaomi cloud CA (--force / --from-account / --from-keychain)"
+        "    cert-enroll enroll our own P-256 keypair with Xiaomi cloud CA (--force / --from-account)"
     );
     println!("    cert-status show the locally enrolled Xiaomi-signed certificate bundle");
     println!("    config      show the configuration (--init writes a default file)");
@@ -435,7 +426,6 @@ fn print_help() {
     println!("    discover    browse for lyra peers [--seconds N]");
     println!("    bind        mint a token and bind the relay (needs --really)");
     println!("                --listen <secs>  stay connected and print relay messages");
-    println!("                --cached         reuse the vendor app's cached token");
     println!("                --resource <r>   override the bind resource string");
     println!("    dm-probe    TLS handshake with the cloud relay (no credentials)");
     println!("    kcp <hex>   decode a captured link datagram");
@@ -683,19 +673,10 @@ fn serve_advert(did: DidShort, txt: TxtRecord) -> std::io::Result<()> {
     }
 }
 
-/// Imports the account material and prints what is needed to continue.
+/// Prints the standalone local Xiaomi account summary (redacted).
 fn show_account() -> Result<(), mc_identity::account::AccountError> {
-    let (material, source) =
-        mc_identity::account::AccountMaterial::import_standalone_or_keychain()?;
-    let source_label = match source {
-        mc_identity::account::AccountSource::Standalone(path) => {
-            format!("standalone ({})", path.display())
-        }
-        mc_identity::account::AccountSource::Keychain => {
-            "macOS login keychain (official app)".to_owned()
-        }
-    };
-    println!("source      {source_label}");
+    let (material, path) = mc_identity::account::AccountMaterial::load_standalone()?;
+    println!("source      standalone ({})", path.display());
     println!("user id     {}", mask(&material.user_id));
     println!("uid hash    {}", material.uid_hash_hex());
     println!(
@@ -812,8 +793,6 @@ fn login_command(args: &[String]) -> Result<(), String> {
 /// Enrolls a fresh P-256 keypair with Xiaomi's cloud CA and saves `identity.json`.
 fn cert_enroll_command(args: &[String]) -> Result<(), String> {
     let force = args.iter().any(|arg| arg == "--force");
-    let from_account = args.iter().any(|arg| arg == "--from-account");
-    let from_keychain = args.iter().any(|arg| arg == "--from-keychain");
     let path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
     if path.exists() && !force {
         let existing = mc_identity::cloud_cert::IdentityCertBundle::load(&path)
@@ -828,26 +807,10 @@ fn cert_enroll_command(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let (session, source_label) = if from_account {
-        let account_path = mc_identity::account::StoredAccount::default_path();
-        let s = mc_identity::cloud_cert::CloudSession::from_stored_account(&account_path)
-            .map_err(|error| error.to_string())?;
-        (s, format!("standalone ({})", account_path.display()))
-    } else if from_keychain {
-        let s = mc_identity::cloud_cert::CloudSession::from_local_keychain()
-            .map_err(|error| error.to_string())?;
-        (s, "macOS login keychain".to_owned())
-    } else {
-        let (s, src) = mc_identity::cloud_cert::CloudSession::from_local_or_keychain()
-            .map_err(|error| error.to_string())?;
-        let label = match src {
-            mc_identity::account::AccountSource::Standalone(p) => {
-                format!("standalone ({})", p.display())
-            }
-            mc_identity::account::AccountSource::Keychain => "macOS login keychain".to_owned(),
-        };
-        (s, label)
-    };
+    let account_path = mc_identity::account::StoredAccount::default_path();
+    let session = mc_identity::cloud_cert::CloudSession::from_stored_account(&account_path)
+        .map_err(|error| error.to_string())?;
+    let source_label = format!("standalone ({})", account_path.display());
     let origin = mc_identity::cloud_cert::DEFAULT_CLOUD_ORIGIN;
     let bundle = mc_identity::cloud_cert::enroll_device_certs(origin, &session)
         .map_err(|error| error.to_string())?;
@@ -906,7 +869,7 @@ fn mask(value: &str) -> String {
 fn show_passport(sid: &str) -> Result<(), mc_identity::account::AccountError> {
     use mc_identity::passport;
 
-    let material = mc_identity::account::AccountMaterial::import()?;
+    let (material, _) = mc_identity::account::AccountMaterial::load_standalone()?;
     let cookies = passport::AccountCookies {
         user_id: material.user_id.clone(),
         c_user_id: String::new(),
@@ -952,7 +915,7 @@ fn redact_cookie_header(header: &str) -> String {
 fn mint_token(sid: &str, really: bool) -> Result<(), mc_identity::account::AccountError> {
     use mc_identity::passport;
 
-    let material = mc_identity::account::AccountMaterial::import()?;
+    let (material, _) = mc_identity::account::AccountMaterial::load_standalone()?;
     if !really {
         println!("refusing to spend a live credential without --really");
         println!("would request a service token for sid `{sid}`");
@@ -1042,12 +1005,11 @@ fn bind(
     really: bool,
     sid: &str,
     listen: u64,
-    cached: bool,
     resource_override: Option<String>,
 ) -> Result<(), mc_identity::account::AccountError> {
     use mc_identity::{dm, passport};
 
-    let material = mc_identity::account::AccountMaterial::import()?;
+    let (material, _) = mc_identity::account::AccountMaterial::load_standalone()?;
     if !really {
         println!("refusing to spend a live credential without --really");
         println!(
@@ -1058,44 +1020,23 @@ fn bind(
         return Ok(());
     }
 
-    // Either reuse what the vendor app already cached, or mint a fresh token.
-    let (token, ssecurity) = if cached {
-        let sid_name = sid;
-        let cache = mc_identity::tokens::load()
-            .map_err(|error| mc_identity::account::AccountError::Keychain(error.to_string()))?;
-        let credentials = cache.get(sid_name).ok_or_else(|| {
-            mc_identity::account::AccountError::Keychain(format!(
-                "no cached token for `{sid_name}`"
-            ))
-        })?;
-        println!(
-            "cached      `{sid_name}` token {} chars, ssecurity {} chars",
-            credentials.service_token.len(),
-            credentials.ssecurity.len()
-        );
-        (
-            credentials.service_token.clone(),
-            credentials.ssecurity.clone(),
-        )
-    } else {
-        let cookies = passport::AccountCookies {
-            user_id: material.user_id.clone(),
-            c_user_id: String::new(),
-            pass_token: material.pass_token.clone(),
-            device_id: material.device_id.clone(),
-        };
-        let user_agent = format!("mcl/{}", env!("CARGO_PKG_VERSION"));
-        println!("minting `{sid}` service token");
-        let minted =
-            passport::fetch_service_token(passport::PASSPORT_ORIGIN, sid, &cookies, &user_agent)
-                .map_err(|error| mc_identity::account::AccountError::Keychain(error.to_string()))?;
-        println!(
-            "minted      token {} bytes, ssecurity {} bytes",
-            minted.token.len(),
-            minted.ssecurity.len()
-        );
-        (minted.token, minted.ssecurity)
+    let cookies = passport::AccountCookies {
+        user_id: material.user_id.clone(),
+        c_user_id: String::new(),
+        pass_token: material.pass_token.clone(),
+        device_id: material.device_id.clone(),
     };
+    let user_agent = format!("mcl/{}", env!("CARGO_PKG_VERSION"));
+    println!("minting `{sid}` service token");
+    let minted =
+        passport::fetch_service_token(passport::PASSPORT_ORIGIN, sid, &cookies, &user_agent)
+            .map_err(|error| mc_identity::account::AccountError::Storage(error.to_string()))?;
+    println!(
+        "minted      token {} bytes, ssecurity {} bytes",
+        minted.token.len(),
+        minted.ssecurity.len()
+    );
+    let (token, ssecurity) = (minted.token, minted.ssecurity);
 
     let user_id: u64 = material.user_id.parse().unwrap_or(0);
     let resource = resource_override.unwrap_or_else(|| format!("mcl-{}", material.device_id));
@@ -1169,7 +1110,7 @@ fn bind(
 }
 
 fn convert(error: &mc_identity::dm::client::SessionError) -> mc_identity::account::AccountError {
-    mc_identity::account::AccountError::Keychain(error.to_string())
+    mc_identity::account::AccountError::Storage(error.to_string())
 }
 
 /// Decodes a captured KCP datagram into segments and link envelopes.
@@ -1655,28 +1596,6 @@ fn log_line(log: &Log, line: &str) {
         let _ = writeln!(file, "[{stamp}] {line}");
         let _ = file.flush();
     }
-}
-
-/// Lists the service tokens the vendor app cached in the keychain.
-fn show_tokens() -> Result<(), mc_identity::tokens::CacheError> {
-    let cache = mc_identity::tokens::load()?;
-    println!("{} cached service(s)", cache.len());
-    for sid in cache.sids() {
-        let Some(credentials) = cache.get(sid) else {
-            continue;
-        };
-        println!(
-            "  {sid:<14} serviceToken={:>4} chars  ssecurity={:>3} chars{}",
-            credentials.service_token.len(),
-            credentials.ssecurity.len(),
-            if sid == mc_identity::tokens::SID_LYRA {
-                "   <- lyra identity"
-            } else {
-                ""
-            }
-        );
-    }
-    Ok(())
 }
 
 /// Sends a link keepalive to a discovered peer and prints whatever comes back.

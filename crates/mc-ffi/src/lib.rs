@@ -19,7 +19,7 @@ use mc_daemon::native_send::{SendOptions, discover_peer, discover_peers, send_fi
 use mc_daemon::receive_probe::{
     OfferMode, ReceiveOptions, ServiceCommand, run_with_stop_and_commands,
 };
-use mc_identity::account::{AccountMaterial, AccountSource, StoredAccount};
+use mc_identity::account::{AccountMaterial, StoredAccount};
 use mc_identity::cloud_cert::{
     CloudSession, DEFAULT_CLOUD_ORIGIN, IdentityCertBundle, enroll_device_certs,
 };
@@ -171,22 +171,16 @@ fn account_status_value() -> Result<Value, String> {
     let account_path = StoredAccount::default_path();
     let cert_path = IdentityCertBundle::default_path();
 
-    let (logged_in, source, user_id_masked, mut uid_hash) =
-        match AccountMaterial::import_standalone_or_keychain() {
-            Ok((material, src)) => {
-                let source_str = match src {
-                    AccountSource::Standalone(_) => "standalone",
-                    AccountSource::Keychain => "keychain",
-                };
-                (
-                    material.is_complete(),
-                    source_str.to_owned(),
-                    Some(mask_id(&material.user_id)),
-                    material.uid_hash_hex(),
-                )
-            }
-            Err(_) => (false, "none".to_owned(), None, "0000".to_owned()),
-        };
+    let (logged_in, source, user_id_masked, mut uid_hash) = match AccountMaterial::load_standalone()
+    {
+        Ok((material, _)) => (
+            material.is_complete(),
+            "standalone".to_owned(),
+            Some(mask_id(&material.user_id)),
+            material.uid_hash_hex(),
+        ),
+        Err(_) => (false, "none".to_owned(), None, "0000".to_owned()),
+    };
 
     let (cert_enrolled, did_short, did_long) = match IdentityCertBundle::load(&cert_path) {
         Ok(bundle) => {
@@ -270,7 +264,8 @@ fn cert_enroll_value(force: bool) -> Result<Value, String> {
         let _ = IdentityCertBundle::load(&cert_path).map_err(|e| e.to_string())?;
         return account_status_value();
     }
-    let (session, _src) = CloudSession::from_local_or_keychain().map_err(|e| e.to_string())?;
+    let session = CloudSession::from_stored_account(&StoredAccount::default_path())
+        .map_err(|e| e.to_string())?;
     let bundle = enroll_device_certs(DEFAULT_CLOUD_ORIGIN, &session).map_err(|e| e.to_string())?;
     bundle.save(&cert_path).map_err(|e| e.to_string())?;
     account_status_value()

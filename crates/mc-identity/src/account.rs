@@ -1,88 +1,23 @@
-//! Xiaomi account material, read from the macOS keychain.
+//! Standalone Xiaomi account credentials persisted at `~/.config/mcl/account.json`.
 //!
-//! lyra's networking refuses to start until an account sync has happened — asking
-//! the vendor SDK for a pairing QR without one fails with
-//! "Add device QR is unavailable before Lyra account sync completes" — so a
-//! standalone client has to supply the same account material the vendor app uses.
-//!
-//! That material is already on the machine: the vendor app stores it in the login
-//! keychain under `com.xiaomi.hyperConnect*` services, and the entries are
-//! readable by a separately built binary. The four services needed are:
-//!
-//! | service | contents |
-//! | ------- | -------- |
-//! | `..._MPUserIdKey` | the numeric account id, as text |
-//! | `..._MPPassTokenKey` | the account's pass token |
-//! | `..._MPDeviceIdKey` | the account device id used for signatures |
-//! | `com.xiaomi.hyperConnect.storage` | auxiliary encrypted storage |
-//!
-//! Nothing here talks to the network or derives a session; it only imports what
-//! the app already has. [`AccountMaterial`] deliberately implements `Debug` by
-//! hand so a token cannot reach a log by accident.
+//! Credentials are obtained directly via Xiaomi Passport QR login (`mcl login`
+//! or in-app QR sign-in) without reading any other application's Keychain
+//! items. [`AccountMaterial`] and [`StoredAccount`] deliberately implement
+//! `Debug` by hand so tokens never appear in logs.
 
-#[cfg(target_os = "macos")]
-mod platform {
-    use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
-
-    use super::AccountError;
-
-    /// Reads the password bytes of the generic-password item with this service.
-    pub fn read_service(service: &str) -> Result<Option<Vec<u8>>, AccountError> {
-        let mut options = ItemSearchOptions::new();
-        options
-            .class(ItemClass::generic_password())
-            .service(service)
-            .load_data(true)
-            .limit(1);
-        let results = match options.search() {
-            Ok(results) => results,
-            Err(error) if error.code() == -25300 => return Ok(None),
-            Err(error) => return Err(AccountError::Keychain(error.to_string())),
-        };
-        for result in results {
-            if let SearchResult::Data(bytes) = result {
-                return Ok(Some(bytes));
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// A keychain or local account storage entry that could not be read or saved.
+/// Errors returned while reading or saving standalone account credentials.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AccountError {
-    /// The platform does not expose this material.
-    #[error("account import is not supported on this platform")]
-    Unsupported,
-    /// The keychain refused the lookup.
-    #[error("keychain error: {0}")]
-    Keychain(String),
-    /// A required entry is missing, which usually means neither `mcl login` nor
-    /// the official app has signed in on this machine.
-    #[error("missing account entry `{0}`; run `mcl login` or sign in to the official app")]
+    /// Standalone credentials have not been saved yet (`mcl login`).
+    #[error("missing account entry `{0}`; run `mcl login` first")]
     Missing(&'static str),
-    /// An entry was present but not valid UTF-8.
-    #[error("keychain entry `{0}` is not text")]
+    /// An account field could not be decoded as UTF-8 text.
+    #[error("account entry `{0}` is not text")]
     NotText(&'static str),
     /// Local standalone account file (`~/.config/mcl/account.json`) I/O or JSON error.
     #[error("local account storage error: {0}")]
     Storage(String),
 }
-
-/// The keychain service holding the numeric account id.
-pub const SERVICE_USER_ID: &str = "com.xiaomi.hyperConnect_MPUserIdKey";
-
-/// The keychain service holding the account pass token.
-pub const SERVICE_PASS_TOKEN: &str = "com.xiaomi.hyperConnect_MPPassTokenKey";
-
-/// The keychain service holding the account device id.
-pub const SERVICE_DEVICE_ID: &str = "com.xiaomi.hyperConnect_MPDeviceIdKey";
-
-/// The keychain service holding the encrypted `cUserId`.
-pub const SERVICE_C_USER_ID: &str = "com.xiaomi.hyperConnect_MPcUserIdKey";
-
-/// The keychain service holding the auxiliary storage blob.
-pub const SERVICE_STORAGE: &str = "com.xiaomi.hyperConnect.storage";
 
 /// What the account layer needs from the machine.
 #[derive(Clone, PartialEq, Eq)]
@@ -125,23 +60,14 @@ impl std::fmt::Debug for AccountMaterial {
 }
 
 impl AccountMaterial {
-    /// Imports the account material from the login keychain.
-    pub fn import() -> Result<Self, AccountError> {
-        let user_id = required(SERVICE_USER_ID)?;
-        let c_user_id = read_service(SERVICE_C_USER_ID)?
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty());
-        let pass_token = required(SERVICE_PASS_TOKEN)?;
-        let device_id = required(SERVICE_DEVICE_ID)?;
-        let storage = read_service(SERVICE_STORAGE)?;
-        Ok(Self {
-            user_id: user_id.trim().to_owned(),
-            c_user_id,
-            pass_token: pass_token.trim().to_owned(),
-            device_id: device_id.trim().to_owned(),
-            storage,
-        })
+    /// Loads standalone credentials from `~/.config/mcl/account.json`.
+    pub fn load_standalone() -> Result<(Self, std::path::PathBuf), AccountError> {
+        let path = StoredAccount::default_path();
+        if !path.exists() {
+            return Err(AccountError::Missing("account.json"));
+        }
+        let stored = StoredAccount::load(&path)?;
+        Ok((stored.into_material(), path))
     }
 
     /// Whether every field is non-empty.
@@ -161,27 +87,6 @@ impl AccountMaterial {
     pub fn uid_hash_hex(&self) -> String {
         uid_hash_hex(&self.user_id)
     }
-
-    /// Loads standalone credentials from `~/.config/mcl/account.json` when present,
-    /// otherwise falls back to importing from the macOS login keychain.
-    pub fn import_standalone_or_keychain() -> Result<(Self, AccountSource), AccountError> {
-        let path = StoredAccount::default_path();
-        if path.exists() {
-            let stored = StoredAccount::load(&path)?;
-            return Ok((stored.into_material(), AccountSource::Standalone(path)));
-        }
-        let material = Self::import()?;
-        Ok((material, AccountSource::Keychain))
-    }
-}
-
-/// Where local Xiaomi account credentials were loaded from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AccountSource {
-    /// Independent `mcl login` credentials stored at `~/.config/mcl/account.json`.
-    Standalone(std::path::PathBuf),
-    /// Imported from the macOS login keychain written by the official Xiaomi app.
-    Keychain,
 }
 
 /// Standalone Xiaomi account credentials obtained via `mcl login` and stored
@@ -335,21 +240,6 @@ fn redact(value: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn read_service(service: &str) -> Result<Option<Vec<u8>>, AccountError> {
-    platform::read_service(service)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn read_service(_service: &str) -> Result<Option<Vec<u8>>, AccountError> {
-    Err(AccountError::Unsupported)
-}
-
-fn required(service: &'static str) -> Result<String, AccountError> {
-    let bytes = read_service(service)?.ok_or(AccountError::Missing(service))?;
-    String::from_utf8(bytes).map_err(|_| AccountError::NotText(service))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,15 +331,5 @@ mod tests {
             uid_hash_hex("2400000000"),
             format!("{:02X}{:02X}", digest[0], digest[1])
         );
-    }
-
-    /// Imports the real keychain entries. Ignored by default because the keychain
-    /// may be locked, and reading it can raise a system prompt.
-    #[test]
-    #[ignore = "reads the login keychain"]
-    fn imports_the_local_account() {
-        let material = AccountMaterial::import().expect("account material");
-        assert!(material.is_complete());
-        assert!(material.user_id.chars().all(|c| c.is_ascii_digit()));
     }
 }
