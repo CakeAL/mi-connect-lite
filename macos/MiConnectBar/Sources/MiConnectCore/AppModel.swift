@@ -44,6 +44,38 @@ public enum QrLoginState: Sendable, Equatable {
     case failed(String)
 }
 
+/// Merges newly discovered peers into a short-TTL cache so transient mDNS misses
+/// do not wipe the active peer list and disable UI controls.
+public func mergeDiscoveredPeers(
+    existing: [DiscoveredPeer],
+    lastSeen: inout [String: Date],
+    discovered: [DiscoveredPeer],
+    now: Date = Date(),
+    ttl: TimeInterval = 300
+) -> [DiscoveredPeer] {
+    var byDid: [String: DiscoveredPeer] = [:]
+    for peer in existing {
+        if let seen = lastSeen[peer.did], now.timeIntervalSince(seen) <= ttl {
+            byDid[peer.did] = peer
+        } else {
+            lastSeen.removeValue(forKey: peer.did)
+        }
+    }
+    for peer in discovered {
+        byDid[peer.did] = peer
+        lastSeen[peer.did] = now
+    }
+    return byDid.values.sorted { lhs, rhs in
+        if lhs.sameAccount != rhs.sameAccount {
+            return lhs.sameAccount && !rhs.sameAccount
+        }
+        if lhs.name != rhs.name {
+            return lhs.name < rhs.name
+        }
+        return lhs.did < rhs.did
+    }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public var deviceName: String {
@@ -70,6 +102,9 @@ public final class AppModel: ObservableObject {
     @Published public var pinnedPeerAddress: String? {
         didSet { UserDefaults.standard.set(pinnedPeerAddress, forKey: Keys.pinnedPeerAddress) }
     }
+    @Published public var manualPeerAddress: String {
+        didSet { UserDefaults.standard.set(manualPeerAddress, forKey: Keys.manualPeerAddress) }
+    }
 
     @Published public private(set) var accountStatus: AccountStatus?
     @Published public private(set) var serviceStatus: ServiceStatus?
@@ -80,6 +115,8 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var isDiscovering = false
     @Published public private(set) var isSending = false
     @Published public private(set) var isServiceTransitioning = false
+    @Published public private(set) var isConnectingClipboard = false
+    @Published public private(set) var userDisconnectedClipboard = false
     @Published public var bannerMessage: String?
     @Published public var bannerIsError = false
 
@@ -88,6 +125,10 @@ public final class AppModel: ObservableObject {
     private var qrTask: Task<Void, Never>?
     private var qrCountdownTask: Task<Void, Never>?
     private var peerPollCounter = 0
+    private var peerLastSeen: [String: Date] = [:]
+    private var lastObservedServiceError: String?
+    private var nextClipboardRetryAt = Date.distantPast
+    private var clipboardBackoffSecs: TimeInterval = 8
 
     private enum Keys {
         static let deviceName = "mcl.deviceName"
@@ -98,6 +139,7 @@ public final class AppModel: ObservableObject {
         static let dragAutoPopupEnabled = "mcl.dragAutoPopupEnabled"
         static let notificationsEnabled = "mcl.notificationsEnabled"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
+        static let manualPeerAddress = "mcl.manualPeerAddress"
     }
 
     public init() {
@@ -115,6 +157,7 @@ public final class AppModel: ObservableObject {
         self.dragAutoPopupEnabled = defaults.object(forKey: Keys.dragAutoPopupEnabled) as? Bool ?? true
         self.notificationsEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
+        self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
     }
 
     public var isServiceRunning: Bool {
@@ -130,12 +173,20 @@ public final class AppModel: ObservableObject {
         return peers.first(where: \.sameAccount) ?? peers.first
     }
 
+    public var effectiveClipboardTargetAddress: String? {
+        if let selected = selectedPeer {
+            return selected.socketAddress
+        }
+        let trimmed = manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     public func bootstrap() {
         NotificationHelper.requestPermissionIfBundled()
         refreshAccountStatus()
         startService()
         startPollingLoop()
-        refreshPeers(timeoutMs: 1800)
+        refreshPeers(timeoutMs: 2000)
     }
 
     public func shutdown() {
@@ -161,9 +212,34 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private func ensureWritableInbox() {
+        let fm = FileManager.default
+        let probeTarget = URL(fileURLWithPath: inboxDir).appendingPathComponent(".mcl-write-probe")
+        do {
+            try fm.createDirectory(atPath: inboxDir, withIntermediateDirectories: true)
+            try Data("ok".utf8).write(to: probeTarget)
+            try? fm.removeItem(at: probeTarget)
+            return
+        } catch {
+            let downloadsPath = fm.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path
+            if inboxDir == downloadsPath {
+                let fallback = fm.homeDirectoryForCurrentUser.appendingPathComponent("MiConnect").path
+                try? fm.createDirectory(atPath: fallback, withIntermediateDirectories: true)
+                inboxDir = fallback
+                showBanner("系统限制后台写入“下载”目录，已自动改用 \(fallback)", isError: false)
+            } else {
+                showBanner("接收目录不可写 (\(inboxDir)): \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
     public func startService() {
         guard !isServiceTransitioning else { return }
         isServiceTransitioning = true
+        ensureWritableInbox()
+        nextClipboardRetryAt = Date.distantPast
+        clipboardBackoffSecs = 8
+
         let config = ServiceConfig(
             deviceName: deviceName,
             inboxDir: inboxDir,
@@ -184,7 +260,8 @@ public final class AppModel: ObservableObject {
                 case let .success(handle):
                     self.service = handle
                     self.serviceStatus = try? handle.status()
-                    self.bannerMessage = nil
+                    self.lastObservedServiceError = nil
+                    self.maybeAutoConnectClipboard()
                 case let .failure(error):
                     self.serviceStatus = nil
                     self.showBanner("启动原生服务失败: \(error.localizedDescription)", isError: true)
@@ -203,6 +280,7 @@ public final class AppModel: ObservableObject {
             await MainActor.run {
                 self.isServiceTransitioning = false
                 self.serviceStatus = nil
+                self.isConnectingClipboard = false
             }
         }
     }
@@ -220,12 +298,17 @@ public final class AppModel: ObservableObject {
                 self.isDiscovering = false
                 switch result {
                 case let .success(found):
-                    self.peers = found
+                    self.peers = mergeDiscoveredPeers(
+                        existing: self.peers,
+                        lastSeen: &self.peerLastSeen,
+                        discovered: found
+                    )
                     if let pinned = self.pinnedPeerAddress,
-                       !found.contains(where: { $0.socketAddress == pinned || $0.did == pinned })
+                       !self.peers.contains(where: { $0.socketAddress == pinned || $0.did == pinned })
                     {
                         self.pinnedPeerAddress = nil
                     }
+                    self.maybeAutoConnectClipboard()
                 case let .failure(error):
                     self.showBanner("发现设备失败: \(error.localizedDescription)", isError: true)
                 }
@@ -235,6 +318,9 @@ public final class AppModel: ObservableObject {
 
     public func selectPeer(_ peer: DiscoveredPeer) {
         pinnedPeerAddress = peer.socketAddress
+        if clipboardEnabled && isServiceRunning && !userDisconnectedClipboard {
+            connectClipboard(to: peer, silent: true)
+        }
     }
 
     public func startQrLogin() {
@@ -316,32 +402,65 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func connectClipboard(to peer: DiscoveredPeer? = nil) {
+    public func connectClipboard(to peer: DiscoveredPeer? = nil, silent: Bool = false) {
         guard let service else {
-            showBanner("请先启动后台服务再连接剪贴板", isError: true)
+            if !silent {
+                showBanner("请先启动后台服务再连接剪贴板", isError: true)
+            }
             return
         }
-        let chosen = peer ?? selectedPeer
-        guard let targetPeer = chosen else {
-            showBanner("未发现可连接的小米设备，请先刷新设备列表", isError: true)
-            return
+        let targetAddr: String
+        let targetLabel: String
+        if let explicitPeer = peer {
+            targetAddr = explicitPeer.socketAddress
+            targetLabel = explicitPeer.name
+        } else if let selected = selectedPeer {
+            targetAddr = selected.socketAddress
+            targetLabel = selected.name
+        } else {
+            let manual = manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !manual.isEmpty else {
+                if !silent {
+                    showBanner("未发现可连接的小米设备，请先刷新或填写手机 IP:端口", isError: true)
+                }
+                return
+            }
+            targetAddr = manual
+            targetLabel = manual
         }
-        let addr = targetPeer.socketAddress
+
+        if !silent {
+            userDisconnectedClipboard = false
+            clipboardBackoffSecs = 8
+        }
+        guard !isConnectingClipboard else { return }
+        isConnectingClipboard = true
+
         Task.detached {
-            let result = Result { try service.connectClipboard(peerAddress: addr) }
+            let result = Result { try service.connectClipboard(peerAddress: targetAddr) }
             await MainActor.run {
+                self.isConnectingClipboard = false
                 switch result {
                 case let .success(status):
                     self.serviceStatus = status
-                    self.showBanner("已发起剪贴板同步通道至 \(targetPeer.name)", isError: false)
+                    self.clipboardBackoffSecs = 8
+                    if !silent {
+                        self.showBanner("已连接剪贴板同步通道至 \(targetLabel)", isError: false)
+                    }
                 case let .failure(error):
-                    self.showBanner("连接剪贴板失败: \(error.localizedDescription)", isError: true)
+                    self.nextClipboardRetryAt = Date().addingTimeInterval(self.clipboardBackoffSecs)
+                    self.clipboardBackoffSecs = min(60, self.clipboardBackoffSecs * 2)
+                    self.serviceStatus = try? service.status()
+                    if !silent {
+                        self.showBanner("连接剪贴板失败: \(error.localizedDescription)", isError: true)
+                    }
                 }
             }
         }
     }
 
     public func disconnectClipboard() {
+        userDisconnectedClipboard = true
         guard let service else { return }
         Task.detached {
             let result = Result { try service.disconnectClipboard() }
@@ -365,7 +484,8 @@ public final class AppModel: ObservableObject {
         isSending = true
         defer { isSending = false }
 
-        let target = targetOverride ?? selectedPeer?.socketAddress
+        let manual = manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = targetOverride ?? selectedPeer?.socketAddress ?? (manual.isEmpty ? nil : manual)
         let paths = expanded.map(\.path)
         let req = SendFilesRequest(
             target: target,
@@ -435,9 +555,39 @@ public final class AppModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    public func openLogFile() {
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/mcl/miconnectbar.log")
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([logURL])
+        } else {
+            let dir = logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
     public func showBanner(_ text: String, isError: Bool) {
         bannerMessage = text
         bannerIsError = isError
+    }
+
+    private func maybeAutoConnectClipboard() {
+        guard clipboardEnabled,
+              isServiceRunning,
+              !isConnectingClipboard,
+              !userDisconnectedClipboard,
+              useAccount,
+              accountStatus?.certEnrolled == true,
+              serviceStatus?.clipboardActive != true,
+              serviceStatus?.meshSynced != true,
+              Date() >= nextClipboardRetryAt
+        else {
+            return
+        }
+        if let peer = selectedPeer, peer.sameAccount {
+            connectClipboard(to: peer, silent: true)
+        }
     }
 
     private func startQrCountdown(session: QrLoginSession) {
@@ -472,16 +622,22 @@ public final class AppModel: ObservableObject {
 
                 if let status = snapshot.0 {
                     self.serviceStatus = status
+                    if let err = status.lastError, !err.isEmpty, err != self.lastObservedServiceError {
+                        self.lastObservedServiceError = err
+                        self.showBanner("传输/剪贴板异常: \(err)", isError: true)
+                    }
                 }
                 for event in snapshot.1 {
                     self.handleNativeEvent(event)
                 }
 
+                self.maybeAutoConnectClipboard()
+
                 self.peerPollCounter += 1
                 if self.peerPollCounter >= 30 {
                     self.peerPollCounter = 0
                     if !self.isDiscovering {
-                        self.refreshPeers(timeoutMs: 1200)
+                        self.refreshPeers(timeoutMs: 1600)
                     }
                 }
             }
@@ -514,7 +670,7 @@ public final class AppModel: ObservableObject {
             transfers.insert(
                 TransferItem(
                     direction: .incoming,
-                    title: "流 #\(streamId)",
+                    title: streamId == 0 ? "接收通道" : "流 #\(streamId)",
                     detail: "接收失败",
                     bytes: 0,
                     path: nil,
@@ -524,6 +680,7 @@ public final class AppModel: ObservableObject {
                 at: 0
             )
             trimHistory()
+            showBanner("接收文件失败: \(error)", isError: true)
         case let .clipboardReceived(sourceDid, preview, charCount):
             clipboardLogs.insert(
                 ClipboardLogItem(

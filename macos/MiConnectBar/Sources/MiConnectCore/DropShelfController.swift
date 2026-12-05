@@ -263,9 +263,7 @@ private struct DropShelfView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "paperplane.circle.fill")
-                    .font(.system(size: 18))
-                    .foregroundStyle(.blue)
+                AppBrandIconView(size: 22)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("小米快传接收框")
                         .font(.system(size: 13, weight: .semibold))

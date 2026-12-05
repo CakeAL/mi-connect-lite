@@ -30,6 +30,13 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
 
+ICONSET_DIR="${ROOT_DIR}/target/macos/AppIcon.iconset"
+rm -rf "${ICONSET_DIR}"
+echo "==> Generating AppIcon.icns..."
+swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICONSET_DIR}"
+iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
+rm -rf "${ICONSET_DIR}"
+
 cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -39,6 +46,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>MiConnectBar</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>dev.mcl.MiConnectBar</string>
     <key>CFBundleInfoDictionaryVersion</key>

@@ -1,4 +1,6 @@
 import AppKit
+import Combine
+import Darwin
 import MiConnectCore
 import SwiftUI
 
@@ -11,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var popover: NSPopover?
     private var dragMonitor: DragMonitor?
     private var dropOverlay: StatusBarDropOverlayView?
+    private var cancellables: Set<AnyCancellable> = []
 
     static func main() {
         let app = NSApplication.shared
@@ -20,11 +23,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        redirectLogsIfBundled()
         NSApp.setActivationPolicy(.accessory)
         setupStatusItem()
         setupPopover()
         setupDragMonitor()
+        observeStatusIconChanges()
         appModel.bootstrap()
+    }
+
+    private func redirectLogsIfBundled() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let logDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/mcl")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("miconnectbar.log")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value > 2 * 1024 * 1024
+        {
+            try? Data().write(to: logURL)
+        }
+        logURL.path.withCString { cPath in
+            _ = freopen(cPath, "a", stdout)
+            _ = freopen(cPath, "a", stderr)
+            setlinebuf(stdout)
+            setlinebuf(stderr)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -35,11 +60,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = NSImage(
-                systemSymbolName: "dot.radiowaves.left.and.right",
-                accessibilityDescription: "MiConnect"
+            button.image = AppIconFactory.menuBarTemplateImage(
+                running: appModel.isServiceRunning,
+                transferring: appModel.isSending
             )
-            button.image?.isTemplate = true
+            button.toolTip = "MiConnect"
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -59,6 +84,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.dropOverlay = overlay
         }
         self.statusItem = item
+    }
+
+    private func observeStatusIconChanges() {
+        Publishers.CombineLatest(appModel.$serviceStatus, appModel.$isSending)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] status, sending in
+                guard let self, let button = self.statusItem?.button else { return }
+                let running = status?.running == true
+                button.image = AppIconFactory.menuBarTemplateImage(
+                    running: running,
+                    transferring: sending
+                )
+            }
+            .store(in: &cancellables)
     }
 
     private func setupPopover() {
