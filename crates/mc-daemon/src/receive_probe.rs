@@ -63,9 +63,13 @@ enum ServiceKind {
 /// How far to advance the phone-initiated exchange.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OfferMode {
+    /// Observe incoming offers without replying.
     Observe,
+    /// Complete key exchange only.
     ExchangeKeys,
+    /// Confirm the logical link without opening file data sockets.
     ConfirmLink,
+    /// Advance through full native file transfer.
     ReceiveFiles,
 }
 
@@ -111,6 +115,17 @@ pub struct ReceiveOptions<'a> {
 
 /// Runs the independent native Lyra receiver until `duration` expires or a stop signal arrives.
 pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let stop = super::hyperconnect::install_signal_flag().map_err(io::Error::other)?;
+    run_with_stop(options, &stop, None)?;
+    Ok(())
+}
+
+/// Runs the independent native Lyra receiver with an explicit stop flag and optional event callback.
+pub fn run_with_stop(
+    options: &ReceiveOptions<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+    on_event: Option<&dyn Fn(crate::NativeEvent)>,
+) -> Result<LoopSummary, Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
     socket.set_read_timeout(Some(POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
@@ -129,8 +144,9 @@ pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std:
         super::computer_record(&advert, options.identity, options.name)
     };
     let mut responder = Responder::with_timeout(options.identity, record, POLL_INTERVAL)?;
-    let stop = super::hyperconnect::install_signal_flag().map_err(io::Error::other)?;
-    responder.announce()?;
+    if let Err(error) = responder.announce() {
+        eprintln!("<- mDNS initial announce warning: {error}");
+    }
     let peer = options
         .phone
         .map_or_else(|| "any Xiaomi device".to_owned(), |phone| phone.to_string());
@@ -146,6 +162,16 @@ pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std:
         options.inbox_dir.display(),
         if options.clipboard { "on" } else { "off" }
     );
+    if let Some(cb) = on_event {
+        cb(crate::NativeEvent::ServerStarted {
+            port,
+            did: options.identity.to_text(),
+            account_hash: options
+                .identity_bundle
+                .as_ref()
+                .map_or_else(|| "0000".to_owned(), |b| b.uid_hash_hex.clone()),
+        });
+    }
 
     let mut bridge = if options.clipboard {
         Some(ClipboardBridge::new(
@@ -155,27 +181,31 @@ pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std:
     } else {
         None
     };
-    let summary = run_udp_loop_with_clipboard(
+    let summary = run_udp_loop_with_clipboard_and_events(
         &socket,
         Some(&mut responder),
         options,
         bridge.as_mut(),
-        &stop,
+        stop,
+        on_event,
     )?;
-    responder.withdraw()?;
+    let _ = responder.withdraw();
     println!(
         "{} phone-initiated link(s), {} kind-17 control message(s), {} file(s) saved",
         summary.greeted, summary.control, summary.saved_total
     );
-    Ok(())
+    Ok(summary)
 }
 
 /// Summary counters returned by the native receiver loop.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LoopSummary {
-    pub(crate) greeted: u32,
-    pub(crate) control: u32,
-    pub(crate) saved_total: usize,
+pub struct LoopSummary {
+    /// Number of phone-initiated Hello sessions greeted.
+    pub greeted: u32,
+    /// Number of Kind-17 control messages processed.
+    pub control: u32,
+    /// Total number of received files saved to disk.
+    pub saved_total: usize,
 }
 
 /// Core UDP receive loop without a clipboard bridge (used by file-transfer tests).
@@ -189,14 +219,26 @@ pub(crate) fn run_udp_loop(
     run_udp_loop_with_clipboard::<MacPasteboard>(socket, responder, options, None, stop)
 }
 
-/// Core UDP receive loop shared by `run_with_options`, `native-serve`, and loopback tests.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
+    socket: &UdpSocket,
+    responder: Option<&mut Responder>,
+    options: &ReceiveOptions<'_>,
+    clipboard: Option<&mut ClipboardBridge<P>>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<LoopSummary, Box<dyn std::error::Error>> {
+    run_udp_loop_with_clipboard_and_events(socket, responder, options, clipboard, stop, None)
+}
+
+/// Core UDP receive loop shared by `run_with_stop`, `native-serve`, and loopback tests.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
     socket: &UdpSocket,
     mut responder: Option<&mut Responder>,
     options: &ReceiveOptions<'_>,
     mut clipboard: Option<&mut ClipboardBridge<P>>,
     stop: &std::sync::atomic::AtomicBool,
+    on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut last_clip_poll = Instant::now();
@@ -209,18 +251,36 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
         && !stop.load(Ordering::Relaxed)
     {
         if let Some(resp) = responder.as_deref_mut() {
-            resp.announce_if_due()?;
-            resp.poll()?;
+            let _ = resp.announce_if_due();
+            let _ = resp.poll();
         }
         if let Some(session) = &mut link {
             let now = super::link_tick(started);
-            let channel_active = session.poll_channel_socket(now, clipboard.as_deref_mut());
+            let channel_active =
+                session.poll_channel_socket(now, clipboard.as_deref_mut(), on_event);
             if channel_active {
                 session.last_seen = Instant::now();
             }
             if let Some(ch) = &mut session.channel_socket
                 && !ch.received_files.is_empty()
             {
+                if let Some(cb) = on_event {
+                    for file in &ch.received_files {
+                        let filename = file
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_owned();
+                        cb(crate::NativeEvent::FileReceived {
+                            stream_id: file.stream_id,
+                            path: file.path.display().to_string(),
+                            filename,
+                            bytes: file.bytes,
+                            sha256_hex: hex_digest(&file.sha256),
+                        });
+                    }
+                }
                 summary.saved_total += ch.received_files.len();
                 ch.received_files.clear();
             }
@@ -246,10 +306,27 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
                         if let Ok(sealed) = mesh.key.seal(&payload) {
                             body.extend_from_slice(&sealed);
                             let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-                            if let Ok(dgrams) = session.endpoint.send_datagrams(&packet, now)
-                                && let Err(error) = send(socket, session.remote, dgrams)
-                            {
-                                eprintln!("-> failed to push mesh clipboard update: {error}");
+                            match session.endpoint.send_datagrams(&packet, now) {
+                                Ok(dgrams) => match send(socket, session.remote, dgrams) {
+                                    Ok(()) => {
+                                        if let Some(cb) = on_event {
+                                            cb(crate::NativeEvent::ClipboardSent {
+                                                sequence: pkt.sequence,
+                                                channel: "mesh".to_owned(),
+                                            });
+                                        }
+                                    }
+                                    Err(error) => {
+                                        eprintln!(
+                                            "-> failed to push mesh clipboard update: {error}"
+                                        );
+                                    }
+                                },
+                                Err(error) => {
+                                    eprintln!(
+                                        "-> failed to segment mesh clipboard update: {error}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -257,15 +334,31 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
                         && ch.service_kind == ServiceKind::Clipboard
                         && ch.negotiated
                         && let Some(peer) = ch.remote
-                        && let Err(error) = ch.send_clip_packet(peer, now, &pkt)
                     {
-                        eprintln!("-> failed to push local clipboard update: {error}");
+                        match ch.send_clip_packet(peer, now, &pkt) {
+                            Ok(()) => {
+                                if let Some(cb) = on_event {
+                                    cb(crate::NativeEvent::ClipboardSent {
+                                        sequence: pkt.sequence,
+                                        channel: "channel".to_owned(),
+                                    });
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("-> failed to push local clipboard update: {error}");
+                            }
+                        }
                     }
                 }
             }
             if session.last_seen.elapsed() >= IDLE_TIMEOUT
                 || session.flush(socket, started).is_err()
             {
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::PeerDisconnected {
+                        peer_did: session.peer_did.clone(),
+                    });
+                }
                 link = None;
             }
         }
@@ -305,6 +398,7 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
                     options.auto_accept,
                     options.identity_bundle.as_ref(),
                     clipboard.as_deref_mut(),
+                    on_event,
                 )?);
             }
             session.last_seen = Instant::now();
@@ -319,6 +413,19 @@ pub(crate) fn run_udp_loop_with_clipboard<P: Pasteboard>(
                 .identity_bundle
                 .as_ref()
                 .map_or("0000", |b| b.uid_hash_hex.as_str());
+            let same_account = options.identity_bundle.as_ref().is_some_and(|bundle| {
+                hello
+                    .device
+                    .account_hash
+                    .eq_ignore_ascii_case(&bundle.uid_hash_hex)
+            });
+            if let Some(cb) = on_event {
+                cb(crate::NativeEvent::PeerConnected {
+                    peer_did: hello.device.device_id.clone(),
+                    peer_addr: from.to_string(),
+                    same_account,
+                });
+            }
             let response = response_hello(options.identity, options.name, account_hash);
             send(
                 socket,
@@ -378,11 +485,13 @@ struct ChannelSocket {
 }
 
 impl ChannelSocket {
+    #[allow(clippy::too_many_lines)]
     fn poll<P: Pasteboard>(
         &mut self,
         allowed_peer: IpAddr,
         now: u32,
         mut clipboard: Option<&mut ClipboardBridge<P>>,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let mut activity = false;
 
@@ -441,6 +550,9 @@ impl ChannelSocket {
                     }
                     StreamEvent::Failed { stream_id, error } => {
                         eprintln!("<- express stream {stream_id} failed: {error}");
+                        if let Some(cb) = on_event {
+                            cb(crate::NativeEvent::FileReceiveFailed { stream_id, error });
+                        }
                         let end = StreamRcvEnd {
                             stream_id,
                             result: -1,
@@ -479,7 +591,13 @@ impl ChannelSocket {
             let messages = self.endpoint.receive(&buffer[..len], now)?;
             send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
             for message in messages {
-                self.handle_channel_message(peer, now, &message.bytes, clipboard.as_deref_mut())?;
+                self.handle_channel_message(
+                    peer,
+                    now,
+                    &message.bytes,
+                    clipboard.as_deref_mut(),
+                    on_event,
+                )?;
             }
         }
         Ok(activity)
@@ -492,6 +610,7 @@ impl ChannelSocket {
         now: u32,
         bytes: &[u8],
         clipboard: Option<&mut ClipboardBridge<P>>,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.negotiated
             && let Some(negotiation) = SocketNegotiation::decode(bytes)
@@ -573,6 +692,13 @@ impl ChannelSocket {
                     match ClipPacket::decode(&payload) {
                         Ok(packet) => match bridge.apply_remote_packet(&packet) {
                             Ok(Some(text)) => {
+                                if let Some(cb) = on_event {
+                                    cb(crate::NativeEvent::ClipboardReceived {
+                                        source_did: packet.source_did.clone(),
+                                        preview: truncate_preview(&text, 120),
+                                        char_count: text.chars().count(),
+                                    });
+                                }
                                 println!(
                                     "<= clipboard synced from {} ({} chars)",
                                     packet.source_did,
@@ -826,6 +952,7 @@ impl Link {
         auto_accept: bool,
         identity_bundle: Option<&IdentityCertBundle>,
         clipboard: Option<&mut ClipboardBridge<P>>,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         if let Some(keepalive) = message.keepalive_body() {
             if let Some(counter) = keepalive_request_counter(&keepalive) {
@@ -882,6 +1009,13 @@ impl Link {
                             full_text: None,
                         };
                         if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
+                            if let Some(cb) = on_event {
+                                cb(crate::NativeEvent::ClipboardReceived {
+                                    source_did: self.peer_did.clone(),
+                                    preview: truncate_preview(&text, 120),
+                                    char_count: text.chars().count(),
+                                });
+                            }
                             println!(
                                 "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
                                 self.peer_did,
@@ -904,6 +1038,11 @@ impl Link {
                         self.endpoint.send_datagrams(&packet, now)?,
                     )?;
                     mesh.synced = true;
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::MeshSynced {
+                            peer_did: self.peer_did.clone(),
+                        });
+                    }
                     println!(
                         "-> mesh 00150323 sent ReplySyncFrame to peer_seq={}",
                         mesh.peer_seq
@@ -1232,9 +1371,10 @@ impl Link {
         &mut self,
         now: u32,
         clipboard: Option<&mut ClipboardBridge<P>>,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> bool {
         if let Some(socket) = &mut self.channel_socket {
-            match socket.poll(self.remote.ip(), now, clipboard) {
+            match socket.poll(self.remote.ip(), now, clipboard, on_event) {
                 Ok(active) => return active,
                 Err(error) => {
                     eprintln!("<- channel socket: {error}");
@@ -1244,6 +1384,21 @@ impl Link {
         }
         false
     }
+}
+
+pub(crate) fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for _ in 0..max_chars {
+        let Some(ch) = chars.next() else {
+            return out;
+        };
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 enum ProtectedFrame {
@@ -1577,6 +1732,7 @@ mod tests {
                                 true,
                                 None,
                                 None,
+                                None,
                             )
                             .unwrap();
                         }
@@ -1704,7 +1860,7 @@ mod tests {
                 .unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            link.poll_channel_socket::<MacPasteboard>(*now, None);
+            link.poll_channel_socket::<MacPasteboard>(*now, None, None);
             let mut out = Vec::new();
             loop {
                 match phone_ch_sock.recv_from(&mut buf) {

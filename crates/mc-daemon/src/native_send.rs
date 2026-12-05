@@ -75,7 +75,7 @@ pub struct SendOptions {
 }
 
 /// Summary of a completed native send operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SendReport {
     /// Random UUID assigned to this transfer task.
     pub task_id: String,
@@ -83,6 +83,83 @@ pub struct SendReport {
     pub files_sent: usize,
     /// Total file payload bytes transmitted.
     pub total_bytes: u64,
+}
+
+/// A nearby Lyra device discovered via `_lyra-mdns._udp`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DiscoveredPeer {
+    /// Peer short device ID.
+    pub did: String,
+    /// Human-readable device model or advertised name.
+    pub name: String,
+    /// Peer IPv4 address.
+    pub ip: String,
+    /// Peer UDP/KCP link port from the mDNS `AppData` advert.
+    pub port: u16,
+    /// Four-hex-character account hash advertised by the peer.
+    pub uid_hash_hex: String,
+    /// Whether `uid_hash_hex` matches the local Xiaomi account hash.
+    pub same_account: bool,
+}
+
+/// Discovers nearby Xiaomi / Lyra peers on `_lyra-mdns._udp`.
+pub fn discover_peers(
+    self_did: DidShort,
+    local_uid_hash_hex: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<DiscoveredPeer>, Box<dyn std::error::Error>> {
+    let mut browser = Browser::new()?.with_interval(Duration::from_secs(1));
+    let _ = browser.query_if_due();
+    let deadline = Instant::now() + timeout;
+    let self_text = self_did.to_text();
+
+    while Instant::now() < deadline {
+        let _ = browser.query_if_due();
+        let _ = browser.poll();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut peers = Vec::new();
+    for peer in browser.peers().iter() {
+        let did = peer.did.to_text();
+        if did.eq_ignore_ascii_case(&self_text) {
+            continue;
+        }
+        let Some(ip) = peer.address() else {
+            continue;
+        };
+        let Some(port) = peer.link_port().filter(|p| *p != 0) else {
+            continue;
+        };
+        let name = peer.model_name().unwrap_or(&did).to_owned();
+        let uid_hash_hex = peer.advert().map_or_else(
+            || "0000".to_owned(),
+            |advert| {
+                let hash = advert.account_hash();
+                format!("{:02X}{:02X}", hash[0], hash[1])
+            },
+        );
+        let same_account = local_uid_hash_hex.is_some_and(|local| {
+            !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
+        });
+        peers.push(DiscoveredPeer {
+            did,
+            name,
+            ip: ip.to_string(),
+            port,
+            uid_hash_hex,
+            same_account,
+        });
+    }
+
+    peers.sort_by(|left, right| {
+        right
+            .same_account
+            .cmp(&left.same_account)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.did.cmp(&right.did))
+    });
+    Ok(peers)
 }
 
 /// Discovers a nearby Xiaomi / Lyra peer on `_lyra-mdns._udp`.
@@ -495,16 +572,35 @@ pub fn sync_clipboard(
     options: &ClipboardSyncOptions,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    sync_clipboard_with_events(options, stop, None)
+}
+
+/// Runs bidirectional clipboard sync with structured [`crate::NativeEvent`] callbacks.
+pub fn sync_clipboard_with_events(
+    options: &ClipboardSyncOptions,
+    stop: &AtomicBool,
+    on_event: Option<&dyn Fn(crate::NativeEvent)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let bridge = ClipboardBridge::new(options.identity.to_text(), MacPasteboard::new())?;
-    sync_clipboard_with_bridge(options, bridge, stop)
+    sync_clipboard_with_bridge_and_events(options, bridge, stop, on_event)
 }
 
 /// Runs bidirectional clipboard sync over an authenticated Lyra service channel.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
+    options: &ClipboardSyncOptions,
+    bridge: ClipboardBridge<P>,
+    stop: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sync_clipboard_with_bridge_and_events(options, bridge, stop, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
     options: &ClipboardSyncOptions,
     mut bridge: ClipboardBridge<P>,
     stop: &AtomicBool,
+    on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let handshake_deadline = started + options.timeout;
@@ -527,6 +623,11 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
             "Connected native same-account clipboard mesh (00150323) to {} (Ctrl-C to stop)",
             options.peer
         );
+        if let Some(cb) = on_event {
+            cb(crate::NativeEvent::MeshSynced {
+                peer_did: mesh.peer_did.clone(),
+            });
+        }
         let mut last_poll = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
@@ -542,6 +643,7 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
                     &options.name,
                     Some(bundle),
                     &mut bridge,
+                    on_event,
                 ) {
                     eprintln!("<- mesh 00150323 error: {error}");
                 }
@@ -552,6 +654,12 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
                     && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
                 {
                     mesh.send_clipboard_broadcast(&mut primary, &msg)?;
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::ClipboardSent {
+                            sequence: pkt.sequence,
+                            channel: "mesh".to_owned(),
+                        });
+                    }
                     println!(
                         "-> pushed local clipboard via 00150323 MessageCenter (seq {})",
                         pkt.sequence
@@ -584,6 +692,7 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
             &options.name,
             options.identity_bundle.as_ref(),
             &mut bridge,
+            on_event,
         );
     }
 
@@ -602,6 +711,7 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
                 &options.name,
                 options.identity_bundle.as_ref(),
                 &mut bridge,
+                on_event,
             ) {
                 eprintln!("<- mesh 00150323 error: {error}");
             }
@@ -615,6 +725,13 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
                 && let Ok(packet) = ClipPacket::decode(&payload)
                 && let Ok(Some(text)) = bridge.apply_remote_packet(&packet)
             {
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::ClipboardReceived {
+                        source_did: packet.source_did.clone(),
+                        preview: crate::receive_probe::truncate_preview(&text, 120),
+                        char_count: text.chars().count(),
+                    });
+                }
                 println!(
                     "<= clipboard synced from {} ({} chars)",
                     packet.source_did,
@@ -629,12 +746,24 @@ pub(crate) fn sync_clipboard_with_bridge<P: Pasteboard>(
                     && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
                 {
                     mesh.send_clipboard_broadcast(&mut primary, &msg)?;
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::ClipboardSent {
+                            sequence: pkt.sequence,
+                            channel: "mesh".to_owned(),
+                        });
+                    }
                     println!(
                         "-> pushed local clipboard via 00150323 MessageCenter (seq {})",
                         pkt.sequence
                     );
                 }
                 channel.send_message(super::receive_probe::CLIP_MESSAGE_TYPE, &pkt.encode())?;
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::ClipboardSent {
+                        sequence: pkt.sequence,
+                        channel: "channel".to_owned(),
+                    });
+                }
                 println!("-> pushed local clipboard update (seq {})", pkt.sequence);
             }
         }
@@ -812,6 +941,7 @@ impl MeshSession {
         local_name: &str,
         identity_bundle: Option<&IdentityCertBundle>,
         bridge: &mut ClipboardBridge<P>,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if msg.kind == Some(KIND_ENCRYPTED) {
             if let MeshStage::Protected {
@@ -836,6 +966,13 @@ impl MeshSession {
                                 full_text: None,
                             };
                             if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
+                                if let Some(cb) = on_event {
+                                    cb(crate::NativeEvent::ClipboardReceived {
+                                        source_did: self.peer_did.clone(),
+                                        preview: crate::receive_probe::truncate_preview(&text, 120),
+                                        char_count: text.chars().count(),
+                                    });
+                                }
                                 println!(
                                     "<= clipboard synced from {} via MessageCenter ({} chars): {:?}",
                                     self.peer_did,
@@ -867,6 +1004,11 @@ impl MeshSession {
                         let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
                         primary.send(&packet)?;
                         *synced = true;
+                        if let Some(cb) = on_event {
+                            cb(crate::NativeEvent::MeshSynced {
+                                peer_did: self.peer_did.clone(),
+                            });
+                        }
                         println!(
                             "-> mesh 00150323 sent ReplySyncFrame to peer_seq={peer_seq} ({} bytes plaintext)",
                             reply.len()

@@ -1,0 +1,167 @@
+//! Reusable native Lyra / `HyperConnect` daemon library components.
+//!
+//! Exposes configuration, mDNS discovery helpers, native file sending/receiving,
+//! cross-device clipboard sync, and structured runtime events for both the `mcl`
+//! CLI binary and external FFI hosts such as the macOS menu bar app.
+
+use std::time::Instant;
+
+use mc_proto::did::DidShort;
+use mc_proto::discovery::{
+    ComputerAdvert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
+};
+use serde::Serialize;
+
+pub mod config;
+pub mod control;
+pub mod hyperconnect;
+pub mod native_send;
+pub mod receive_probe;
+
+/// Workspace version, injected by Cargo at build time.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Structured runtime events emitted by the native receiver and clipboard loops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeEvent {
+    /// Native UDP receiver and mDNS responder started listening.
+    ServerStarted {
+        /// Bound local UDP port.
+        port: u16,
+        /// Short device ID advertised over mDNS.
+        did: String,
+        /// Four-hex-character account hash (`"0000"` when signed out).
+        account_hash: String,
+    },
+    /// A peer initiated a KCP primary link.
+    PeerConnected {
+        /// Peer short device ID.
+        peer_did: String,
+        /// Peer socket address (`ip:port`).
+        peer_addr: String,
+        /// Whether the peer shares the local Xiaomi account hash.
+        same_account: bool,
+    },
+    /// An active peer primary link timed out or closed.
+    PeerDisconnected {
+        /// Peer short device ID.
+        peer_did: String,
+    },
+    /// Same-account `00150323` `MessageCenter` mesh synchronization completed.
+    MeshSynced {
+        /// Peer short device ID.
+        peer_did: String,
+    },
+    /// A file sent by a peer completed verification and was published to disk.
+    FileReceived {
+        /// Express stream identifier.
+        stream_id: i32,
+        /// Published local file path.
+        path: String,
+        /// Basename of the published file.
+        filename: String,
+        /// Total file size in bytes.
+        bytes: u64,
+        /// Lowercase SHA-256 hex digest.
+        sha256_hex: String,
+    },
+    /// An incoming Express file stream failed.
+    FileReceiveFailed {
+        /// Express stream identifier.
+        stream_id: i32,
+        /// Human-readable failure description.
+        error: String,
+    },
+    /// Remote clipboard text arrived and was applied to the local pasteboard.
+    ClipboardReceived {
+        /// Source device short ID.
+        source_did: String,
+        /// Truncated UTF-8 preview of the received text.
+        preview: String,
+        /// Total Unicode scalar count of the received text.
+        char_count: usize,
+    },
+    /// Local clipboard update was pushed to a connected peer.
+    ClipboardSent {
+        /// Local pasteboard sequence counter.
+        sequence: u64,
+        /// Transport channel name (`"mesh"` or `"channel"`).
+        channel: String,
+    },
+}
+
+/// Callback type receiving [`NativeEvent`] updates from long-running loops.
+pub type EventCallback = dyn Fn(NativeEvent) + Send + Sync;
+
+/// Builds a computer TXT record from a captured template and local identity/port.
+pub fn computer_txt(
+    path: &std::path::Path,
+    did: DidShort,
+    name: &str,
+    link_port: Option<u16>,
+) -> std::io::Result<TxtRecord> {
+    use base64::Engine as _;
+    use std::io::{Error, ErrorKind::InvalidData};
+    let text = std::fs::read_to_string(path)?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .map_err(|error| Error::new(InvalidData, error))?;
+    let mut computer =
+        ComputerAdvert::parse(&raw).map_err(|error| Error::new(InvalidData, error))?;
+    if let Some(port) = link_port {
+        computer
+            .set_link_port(port)
+            .map_err(|error| Error::new(InvalidData, error))?;
+    }
+    Ok(computer_record(&computer, did, name))
+}
+
+/// Builds a TXT record from a [`ComputerAdvert`], device ID, and advertised name.
+#[must_use]
+pub fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> TxtRecord {
+    let mut record = TxtRecord {
+        appdata_base64: Some(computer.to_base64(did, name)),
+        medium_type: Some(MEDIUM_TYPE_OBSERVED),
+        ..TxtRecord::default()
+    };
+    record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:probe}");
+    record.insert(TXT_KEY_TIMESTAMP, &now_millis().to_string());
+    record
+}
+
+/// Milliseconds since `started`, modulo the KCP clock width.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn link_tick(started: Instant) -> u32 {
+    started.elapsed().as_millis() as u32
+}
+
+/// Milliseconds since the Unix epoch.
+#[must_use]
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Reads `--flag <value>` from the argument list.
+#[must_use]
+pub fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+    }
+    None
+}
+
+/// Loads the configuration named by `--config`, or the default path.
+pub fn load_config(args: &[String]) -> Result<config::Config, config::ConfigError> {
+    let path = flag_value(args, "--config")
+        .map_or_else(config::Config::default_path, std::path::PathBuf::from);
+    config::Config::load(&path)
+}

@@ -1,0 +1,955 @@
+//! C-ABI static library exposing `mi-connect-lite` native capabilities to Swift.
+//!
+//! All functions use a uniform UTF-8 JSON envelope (`{"ok": ...}` or `{"error": "..."}`)
+//! returned as heap-allocated C strings freed via [`mc_string_free`]. Raw `unsafe`
+//! pointer handling is isolated in [`capi`].
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mc_daemon::NativeEvent;
+use mc_daemon::config::Config;
+use mc_daemon::native_send::{
+    ClipboardSyncOptions, SendOptions, discover_peer, discover_peers, send_files,
+    sync_clipboard_with_events,
+};
+use mc_daemon::receive_probe::{OfferMode, ReceiveOptions, run_with_stop};
+use mc_identity::account::{AccountMaterial, AccountSource, StoredAccount};
+use mc_identity::cloud_cert::{
+    CloudSession, DEFAULT_CLOUD_ORIGIN, IdentityCertBundle, enroll_device_certs,
+};
+use mc_identity::passport::{
+    PASSPORT_ORIGIN, QrLoginSession, generate_passport_device_id, poll_qr_login, start_qr_login,
+};
+use mc_identity::tokens::SID_LYRA;
+use mc_proto::did::DidShort;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const PASSPORT_UA: &str = "HyperConnect/1.0";
+const MAX_QUEUED_EVENTS: usize = 256;
+
+/// Opaque handle owning a running native receiver and optional outbound clipboard worker.
+pub struct McServiceHandle {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    state: Arc<Mutex<ServiceState>>,
+    events: Arc<Mutex<VecDeque<NativeEvent>>>,
+    clipboard_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    clipboard_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    device_name: String,
+    identity: DidShort,
+    identity_bundle: Option<IdentityCertBundle>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+struct ServiceStatusSnapshot {
+    running: bool,
+    listen_port: u16,
+    did_short: String,
+    uid_hash_hex: String,
+    peer_did: Option<String>,
+    peer_connected: bool,
+    mesh_synced: bool,
+    received_count: u64,
+    clipboard_active: bool,
+    clipboard_peer_addr: Option<String>,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+struct ServiceState {
+    running: bool,
+    listen_port: u16,
+    did_short: String,
+    uid_hash_hex: String,
+    peer_did: Option<String>,
+    peer_connected: bool,
+    mesh_synced: bool,
+    received_count: u64,
+    clipboard_active: bool,
+    clipboard_peer_addr: Option<String>,
+    last_error: Option<String>,
+}
+
+impl ServiceState {
+    fn snapshot(&self) -> ServiceStatusSnapshot {
+        ServiceStatusSnapshot {
+            running: self.running,
+            listen_port: self.listen_port,
+            did_short: self.did_short.clone(),
+            uid_hash_hex: self.uid_hash_hex.clone(),
+            peer_did: self.peer_did.clone(),
+            peer_connected: self.peer_connected,
+            mesh_synced: self.mesh_synced,
+            received_count: self.received_count,
+            clipboard_active: self.clipboard_active,
+            clipboard_peer_addr: self.clipboard_peer_addr.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AccountStatusDto {
+    logged_in: bool,
+    source: String,
+    user_id_masked: Option<String>,
+    uid_hash_hex: String,
+    cert_enrolled: bool,
+    did_short: Option<String>,
+    did_long: Option<String>,
+    account_path: String,
+    cert_path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct QrSessionDto {
+    login_url: String,
+    qr_image_url: String,
+    lp_url: String,
+    qr_tips: String,
+    timeout_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendFilesRequest {
+    target: Option<String>,
+    #[serde(default = "default_device_name")]
+    device_name: String,
+    files: Vec<String>,
+    #[serde(default = "default_send_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default = "default_true")]
+    use_account: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceConfigRequest {
+    #[serde(default = "default_device_name")]
+    device_name: String,
+    inbox_dir: Option<String>,
+    #[serde(default = "default_true")]
+    auto_accept: bool,
+    #[serde(default = "default_true")]
+    clipboard_enabled: bool,
+    #[serde(default = "default_true")]
+    use_account: bool,
+    #[serde(default)]
+    port: u16,
+}
+
+fn default_device_name() -> String {
+    "MacBook (MiConnect)".to_owned()
+}
+
+fn default_send_timeout_secs() -> u64 {
+    120
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn mask_id(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 4 {
+        return "*".repeat(chars.len());
+    }
+    let head: String = chars.iter().take(2).collect();
+    let tail: String = chars.iter().skip(chars.len() - 2).collect();
+    format!("{head}****{tail}")
+}
+
+fn account_status_value() -> Result<Value, String> {
+    let account_path = StoredAccount::default_path();
+    let cert_path = IdentityCertBundle::default_path();
+
+    let (logged_in, source, user_id_masked, mut uid_hash) =
+        match AccountMaterial::import_standalone_or_keychain() {
+            Ok((material, src)) => {
+                let source_str = match src {
+                    AccountSource::Standalone(_) => "standalone",
+                    AccountSource::Keychain => "keychain",
+                };
+                (
+                    material.is_complete(),
+                    source_str.to_owned(),
+                    Some(mask_id(&material.user_id)),
+                    material.uid_hash_hex(),
+                )
+            }
+            Err(_) => (false, "none".to_owned(), None, "0000".to_owned()),
+        };
+
+    let (cert_enrolled, did_short, did_long) = match IdentityCertBundle::load(&cert_path) {
+        Ok(bundle) => {
+            if uid_hash == "0000" {
+                uid_hash.clone_from(&bundle.uid_hash_hex);
+            }
+            (true, Some(bundle.did_short), Some(bundle.did_long))
+        }
+        Err(_) => (false, None, None),
+    };
+
+    let dto = AccountStatusDto {
+        logged_in,
+        source,
+        user_id_masked,
+        uid_hash_hex: uid_hash,
+        cert_enrolled,
+        did_short,
+        did_long,
+        account_path: account_path.display().to_string(),
+        cert_path: cert_path.display().to_string(),
+    };
+    serde_json::to_value(dto).map_err(|e| e.to_string())
+}
+
+fn qr_login_start_value() -> Result<Value, String> {
+    let session =
+        start_qr_login(PASSPORT_ORIGIN, SID_LYRA, PASSPORT_UA).map_err(|e| e.to_string())?;
+    let dto = QrSessionDto {
+        login_url: session.login_url,
+        qr_image_url: session.qr_image_url,
+        lp_url: session.lp_url,
+        qr_tips: session.qr_tips,
+        timeout_secs: session.timeout_secs,
+    };
+    serde_json::to_value(dto).map_err(|e| e.to_string())
+}
+
+fn qr_login_poll_value(session_json: &str, auto_enroll: bool) -> Result<Value, String> {
+    let dto: QrSessionDto =
+        serde_json::from_str(session_json).map_err(|e| format!("invalid session JSON: {e}"))?;
+    let session = QrLoginSession {
+        login_url: dto.login_url,
+        qr_image_url: dto.qr_image_url,
+        lp_url: dto.lp_url,
+        qr_tips: dto.qr_tips,
+        timeout_secs: dto.timeout_secs,
+    };
+    let result = poll_qr_login(&session, PASSPORT_UA).map_err(|e| e.to_string())?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stored = StoredAccount {
+        user_id: result.user_id,
+        c_user_id: result.c_user_id,
+        pass_token: result.pass_token,
+        device_id: generate_passport_device_id(),
+        logged_in_at_unix: now_unix,
+    };
+    let account_path = StoredAccount::default_path();
+    stored.save(&account_path).map_err(|e| e.to_string())?;
+
+    if auto_enroll {
+        let cert_path = IdentityCertBundle::default_path();
+        let existing_same_user =
+            IdentityCertBundle::load(&cert_path).is_ok_and(|b| b.user_id == stored.user_id);
+        if !existing_same_user {
+            let cloud_session =
+                CloudSession::from_stored_account(&account_path).map_err(|e| e.to_string())?;
+            let bundle = enroll_device_certs(DEFAULT_CLOUD_ORIGIN, &cloud_session)
+                .map_err(|e| e.to_string())?;
+            bundle.save(&cert_path).map_err(|e| e.to_string())?;
+        }
+    }
+    account_status_value()
+}
+
+fn cert_enroll_value(force: bool) -> Result<Value, String> {
+    let cert_path = IdentityCertBundle::default_path();
+    if cert_path.exists() && !force {
+        let _ = IdentityCertBundle::load(&cert_path).map_err(|e| e.to_string())?;
+        return account_status_value();
+    }
+    let (session, _src) = CloudSession::from_local_or_keychain().map_err(|e| e.to_string())?;
+    let bundle = enroll_device_certs(DEFAULT_CLOUD_ORIGIN, &session).map_err(|e| e.to_string())?;
+    bundle.save(&cert_path).map_err(|e| e.to_string())?;
+    account_status_value()
+}
+
+fn account_logout_value(remove_cert: bool) -> Result<Value, String> {
+    let account_path = StoredAccount::default_path();
+    if account_path.exists() {
+        std::fs::remove_file(&account_path)
+            .map_err(|e| format!("failed to remove {}: {e}", account_path.display()))?;
+    }
+    if remove_cert {
+        let cert_path = IdentityCertBundle::default_path();
+        if cert_path.exists() {
+            std::fs::remove_file(&cert_path)
+                .map_err(|e| format!("failed to remove {}: {e}", cert_path.display()))?;
+        }
+    }
+    account_status_value()
+}
+
+fn resolve_local_identity(
+    use_account: bool,
+) -> Result<(DidShort, Option<IdentityCertBundle>), String> {
+    let bundle = if use_account {
+        let cert_path = IdentityCertBundle::default_path();
+        IdentityCertBundle::load(&cert_path).ok()
+    } else {
+        None
+    };
+    let config = Config::load(&Config::default_path()).map_err(|e| e.to_string())?;
+    let did = match bundle.as_ref().and_then(|b| b.parsed_did_short().ok()) {
+        Some(enrolled) => enrolled,
+        None => config.device_id().map_err(|e| e.to_string())?,
+    };
+    Ok((did, bundle))
+}
+
+fn discover_peers_value(timeout_ms: u32) -> Result<Value, String> {
+    let (did, bundle) = resolve_local_identity(true)?;
+    let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
+    let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 15_000)));
+    let peers = discover_peers(did, local_hash, timeout).map_err(|e| e.to_string())?;
+    serde_json::to_value(peers).map_err(|e| e.to_string())
+}
+
+fn send_files_value(request_json: &str) -> Result<Value, String> {
+    let req: SendFilesRequest = serde_json::from_str(request_json)
+        .map_err(|e| format!("invalid send request JSON: {e}"))?;
+    if req.files.is_empty() {
+        return Err("no files selected to send".to_owned());
+    }
+    let (did, bundle) = resolve_local_identity(req.use_account)?;
+    let target = req
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (peer_label, peer_addr) = if let Some(raw) = target
+        && let Ok(addr) = raw.parse::<SocketAddr>()
+    {
+        (raw.to_owned(), addr)
+    } else {
+        discover_peer(did, target, Duration::from_secs(5)).map_err(|e| e.to_string())?
+    };
+
+    let files: Vec<PathBuf> = req.files.into_iter().map(PathBuf::from).collect();
+    let report = send_files(&SendOptions {
+        identity: did,
+        name: req.device_name,
+        peer: peer_addr,
+        files,
+        timeout: Duration::from_secs(req.timeout_secs.clamp(10, 600)),
+        identity_bundle: bundle,
+    })
+    .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "task_id": report.task_id,
+        "files_sent": report.files_sent,
+        "total_bytes": report.total_bytes,
+        "peer_addr": peer_addr.to_string(),
+        "peer_label": peer_label,
+    }))
+}
+
+fn push_event(
+    events: &Arc<Mutex<VecDeque<NativeEvent>>>,
+    state: &Arc<Mutex<ServiceState>>,
+    event: NativeEvent,
+) {
+    if let Ok(mut guard) = state.lock() {
+        match &event {
+            NativeEvent::ServerStarted {
+                port,
+                did,
+                account_hash,
+            } => {
+                guard.listen_port = *port;
+                guard.did_short.clone_from(did);
+                guard.uid_hash_hex.clone_from(account_hash);
+                guard.last_error = None;
+            }
+            NativeEvent::PeerConnected { peer_did, .. } => {
+                guard.peer_did = Some(peer_did.clone());
+                guard.peer_connected = true;
+            }
+            NativeEvent::PeerDisconnected { .. } => {
+                guard.peer_connected = false;
+                guard.mesh_synced = false;
+            }
+            NativeEvent::MeshSynced { peer_did } => {
+                if !peer_did.is_empty() {
+                    guard.peer_did = Some(peer_did.clone());
+                }
+                guard.mesh_synced = true;
+            }
+            NativeEvent::FileReceived { .. } => {
+                guard.received_count = guard.received_count.saturating_add(1);
+            }
+            NativeEvent::FileReceiveFailed { error, .. } => {
+                guard.last_error = Some(error.clone());
+            }
+            NativeEvent::ClipboardReceived { .. } | NativeEvent::ClipboardSent { .. } => {}
+        }
+    }
+    if let Ok(mut queue) = events.lock() {
+        if queue.len() >= MAX_QUEUED_EVENTS {
+            queue.pop_front();
+        }
+        queue.push_back(event);
+    }
+}
+
+fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String> {
+    let cfg: ServiceConfigRequest = if config_json.trim().is_empty() {
+        serde_json::from_str("{}").map_err(|e| e.to_string())?
+    } else {
+        serde_json::from_str(config_json).map_err(|e| format!("invalid service config: {e}"))?
+    };
+
+    let (identity, identity_bundle) = resolve_local_identity(cfg.use_account)?;
+    let default_cfg = Config::load(&Config::default_path()).map_err(|e| e.to_string())?;
+    let inbox_dir = cfg
+        .inbox_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| default_cfg.receive_directory(), PathBuf::from);
+    if !inbox_dir.exists() {
+        std::fs::create_dir_all(&inbox_dir)
+            .map_err(|e| format!("cannot create inbox {}: {e}", inbox_dir.display()))?;
+    }
+
+    let uid_hash = identity_bundle
+        .as_ref()
+        .map_or_else(|| "0000".to_owned(), |b| b.uid_hash_hex.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(ServiceState {
+        running: true,
+        listen_port: 0,
+        did_short: identity.to_text(),
+        uid_hash_hex: uid_hash,
+        peer_did: None,
+        peer_connected: false,
+        mesh_synced: false,
+        received_count: 0,
+        clipboard_active: false,
+        clipboard_peer_addr: None,
+        last_error: None,
+    }));
+    let events = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+
+    let stop_worker = Arc::clone(&stop);
+    let state_worker = Arc::clone(&state);
+    let events_worker = Arc::clone(&events);
+    let device_name = cfg.device_name.clone();
+    let worker_name = cfg.device_name;
+    let bundle_clone = identity_bundle.clone();
+
+    let worker = thread::Builder::new()
+        .name("mc-ffi-service".to_owned())
+        .spawn(move || {
+            let options = ReceiveOptions {
+                template: None,
+                identity,
+                name: &worker_name,
+                phone: None,
+                port: cfg.port,
+                duration: None,
+                offer_mode: OfferMode::ReceiveFiles,
+                inbox_dir,
+                auto_accept: cfg.auto_accept,
+                clipboard: cfg.clipboard_enabled,
+                identity_bundle: bundle_clone,
+            };
+            let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, ev);
+            if let Err(error) = run_with_stop(&options, &stop_worker, Some(&cb))
+                && let Ok(mut guard) = state_worker.lock()
+            {
+                guard.last_error = Some(error.to_string());
+            }
+            if let Ok(mut guard) = state_worker.lock() {
+                guard.running = false;
+            }
+        })
+        .map_err(|e| format!("failed to spawn service thread: {e}"))?;
+
+    // Wait briefly for ServerStarted or early startup error.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if let Ok(guard) = state.lock() {
+            if !guard.running {
+                let err = guard
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "service failed to start".to_owned());
+                drop(guard);
+                stop.store(true, Ordering::SeqCst);
+                let _ = worker.join();
+                return Err(err);
+            }
+            if guard.listen_port != 0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    Ok(Box::new(McServiceHandle {
+        stop,
+        worker: Some(worker),
+        state,
+        events,
+        clipboard_stop: Arc::new(Mutex::new(None)),
+        clipboard_worker: Arc::new(Mutex::new(None)),
+        device_name,
+        identity,
+        identity_bundle,
+    }))
+}
+
+fn service_status_value(handle: &McServiceHandle) -> Result<Value, String> {
+    let guard = handle
+        .state
+        .lock()
+        .map_err(|_| "service state lock poisoned".to_owned())?;
+    serde_json::to_value(guard.snapshot()).map_err(|e| e.to_string())
+}
+
+fn service_poll_events_value(handle: &McServiceHandle) -> Result<Value, String> {
+    let drained: Vec<NativeEvent> = {
+        let mut queue = handle
+            .events
+            .lock()
+            .map_err(|_| "event queue lock poisoned".to_owned())?;
+        queue.drain(..).collect()
+    };
+    serde_json::to_value(drained).map_err(|e| e.to_string())
+}
+
+fn stop_outbound_clipboard(handle: &McServiceHandle) {
+    if let Ok(mut stop_guard) = handle.clipboard_stop.lock()
+        && let Some(flag) = stop_guard.take()
+    {
+        flag.store(true, Ordering::SeqCst);
+    }
+    if let Ok(mut worker_guard) = handle.clipboard_worker.lock()
+        && let Some(join) = worker_guard.take()
+    {
+        let _ = join.join();
+    }
+    if let Ok(mut state_guard) = handle.state.lock() {
+        state_guard.clipboard_active = false;
+        state_guard.clipboard_peer_addr = None;
+    }
+}
+
+fn service_connect_clipboard_value(
+    handle: &McServiceHandle,
+    peer_addr_raw: &str,
+) -> Result<Value, String> {
+    let peer: SocketAddr = peer_addr_raw
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid peer socket address {peer_addr_raw:?}: {e}"))?;
+
+    stop_outbound_clipboard(handle);
+
+    let clip_stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut stop_guard) = handle.clipboard_stop.lock() {
+        *stop_guard = Some(Arc::clone(&clip_stop));
+    }
+    if let Ok(mut state_guard) = handle.state.lock() {
+        state_guard.clipboard_active = true;
+        state_guard.clipboard_peer_addr = Some(peer.to_string());
+    }
+
+    let state_clone = Arc::clone(&handle.state);
+    let events_clone = Arc::clone(&handle.events);
+    let stop_clone = Arc::clone(&clip_stop);
+    let identity = handle.identity;
+    let name = handle.device_name.clone();
+    let bundle = handle.identity_bundle.clone();
+
+    let worker = thread::Builder::new()
+        .name("mc-ffi-clipboard".to_owned())
+        .spawn(move || {
+            let options = ClipboardSyncOptions {
+                identity,
+                name,
+                peer,
+                duration: None,
+                timeout: Duration::from_secs(15),
+                identity_bundle: bundle,
+            };
+            let cb = |ev: NativeEvent| push_event(&events_clone, &state_clone, ev);
+            if let Err(error) = sync_clipboard_with_events(&options, &stop_clone, Some(&cb))
+                && let Ok(mut state_guard) = state_clone.lock()
+            {
+                state_guard.last_error = Some(error.to_string());
+            }
+            if let Ok(mut state_guard) = state_clone.lock() {
+                state_guard.clipboard_active = false;
+                state_guard.clipboard_peer_addr = None;
+                state_guard.mesh_synced = false;
+            }
+        })
+        .map_err(|e| format!("failed to spawn clipboard worker: {e}"))?;
+
+    if let Ok(mut worker_guard) = handle.clipboard_worker.lock() {
+        *worker_guard = Some(worker);
+    }
+
+    service_status_value(handle)
+}
+
+fn wrap_ok(value: &Value) -> String {
+    json!({ "ok": value }).to_string()
+}
+
+fn wrap_err(message: &str) -> String {
+    json!({ "error": message }).to_string()
+}
+
+fn run_json<F>(op: F) -> String
+where
+    F: FnOnce() -> Result<Value, String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)) {
+        Ok(Ok(val)) => wrap_ok(&val),
+        Ok(Err(err)) => wrap_err(&err),
+        Err(_) => wrap_err("internal panic in mc-ffi"),
+    }
+}
+
+/// Generates a unique diagnostic identifier suffix (used internally/tests).
+#[must_use]
+pub fn next_trace_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[allow(unsafe_code)]
+mod capi {
+    use std::ffi::{CStr, CString, c_char};
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        McServiceHandle, account_logout_value, account_status_value, cert_enroll_value,
+        discover_peers_value, qr_login_poll_value, qr_login_start_value, run_json,
+        send_files_value, service_connect_clipboard_value, service_poll_events_value,
+        service_status_value, start_service_inner, stop_outbound_clipboard, wrap_err,
+    };
+
+    fn into_c_char(json: String) -> *mut c_char {
+        CString::new(json).map_or_else(
+            |_| {
+                CString::new(r#"{"error":"response contained interior NUL byte"}"#)
+                    .map_or(std::ptr::null_mut(), CString::into_raw)
+            },
+            CString::into_raw,
+        )
+    }
+
+    unsafe fn read_c_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, String> {
+        if ptr.is_null() {
+            return Err(format!("null pointer for `{name}`"));
+        }
+        // SAFETY: caller guarantees `ptr` is a valid NUL-terminated UTF-8 C string.
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map_err(|e| format!("invalid UTF-8 in `{name}`: {e}"))
+    }
+
+    /// Frees a heap-allocated string returned by any `mc_*` function.
+    ///
+    /// # Safety
+    /// `ptr` must be null or a pointer previously returned by an `mc_*` function
+    /// in this crate and not yet freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_string_free(ptr: *mut c_char) {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was created by `CString::into_raw`.
+            let _ = unsafe { CString::from_raw(ptr) };
+        }
+    }
+
+    /// Returns the local Xiaomi account and certificate status JSON envelope.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_account_status() -> *mut c_char {
+        into_c_char(run_json(account_status_value))
+    }
+
+    /// Starts a Xiaomi Passport QR login session.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_qr_login_start() -> *mut c_char {
+        into_c_char(run_json(qr_login_start_value))
+    }
+
+    /// Polls a Passport QR login session until confirmed or expired.
+    ///
+    /// # Safety
+    /// `session_json` must be a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_qr_login_poll(
+        session_json: *const c_char,
+        auto_enroll: bool,
+    ) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes valid NUL-terminated string or NULL.
+            let raw = unsafe { read_c_str(session_json, "session_json") }?;
+            qr_login_poll_value(raw, auto_enroll)
+        });
+        into_c_char(out)
+    }
+
+    /// Enrolls or refreshes Xiaomi-signed Cert2/Cert3.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_cert_enroll(force: bool) -> *mut c_char {
+        into_c_char(run_json(|| cert_enroll_value(force)))
+    }
+
+    /// Removes stored standalone account credentials and optionally enrolled certificates.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_account_logout(remove_cert: bool) -> *mut c_char {
+        into_c_char(run_json(|| account_logout_value(remove_cert)))
+    }
+
+    /// Discovers nearby Xiaomi / Lyra devices on `_lyra-mdns._udp`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_discover_peers(timeout_ms: u32) -> *mut c_char {
+        into_c_char(run_json(|| discover_peers_value(timeout_ms)))
+    }
+
+    /// Sends one or more local files to a nearby Xiaomi device.
+    ///
+    /// # Safety
+    /// `request_json` must be a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_send_files(request_json: *const c_char) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes valid NUL-terminated string or NULL.
+            let raw = unsafe { read_c_str(request_json, "request_json") }?;
+            send_files_value(raw)
+        });
+        into_c_char(out)
+    }
+
+    /// Starts the native background receiver handle.
+    ///
+    /// # Safety
+    /// `config_json` must be null or a valid NUL-terminated UTF-8 C string, and
+    /// `out_error_json` must be null or a valid writable pointer.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_start(
+        config_json: *const c_char,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McServiceHandle {
+        let raw = if config_json.is_null() {
+            Ok("{}")
+        } else {
+            // SAFETY: caller passes valid NUL-terminated string.
+            unsafe { read_c_str(config_json, "config_json") }
+        };
+        let res = raw.and_then(start_service_inner);
+        match res {
+            Ok(handle) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: `out_error_json` is a valid writable pointer.
+                    unsafe { *out_error_json = std::ptr::null_mut() };
+                }
+                Box::into_raw(handle)
+            }
+            Err(err) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: `out_error_json` is a valid writable pointer.
+                    unsafe { *out_error_json = into_c_char(wrap_err(&err)) };
+                }
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// Returns a JSON snapshot of the running service status.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_status(handle: *const McServiceHandle) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes a valid live handle or NULL.
+            let handle =
+                unsafe { handle.as_ref() }.ok_or_else(|| "null service handle".to_owned())?;
+            service_status_value(handle)
+        });
+        into_c_char(out)
+    }
+
+    /// Drains queued runtime events from the running service handle.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_poll_events(handle: *const McServiceHandle) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes a valid live handle or NULL.
+            let handle =
+                unsafe { handle.as_ref() }.ok_or_else(|| "null service handle".to_owned())?;
+            service_poll_events_value(handle)
+        });
+        into_c_char(out)
+    }
+
+    /// Connects proactive `00150323` Mesh / `universalClipboard` sync to `peer_addr`.
+    ///
+    /// # Safety
+    /// `handle` must be a live pointer from [`mc_service_start`] and `peer_addr` must
+    /// be a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_connect_clipboard(
+        handle: *const McServiceHandle,
+        peer_addr: *const c_char,
+    ) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes valid handle and NUL-terminated peer address.
+            let handle =
+                unsafe { handle.as_ref() }.ok_or_else(|| "null service handle".to_owned())?;
+            // SAFETY: caller passes valid NUL-terminated string.
+            let raw = unsafe { read_c_str(peer_addr, "peer_addr") }?;
+            service_connect_clipboard_value(handle, raw)
+        });
+        into_c_char(out)
+    }
+
+    /// Stops any active outbound clipboard worker thread.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_disconnect_clipboard(
+        handle: *const McServiceHandle,
+    ) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes valid live handle or NULL.
+            let handle =
+                unsafe { handle.as_ref() }.ok_or_else(|| "null service handle".to_owned())?;
+            stop_outbound_clipboard(handle);
+            service_status_value(handle)
+        });
+        into_c_char(out)
+    }
+
+    /// Stops all worker threads, withdraws mDNS advertisements, and frees the handle.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`] that
+    /// has not yet been freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_stop(handle: *mut McServiceHandle) {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: `handle` was created by `Box::into_raw` in `mc_service_start`.
+        let mut boxed = unsafe { Box::from_raw(handle) };
+        stop_outbound_clipboard(&boxed);
+        boxed.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = boxed.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub use capi::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+
+    #[test]
+    fn json_envelopes_round_trip() {
+        let ok: Value = serde_json::from_str(&wrap_ok(&json!({"count": 3}))).unwrap();
+        assert_eq!(ok["ok"]["count"], 3);
+        let err: Value = serde_json::from_str(&wrap_err("boom")).unwrap();
+        assert_eq!(err["error"], "boom");
+    }
+
+    #[test]
+    fn mask_id_redacts_middle_characters() {
+        assert_eq!(mask_id("1234567890"), "12****90");
+        assert_eq!(mask_id("123"), "***");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_account_status_and_service_lifecycle() {
+        let status_ptr = mc_account_status();
+        assert!(!status_ptr.is_null());
+        let status_json = unsafe { CStr::from_ptr(status_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(status_ptr) };
+        let parsed: Value = serde_json::from_str(&status_json).unwrap();
+        assert!(
+            parsed.get("ok").is_some(),
+            "expected ok envelope: {status_json}"
+        );
+
+        let inbox = std::env::temp_dir().join(format!("mcl-ffi-test-{}", next_trace_id()));
+        let cfg = json!({
+            "device_name": "FFI Test Mac",
+            "inbox_dir": inbox.display().to_string(),
+            "auto_accept": true,
+            "clipboard_enabled": false,
+            "use_account": false,
+            "port": 0
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let handle = unsafe { mc_service_start(cfg_c.as_ptr(), &raw mut err_ptr) };
+        if !err_ptr.is_null() {
+            let err_json = unsafe { CStr::from_ptr(err_ptr) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { mc_string_free(err_ptr) };
+            panic!("service failed to start: {err_json}");
+        }
+        assert!(!handle.is_null());
+
+        let svc_status_ptr = unsafe { mc_service_status(handle) };
+        let svc_status = unsafe { CStr::from_ptr(svc_status_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(svc_status_ptr) };
+        let status_val: Value = serde_json::from_str(&svc_status).unwrap();
+        assert_eq!(status_val["ok"]["running"], true);
+        assert!(status_val["ok"]["listen_port"].as_u64().unwrap_or(0) > 0);
+
+        let ev_ptr = unsafe { mc_service_poll_events(handle) };
+        let events_json = unsafe { CStr::from_ptr(ev_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(ev_ptr) };
+        let ev_val: Value = serde_json::from_str(&events_json).unwrap();
+        let arr = ev_val["ok"].as_array().unwrap();
+        assert!(
+            arr.iter().any(|item| item["kind"] == "server_started"),
+            "expected server_started event in {events_json}"
+        );
+
+        unsafe { mc_service_stop(handle) };
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+}

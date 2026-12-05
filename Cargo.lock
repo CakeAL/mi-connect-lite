@@ -785,6 +785,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-ffi"
+version = "0.1.0"
+dependencies = [
+ "mc-daemon",
+ "mc-identity",
+ "mc-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mc-hyperconnect"
 version = "0.1.0"
 dependencies = [
