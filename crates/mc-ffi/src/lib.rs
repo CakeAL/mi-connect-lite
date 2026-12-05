@@ -569,6 +569,8 @@ fn service_connect_clipboard_value(
     if let Ok(mut state_guard) = handle.state.lock() {
         state_guard.clipboard_active = true;
         state_guard.clipboard_peer_addr = Some(peer.to_string());
+        state_guard.last_error = None;
+        state_guard.mesh_synced = false;
     }
 
     let state_clone = Arc::clone(&handle.state);
@@ -586,7 +588,7 @@ fn service_connect_clipboard_value(
                 name,
                 peer,
                 duration: None,
-                timeout: Duration::from_secs(15),
+                timeout: Duration::from_secs(10),
                 identity_bundle: bundle,
             };
             let cb = |ev: NativeEvent| push_event(&events_clone, &state_clone, ev);
@@ -605,6 +607,23 @@ fn service_connect_clipboard_value(
 
     if let Ok(mut worker_guard) = handle.clipboard_worker.lock() {
         *worker_guard = Some(worker);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        if let Ok(guard) = handle.state.lock() {
+            if !guard.clipboard_active {
+                let err = guard
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "clipboard connection failed".to_owned());
+                return Err(err);
+            }
+            if guard.mesh_synced {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 
     service_status_value(handle)
