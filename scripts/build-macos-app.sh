@@ -3,43 +3,124 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="MiConnectLite"
-APP_BUNDLE="${ROOT_DIR}/target/macos/${APP_NAME}.app"
+BUNDLE_ID="com.cakeal.miconnectlite"
+APP_VERSION="0.1.0"
+OUT_DIR="${ROOT_DIR}/target/macos"
+
+raw_host_arch="$(uname -m)"
+case "${raw_host_arch}" in
+    arm64|aarch64)
+        TARGET_ARCH="arm64"
+        ;;
+    x86_64)
+        TARGET_ARCH="x86_64"
+        ;;
+    *)
+        echo "error: unsupported host architecture: ${raw_host_arch}" >&2
+        exit 1
+        ;;
+esac
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --arch)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --arch requires a value (arm64 or x86_64)" >&2
+                exit 1
+            fi
+            case "$2" in
+                arm64|aarch64)
+                    TARGET_ARCH="arm64"
+                    ;;
+                x86_64)
+                    TARGET_ARCH="x86_64"
+                    ;;
+                *)
+                    echo "error: unsupported --arch '$2' (expected arm64 or x86_64)" >&2
+                    exit 1
+                    ;;
+            esac
+            shift 2
+            ;;
+        --version)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --version requires a value" >&2
+                exit 1
+            fi
+            APP_VERSION="${2#v}"
+            APP_VERSION="${APP_VERSION#V}"
+            shift 2
+            ;;
+        --out-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --out-dir requires a value" >&2
+                exit 1
+            fi
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--arch arm64|x86_64] [--version 0.1.0] [--out-dir <dir>]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument '$1'" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+    RUST_TARGET="aarch64-apple-darwin"
+else
+    RUST_TARGET="x86_64-apple-darwin"
+fi
+
+APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 STALE_BUNDLE="${ROOT_DIR}/target/macos/MiConnectBar.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
+export MACOSX_DEPLOYMENT_TARGET="14.0"
+
 # Keep C header synchronized between crates/mc-ffi and SwiftPM CMiConnectFFI.
 cp "${ROOT_DIR}/crates/mc-ffi/include/mc_ffi.h" \
    "${ROOT_DIR}/macos/MiConnectLite/Sources/CMiConnectFFI/include/mc_ffi.h"
 
-echo "==> Building Rust static library (mc-ffi release)..."
-cargo build --release --locked -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
+echo "==> Building Rust static library (mc-ffi release, ${RUST_TARGET})..."
+cargo build --release --locked --target "${RUST_TARGET}" -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
 
-echo "==> Building Swift menu bar app (${APP_NAME} release)..."
-swift build -c release --package-path "${ROOT_DIR}/macos/MiConnectLite"
+RUST_LIB_DIR="${ROOT_DIR}/target/${RUST_TARGET}/release"
+if [[ ! -f "${RUST_LIB_DIR}/libmc_ffi.a" ]]; then
+    echo "error: built static library not found at ${RUST_LIB_DIR}/libmc_ffi.a" >&2
+    exit 1
+fi
 
-BIN_DIR="$(swift build -c release --package-path "${ROOT_DIR}/macos/MiConnectLite" --show-bin-path)"
+echo "==> Building Swift menu bar app (${APP_NAME} release, arch=${TARGET_ARCH})..."
+MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite"
+
+BIN_DIR="$(MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite" --show-bin-path)"
 SWIFT_BIN="${BIN_DIR}/${APP_NAME}"
 if [[ ! -x "${SWIFT_BIN}" ]]; then
     echo "error: built binary not found at ${SWIFT_BIN}" >&2
     exit 1
 fi
 
-echo "==> Assembling ${APP_BUNDLE}..."
+echo "==> Assembling ${APP_BUNDLE} (version=${APP_VERSION}, bundle_id=${BUNDLE_ID})..."
 rm -rf "${APP_BUNDLE}" "${STALE_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
 strip -x "${MACOS_DIR}/${APP_NAME}" || true
 
-ICONSET_DIR="${ROOT_DIR}/target/macos/AppIcon.iconset"
+ICONSET_DIR="${OUT_DIR}/AppIcon.iconset"
 rm -rf "${ICONSET_DIR}"
 echo "==> Generating AppIcon.icns..."
 swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICONSET_DIR}"
 iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
 rm -rf "${ICONSET_DIR}"
 
-cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
+cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -47,21 +128,21 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
-    <string>MiConnectLite</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.mcl.MiConnectLite</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>MiConnectLite</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>MiConnectLite</string>
+    <string>${APP_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -83,5 +164,11 @@ PLIST
 echo "==> Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
 
-echo "==> Built ${APP_BUNDLE}"
+BUILT_ARCHS="$(lipo -archs "${MACOS_DIR}/${APP_NAME}")"
+if [[ "${BUILT_ARCHS}" != "${TARGET_ARCH}" ]]; then
+    echo "error: expected architecture ${TARGET_ARCH}, got ${BUILT_ARCHS}" >&2
+    exit 1
+fi
+
+echo "==> Built ${APP_BUNDLE} (${BUILT_ARCHS}, v${APP_VERSION}, ${BUNDLE_ID})"
 echo "    Launch with: open \"${APP_BUNDLE}\""

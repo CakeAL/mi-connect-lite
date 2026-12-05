@@ -5,11 +5,26 @@ import PackageDescription
 
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let repoRoot = packageDir.deletingLastPathComponent().deletingLastPathComponent()
-let rustReleaseDir = repoRoot.appendingPathComponent("target/release").path
-let rustDebugDir = repoRoot.appendingPathComponent("target/debug").path
-let rustLibDir = FileManager.default.fileExists(atPath: rustReleaseDir + "/libmc_ffi.a")
-    ? rustReleaseDir
-    : rustDebugDir
+let rustLibDir: String = {
+    if let override = ProcessInfo.processInfo.environment["MC_FFI_LIB_DIR"],
+       !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+        return override
+    }
+    #if arch(x86_64)
+    let hostTripleDir = repoRoot.appendingPathComponent("target/x86_64-apple-darwin/release").path
+    #else
+    let hostTripleDir = repoRoot.appendingPathComponent("target/aarch64-apple-darwin/release").path
+    #endif
+    let rustReleaseDir = repoRoot.appendingPathComponent("target/release").path
+    let rustDebugDir = repoRoot.appendingPathComponent("target/debug").path
+    for candidate in [hostTripleDir, rustReleaseDir, rustDebugDir] {
+        if FileManager.default.fileExists(atPath: candidate + "/libmc_ffi.a") {
+            return candidate
+        }
+    }
+    return rustReleaseDir
+}()
 
 let package = Package(
     name: "MiConnectLite",
