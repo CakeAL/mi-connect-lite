@@ -1,0 +1,21 @@
+[package]
+name = "mc-ffi"
+description = "C-ABI static library exposing mi-connect-lite native protocol features to Swift."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+mc-daemon.workspace = true
+mc-identity.workspace = true
+mc-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

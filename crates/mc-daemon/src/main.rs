@@ -5,25 +5,21 @@
 //! inspectable; later milestones add `discover`, `import`, `receive` and
 //! `serve` subcommands on top of the same skeleton.
 
-mod config;
-mod control;
-mod hyperconnect;
-mod native_send;
-mod receive_probe;
 mod service;
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use mc_daemon::{
+    VERSION, computer_txt, config, flag_value, hyperconnect, link_tick, load_config, native_send,
+    now_millis, receive_probe,
+};
 use mc_discovery::browser::Browser;
 use mc_discovery::responder::Responder;
 use mc_proto::did::DidShort;
 use mc_proto::discovery::{
-    Advert, ComputerAdvert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
+    Advert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
 };
-
-/// Workspace version, injected by Cargo at build time.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Crate inventory: name and responsibility for every workspace crate.
 ///
@@ -609,40 +605,6 @@ fn discover(seconds: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Builds a computer TXT record using the local identity and listener port.
-fn computer_txt(
-    path: &std::path::Path,
-    did: DidShort,
-    name: &str,
-    link_port: Option<u16>,
-) -> std::io::Result<TxtRecord> {
-    use base64::Engine as _;
-    use std::io::{Error, ErrorKind::InvalidData};
-    let text = std::fs::read_to_string(path)?;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(text.trim())
-        .map_err(|error| Error::new(InvalidData, error))?;
-    let mut computer =
-        ComputerAdvert::parse(&raw).map_err(|error| Error::new(InvalidData, error))?;
-    if let Some(port) = link_port {
-        computer
-            .set_link_port(port)
-            .map_err(|error| Error::new(InvalidData, error))?;
-    }
-    Ok(computer_record(&computer, did, name))
-}
-
-fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> TxtRecord {
-    let mut record = TxtRecord {
-        appdata_base64: Some(computer.to_base64(did, name)),
-        medium_type: Some(MEDIUM_TYPE_OBSERVED),
-        ..TxtRecord::default()
-    };
-    record.insert(TXT_KEY_DEBUG_INFO, "{msg:hello, ifname:probe}");
-    record.insert(TXT_KEY_TIMESTAMP, &now_millis().to_string());
-    record
-}
-
 /// Publishes this Mac on mDNS and answers questions until interrupted.
 fn advertise(
     did: DidShort,
@@ -1070,17 +1032,6 @@ fn dm_probe(bind_dummy: bool) -> Result<(), mc_identity::dm::client::SessionErro
     Ok(())
 }
 
-/// Reads `--flag <value>` from the argument list.
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if arg == flag {
-            return iter.next().cloned();
-        }
-    }
-    None
-}
-
 /// Runs the whole cloud session: mint a token, then bind the relay.
 ///
 /// Refuses without `--really` because both halves spend a live credential and
@@ -1357,13 +1308,6 @@ fn summarize_capture(path: &str) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-/// Loads the configuration named by `--config`, or the default path.
-fn load_config(args: &[String]) -> Result<config::Config, config::ConfigError> {
-    let path = flag_value(args, "--config")
-        .map_or_else(config::Config::default_path, std::path::PathBuf::from);
-    config::Config::load(&path)
 }
 
 /// Prints the configuration, or writes a default one.
@@ -2038,21 +1982,6 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         println!("no reply — an existing session is likely bound to the vendor app's port");
     }
     Ok(())
-}
-
-/// Milliseconds since this link started, modulo the KCP clock width.
-#[allow(clippy::cast_possible_truncation)]
-fn link_tick(started: Instant) -> u32 {
-    started.elapsed().as_millis() as u32
-}
-
-/// Milliseconds since the Unix epoch.
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 /// Renders up to `limit` bytes as hex.
