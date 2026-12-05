@@ -2352,6 +2352,7 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         inbox_dir,
         auto_accept,
         clipboard,
+        external_clipboard: false,
         identity_bundle: None,
     })
 }
@@ -2404,6 +2405,7 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         inbox_dir,
         auto_accept,
         clipboard,
+        external_clipboard: false,
         identity_bundle,
     })
 }

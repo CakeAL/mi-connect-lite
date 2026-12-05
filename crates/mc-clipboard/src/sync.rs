@@ -68,23 +68,44 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         if self.last_digest == Some(digest) {
             return Ok(None);
         }
-        self.last_digest = Some(digest);
         if self.pasteboard.is_sensitive() {
+            self.last_digest = Some(digest);
             return Ok(None);
         }
+        Ok(Some(self.build_local_packet(&text, digest)))
+    }
 
-        let broadcast = BroadcastMessage::from_text(&text);
-        let (base, extend) = broadcast.encode();
-        let full_text = broadcast.needs_channel_pull.then_some(text);
+    /// Encodes a host-supplied local clipboard text into a [`ClipPacket`] while
+    /// maintaining SHA-256 deduplication and incrementing `sequence_id` (`1..=127`).
+    ///
+    /// Used when the host application (e.g. Swift `NSPasteboard.general`) observes
+    /// clipboard changes in-process without spawning `pbpaste` / `osascript`.
+    pub fn push_local_text(&mut self, text: &str) -> Option<ClipPacket> {
+        if text.is_empty() {
+            return None;
+        }
+        let digest = sha256(text.as_bytes());
+        if self.last_digest == Some(digest) {
+            return None;
+        }
+        Some(self.build_local_packet(text, digest))
+    }
+
+    fn build_local_packet(&mut self, text: &str, digest: [u8; 32]) -> ClipPacket {
+        self.last_digest = Some(digest);
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        Ok(Some(ClipPacket {
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let seq_id = u8::try_from(((seq - 1) % 127) + 1).unwrap_or(1);
+        let broadcast = BroadcastMessage::from_text_with_sequence(text, seq_id);
+        let (base, extend) = broadcast.encode();
+        let full_text = broadcast.needs_channel_pull.then(|| text.to_owned());
+        ClipPacket {
             sequence: seq,
             source_did: self.local_did.clone(),
             base,
             extend,
             full_text,
-        }))
+        }
     }
 
     /// Applies an incoming remote [`ClipPacket`] to the local pasteboard.
@@ -190,5 +211,38 @@ mod tests {
             Some(large.clone())
         );
         assert_eq!(mac.poll_local().unwrap(), None);
+    }
+
+    #[test]
+    fn consecutive_local_copies_increment_sequence_id_and_push_suppresses_echo() {
+        use crate::pasteboard::NoopPasteboard;
+
+        let pb = MemoryPasteboard::new();
+        let mut bridge = ClipboardBridge::new("53CA9587", pb).unwrap();
+
+        let mut seq_ids = Vec::new();
+        for text in ["copy one", "copy two", "copy three"] {
+            bridge.pasteboard().set(Some(text), false);
+            let pkt = bridge.poll_local().unwrap().unwrap();
+            seq_ids.push(pkt.base[0] >> 1);
+        }
+        assert_eq!(seq_ids, vec![1, 2, 3]);
+
+        // NoopPasteboard + push_local_text: external clipboard changes work and remote writes suppress echo.
+        let mut external = ClipboardBridge::new("53CA9587", NoopPasteboard::new()).unwrap();
+        let pkt1 = external.push_local_text("first host copy").unwrap();
+        assert_eq!(pkt1.base[0] >> 1, 1);
+        assert_eq!(external.push_local_text("first host copy"), None);
+        let pkt2 = external.push_local_text("second host copy").unwrap();
+        assert_eq!(pkt2.base[0] >> 1, 2);
+
+        let remote_msg = BroadcastMessage::from_text_with_sequence("from xiaomi", 9);
+        let (base, extend) = remote_msg.encode();
+        assert_eq!(
+            external.apply_remote_broadcast(&base, &extend).unwrap(),
+            Some("from xiaomi".to_owned())
+        );
+        // Echo of remote text must be ignored.
+        assert_eq!(external.push_local_text("from xiaomi"), None);
     }
 }

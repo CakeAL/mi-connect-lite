@@ -145,3 +145,30 @@ impl Pasteboard for MemoryPasteboard {
         self.state.lock().is_ok_and(|guard| guard.sensitive)
     }
 }
+
+/// No-op pasteboard backend used when the host process (e.g. Swift `NSPasteboard.general`)
+/// handles local clipboard reads and writes directly without spawning subprocesses.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopPasteboard;
+
+impl NoopPasteboard {
+    /// Creates a no-op pasteboard handle.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Pasteboard for NoopPasteboard {
+    fn read_text(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn write_text(&self, _text: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn is_sensitive(&self) -> bool {
+        false
+    }
+}
