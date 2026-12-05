@@ -81,6 +81,8 @@ pub enum NativeEvent {
         preview: String,
         /// Total Unicode scalar count of the received text.
         char_count: usize,
+        /// Full decoded UTF-8 clipboard text (for external host pasteboard integration).
+        text: String,
     },
     /// Local clipboard update was pushed to a connected peer.
     ClipboardSent {

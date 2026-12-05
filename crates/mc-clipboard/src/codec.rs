@@ -113,7 +113,8 @@ pub enum CodecError {
 /// Decoded `dist_clipboard` broadcast announcement (`base` + `extend`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BroadcastMessage {
-    /// Protocol version (`base[0] >> 1`).
+    /// 7-bit sequence/version identifier (`base[0] >> 1`, `0..=127`),
+    /// used by `HyperOS` `UniClip` to form `sessionId = <did>_<seq>`.
     pub version: u8,
     /// `false` (`bit 0 == 0`) when short text is carried inline in `extend`;
     /// `true` (`bit 0 == 1`) when full content must be pulled over `ClipChannel`.
@@ -125,24 +126,33 @@ pub struct BroadcastMessage {
 }
 
 impl BroadcastMessage {
-    /// Encodes a single plain-text clipboard item (`text/universal`, code 236).
+    /// Encodes a single plain-text clipboard item (`text/universal`, code 236) with `version = 0`.
     ///
     /// Texts up to [`MAX_SHORT_TEXT_BYTES`] are embedded inline in `extend`
     /// with `needs_channel_pull = false` (matching `baseSize=2, mimes=[236:text/universal]`).
     /// Longer texts set `needs_channel_pull = true` and leave `extend` empty.
     #[must_use]
     pub fn from_text(text: &str) -> Self {
+        Self::from_text_with_sequence(text, PROTOCOL_VERSION)
+    }
+
+    /// Encodes a single plain-text clipboard item (`text/universal`, code 236) carrying a
+    /// 7-bit `sequence_id` (`0..=127`) in `base[0] >> 1` so successive copies avoid
+    /// `UniClip` `sessionId` conflict detection.
+    #[must_use]
+    pub fn from_text_with_sequence(text: &str, sequence_id: u8) -> Self {
+        let version = sequence_id & 0x7f;
         let bytes = text.as_bytes();
         if bytes.len() <= MAX_SHORT_TEXT_BYTES {
             Self {
-                version: PROTOCOL_VERSION,
+                version,
                 needs_channel_pull: false,
                 mime_codes: vec![MIME_TEXT_UNIVERSAL],
                 extend: bytes.to_vec(),
             }
         } else {
             Self {
-                version: PROTOCOL_VERSION,
+                version,
                 needs_channel_pull: true,
                 mime_codes: vec![MIME_TEXT_UNIVERSAL],
                 extend: Vec::new(),
@@ -357,6 +367,9 @@ impl ClipPacket {
 /// `lyra-net-payload` module ID for `MessageCenter` topic broadcasts over `00150323`.
 pub const MODULE_ID_MESSAGE_CENTER: u8 = 1;
 
+/// Static topic ID assigned by `HyperOS` `lyra-msg-proto` to `topic.name:universalClipboard`.
+pub const STATIC_TOPIC_ID_CLIPBOARD: u8 = 2;
+
 const HEADER_TOPIC_ID: u8 = 0xff;
 const DYNAMIC_TOPIC_ID: u8 = 0xfe;
 const SYNC_FRAME_TYPE_MESSAGE_CENTER: u64 = 4;
@@ -502,8 +515,32 @@ pub fn decode_message_center_clipboard(
                 return Ok(Some((seq, BroadcastMessage::decode(base, extend)?)));
             }
         } else {
-            // Static topic id with unknown fixed base length; stop scanning further.
-            break;
+            let base_len = usize::from(flag >> 4);
+            let seq = flag & 0x0f;
+            let Some(base) = topic_protocol.get(cursor..cursor + base_len) else {
+                if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
+                    return Err(CodecError::MalformedExtend);
+                }
+                break;
+            };
+            cursor += base_len;
+            let Some((ext_len, len_bytes)) = decode_topic_len(&topic_protocol[cursor..]) else {
+                if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
+                    return Err(CodecError::MalformedExtend);
+                }
+                break;
+            };
+            cursor += len_bytes;
+            let Some(extend) = topic_protocol.get(cursor..cursor + ext_len) else {
+                if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
+                    return Err(CodecError::MalformedExtend);
+                }
+                break;
+            };
+            cursor += ext_len;
+            if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
+                return Ok(Some((seq, BroadcastMessage::decode(base, extend)?)));
+            }
         }
     }
     Ok(None)
@@ -604,5 +641,82 @@ mod tests {
             assert_eq!(decoded, msg);
             assert_eq!(decoded.preferred_text().unwrap(), text);
         }
+    }
+
+    fn wrap_message_center_topic_protocol(topic_protocol: &[u8]) -> Vec<u8> {
+        let mut mc_frame = Encoder::new();
+        mc_frame.bytes(1, topic_protocol);
+
+        let mut outer = Encoder::new();
+        outer
+            .varint(1, SYNC_FRAME_TYPE_MESSAGE_CENTER)
+            .bytes(8, mc_frame.as_slice());
+
+        let mut payload = Vec::with_capacity(1 + outer.as_slice().len());
+        payload.push(MODULE_ID_MESSAGE_CENTER);
+        payload.extend_from_slice(outer.as_slice());
+        payload
+    }
+
+    #[test]
+    fn decodes_hyperos_static_topic_id_2_clipboard() {
+        // Matches observed Xiaomi 16 log:
+        // static_dynamic=1, topic_name=topic.name:universalClipboard, topic_id=2,
+        // seq=13, flag=45 (0x2d => base_len=2, seq=13), base=[100, 236], extend="123456"
+        let topic_protocol = vec![
+            0x00,
+            STATIC_TOPIC_ID_CLIPBOARD,
+            (2 << 4) | 0x0d,
+            100,
+            MIME_TEXT_UNIVERSAL,
+            6,
+            b'1',
+            b'2',
+            b'3',
+            b'4',
+            b'5',
+            b'6',
+        ];
+        let payload = wrap_message_center_topic_protocol(&topic_protocol);
+        assert_eq!(payload.len(), 19);
+        let (seq, msg) = decode_message_center_clipboard(&payload)
+            .expect("decodes")
+            .expect("static topic 2");
+        assert_eq!(seq, 13);
+        assert_eq!(msg.version, 50);
+        assert!(!msg.needs_channel_pull);
+        assert_eq!(msg.preferred_text().unwrap(), "123456");
+    }
+
+    #[test]
+    fn decodes_static_topic_id_2_after_other_static_topic() {
+        let topic_protocol = vec![
+            0x00,
+            1, // another static topic item before topic_id=2
+            (2 << 4) | 1,
+            0xaa,
+            0xbb,
+            3,
+            0x01,
+            0x02,
+            0x03,
+            STATIC_TOPIC_ID_CLIPBOARD,
+            (2 << 4) | 4,
+            0x02, // sequence_id = 1
+            MIME_TEXT_UNIVERSAL,
+            5,
+            b'h',
+            b'e',
+            b'l',
+            b'l',
+            b'o',
+        ];
+        let payload = wrap_message_center_topic_protocol(&topic_protocol);
+        let (seq, msg) = decode_message_center_clipboard(&payload)
+            .expect("decodes")
+            .expect("static topic 2 after other static item");
+        assert_eq!(seq, 4);
+        assert_eq!(msg.version, 1);
+        assert_eq!(msg.preferred_text().unwrap(), "hello");
     }
 }

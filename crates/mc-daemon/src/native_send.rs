@@ -749,6 +749,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                         source_did: packet.source_did.clone(),
                         preview: crate::receive_probe::truncate_preview(&text, 120),
                         char_count: text.chars().count(),
+                        text: text.clone(),
                     });
                 }
                 println!(
@@ -990,6 +991,7 @@ impl MeshSession {
                                         source_did: self.peer_did.clone(),
                                         preview: crate::receive_probe::truncate_preview(&text, 120),
                                         char_count: text.chars().count(),
+                                        text: text.clone(),
                                     });
                                 }
                                 println!(
@@ -1849,7 +1851,7 @@ impl ChannelClient {
     }
 }
 
-fn initiator_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
+pub(crate) fn initiator_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
     let now = super::now_millis();
     Hello {
         message_id: now & u64::from(u32::MAX),
@@ -1901,7 +1903,7 @@ fn fill_random(dest: &mut [u8]) -> io::Result<()> {
         .map_err(|_| io::Error::other("system CSPRNG failed"))
 }
 
-fn random_tx_id() -> io::Result<u64> {
+pub(crate) fn random_tx_id() -> io::Result<u64> {
     let mut bytes = [0_u8; 4];
     fill_random(&mut bytes)?;
     let raw = u32::from_be_bytes(bytes) & 0x7fff_ffff;
@@ -1994,6 +1996,7 @@ mod tests {
                 inbox_dir: inbox_clone,
                 auto_accept: true,
                 clipboard: false,
+                external_clipboard: false,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -2079,6 +2082,7 @@ mod tests {
                 inbox_dir: std::env::temp_dir(),
                 auto_accept: true,
                 clipboard: true,
+                external_clipboard: false,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -2222,6 +2226,7 @@ mod tests {
                 inbox_dir: inbox_clone,
                 auto_accept: true,
                 clipboard: false,
+                external_clipboard: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -2329,6 +2334,7 @@ mod tests {
                 inbox_dir: std::env::temp_dir(),
                 auto_accept: true,
                 clipboard: true,
+                external_clipboard: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop_with_clipboard(

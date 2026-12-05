@@ -8,17 +8,17 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mc_daemon::NativeEvent;
 use mc_daemon::config::Config;
-use mc_daemon::native_send::{
-    ClipboardSyncOptions, SendOptions, discover_peer, discover_peers, send_files,
-    sync_clipboard_with_events,
+use mc_daemon::native_send::{SendOptions, discover_peer, discover_peers, send_files};
+use mc_daemon::receive_probe::{
+    OfferMode, ReceiveOptions, ServiceCommand, run_with_stop_and_commands,
 };
-use mc_daemon::receive_probe::{OfferMode, ReceiveOptions, run_with_stop};
 use mc_identity::account::{AccountMaterial, AccountSource, StoredAccount};
 use mc_identity::cloud_cert::{
     CloudSession, DEFAULT_CLOUD_ORIGIN, IdentityCertBundle, enroll_device_certs,
@@ -34,17 +34,13 @@ use serde_json::{Value, json};
 const PASSPORT_UA: &str = "HyperConnect/1.0";
 const MAX_QUEUED_EVENTS: usize = 256;
 
-/// Opaque handle owning a running native receiver and optional outbound clipboard worker.
+/// Opaque handle owning the single native receiver/mesh/clipboard worker thread.
 pub struct McServiceHandle {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     state: Arc<Mutex<ServiceState>>,
     events: Arc<Mutex<VecDeque<NativeEvent>>>,
-    clipboard_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    clipboard_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
-    device_name: String,
-    identity: DidShort,
-    identity_bundle: Option<IdentityCertBundle>,
+    cmd_tx: Mutex<Sender<ServiceCommand>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,6 +128,7 @@ struct SendFilesRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 struct ServiceConfigRequest {
     #[serde(default = "default_device_name")]
     device_name: String,
@@ -140,6 +137,8 @@ struct ServiceConfigRequest {
     auto_accept: bool,
     #[serde(default = "default_true")]
     clipboard_enabled: bool,
+    #[serde(default)]
+    external_clipboard: bool,
     #[serde(default = "default_true")]
     use_account: bool,
     #[serde(default)]
@@ -147,7 +146,7 @@ struct ServiceConfigRequest {
 }
 
 fn default_device_name() -> String {
-    "MacBook (MiConnect)".to_owned()
+    "MacBook (MiConnectLite)".to_owned()
 }
 
 fn default_send_timeout_secs() -> u64 {
@@ -383,6 +382,8 @@ fn push_event(
             NativeEvent::PeerDisconnected { .. } => {
                 guard.peer_connected = false;
                 guard.mesh_synced = false;
+                guard.clipboard_active = false;
+                guard.clipboard_peer_addr = None;
             }
             NativeEvent::MeshSynced { peer_did } => {
                 if !peer_did.is_empty() {
@@ -393,8 +394,12 @@ fn push_event(
             NativeEvent::FileReceived { .. } => {
                 guard.received_count = guard.received_count.saturating_add(1);
             }
-            NativeEvent::FileReceiveFailed { error, .. } => {
+            NativeEvent::FileReceiveFailed { stream_id, error } => {
                 guard.last_error = Some(error.clone());
+                if *stream_id == 0 && !guard.mesh_synced {
+                    guard.clipboard_active = false;
+                    guard.clipboard_peer_addr = None;
+                }
             }
             NativeEvent::ClipboardReceived { .. } | NativeEvent::ClipboardSent { .. } => {}
         }
@@ -449,9 +454,9 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
     let stop_worker = Arc::clone(&stop);
     let state_worker = Arc::clone(&state);
     let events_worker = Arc::clone(&events);
-    let device_name = cfg.device_name.clone();
     let worker_name = cfg.device_name;
     let bundle_clone = identity_bundle.clone();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
 
     let worker = thread::Builder::new()
         .name("mc-ffi-service".to_owned())
@@ -467,16 +472,21 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 inbox_dir,
                 auto_accept: cfg.auto_accept,
                 clipboard: cfg.clipboard_enabled,
+                external_clipboard: cfg.external_clipboard,
                 identity_bundle: bundle_clone,
             };
             let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, ev);
-            if let Err(error) = run_with_stop(&options, &stop_worker, Some(&cb))
+            if let Err(error) =
+                run_with_stop_and_commands(&options, &stop_worker, Some(&cmd_rx), Some(&cb))
                 && let Ok(mut guard) = state_worker.lock()
             {
                 guard.last_error = Some(error.to_string());
             }
             if let Ok(mut guard) = state_worker.lock() {
                 guard.running = false;
+                guard.clipboard_active = false;
+                guard.clipboard_peer_addr = None;
+                guard.mesh_synced = false;
             }
         })
         .map_err(|e| format!("failed to spawn service thread: {e}"))?;
@@ -507,11 +517,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
         worker: Some(worker),
         state,
         events,
-        clipboard_stop: Arc::new(Mutex::new(None)),
-        clipboard_worker: Arc::new(Mutex::new(None)),
-        device_name,
-        identity,
-        identity_bundle,
+        cmd_tx: Mutex::new(cmd_tx),
     }))
 }
 
@@ -534,20 +540,21 @@ fn service_poll_events_value(handle: &McServiceHandle) -> Result<Value, String> 
     serde_json::to_value(drained).map_err(|e| e.to_string())
 }
 
+fn send_command(handle: &McServiceHandle, cmd: ServiceCommand) -> Result<(), String> {
+    let tx = handle
+        .cmd_tx
+        .lock()
+        .map_err(|_| "service command lock poisoned".to_owned())?;
+    tx.send(cmd)
+        .map_err(|_| "service worker loop has stopped".to_owned())
+}
+
 fn stop_outbound_clipboard(handle: &McServiceHandle) {
-    if let Ok(mut stop_guard) = handle.clipboard_stop.lock()
-        && let Some(flag) = stop_guard.take()
-    {
-        flag.store(true, Ordering::SeqCst);
-    }
-    if let Ok(mut worker_guard) = handle.clipboard_worker.lock()
-        && let Some(join) = worker_guard.take()
-    {
-        let _ = join.join();
-    }
+    let _ = send_command(handle, ServiceCommand::DisconnectMesh);
     if let Ok(mut state_guard) = handle.state.lock() {
         state_guard.clipboard_active = false;
         state_guard.clipboard_peer_addr = None;
+        state_guard.mesh_synced = false;
     }
 }
 
@@ -560,12 +567,6 @@ fn service_connect_clipboard_value(
         .parse()
         .map_err(|e| format!("invalid peer socket address {peer_addr_raw:?}: {e}"))?;
 
-    stop_outbound_clipboard(handle);
-
-    let clip_stop = Arc::new(AtomicBool::new(false));
-    if let Ok(mut stop_guard) = handle.clipboard_stop.lock() {
-        *stop_guard = Some(Arc::clone(&clip_stop));
-    }
     if let Ok(mut state_guard) = handle.state.lock() {
         state_guard.clipboard_active = true;
         state_guard.clipboard_peer_addr = Some(peer.to_string());
@@ -573,46 +574,12 @@ fn service_connect_clipboard_value(
         state_guard.mesh_synced = false;
     }
 
-    let state_clone = Arc::clone(&handle.state);
-    let events_clone = Arc::clone(&handle.events);
-    let stop_clone = Arc::clone(&clip_stop);
-    let identity = handle.identity;
-    let name = handle.device_name.clone();
-    let bundle = handle.identity_bundle.clone();
-
-    let worker = thread::Builder::new()
-        .name("mc-ffi-clipboard".to_owned())
-        .spawn(move || {
-            let options = ClipboardSyncOptions {
-                identity,
-                name,
-                peer,
-                duration: None,
-                timeout: Duration::from_secs(10),
-                identity_bundle: bundle,
-            };
-            let cb = |ev: NativeEvent| push_event(&events_clone, &state_clone, ev);
-            if let Err(error) = sync_clipboard_with_events(&options, &stop_clone, Some(&cb))
-                && let Ok(mut state_guard) = state_clone.lock()
-            {
-                state_guard.last_error = Some(error.to_string());
-            }
-            if let Ok(mut state_guard) = state_clone.lock() {
-                state_guard.clipboard_active = false;
-                state_guard.clipboard_peer_addr = None;
-                state_guard.mesh_synced = false;
-            }
-        })
-        .map_err(|e| format!("failed to spawn clipboard worker: {e}"))?;
-
-    if let Ok(mut worker_guard) = handle.clipboard_worker.lock() {
-        *worker_guard = Some(worker);
-    }
+    send_command(handle, ServiceCommand::ConnectMesh(peer))?;
 
     let deadline = Instant::now() + Duration::from_millis(2500);
     while Instant::now() < deadline {
         if let Ok(guard) = handle.state.lock() {
-            if !guard.clipboard_active {
+            if !guard.running || !guard.clipboard_active {
                 let err = guard
                     .last_error
                     .clone()
@@ -622,11 +589,22 @@ fn service_connect_clipboard_value(
             if guard.mesh_synced {
                 break;
             }
+            if let Some(err) = &guard.last_error {
+                return Err(err.clone());
+            }
         }
         thread::sleep(Duration::from_millis(25));
     }
 
     service_status_value(handle)
+}
+
+fn service_push_clipboard_text_value(
+    handle: &McServiceHandle,
+    text: &str,
+) -> Result<Value, String> {
+    send_command(handle, ServiceCommand::PushClipboardText(text.to_owned()))?;
+    Ok(json!(true))
 }
 
 fn wrap_ok(value: &Value) -> String {
@@ -664,7 +642,8 @@ mod capi {
         McServiceHandle, account_logout_value, account_status_value, cert_enroll_value,
         discover_peers_value, qr_login_poll_value, qr_login_start_value, run_json,
         send_files_value, service_connect_clipboard_value, service_poll_events_value,
-        service_status_value, start_service_inner, stop_outbound_clipboard, wrap_err,
+        service_push_clipboard_text_value, service_status_value, start_service_inner,
+        stop_outbound_clipboard, wrap_err,
     };
 
     fn into_c_char(json: String) -> *mut c_char {
@@ -865,6 +844,28 @@ mod capi {
         into_c_char(out)
     }
 
+    /// Pushes host-observed local clipboard text into the running service without
+    /// spawning `pbpaste` / `osascript` subprocesses.
+    ///
+    /// # Safety
+    /// `handle` must be a live pointer from [`mc_service_start`] and `text` must
+    /// be a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_push_clipboard_text(
+        handle: *const McServiceHandle,
+        text: *const c_char,
+    ) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes valid handle and NUL-terminated text.
+            let handle =
+                unsafe { handle.as_ref() }.ok_or_else(|| "null service handle".to_owned())?;
+            // SAFETY: caller passes valid NUL-terminated string.
+            let raw = unsafe { read_c_str(text, "text") }?;
+            service_push_clipboard_text_value(handle, raw)
+        });
+        into_c_char(out)
+    }
+
     /// Stops all worker threads, withdraws mDNS advertisements, and frees the handle.
     ///
     /// # Safety
@@ -927,7 +928,8 @@ mod tests {
             "device_name": "FFI Test Mac",
             "inbox_dir": inbox.display().to_string(),
             "auto_accept": true,
-            "clipboard_enabled": false,
+            "clipboard_enabled": true,
+            "external_clipboard": true,
             "use_account": false,
             "port": 0
         })
@@ -967,6 +969,16 @@ mod tests {
             arr.iter().any(|item| item["kind"] == "server_started"),
             "expected server_started event in {events_json}"
         );
+
+        let clip_c = CString::new("hello MiConnectLite clipboard").unwrap();
+        let push_ptr = unsafe { mc_service_push_clipboard_text(handle, clip_c.as_ptr()) };
+        let push_json = unsafe { CStr::from_ptr(push_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(push_ptr) };
+        let push_val: Value = serde_json::from_str(&push_json).unwrap();
+        assert_eq!(push_val["ok"], true);
 
         unsafe { mc_service_stop(handle) };
         let _ = std::fs::remove_dir_all(&inbox);
