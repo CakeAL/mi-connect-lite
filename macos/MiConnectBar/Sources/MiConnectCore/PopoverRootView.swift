@@ -56,9 +56,7 @@ public struct PopoverRootView: View {
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(appModel.isServiceRunning ? .blue : .secondary)
+            AppBrandIconView(size: 26)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -354,12 +352,27 @@ public struct PopoverRootView: View {
                         .foregroundStyle(.secondary)
 
                     HStack(spacing: 8) {
-                        Button("主动连接手机剪贴板") {
+                        TextField("可选直连地址 (例如 192.168.1.2:38911)", text: $appModel.manualPeerAddress)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
                             appModel.connectClipboard()
+                        } label: {
+                            if appModel.isConnectingClipboard {
+                                HStack(spacing: 4) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("正在连接…")
+                                }
+                            } else {
+                                Text(appModel.serviceStatus?.clipboardActive == true ? "重新连接剪贴板" : "主动连接手机剪贴板")
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(!appModel.isServiceRunning || appModel.selectedPeer == nil)
+                        .disabled(!appModel.isServiceRunning || appModel.isConnectingClipboard || appModel.effectiveClipboardTargetAddress == nil)
 
                         if appModel.serviceStatus?.clipboardActive == true {
                             Button("断开") {
@@ -378,6 +391,12 @@ public struct PopoverRootView: View {
                             Text(clipboardStatusText(status))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
+                        }
+                        if let err = status.lastError, !err.isEmpty {
+                            Text("最近错误: \(err)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
                         }
                     }
                 }
@@ -622,6 +641,10 @@ public struct PopoverRootView: View {
                 Divider()
 
                 HStack {
+                    Button("查看运行日志") {
+                        appModel.openLogFile()
+                    }
+                    .buttonStyle(.bordered)
                     Spacer()
                     Button("退出 MiConnect") {
                         appModel.shutdown()

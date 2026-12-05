@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import MiConnectCore
@@ -55,4 +56,52 @@ func expandsDroppedFilesAndSkipsHiddenEntries() throws {
     let names = Set(expanded.map(\.lastPathComponent))
     #expect(names == ["note.txt", "pic.jpg"])
     #expect(expanded.count == 2)
+}
+
+@Test
+func mergeDiscoveredPeersKeepsRecentPeersAndPrunesExpired() {
+    let now = Date()
+    let stalePeer = DiscoveredPeer(
+        did: "11112222",
+        name: "Old Phone",
+        ip: "192.168.1.50",
+        port: 35000,
+        uidHashHex: "0000",
+        sameAccount: false
+    )
+    let activePeer = DiscoveredPeer(
+        did: "9160C327",
+        name: "Xiaomi 16",
+        ip: "192.168.1.2",
+        port: 38911,
+        uidHashHex: "AF5F",
+        sameAccount: true
+    )
+    var lastSeen: [String: Date] = [
+        stalePeer.did: now.addingTimeInterval(-600),
+        activePeer.did: now.addingTimeInterval(-10),
+    ]
+
+    // An empty discovery poll should keep the still-fresh Xiaomi 16 and prune only the expired peer.
+    let merged = mergeDiscoveredPeers(
+        existing: [stalePeer, activePeer],
+        lastSeen: &lastSeen,
+        discovered: [],
+        now: now,
+        ttl: 300
+    )
+    #expect(merged == [activePeer])
+    #expect(lastSeen[stalePeer.did] == nil)
+}
+
+@Test
+func menuBarTemplateIconHasExpectedSizeAndTemplateFlag() {
+    let online = AppIconFactory.menuBarTemplateImage(running: true, transferring: false)
+    #expect(online.isTemplate)
+    #expect(online.size == NSSize(width: 18, height: 18))
+    #expect(!online.representations.isEmpty)
+
+    let sending = AppIconFactory.menuBarTemplateImage(running: true, transferring: true)
+    #expect(sending.isTemplate)
+    #expect(sending.size == NSSize(width: 18, height: 18))
 }
