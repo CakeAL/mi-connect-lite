@@ -15,6 +15,30 @@ extern "C" {
 typedef struct McServiceHandle McServiceHandle;
 
 /**
+ * Opaque handle owning a running PhoneMirror (秒享桌面) session.
+ */
+typedef struct McMirrorHandle McMirrorHandle;
+
+/**
+ * Callback receiving Annex-B H.264 (codec=0) or HEVC (codec=1) video access units.
+ */
+typedef void (*McMirrorVideoCallback)(
+    const uint8_t *data,
+    uintptr_t len,
+    uint8_t codec,
+    uint64_t pts_90khz,
+    bool has_pts,
+    bool is_keyframe,
+    void *user_data);
+
+/**
+ * Callback receiving JSON-encoded MirrorStateEvent updates.
+ */
+typedef void (*McMirrorStateCallback)(
+    const char *state_json,
+    void *user_data);
+
+/**
  * Frees any heap-allocated UTF-8 JSON string returned by `mc_*` functions.
  * Passing NULL is a safe no-op.
  */
@@ -110,6 +134,53 @@ char *mc_service_push_clipboard_text(const McServiceHandle *handle, const char *
  * withdraws mDNS advertisement, and frees the handle. Passing NULL is a safe no-op.
  */
 void mc_service_stop(McServiceHandle *handle);
+
+/**
+ * Starts a native PhoneMirror (秒享桌面) session to a peer.
+ * `options_json`: `{ target?: string, device_name?: string, width?: number, height?: number, use_account?: boolean }`.
+ * On failure returns NULL and writes `{"error": "..."}` into `*out_error_json`.
+ */
+McMirrorHandle *mc_mirror_start(
+    const char *options_json,
+    McMirrorVideoCallback video_cb,
+    McMirrorStateCallback state_cb,
+    void *user_data,
+    char **out_error_json);
+
+/**
+ * Sends a mouse event (`action`: 0=LeftDown, 1=LeftUp, 2=RightDown, 3=RightUp, 4=DoubleClick, 5=Move, 6..9=Wheel).
+ * Returns 0 on success or -1 on invalid handle/action.
+ */
+int32_t mc_mirror_send_mouse(McMirrorHandle *handle, int32_t action, int32_t x, int32_t y, int32_t scroll_delta);
+
+/**
+ * Sends a single-finger touch event (`action`: 0=Down, 1=Up, 2=Move, 3=Cancel).
+ * Returns 0 on success or -1 on invalid handle/action.
+ */
+int32_t mc_mirror_send_touch(McMirrorHandle *handle, int32_t action, int32_t x, int32_t y);
+
+/**
+ * Sends a navigation command (`command_type`: 0=Home, 1=Back, 2=Menu).
+ * Returns 0 on success or -1 on invalid handle/command.
+ */
+int32_t mc_mirror_send_command(McMirrorHandle *handle, int32_t command_type, bool down);
+
+/**
+ * Sends a keyboard key event or UTF-8 text input.
+ * Returns 0 on success or -1 on invalid handle.
+ */
+int32_t mc_mirror_send_key(
+    McMirrorHandle *handle,
+    int32_t key_code,
+    int32_t meta,
+    bool down,
+    const char *text_utf8);
+
+/**
+ * Stops the mirror session, joins all worker/RTSP threads, and frees the handle.
+ * Passing NULL is a safe no-op.
+ */
+void mc_mirror_stop(McMirrorHandle *handle);
 
 #ifdef __cplusplus
 }

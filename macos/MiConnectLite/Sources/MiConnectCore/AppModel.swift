@@ -118,6 +118,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var isConnectingClipboard = false
     @Published public private(set) var userDisconnectedClipboard = false
     @Published public private(set) var updateState: UpdateCheckState = .idle
+    @Published public private(set) var isMirrorOpen = false
     @Published public var bannerMessage: String?
     @Published public var bannerIsError = false
 
@@ -126,6 +127,7 @@ public final class AppModel: ObservableObject {
     }
 
     private var service: ManagedNativeService?
+    private var mirrorWindowController: MirrorWindowController?
     private var pollTask: Task<Void, Never>?
     private var qrTask: Task<Void, Never>?
     private var qrCountdownTask: Task<Void, Never>?
@@ -205,6 +207,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func shutdown() {
+        closeMirror()
         pollTask?.cancel()
         pollTask = nil
         cancelQrLogin()
@@ -594,6 +597,55 @@ public final class AppModel: ObservableObject {
 
     public func openURL(_ url: URL) {
         NSWorkspace.shared.open(url)
+    }
+
+    public func openMirror(for peer: DiscoveredPeer? = nil) {
+        if let existing = mirrorWindowController, existing.window != nil {
+            existing.showWindow(nil)
+            existing.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let target: String?
+        let label: String
+        if let peer {
+            target = peer.socketAddress
+            label = peer.name
+        } else if let selected = selectedPeer {
+            target = selected.socketAddress
+            label = selected.name
+        } else {
+            let manual = manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !manual.isEmpty else {
+                showBanner("请先发现或填写小米手机地址后再开启妙享桌面", isError: true)
+                return
+            }
+            target = manual
+            label = manual
+        }
+
+        let controller = MirrorWindowController(peerLabel: label) { [weak self] in
+            self?.mirrorWindowController = nil
+            self?.isMirrorOpen = false
+        }
+        mirrorWindowController = controller
+        isMirrorOpen = true
+        controller.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        controller.start(
+            options: MirrorStartOptions(
+                target: target,
+                deviceName: deviceName,
+                useAccount: useAccount
+            )
+        )
+    }
+
+    public func closeMirror() {
+        mirrorWindowController?.close()
+        mirrorWindowController = nil
+        isMirrorOpen = false
     }
 
     public func checkForUpdates() {

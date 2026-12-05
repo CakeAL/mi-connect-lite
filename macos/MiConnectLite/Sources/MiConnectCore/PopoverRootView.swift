@@ -202,6 +202,16 @@ public struct PopoverRootView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                if peer.sameAccount && (isSelected || appModel.peers.count == 1) {
+                                    Button {
+                                        appModel.openMirror(for: peer)
+                                    } label: {
+                                        Label(appModel.isMirrorOpen ? "查看投屏" : "妙享桌面", systemImage: "iphone.and.arrow.forward")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                                 if isSelected {
                                     Image(systemName: "checkmark.circle.fill")
                                         .foregroundStyle(.blue)
@@ -226,6 +236,16 @@ public struct PopoverRootView: View {
                 Text("发送文件")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
+                if appModel.selectedPeer == nil, appModel.effectiveClipboardTargetAddress != nil {
+                    Button {
+                        appModel.openMirror()
+                    } label: {
+                        Label("妙享桌面", systemImage: "iphone.and.arrow.forward")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
                 Button("选择文件…") {
                     chooseFilesAndSend()
                 }

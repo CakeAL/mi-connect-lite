@@ -448,6 +448,232 @@ public final class ManagedNativeService: @unchecked Sendable {
     }
 }
 
+public struct MirrorStartOptions: Encodable, Sendable {
+    public let target: String?
+    public let deviceName: String
+    public let width: UInt32
+    public let height: UInt32
+    public let useAccount: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case target
+        case deviceName = "device_name"
+        case width
+        case height
+        case useAccount = "use_account"
+    }
+
+    public init(
+        target: String?,
+        deviceName: String,
+        width: UInt32 = 1080,
+        height: UInt32 = 2400,
+        useAccount: Bool = true
+    ) {
+        self.target = target
+        self.deviceName = deviceName
+        self.width = width
+        self.height = height
+        self.useAccount = useAccount
+    }
+}
+
+public enum MirrorCodec: UInt8, Sendable {
+    case h264 = 0
+    case hevc = 1
+}
+
+public enum MirrorMouseAction: Int32, Sendable {
+    case leftDown = 0
+    case leftUp = 1
+    case rightDown = 2
+    case rightUp = 3
+    case leftDoubleClick = 4
+    case move = 5
+    case wheelForward = 6
+    case wheelBackward = 7
+    case wheelLeft = 8
+    case wheelRight = 9
+}
+
+public enum MirrorTouchAction: Int32, Sendable {
+    case down = 0
+    case up = 1
+    case move = 2
+    case cancel = 3
+}
+
+public enum MirrorCommandType: Int32, Sendable {
+    case home = 0
+    case back = 1
+    case menu = 2
+}
+
+public enum MirrorStateEvent: Decodable, Sendable, Equatable {
+    case connecting
+    case awaitingPhoneConfirmation
+    case configured(sessionId: UInt64, screenId: UInt32, width: UInt32, height: UInt32, mirrorPort: UInt32, isLandscape: Bool)
+    case streaming(width: UInt32, height: UInt32, codec: String)
+    case stopped(reason: String)
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case sessionId = "session_id"
+        case screenId = "screen_id"
+        case width
+        case height
+        case mirrorPort = "mirror_port"
+        case isLandscape = "is_landscape"
+        case codec
+        case reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        switch kind {
+        case "connecting":
+            self = .connecting
+        case "awaiting_phone_confirmation":
+            self = .awaitingPhoneConfirmation
+        case "configured":
+            self = .configured(
+                sessionId: try container.decode(UInt64.self, forKey: .sessionId),
+                screenId: try container.decode(UInt32.self, forKey: .screenId),
+                width: try container.decode(UInt32.self, forKey: .width),
+                height: try container.decode(UInt32.self, forKey: .height),
+                mirrorPort: try container.decode(UInt32.self, forKey: .mirrorPort),
+                isLandscape: try container.decode(Bool.self, forKey: .isLandscape)
+            )
+        case "streaming":
+            self = .streaming(
+                width: try container.decode(UInt32.self, forKey: .width),
+                height: try container.decode(UInt32.self, forKey: .height),
+                codec: try container.decode(String.self, forKey: .codec)
+            )
+        case "stopped":
+            self = .stopped(reason: try container.decode(String.self, forKey: .reason))
+        default:
+            self = .stopped(reason: kind)
+        }
+    }
+}
+
+public final class ManagedMirrorSession: @unchecked Sendable {
+    private final class CallbackBox: @unchecked Sendable {
+        let onVideo: @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void
+        let onState: @Sendable (MirrorStateEvent) -> Void
+
+        init(
+            onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
+            onState: @escaping @Sendable (MirrorStateEvent) -> Void
+        ) {
+            self.onVideo = onVideo
+            self.onState = onState
+        }
+    }
+
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+    private var retainedBox: UnsafeMutableRawPointer?
+
+    public init(
+        options: MirrorStartOptions,
+        onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
+        onState: @escaping @Sendable (MirrorStateEvent) -> Void
+    ) throws {
+        let data = try JSONEncoder().encode(options)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw RustCoreError.invalidUtf8
+        }
+
+        let box = CallbackBox(onVideo: onVideo, onState: onState)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+        var errPtr: UnsafeMutablePointer<CChar>?
+
+        let videoCallback: McMirrorVideoCallback = { dataPtr, len, codecRaw, pts, hasPts, isKeyframe, userData in
+            guard let dataPtr, len > 0, let userData else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
+            let bytes = Data(bytes: dataPtr, count: Int(len))
+            let codec = MirrorCodec(rawValue: codecRaw) ?? .h264
+            box.onVideo(bytes, codec, hasPts ? pts : nil, isKeyframe)
+        }
+
+        let stateCallback: McMirrorStateCallback = { stateJsonPtr, userData in
+            guard let stateJsonPtr, let userData else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
+            let jsonText = String(cString: stateJsonPtr)
+            guard let raw = jsonText.data(using: .utf8),
+                  let event = try? JSONDecoder().decode(MirrorStateEvent.self, from: raw)
+            else { return }
+            box.onState(event)
+        }
+
+        let created = json.withCString { cStr in
+            mc_mirror_start(cStr, videoCallback, stateCallback, boxPtr, &errPtr)
+        }
+        if let errMsg = RustCore.decodeErrorEnvelope(errPtr) {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            throw RustCoreError.remote(errMsg)
+        }
+        guard let created else {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            throw RustCoreError.nullPointer
+        }
+        self.handle = created
+        self.retainedBox = boxPtr
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func sendMouse(action: MirrorMouseAction, x: Int32, y: Int32, scrollDelta: Int32 = 0) {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return }
+        _ = mc_mirror_send_mouse(ptr, action.rawValue, x, y, scrollDelta)
+    }
+
+    public func sendTouch(action: MirrorTouchAction, x: Int32, y: Int32) {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return }
+        _ = mc_mirror_send_touch(ptr, action.rawValue, x, y)
+    }
+
+    public func sendCommand(_ command: MirrorCommandType, down: Bool) {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return }
+        _ = mc_mirror_send_command(ptr, command.rawValue, down)
+    }
+
+    public func sendKey(code: Int32, meta: Int32, down: Bool, text: String? = nil) {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return }
+        if let text {
+            text.withCString { cStr in
+                _ = mc_mirror_send_key(ptr, code, meta, down, cStr)
+            }
+        } else {
+            _ = mc_mirror_send_key(ptr, code, meta, down, nil)
+        }
+    }
+
+    public func stop() {
+        let taken: (OpaquePointer?, UnsafeMutableRawPointer?) = lock.withLock {
+            let pair = (handle, retainedBox)
+            handle = nil
+            retainedBox = nil
+            return pair
+        }
+        if let handlePtr = taken.0 {
+            mc_mirror_stop(handlePtr)
+        }
+        if let boxPtr = taken.1 {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+        }
+    }
+}
+
 /// Expands dropped file/directory URLs into concrete regular files suitable for sending.
 public func expandDroppedFileURLs(_ urls: [URL], maxFiles: Int = 200) -> [URL] {
     let fm = FileManager.default
