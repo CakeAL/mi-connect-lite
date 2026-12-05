@@ -117,8 +117,13 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var isServiceTransitioning = false
     @Published public private(set) var isConnectingClipboard = false
     @Published public private(set) var userDisconnectedClipboard = false
+    @Published public private(set) var updateState: UpdateCheckState = .idle
     @Published public var bannerMessage: String?
     @Published public var bannerIsError = false
+
+    public var appVersion: String {
+        AppMetadata.currentVersion
+    }
 
     private var service: ManagedNativeService?
     private var pollTask: Task<Void, Never>?
@@ -581,6 +586,27 @@ public final class AppModel: ObservableObject {
     public func showBanner(_ text: String, isError: Bool) {
         bannerMessage = text
         bannerIsError = isError
+    }
+
+    public func openGitHubRepository() {
+        NSWorkspace.shared.open(AppMetadata.githubRepoURL)
+    }
+
+    public func openURL(_ url: URL) {
+        NSWorkspace.shared.open(url)
+    }
+
+    public func checkForUpdates() {
+        if case .checking = updateState {
+            return
+        }
+        let version = appVersion
+        updateState = .checking
+        Task { [weak self] in
+            let result = await UpdateChecker.checkLatestRelease(currentVersion: version)
+            guard let self else { return }
+            self.updateState = result
+        }
     }
 
     private func maybeAutoConnectClipboard() {

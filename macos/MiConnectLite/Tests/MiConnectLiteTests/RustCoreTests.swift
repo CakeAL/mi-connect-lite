@@ -107,3 +107,35 @@ func menuBarTemplateIconHasExpectedSizeAndTemplateFlag() {
     #expect(sending.isTemplate)
     #expect(sending.size == NSSize(width: 18, height: 18))
 }
+
+@Test
+func semanticVersionComparisonHandlesPrefixesAndMultiDigitNumbers() {
+    #expect(compareSemanticVersions("0.1.0", "v0.1.0") == .orderedSame)
+    #expect(compareSemanticVersions("v0.2.0", "0.1.0") == .orderedDescending)
+    #expect(compareSemanticVersions("v0.10.0", "v0.2.0") == .orderedDescending)
+    #expect(compareSemanticVersions("0.1.0", "0.1.1") == .orderedAscending)
+    #expect(compareSemanticVersions("v0.1.1-beta.1", "0.1.0") == .orderedDescending)
+}
+
+@Test
+func githubReleaseDecodesTagAndUrl() throws {
+    let sample = """
+    {
+      "tag_name": "v0.2.0",
+      "name": "MiConnectLite 0.2.0",
+      "html_url": "https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.2.0",
+      "published_at": "2026-12-05T12:00:00Z"
+    }
+    """
+    let release = try JSONDecoder().decode(GitHubRelease.self, from: Data(sample.utf8))
+    #expect(release.tagName == "v0.2.0")
+    #expect(release.name == "MiConnectLite 0.2.0")
+    #expect(release.htmlUrl == "https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.2.0")
+}
+
+@Test
+func appMetadataDefaultsToVersion010() {
+    #expect(AppMetadata.fallbackVersion == "0.1.0")
+    #expect(AppMetadata.currentVersion == "0.1.0")
+    #expect(AppMetadata.githubRepoURL.absoluteString == "https://github.com/CakeAL/mi-connect-lite")
+}

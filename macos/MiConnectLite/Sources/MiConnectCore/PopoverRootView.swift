@@ -640,6 +640,10 @@ public struct PopoverRootView: View {
 
                 Divider()
 
+                aboutSection
+
+                Divider()
+
                 HStack {
                     Button("查看运行日志") {
                         appModel.openLogFile()
@@ -655,6 +659,102 @@ public struct PopoverRootView: View {
             }
             .font(.system(size: 12))
             .padding(14)
+        }
+    }
+
+    private var aboutSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("关于")
+                .font(.system(size: 12, weight: .semibold))
+
+            HStack(spacing: 10) {
+                AppBrandIconView(size: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("MiConnectLite")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("v\(appModel.appVersion)")
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    Text("轻量原生小米互联客户端（Rust + SwiftUI）")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    appModel.openGitHubRepository()
+                } label: {
+                    Label("GitHub", systemImage: "arrow.up.right.square")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    appModel.checkForUpdates()
+                } label: {
+                    HStack(spacing: 5) {
+                        if case .checking = appModel.updateState {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text("检查更新")
+                    }
+                    .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appModel.updateState == .checking)
+
+                Spacer()
+            }
+
+            updateStatusView
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusView: some View {
+        switch appModel.updateState {
+        case .idle:
+            EmptyView()
+        case .checking:
+            Text("正在从 GitHub 检查更新…")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        case let .upToDate(current, latest):
+            Text(
+                latest == nil
+                    ? "当前版本 v\(current)（GitHub 暂未发布正式 Release）"
+                    : "已是最新版本（v\(current)）"
+            )
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+        case let .updateAvailable(latest, url, _):
+            HStack(spacing: 6) {
+                Text("发现新版本 \(latest)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.green)
+                Spacer()
+                Button("前往下载") {
+                    appModel.openURL(url)
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 10, weight: .medium))
+            }
+        case let .failed(message):
+            Text(message)
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+                .lineLimit(2)
         }
     }
 
