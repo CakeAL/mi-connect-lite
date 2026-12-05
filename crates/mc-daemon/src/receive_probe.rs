@@ -1,6 +1,7 @@
 //! Native-share discovery, phone-initiated physical link, and end-to-end
 //! native `miLyraShareTransfer` / `miexpress` file receiving.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -240,9 +241,11 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
     stop: &std::sync::atomic::AtomicBool,
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
+    const MAX_CONCURRENT_LINKS: usize = 16;
+
     let started = Instant::now();
     let mut last_clip_poll = Instant::now();
-    let mut link: Option<Link> = None;
+    let mut links: HashMap<SocketAddr, Link> = HashMap::new();
     let mut summary = LoopSummary::default();
     let mut buffer = [0; 4096];
     while options
@@ -254,88 +257,97 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
             let _ = resp.announce_if_due();
             let _ = resp.poll();
         }
-        if let Some(session) = &mut link {
-            let now = super::link_tick(started);
+        let now = super::link_tick(started);
+        let should_poll_clip = last_clip_poll.elapsed() >= CLIPBOARD_POLL_INTERVAL;
+        let clip_pkt = if should_poll_clip {
+            last_clip_poll = Instant::now();
+            let any_clip_ready = links.values().any(|session| {
+                session.mesh.as_ref().is_some_and(|m| m.synced)
+                    || session.channel_sockets.iter().any(|ch| {
+                        ch.service_kind == ServiceKind::Clipboard
+                            && ch.negotiated
+                            && ch.remote.is_some()
+                    })
+            });
+            if any_clip_ready
+                && let Some(bridge) = clipboard.as_deref_mut()
+                && let Ok(Some(pkt)) = bridge.poll_local()
+            {
+                Some(pkt)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut expired = Vec::new();
+        for (&remote, session) in &mut links {
             let channel_active =
                 session.poll_channel_socket(now, clipboard.as_deref_mut(), on_event);
             if channel_active {
                 session.last_seen = Instant::now();
             }
-            if let Some(ch) = &mut session.channel_socket
-                && !ch.received_files.is_empty()
-            {
-                if let Some(cb) = on_event {
-                    for file in &ch.received_files {
-                        let filename = file
-                            .path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("file")
-                            .to_owned();
-                        cb(crate::NativeEvent::FileReceived {
-                            stream_id: file.stream_id,
-                            path: file.path.display().to_string(),
-                            filename,
-                            bytes: file.bytes,
-                            sha256_hex: hex_digest(&file.sha256),
-                        });
+            for ch in &mut session.channel_sockets {
+                if !ch.received_files.is_empty() {
+                    if let Some(cb) = on_event {
+                        for file in &ch.received_files {
+                            let filename = file
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_owned();
+                            cb(crate::NativeEvent::FileReceived {
+                                stream_id: file.stream_id,
+                                path: file.path.display().to_string(),
+                                filename,
+                                bytes: file.bytes,
+                                sha256_hex: hex_digest(&file.sha256),
+                            });
+                        }
                     }
+                    summary.saved_total += ch.received_files.len();
+                    ch.received_files.clear();
                 }
-                summary.saved_total += ch.received_files.len();
-                ch.received_files.clear();
             }
-            if last_clip_poll.elapsed() >= CLIPBOARD_POLL_INTERVAL {
-                last_clip_poll = Instant::now();
-                let mesh_ready = session.mesh.as_ref().is_some_and(|m| m.synced);
-                let clip_channel_ready = session.channel_socket.as_ref().is_some_and(|ch| {
-                    ch.service_kind == ServiceKind::Clipboard
-                        && ch.negotiated
-                        && ch.remote.is_some()
-                });
-                if (mesh_ready || clip_channel_ready)
-                    && let Some(bridge) = clipboard.as_deref_mut()
-                    && let Ok(Some(pkt)) = bridge.poll_local()
+            if let Some(pkt) = &clip_pkt {
+                if let Some(mesh) = &mut session.mesh
+                    && mesh.synced
+                    && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
                 {
-                    if let Some(mesh) = &mut session.mesh
-                        && mesh.synced
-                        && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
-                    {
-                        let payload = encode_message_center_clipboard(mesh.mc_seq, &msg);
-                        mesh.mc_seq = mesh.mc_seq.wrapping_add(1) & 0x0f;
-                        let mut body = vec![mesh.peer_seq, 1];
-                        if let Ok(sealed) = mesh.key.seal(&payload) {
-                            body.extend_from_slice(&sealed);
-                            let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-                            match session.endpoint.send_datagrams(&packet, now) {
-                                Ok(dgrams) => match send(socket, session.remote, dgrams) {
-                                    Ok(()) => {
-                                        if let Some(cb) = on_event {
-                                            cb(crate::NativeEvent::ClipboardSent {
-                                                sequence: pkt.sequence,
-                                                channel: "mesh".to_owned(),
-                                            });
-                                        }
+                    let payload = encode_message_center_clipboard(mesh.mc_seq, &msg);
+                    mesh.mc_seq = mesh.mc_seq.wrapping_add(1) & 0x0f;
+                    let mut body = vec![mesh.peer_seq, 1];
+                    if let Ok(sealed) = mesh.key.seal(&payload) {
+                        body.extend_from_slice(&sealed);
+                        let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+                        match session.endpoint.send_datagrams(&packet, now) {
+                            Ok(dgrams) => match send(socket, session.remote, dgrams) {
+                                Ok(()) => {
+                                    if let Some(cb) = on_event {
+                                        cb(crate::NativeEvent::ClipboardSent {
+                                            sequence: pkt.sequence,
+                                            channel: "mesh".to_owned(),
+                                        });
                                     }
-                                    Err(error) => {
-                                        eprintln!(
-                                            "-> failed to push mesh clipboard update: {error}"
-                                        );
-                                    }
-                                },
-                                Err(error) => {
-                                    eprintln!(
-                                        "-> failed to segment mesh clipboard update: {error}"
-                                    );
                                 }
+                                Err(error) => {
+                                    eprintln!("-> failed to push mesh clipboard update: {error}");
+                                }
+                            },
+                            Err(error) => {
+                                eprintln!("-> failed to segment mesh clipboard update: {error}");
                             }
                         }
                     }
-                    if let Some(ch) = &mut session.channel_socket
-                        && ch.service_kind == ServiceKind::Clipboard
+                }
+                for ch in &mut session.channel_sockets {
+                    if ch.service_kind == ServiceKind::Clipboard
                         && ch.negotiated
                         && let Some(peer) = ch.remote
                     {
-                        match ch.send_clip_packet(peer, now, &pkt) {
+                        match ch.send_clip_packet(peer, now, pkt) {
                             Ok(()) => {
                                 if let Some(cb) = on_event {
                                     cb(crate::NativeEvent::ClipboardSent {
@@ -354,14 +366,19 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
             if session.last_seen.elapsed() >= IDLE_TIMEOUT
                 || session.flush(socket, started).is_err()
             {
-                if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::PeerDisconnected {
-                        peer_did: session.peer_did.clone(),
-                    });
-                }
-                link = None;
+                expired.push(remote);
             }
         }
+        for remote in expired {
+            if let Some(removed) = links.remove(&remote)
+                && let Some(cb) = on_event
+            {
+                cb(crate::NativeEvent::PeerDisconnected {
+                    peer_did: removed.peer_did,
+                });
+            }
+        }
+
         let (length, from) = match socket.recv_from(&mut buffer) {
             Ok(packet) => packet,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -369,41 +386,13 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
             }
             Err(error) => return Err(error.into()),
         };
-        if options.phone.is_some_and(|phone| from.ip() != phone)
-            || link
-                .as_ref()
-                .is_some_and(|session| from.ip() != session.remote.ip())
-        {
+        if options.phone.is_some_and(|phone| from.ip() != phone) {
             continue;
         }
         let datagram = &buffer[..length];
         let now = super::link_tick(started);
 
-        if let Some(session) = link.as_mut().filter(|session| session.remote == from) {
-            let messages = match session.endpoint.receive(datagram, now) {
-                Ok(messages) => messages,
-                Err(error) => {
-                    eprintln!("<- ignored an invalid transport packet from {from}: {error}");
-                    continue;
-                }
-            };
-            for message in messages {
-                summary.control += u32::from(session.handle_message(
-                    socket,
-                    now,
-                    &message,
-                    options.name,
-                    options.offer_mode,
-                    &options.inbox_dir,
-                    options.auto_accept,
-                    options.identity_bundle.as_ref(),
-                    clipboard.as_deref_mut(),
-                    on_event,
-                )?);
-            }
-            session.last_seen = Instant::now();
-            session.flush(socket, started)?;
-        } else if let Some((mut endpoint, hello)) = incoming_hello(datagram, now) {
+        if let Some((mut endpoint, hello)) = incoming_hello(datagram, now) {
             summary.greeted += 1;
             println!(
                 "<- phone initiated hello from {from} (id {}, account {})",
@@ -432,16 +421,52 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                 from,
                 endpoint.send_datagrams(&response.to_bytes(), now)?,
             )?;
-            link = Some(Link {
-                endpoint,
-                remote: from,
-                peer_did: hello.device.device_id,
-                peer_account_hash: hello.device.account_hash,
-                last_seen: Instant::now(),
-                offer: OfferStage::Idle,
-                channel_socket: None,
-                mesh: None,
-            });
+            if links.len() >= MAX_CONCURRENT_LINKS
+                && !links.contains_key(&from)
+                && let Some(oldest) = links
+                    .iter()
+                    .min_by_key(|(_, link)| link.last_seen)
+                    .map(|(addr, _)| *addr)
+            {
+                links.remove(&oldest);
+            }
+            links.insert(
+                from,
+                Link {
+                    endpoint,
+                    remote: from,
+                    peer_did: hello.device.device_id,
+                    peer_account_hash: hello.device.account_hash,
+                    last_seen: Instant::now(),
+                    offer: OfferStage::Idle,
+                    channel_sockets: Vec::new(),
+                    mesh: None,
+                },
+            );
+        } else if let Some(session) = links.get_mut(&from) {
+            let messages = match session.endpoint.receive(datagram, now) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    eprintln!("<- ignored an invalid transport packet from {from}: {error}");
+                    continue;
+                }
+            };
+            for message in messages {
+                summary.control += u32::from(session.handle_message(
+                    socket,
+                    now,
+                    &message,
+                    options.name,
+                    options.offer_mode,
+                    &options.inbox_dir,
+                    options.auto_accept,
+                    options.identity_bundle.as_ref(),
+                    clipboard.as_deref_mut(),
+                    on_event,
+                )?);
+            }
+            session.last_seen = Instant::now();
+            let _ = session.flush(socket, started);
         }
     }
     Ok(summary)
@@ -461,7 +486,7 @@ struct Link {
     peer_account_hash: String,
     last_seen: Instant,
     offer: OfferStage,
-    channel_socket: Option<ChannelSocket>,
+    channel_sockets: Vec<ChannelSocket>,
     mesh: Option<MeshChannel>,
 }
 
@@ -680,7 +705,7 @@ impl ChannelSocket {
         };
         match payload {
             ChannelPayload::Bytes(express_bytes) => {
-                self.handle_express_control(peer, now, &express_bytes)?;
+                self.handle_express_control(peer, now, &express_bytes, on_event)?;
             }
             ChannelPayload::Message {
                 payload,
@@ -730,6 +755,7 @@ impl ChannelSocket {
         peer: SocketAddr,
         now: u32,
         bytes: &[u8],
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let frame = match ExpressFrame::decode(bytes) {
             Ok(frame) => frame,
@@ -757,7 +783,24 @@ impl ChannelSocket {
                     send.stream_id, filename, send.content_length, send.mime_type
                 );
                 if let Some(server) = &self.express_server {
-                    server.start_receive(send.stream_id, filename)?;
+                    if let Err(error) = server.start_receive(send.stream_id, filename) {
+                        eprintln!(
+                            "<- failed to start express receive stream {}: {error}",
+                            send.stream_id
+                        );
+                        if let Some(cb) = on_event {
+                            cb(crate::NativeEvent::FileReceiveFailed {
+                                stream_id: send.stream_id,
+                                error: error.to_string(),
+                            });
+                        }
+                        let end = StreamRcvEnd {
+                            stream_id: send.stream_id,
+                            result: -1,
+                        };
+                        self.send_express_frame(peer, now, &end.encode())?;
+                        return Ok(());
+                    }
                     let begin = StreamRcvBegin {
                         stream_id: send.stream_id,
                         mode: 2,
@@ -1078,7 +1121,7 @@ impl Link {
         let transaction = frame.sent_at;
         let current = std::mem::replace(&mut self.offer, OfferStage::Idle);
         let (next, label, reply) = match (current, frame.file_auth_request, &frame.account_pair) {
-            (OfferStage::Idle, _, _) if let Some(service) = offered_service(frame) => {
+            (_, _, _) if let Some(service) = offered_service(frame) => {
                 let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
                 let uid_feature = identity_bundle
                     .filter(|b| self.peer_account_hash.eq_ignore_ascii_case(&b.uid_hash_hex))
@@ -1185,7 +1228,7 @@ impl Link {
                 OfferStage::WaitingStatus {
                     transaction: expected,
                     peer_seq,
-                    service: ServiceKind::Mesh,
+                    service,
                 },
                 None,
                 None,
@@ -1193,9 +1236,9 @@ impl Link {
                 OfferStage::WaitingStatus {
                     transaction: expected,
                     peer_seq,
-                    service: ServiceKind::Mesh,
+                    service,
                 },
-                "signed-out fallback for mesh auth",
+                "signed-out fallback for cached-session auth",
                 announce::build_file_signed_out_response(transaction),
             ),
             (
@@ -1216,7 +1259,12 @@ impl Link {
                 announce::build_file_signed_out_response(transaction),
             ),
             (
-                OfferStage::WaitingKey {
+                OfferStage::WaitingStatus {
+                    transaction: expected,
+                    peer_seq,
+                    service,
+                }
+                | OfferStage::WaitingKey {
                     transaction: expected,
                     peer_seq,
                     service,
@@ -1310,6 +1358,7 @@ impl Link {
                         let (channel_socket, reply) = open_channel_socket(
                             &key,
                             &request,
+                            peer_seq,
                             service,
                             mode == OfferMode::ReceiveFiles,
                             auto_accept,
@@ -1321,11 +1370,13 @@ impl Link {
                             self.endpoint.send_datagrams(&reply, now)?,
                         )?;
                         println!(
-                            "-> protected channel response ({:?}), listening on UDP {}",
+                            "-> protected channel response ({:?}, peer_seq={peer_seq}), listening on UDP {}",
                             channel_socket.service_kind,
                             channel_socket.socket.local_addr()?.port()
                         );
-                        self.channel_socket = Some(channel_socket);
+                        self.channel_sockets.push(channel_socket);
+                        self.offer = OfferStage::Idle;
+                        return Ok(());
                     }
                     _ => {}
                 }
@@ -1370,19 +1421,35 @@ impl Link {
     fn poll_channel_socket<P: Pasteboard>(
         &mut self,
         now: u32,
-        clipboard: Option<&mut ClipboardBridge<P>>,
+        mut clipboard: Option<&mut ClipboardBridge<P>>,
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> bool {
-        if let Some(socket) = &mut self.channel_socket {
-            match socket.poll(self.remote.ip(), now, clipboard, on_event) {
-                Ok(active) => return active,
+        let mut any_active = false;
+        let mut idx = 0;
+        while idx < self.channel_sockets.len() {
+            match self.channel_sockets[idx].poll(
+                self.remote.ip(),
+                now,
+                clipboard.as_deref_mut(),
+                on_event,
+            ) {
+                Ok(active) => {
+                    any_active |= active;
+                    idx += 1;
+                }
                 Err(error) => {
                     eprintln!("<- channel socket: {error}");
-                    self.channel_socket = None;
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::FileReceiveFailed {
+                            stream_id: 0,
+                            error: error.to_string(),
+                        });
+                    }
+                    self.channel_sockets.remove(idx);
                 }
             }
         }
-        false
+        any_active
     }
 }
 
@@ -1474,6 +1541,7 @@ fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> Prote
 fn open_channel_socket(
     key: &RecordKey,
     request: &PortRequest,
+    peer_seq: u8,
     service_kind: ServiceKind,
     receive_files: bool,
     auto_accept: bool,
@@ -1491,7 +1559,7 @@ fn open_channel_socket(
         socket.local_addr()?.port(),
         &random,
     );
-    let mut body = vec![1, 1];
+    let mut body = vec![peer_seq, 1];
     body.extend_from_slice(&key.seal(&plaintext)?);
     let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
     let channel = ChannelSocket {
@@ -1698,7 +1766,7 @@ mod tests {
             peer_account_hash: "0000".to_owned(),
             last_seen: Instant::now(),
             offer: OfferStage::Idle,
-            channel_socket: None,
+            channel_sockets: Vec::new(),
             mesh: None,
         };
 
@@ -2034,6 +2102,164 @@ mod tests {
         // 12. Verify saved file content on disk matches byte-for-byte!
         let saved = inbox.join("sunset.jpg");
         assert_eq!(std::fs::read(&saved).unwrap(), file_bytes);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn handles_seq2_offer_and_cached_credential_fallback_for_file_transfer() {
+        let inbox = std::env::temp_dir().join(format!("mcl-seq2-recv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inbox);
+        std::fs::create_dir_all(&inbox).unwrap();
+
+        let mac_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mac_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let phone_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let phone_addr = phone_sock.local_addr().unwrap();
+
+        let mut link = Link {
+            endpoint: Endpoint::new(),
+            remote: phone_addr,
+            peer_did: "12345678".to_owned(),
+            peer_account_hash: "0000".to_owned(),
+            last_seen: Instant::now(),
+            offer: OfferStage::Idle,
+            channel_sockets: Vec::new(),
+            mesh: None,
+        };
+
+        let mut phone_ep = Endpoint::new();
+        let mut buf = [0_u8; 4096];
+        let mut now = 20_u32;
+
+        let mut pump = |payload: &[u8], now: &mut u32| -> Vec<Message> {
+            *now += 10;
+            for dgram in phone_ep.send_datagrams(payload, *now).unwrap() {
+                for msg in link.endpoint.receive(&dgram, *now).unwrap() {
+                    link.handle_message::<MacPasteboard>(
+                        &mac_sock,
+                        *now,
+                        &msg,
+                        "Mac",
+                        OfferMode::ReceiveFiles,
+                        &inbox,
+                        true,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                }
+            }
+            let mut replies = Vec::new();
+            while let Ok((n, _)) = phone_sock.recv_from(&mut buf) {
+                replies.extend(phone_ep.receive(&buf[..n], *now).unwrap());
+            }
+            replies
+        };
+
+        let wrap_cat_body = |seq: u64, tx_id: u64, five: &[u8]| -> Vec<u8> {
+            let mut body = mc_proto::pb::Encoder::new();
+            body.varint(1, seq)
+                .varint(2, 1)
+                .varint(3, tx_id)
+                .bytes(5, five);
+            let mut first = mc_proto::pb::Encoder::new();
+            first.bytes(1, body.as_slice());
+            let mut outer = mc_proto::pb::Encoder::new();
+            outer.bytes(2, first.as_slice());
+            let outer = outer.into_vec();
+            let mut msg = vec![announce::KIND, announce::VERSION];
+            let total = 4 + outer.len();
+            msg.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
+            msg.extend_from_slice(&outer);
+            msg
+        };
+
+        // Offer with sequence = 2 (e.g. after 00150323 mesh occupied seq = 1).
+        let tx = 98_765_432_u64;
+        let offer_seq2 = {
+            let mut service = mc_proto::pb::Encoder::new();
+            service
+                .varint(1, 15_000)
+                .varint(2, announce::TRUST_LEVEL_EVERY_ONE)
+                .varint(3, 35)
+                .text(4, "com.xiaomi.hyperConnect:miLyraShareTransfer");
+            let mut five = mc_proto::pb::Encoder::new();
+            five.varint(1, 5).bytes(6, service.as_slice());
+            wrap_cat_body(2, tx, five.as_slice())
+        };
+        let replies = pump(&offer_seq2, &mut now);
+        assert_eq!(Announcement::parse(&replies[0].bytes).unwrap().category, 5);
+
+        // Phone first sends a cached-credential category=6 frame without file_auth_request or account_pair.
+        let cached_probe = {
+            let mut five = mc_proto::pb::Encoder::new();
+            five.varint(1, 6);
+            wrap_cat_body(2, tx, five.as_slice())
+        };
+        let replies = pump(&cached_probe, &mut now);
+        assert_eq!(
+            Announcement::parse(&replies[0].bytes)
+                .unwrap()
+                .file_auth_response,
+            Some(announce::FileAuthResponse::Status(203))
+        );
+
+        // Phone proceeds with ECDH key exchange, logical connection, and ACK.
+        let phone_key = DeviceKey::generate();
+        let phone_random = [0x4b_u8; 32];
+        let replies = pump(
+            &announce::build_file_key_request(&phone_random, &phone_key.public_point(), tx),
+            &mut now,
+        );
+        let peer_pub = match Announcement::parse(&replies[0].bytes)
+            .unwrap()
+            .file_auth_response
+        {
+            Some(announce::FileAuthResponse::Key(k)) => k,
+            other => panic!("expected key response, got {other:?}"),
+        };
+        let key = RecordKey::finish_initiator(&phone_key, &phone_random, &peer_pub).unwrap();
+
+        let port_req = PortRequest {
+            peer_channel: 9,
+            transport_key: [0x55; 32],
+            initiator_random: vec![0x66; 32],
+        };
+        let logi_req = ConnectionRequest {
+            service: "com.xiaomi.hyperConnect:miLyraShareTransfer".to_owned(),
+            private_data: port_req.to_user_info(0),
+        }
+        .encode();
+        let _ = pump(
+            &announce::wrap_protected(tx, &key.seal(&logi_req).unwrap()),
+            &mut now,
+        );
+        let replies = pump(
+            &announce::wrap_protected(tx, &key.seal(&logical::response_ack(0)).unwrap()),
+            &mut now,
+        );
+        let (env, _) = Envelope::parse(&replies[0].bytes).unwrap();
+        assert_eq!(
+            env.body[0], 2,
+            "PortResponse must route back on peer_seq=2, got {}",
+            env.body[0]
+        );
+
+        // A second offer on the same primary link must immediately advance without dropping.
+        let tx2 = tx + 1;
+        let offer2 =
+            announce::build_service_offer("com.xiaomi.hyperConnect:miLyraShareTransfer", tx2);
+        let replies2 = pump(&offer2, &mut now);
+        assert_eq!(Announcement::parse(&replies2[0].bytes).unwrap().category, 5);
+        assert_eq!(link.channel_sockets.len(), 1);
+        assert!(matches!(link.offer, OfferStage::WaitingStatus { .. }));
         let _ = std::fs::remove_dir_all(&inbox);
     }
 }

@@ -609,65 +609,78 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
     // mesh link directly (used by HyperOS phones for topic.name:universalClipboard).
     // Fall back to the com.milink.service:universalClipboard secondary channel for
     // mcl-to-mcl peers or non-same-account sessions.
-    if let Some(bundle) = &options.identity_bundle
-        && let Ok((mut primary, mut mesh)) = open_mesh_initiator(
+    if let Some(bundle) = &options.identity_bundle {
+        match open_mesh_initiator(
             options.identity,
             &options.name,
             options.peer,
             bundle,
             started,
             handshake_deadline,
-        )
-    {
-        println!(
-            "Connected native same-account clipboard mesh (00150323) to {} (Ctrl-C to stop)",
-            options.peer
-        );
-        if let Some(cb) = on_event {
-            cb(crate::NativeEvent::MeshSynced {
-                peer_did: mesh.peer_did.clone(),
-            });
-        }
-        let mut last_poll = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        while options
-            .duration
-            .is_none_or(|limit| started.elapsed() < limit)
-            && !stop.load(Ordering::Relaxed)
-        {
-            for msg in primary.tick()? {
-                if let Err(error) = mesh.handle_message(
-                    &mut primary,
-                    &msg,
-                    &options.name,
-                    Some(bundle),
-                    &mut bridge,
-                    on_event,
-                ) {
-                    eprintln!("<- mesh 00150323 error: {error}");
+        ) {
+            Ok((mut primary, mut mesh)) => {
+                println!(
+                    "Connected native same-account clipboard mesh (00150323) to {} (Ctrl-C to stop)",
+                    options.peer
+                );
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::MeshSynced {
+                        peer_did: mesh.peer_did.clone(),
+                    });
                 }
-            }
-            if last_poll.elapsed() >= Duration::from_millis(200) {
-                last_poll = Instant::now();
-                if let Ok(Some(pkt)) = bridge.poll_local()
-                    && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
+                let mut last_poll = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
+                while options
+                    .duration
+                    .is_none_or(|limit| started.elapsed() < limit)
+                    && !stop.load(Ordering::Relaxed)
                 {
-                    mesh.send_clipboard_broadcast(&mut primary, &msg)?;
-                    if let Some(cb) = on_event {
-                        cb(crate::NativeEvent::ClipboardSent {
-                            sequence: pkt.sequence,
-                            channel: "mesh".to_owned(),
-                        });
+                    for msg in primary.tick()? {
+                        if let Err(error) = mesh.handle_message(
+                            &mut primary,
+                            &msg,
+                            &options.name,
+                            Some(bundle),
+                            &mut bridge,
+                            on_event,
+                        ) {
+                            eprintln!("<- mesh 00150323 error: {error}");
+                        }
                     }
-                    println!(
-                        "-> pushed local clipboard via 00150323 MessageCenter (seq {})",
-                        pkt.sequence
-                    );
+                    if primary.last_ping.elapsed() >= Duration::from_secs(15) {
+                        primary.send_keepalive_ping()?;
+                    }
+                    if primary.last_rx.elapsed() >= Duration::from_secs(45) {
+                        return Err("clipboard mesh peer keepalive timed out".into());
+                    }
+                    if last_poll.elapsed() >= Duration::from_millis(200) {
+                        last_poll = Instant::now();
+                        if let Ok(Some(pkt)) = bridge.poll_local()
+                            && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
+                        {
+                            mesh.send_clipboard_broadcast(&mut primary, &msg)?;
+                            if let Some(cb) = on_event {
+                                cb(crate::NativeEvent::ClipboardSent {
+                                    sequence: pkt.sequence,
+                                    channel: "mesh".to_owned(),
+                                });
+                            }
+                            println!(
+                                "-> pushed local clipboard via 00150323 MessageCenter (seq {})",
+                                pkt.sequence
+                            );
+                        }
+                    }
                 }
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!(
+                    "<- mesh 00150323 open failed ({error}); falling back to service channel"
+                );
             }
         }
-        return Ok(());
     }
 
     let (mut primary, mut channel) = negotiate_service_channel(
@@ -715,6 +728,12 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
             ) {
                 eprintln!("<- mesh 00150323 error: {error}");
             }
+        }
+        if primary.last_ping.elapsed() >= Duration::from_secs(15) {
+            primary.send_keepalive_ping()?;
+        }
+        if primary.last_rx.elapsed() >= Duration::from_secs(45) {
+            return Err("clipboard channel peer keepalive timed out".into());
         }
         for raw in channel.poll_raw()? {
             if let Some(ChannelPayload::Message {
@@ -1196,7 +1215,9 @@ pub(crate) fn build_mesh_reply_sync_frame(
 
 fn encode_service_info(app_name: &str, service_name: &str) -> Vec<u8> {
     let mut svc = mc_proto::pb::Encoder::new();
-    svc.text(1, app_name).text(2, service_name).varint(4, 1);
+    // HyperOS `ServiceInfoFrame`: field 1 = service_name, field 2 = app_name,
+    // registered in DevRepo under key `app_name:service_name`.
+    svc.text(1, service_name).text(2, app_name).varint(4, 1);
     svc.into_vec()
 }
 
@@ -1543,19 +1564,32 @@ struct PrimaryClient {
     endpoint: Endpoint,
     started: Instant,
     queued: Vec<Message>,
+    last_rx: Instant,
+    last_ping: Instant,
 }
 
 impl PrimaryClient {
     fn open(peer: SocketAddr, started: Instant) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(POLL_INTERVAL))?;
+        let now = Instant::now();
         Ok(Self {
             socket,
             peer,
             endpoint: Endpoint::new(),
             started,
             queued: Vec::new(),
+            last_rx: now,
+            last_ping: now,
         })
+    }
+
+    fn send_keepalive_ping(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let own = self.endpoint.take_counter();
+        let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(own));
+        self.send(&ping)?;
+        self.last_ping = Instant::now();
+        Ok(())
     }
 
     fn take_queued(&mut self) -> Vec<Message> {
@@ -1585,6 +1619,7 @@ impl PrimaryClient {
         let mut buf = [0_u8; 4096];
         match self.socket.recv_from(&mut buf) {
             Ok((len, from)) if from == self.peer => {
+                self.last_rx = Instant::now();
                 let messages = self.endpoint.receive(&buf[..len], now)?;
                 for dgram in self.endpoint.flush_datagrams(now)? {
                     self.socket.send_to(&dgram, self.peer)?;
@@ -2361,5 +2396,20 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         client_handle.join().unwrap();
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn encode_service_info_matches_hyperos_field_order() {
+        let encoded = encode_service_info("com.milink.service", "universalClipboard");
+        let fields = mc_proto::pb::decode(&encoded).unwrap();
+        assert_eq!(
+            mc_proto::pb::text(&fields, 1).as_deref(),
+            Some("universalClipboard")
+        );
+        assert_eq!(
+            mc_proto::pb::text(&fields, 2).as_deref(),
+            Some("com.milink.service")
+        );
+        assert_eq!(mc_proto::pb::varint(&fields, 4), Some(1));
     }
 }
