@@ -9,6 +9,7 @@ members = [
     "crates/mc-express",
     "crates/mc-clipboard",
     "crates/mc-ble",
+    "crates/mc-mirror",
     "crates/mc-hyperconnect",
     "crates/mc-daemon",
     "crates/mc-ffi",
@@ -31,6 +32,7 @@ mc-channel = { path = "crates/mc-channel" }
 mc-express = { path = "crates/mc-express" }
 mc-clipboard = { path = "crates/mc-clipboard" }
 mc-ble = { path = "crates/mc-ble" }
+mc-mirror = { path = "crates/mc-mirror" }
 mc-hyperconnect = { path = "crates/mc-hyperconnect" }
 mc-daemon = { path = "crates/mc-daemon" }
 

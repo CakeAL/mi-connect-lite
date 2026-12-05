@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mc_daemon::NativeEvent;
 use mc_daemon::config::Config;
+use mc_daemon::native_mirror::{MirrorController, MirrorInputCommand, MirrorOptions};
 use mc_daemon::native_send::{SendOptions, discover_peer, discover_peers, send_files};
 use mc_daemon::receive_probe::{
     OfferMode, ReceiveOptions, ServiceCommand, run_with_stop_and_commands,
@@ -41,6 +42,11 @@ pub struct McServiceHandle {
     state: Arc<Mutex<ServiceState>>,
     events: Arc<Mutex<VecDeque<NativeEvent>>>,
     cmd_tx: Mutex<Sender<ServiceCommand>>,
+}
+
+/// Opaque handle owning a native `PhoneMirror` (秒享桌面) worker session.
+pub struct McMirrorHandle {
+    controller: MirrorController,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +97,28 @@ impl ServiceState {
             last_error: self.last_error.clone(),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct MirrorStartRequest {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default = "default_device_name")]
+    device_name: String,
+    #[serde(default = "default_mirror_width")]
+    width: u32,
+    #[serde(default = "default_mirror_height")]
+    height: u32,
+    #[serde(default = "default_true")]
+    use_account: bool,
+}
+
+fn default_mirror_width() -> u32 {
+    1080
+}
+
+fn default_mirror_height() -> u32 {
+    2400
 }
 
 #[derive(Debug, Serialize)]
@@ -602,6 +630,79 @@ fn service_push_clipboard_text_value(
     Ok(json!(true))
 }
 
+fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
+    let req: MirrorStartRequest =
+        serde_json::from_str(raw).map_err(|e| format!("invalid mirror options JSON: {e}"))?;
+    let (identity, identity_bundle) = resolve_local_identity(req.use_account)?;
+    let peer: SocketAddr = match req
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(spec) => match spec.parse::<SocketAddr>() {
+            Ok(addr) => addr,
+            Err(_) => {
+                discover_peer(identity, Some(spec), Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?
+                    .1
+            }
+        },
+        None => {
+            discover_peer(identity, None, Duration::from_secs(5))
+                .map_err(|e| e.to_string())?
+                .1
+        }
+    };
+    Ok(MirrorOptions {
+        identity,
+        name: req.device_name,
+        peer,
+        identity_bundle,
+        width: req.width.max(360),
+        height: req.height.max(640),
+        duration: None,
+    })
+}
+
+fn map_mouse_action(action: i32) -> Option<mc_mirror::wire::MouseAction> {
+    use mc_mirror::wire::MouseAction;
+    match action {
+        0 => Some(MouseAction::LeftDown),
+        1 => Some(MouseAction::LeftUp),
+        2 => Some(MouseAction::RightDown),
+        3 => Some(MouseAction::RightUp),
+        4 => Some(MouseAction::LeftDoubleClick),
+        5 => Some(MouseAction::Move),
+        6 => Some(MouseAction::WheelForward),
+        7 => Some(MouseAction::WheelBackward),
+        8 => Some(MouseAction::WheelLeft),
+        9 => Some(MouseAction::WheelRight),
+        _ => None,
+    }
+}
+
+fn map_touch_action(action: i32) -> Option<mc_mirror::wire::TouchAction> {
+    use mc_mirror::wire::TouchAction;
+    match action {
+        0 => Some(TouchAction::Down),
+        1 => Some(TouchAction::Up),
+        2 => Some(TouchAction::Move),
+        3 => Some(TouchAction::Cancel),
+        _ => None,
+    }
+}
+
+fn map_command_type(command_type: i32) -> Option<mc_mirror::wire::CommandType> {
+    use mc_mirror::wire::CommandType;
+    match command_type {
+        0 => Some(CommandType::Home),
+        1 => Some(CommandType::Back),
+        2 => Some(CommandType::Menu),
+        _ => None,
+    }
+}
+
 fn wrap_ok(value: &Value) -> String {
     json!({ "ok": value }).to_string()
 }
@@ -630,16 +731,48 @@ pub fn next_trace_id() -> u64 {
 
 #[allow(unsafe_code)]
 mod capi {
-    use std::ffi::{CStr, CString, c_char};
+    use std::ffi::{CStr, CString, c_char, c_void};
     use std::sync::atomic::Ordering;
 
     use super::{
-        McServiceHandle, account_logout_value, account_status_value, cert_enroll_value,
-        discover_peers_value, qr_login_poll_value, qr_login_start_value, run_json,
-        send_files_value, service_connect_clipboard_value, service_poll_events_value,
+        McMirrorHandle, McServiceHandle, MirrorController, MirrorInputCommand,
+        account_logout_value, account_status_value, cert_enroll_value, discover_peers_value,
+        map_command_type, map_mouse_action, map_touch_action, parse_mirror_options,
+        qr_login_poll_value, qr_login_start_value, run_json, send_files_value,
+        service_connect_clipboard_value, service_poll_events_value,
         service_push_clipboard_text_value, service_status_value, start_service_inner,
         stop_outbound_clipboard, wrap_err,
     };
+
+    /// Callback receiving Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access units.
+    pub type McMirrorVideoCallback = Option<
+        unsafe extern "C" fn(
+            data: *const u8,
+            len: usize,
+            codec: u8,
+            pts_90khz: u64,
+            has_pts: bool,
+            is_keyframe: bool,
+            user_data: *mut c_void,
+        ),
+    >;
+
+    /// Callback receiving JSON-encoded `MirrorStateEvent` updates.
+    pub type McMirrorStateCallback =
+        Option<unsafe extern "C" fn(state_json: *const c_char, user_data: *mut c_void)>;
+
+    #[derive(Clone, Copy)]
+    struct SendUserData(usize);
+
+    impl SendUserData {
+        fn from_ptr(ptr: *mut c_void) -> Self {
+            Self(ptr as usize)
+        }
+
+        fn as_ptr(self) -> *mut c_void {
+            self.0 as *mut c_void
+        }
+    }
 
     fn into_c_char(json: String) -> *mut c_char {
         CString::new(json).map_or_else(
@@ -879,6 +1012,221 @@ mod capi {
             let _ = worker.join();
         }
     }
+
+    /// Starts a native `PhoneMirror` (秒享桌面) session to a peer.
+    ///
+    /// # Safety
+    /// `options_json` must be null or a valid NUL-terminated UTF-8 C string,
+    /// `out_error_json` must be null or writable, and `user_data` must outlive
+    /// [`mc_mirror_stop`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_start(
+        options_json: *const c_char,
+        video_cb: McMirrorVideoCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
+        let raw = if options_json.is_null() {
+            Ok("{}")
+        } else {
+            // SAFETY: caller passes valid NUL-terminated string.
+            unsafe { read_c_str(options_json, "options_json") }
+        };
+        let res = raw.and_then(parse_mirror_options);
+        match res {
+            Ok(options) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: `out_error_json` is a valid writable pointer.
+                    unsafe { *out_error_json = std::ptr::null_mut() };
+                }
+                let ud = SendUserData::from_ptr(user_data);
+                let controller = MirrorController::start(
+                    options,
+                    move |au| {
+                        if let Some(cb) = video_cb {
+                            let codec_byte = match au.codec {
+                                mc_mirror::ts_demux::VideoCodec::H264 => 0_u8,
+                                mc_mirror::ts_demux::VideoCodec::Hevc => 1_u8,
+                            };
+                            let (pts, has_pts) = match au.pts_90khz {
+                                Some(p) => (p, true),
+                                None => (0, false),
+                            };
+                            // SAFETY: `ud` outlives `mc_mirror_stop` and `au.annex_b` is live during call.
+                            unsafe {
+                                cb(
+                                    au.annex_b.as_ptr(),
+                                    au.annex_b.len(),
+                                    codec_byte,
+                                    pts,
+                                    has_pts,
+                                    au.is_keyframe,
+                                    ud.as_ptr(),
+                                );
+                            }
+                        }
+                    },
+                    move |state| {
+                        if let Some(cb) = state_cb
+                            && let Ok(json_str) = serde_json::to_string(&state)
+                            && let Ok(cstr) = CString::new(json_str)
+                        {
+                            // SAFETY: `ud` outlives `mc_mirror_stop` and `cstr` is NUL-terminated.
+                            unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
+                        }
+                    },
+                );
+                Box::into_raw(Box::new(McMirrorHandle { controller }))
+            }
+            Err(err) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: `out_error_json` is a valid writable pointer.
+                    unsafe { *out_error_json = into_c_char(wrap_err(&err)) };
+                }
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// Sends a mouse event to the mirrored phone screen.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_mouse(
+        handle: *mut McMirrorHandle,
+        action: i32,
+        x: i32,
+        y: i32,
+        scroll_delta: i32,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let Some(action) = map_mouse_action(action) else {
+            return -1;
+        };
+        if handle.controller.send_input(MirrorInputCommand::Mouse {
+            action,
+            x,
+            y,
+            scroll_delta,
+        }) {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Sends a single-finger touch event to the mirrored phone screen.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_touch(
+        handle: *mut McMirrorHandle,
+        action: i32,
+        x: i32,
+        y: i32,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let Some(action) = map_touch_action(action) else {
+            return -1;
+        };
+        if handle
+            .controller
+            .send_input(MirrorInputCommand::Touch { action, x, y })
+        {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Sends a navigation button command (`0=Home`, `1=Back`, `2=Menu`).
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_command(
+        handle: *mut McMirrorHandle,
+        command_type: i32,
+        down: bool,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let Some(command_type) = map_command_type(command_type) else {
+            return -1;
+        };
+        if handle
+            .controller
+            .send_input(MirrorInputCommand::Command { command_type, down })
+        {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Sends a keyboard key event or UTF-8 text string to the mirrored phone.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`],
+    /// and `text_utf8` must be null or a valid NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_key(
+        handle: *mut McMirrorHandle,
+        key_code: i32,
+        meta: i32,
+        down: bool,
+        text_utf8: *const c_char,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let text = if text_utf8.is_null() {
+            String::new()
+        } else {
+            // SAFETY: caller passes a valid NUL-terminated string.
+            let Ok(s) = (unsafe { read_c_str(text_utf8, "text_utf8") }) else {
+                return -1;
+            };
+            s.to_owned()
+        };
+        if handle.controller.send_input(MirrorInputCommand::Key {
+            code: key_code,
+            meta,
+            down,
+            text,
+        }) {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Stops the mirror session, joins worker/RTSP threads, and frees the handle.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`]
+    /// that has not yet been freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_stop(handle: *mut McMirrorHandle) {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: `handle` was allocated by `Box::into_raw` in `mc_mirror_start`.
+        let mut boxed = unsafe { Box::from_raw(handle) };
+        boxed.controller.stop();
+    }
 }
 
 pub use capi::*;
@@ -977,5 +1325,35 @@ mod tests {
 
         unsafe { mc_service_stop(handle) };
         let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_mirror_null_safety_and_options_parsing() {
+        let opts = parse_mirror_options(
+            r#"{"target":"127.0.0.1:38911","device_name":"TestMac","width":1200,"height":2600,"use_account":false}"#,
+        )
+        .expect("parse mirror options");
+        assert_eq!(opts.peer.to_string(), "127.0.0.1:38911");
+        assert_eq!(opts.width, 1200);
+        assert_eq!(opts.height, 2600);
+
+        assert_eq!(
+            unsafe { mc_mirror_send_mouse(std::ptr::null_mut(), 0, 10, 20, 0) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_send_touch(std::ptr::null_mut(), 0, 10, 20) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_send_command(std::ptr::null_mut(), 0, true) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_send_key(std::ptr::null_mut(), 0, 0, true, std::ptr::null()) },
+            -1
+        );
+        unsafe { mc_mirror_stop(std::ptr::null_mut()) };
     }
 }

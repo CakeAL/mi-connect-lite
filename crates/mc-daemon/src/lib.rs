@@ -15,6 +15,7 @@ use serde::Serialize;
 pub mod config;
 pub mod control;
 pub mod hyperconnect;
+pub mod native_mirror;
 pub mod native_send;
 pub mod receive_probe;
 
