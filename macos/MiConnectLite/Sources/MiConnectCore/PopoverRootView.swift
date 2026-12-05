@@ -60,7 +60,7 @@ public struct PopoverRootView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("MiConnect")
+                    Text("MiConnectLite")
                         .font(.system(size: 14, weight: .semibold))
                     statusPill
                 }
@@ -646,7 +646,7 @@ public struct PopoverRootView: View {
                     }
                     .buttonStyle(.bordered)
                     Spacer()
-                    Button("退出 MiConnect") {
+                    Button("退出 MiConnectLite") {
                         appModel.shutdown()
                         NSApp.terminate(nil)
                     }

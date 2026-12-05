@@ -26,7 +26,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         redirectLogsIfBundled()
         NSApp.setActivationPolicy(.accessory)
         setupStatusItem()
-        setupPopover()
         setupDragMonitor()
         observeStatusIconChanges()
         appModel.bootstrap()
@@ -37,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let logDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/mcl")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        let logURL = logDir.appendingPathComponent("miconnectbar.log")
+        let logURL = logDir.appendingPathComponent("miconnectlite.log")
         if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
            let size = attrs[.size] as? NSNumber,
            size.int64Value > 2 * 1024 * 1024
@@ -64,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 running: appModel.isServiceRunning,
                 transferring: appModel.isSending
             )
-            button.toolTip = "MiConnect"
+            button.toolTip = "MiConnectLite"
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -87,26 +86,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func observeStatusIconChanges() {
-        Publishers.CombineLatest(appModel.$serviceStatus, appModel.$isSending)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] status, sending in
-                guard let self, let button = self.statusItem?.button else { return }
-                let running = status?.running == true
-                button.image = AppIconFactory.menuBarTemplateImage(
-                    running: running,
-                    transferring: sending
-                )
-            }
-            .store(in: &cancellables)
+        Publishers.CombineLatest(
+            appModel.$serviceStatus.map { $0?.running == true }.removeDuplicates(),
+            appModel.$isSending.removeDuplicates()
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] running, sending in
+            guard let self, let button = self.statusItem?.button else { return }
+            button.image = AppIconFactory.menuBarTemplateImage(
+                running: running,
+                transferring: sending
+            )
+        }
+        .store(in: &cancellables)
     }
 
-    private func setupPopover() {
+    private func ensurePopover() -> NSPopover {
+        if let existing = popover {
+            return existing
+        }
         let pop = NSPopover()
         pop.contentSize = NSSize(width: 390, height: 540)
         pop.behavior = .transient
         pop.animates = true
         pop.contentViewController = NSHostingController(rootView: PopoverRootView(appModel: appModel))
         self.popover = pop
+        return pop
     }
 
     private func setupDragMonitor() {
@@ -153,19 +158,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func togglePopover() {
-        guard let popover, let button = statusItem?.button else { return }
-        if popover.isShown {
+        guard let button = statusItem?.button else { return }
+        if let popover, popover.isShown {
             popover.performClose(nil)
         } else {
+            let pop = ensurePopover()
             dropShelf.hideImmediately()
             NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }
 
     private func showContextMenu() {
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开 MiConnect 面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "打开 MiConnectLite 面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "显示快速发送接收框", action: #selector(showShelfFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "刷新附近小米设备", action: #selector(refreshPeersFromMenu), keyEquivalent: "r")
         menu.addItem(withTitle: "打开接收目录", action: #selector(openInboxFromMenu), keyEquivalent: "")
@@ -173,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let serviceTitle = appModel.isServiceRunning ? "重启后台服务" : "启动后台服务"
         menu.addItem(withTitle: serviceTitle, action: #selector(restartServiceFromMenu), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 MiConnect", action: #selector(quitApp), keyEquivalent: "q")
+        menu.addItem(withTitle: "退出 MiConnectLite", action: #selector(quitApp), keyEquivalent: "q")
         for item in menu.items {
             item.target = self
         }

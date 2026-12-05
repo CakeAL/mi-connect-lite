@@ -35,16 +35,16 @@ cargo build --release --locked -p mc-daemon
 
 ### macOS 菜单栏 App（SwiftUI + `mc-ffi` 静态库）
 
-提供纯原生 macOS 菜单栏客户端 `MiConnectBar.app`（通过 C-ABI 静态库 `crates/mc-ffi` 直接调用 Rust 原生协议栈），支持：
+提供纯原生 macOS 菜单栏客户端 `MiConnectLite.app`（通过 C-ABI 静态库 `crates/mc-ffi` 直接调用 Rust 原生协议栈），支持：
 
 - **小米账号扫码登录与凭据记录**：内嵌 Passport 二维码渲染，扫码后保存至 `~/.config/mcl/account.json`（`0600`）并自动签发 `Cert2`/`Cert3`。
-- **一键收发与设备发现**：后台常驻 `native-serve` 收文件、点击刷新附近小米设备并发送文件。
-- **跨设备剪贴板同步**：支持启用/断开原生 `00150323` 剪贴板同步与同步记录查看。
+- **一键收发与设备发现**：后台常驻单一 UDP 套接字同步文件接收与同账号 `00150323` 剪贴板，点击刷新附近小米设备并发送文件。
+- **零子进程跨设备剪贴板同步**：macOS 端直接通过进程内 `NSPasteboard.general.changeCount` 监听与写入（不定时拉起 `pbpaste`/`osascript`），支持连续多次复制递增 `sequenceId` 与静态 `topic_id = 2` 解码。
 - **拖拽文件自动弹出接收框**：在 Finder/桌面任意拖拽文件时，菜单栏顶部自动弹出悬浮接收框，松开即发送到所选（或自动发现的）小米手机。
 
 ```sh
 ./scripts/build-macos-app.sh
-open target/macos/MiConnectBar.app
+open target/macos/MiConnectLite.app
 ```
 
 > **验收说明**：

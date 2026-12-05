@@ -138,6 +138,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
     public let inboxDir: String
     public let autoAccept: Bool
     public let clipboardEnabled: Bool
+    public let externalClipboard: Bool
     public let useAccount: Bool
     public let port: UInt16
 
@@ -146,6 +147,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         inboxDir: String,
         autoAccept: Bool = true,
         clipboardEnabled: Bool = true,
+        externalClipboard: Bool = true,
         useAccount: Bool = true,
         port: UInt16 = 0
     ) {
@@ -153,6 +155,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         self.inboxDir = inboxDir
         self.autoAccept = autoAccept
         self.clipboardEnabled = clipboardEnabled
+        self.externalClipboard = externalClipboard
         self.useAccount = useAccount
         self.port = port
     }
@@ -162,6 +165,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         case inboxDir = "inbox_dir"
         case autoAccept = "auto_accept"
         case clipboardEnabled = "clipboard_enabled"
+        case externalClipboard = "external_clipboard"
         case useAccount = "use_account"
         case port
     }
@@ -202,7 +206,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
     case meshSynced(peerDid: String)
     case fileReceived(streamId: Int32, path: String, filename: String, bytes: UInt64, sha256Hex: String)
     case fileReceiveFailed(streamId: Int32, error: String)
-    case clipboardReceived(sourceDid: String, preview: String, charCount: Int)
+    case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
     case clipboardSent(sequence: UInt64, channel: String)
     case unknown(kind: String)
 
@@ -223,6 +227,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case sourceDid = "source_did"
         case preview
         case charCount = "char_count"
+        case text
         case sequence
         case channel
     }
@@ -261,10 +266,13 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
                 error: try container.decode(String.self, forKey: .error)
             )
         case "clipboard_received":
+            let preview = try container.decode(String.self, forKey: .preview)
+            let text = try container.decodeIfPresent(String.self, forKey: .text) ?? preview
             self = .clipboardReceived(
                 sourceDid: try container.decode(String.self, forKey: .sourceDid),
-                preview: try container.decode(String.self, forKey: .preview),
-                charCount: try container.decode(Int.self, forKey: .charCount)
+                preview: preview,
+                charCount: try container.decode(Int.self, forKey: .charCount),
+                text: text
             )
         case "clipboard_sent":
             self = .clipboardSent(
@@ -416,6 +424,16 @@ public final class ManagedNativeService: @unchecked Sendable {
             throw RustCoreError.remote("后台服务未运行")
         }
         return try RustCore.decodeResult(mc_service_disconnect_clipboard(ptr), as: ServiceStatus.self)
+    }
+
+    public func pushClipboardText(_ text: String) throws {
+        let ptr = lock.withLock { handle }
+        guard let ptr else {
+            throw RustCoreError.remote("后台服务未运行")
+        }
+        _ = try text.withCString { cStr in
+            try RustCore.decodeResult(mc_service_push_clipboard_text(ptr, cStr), as: Bool.self)
+        }
     }
 
     public func stop() {

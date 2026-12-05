@@ -2,23 +2,24 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="MiConnectBar"
+APP_NAME="MiConnectLite"
 APP_BUNDLE="${ROOT_DIR}/target/macos/${APP_NAME}.app"
+STALE_BUNDLE="${ROOT_DIR}/target/macos/MiConnectBar.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 # Keep C header synchronized between crates/mc-ffi and SwiftPM CMiConnectFFI.
 cp "${ROOT_DIR}/crates/mc-ffi/include/mc_ffi.h" \
-   "${ROOT_DIR}/macos/MiConnectBar/Sources/CMiConnectFFI/include/mc_ffi.h"
+   "${ROOT_DIR}/macos/MiConnectLite/Sources/CMiConnectFFI/include/mc_ffi.h"
 
 echo "==> Building Rust static library (mc-ffi release)..."
 cargo build --release --locked -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
 
-echo "==> Building Swift menu bar app (MiConnectBar release)..."
-swift build -c release --package-path "${ROOT_DIR}/macos/MiConnectBar"
+echo "==> Building Swift menu bar app (${APP_NAME} release)..."
+swift build -c release --package-path "${ROOT_DIR}/macos/MiConnectLite"
 
-BIN_DIR="$(swift build -c release --package-path "${ROOT_DIR}/macos/MiConnectBar" --show-bin-path)"
+BIN_DIR="$(swift build -c release --package-path "${ROOT_DIR}/macos/MiConnectLite" --show-bin-path)"
 SWIFT_BIN="${BIN_DIR}/${APP_NAME}"
 if [[ ! -x "${SWIFT_BIN}" ]]; then
     echo "error: built binary not found at ${SWIFT_BIN}" >&2
@@ -26,9 +27,10 @@ if [[ ! -x "${SWIFT_BIN}" ]]; then
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."
-rm -rf "${APP_BUNDLE}"
+rm -rf "${APP_BUNDLE}" "${STALE_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
+strip -x "${MACOS_DIR}/${APP_NAME}" || true
 
 ICONSET_DIR="${ROOT_DIR}/target/macos/AppIcon.iconset"
 rm -rf "${ICONSET_DIR}"
@@ -45,17 +47,17 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
-    <string>MiConnectBar</string>
+    <string>MiConnectLite</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.mcl.MiConnectBar</string>
+    <string>dev.mcl.MiConnectLite</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>MiConnect</string>
+    <string>MiConnectLite</string>
     <key>CFBundleDisplayName</key>
-    <string>MiConnect</string>
+    <string>MiConnectLite</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -69,7 +71,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MiConnect 需要本地网络权限以通过 mDNS 发现同一局域网内的小米手机并传输文件与剪贴板。</string>
+    <string>MiConnectLite 需要本地网络权限以通过 mDNS 发现同一局域网内的小米手机并传输文件与剪贴板。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_lyra-mdns._udp</string>
