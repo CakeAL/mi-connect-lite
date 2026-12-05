@@ -12,13 +12,13 @@ let rustLibDir = FileManager.default.fileExists(atPath: rustReleaseDir + "/libmc
     : rustDebugDir
 
 let package = Package(
-    name: "MiConnectBar",
+    name: "MiConnectLite",
     platforms: [
         .macOS(.v14),
     ],
     products: [
         .library(name: "MiConnectCore", targets: ["MiConnectCore"]),
-        .executable(name: "MiConnectBar", targets: ["MiConnectBar"]),
+        .executable(name: "MiConnectLite", targets: ["MiConnectLite"]),
     ],
     targets: [
         .target(
@@ -42,14 +42,14 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "MiConnectBar",
+            name: "MiConnectLite",
             dependencies: ["MiConnectCore"],
-            path: "Sources/MiConnectBar"
+            path: "Sources/MiConnectLite"
         ),
         .testTarget(
-            name: "MiConnectBarTests",
+            name: "MiConnectLiteTests",
             dependencies: ["MiConnectCore"],
-            path: "Tests/MiConnectBarTests"
+            path: "Tests/MiConnectLiteTests"
         ),
     ]
 )

@@ -17,7 +17,8 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
         deviceName: "Swift Test Mac",
         inboxDir: inbox.path,
         autoAccept: true,
-        clipboardEnabled: false,
+        clipboardEnabled: true,
+        externalClipboard: true,
         useAccount: false,
         port: 0
     )
@@ -25,6 +26,7 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
     let status = try service.status()
     #expect(status.running)
     #expect(status.listenPort > 0)
+    try service.pushClipboardText("hello MiConnectLite")
 
     let events = try service.pollEvents()
     let hasServerStarted = events.contains { event in
