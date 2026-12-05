@@ -139,3 +139,73 @@ func appMetadataDefaultsToVersion010() {
     #expect(AppMetadata.currentVersion == "0.1.0")
     #expect(AppMetadata.githubRepoURL.absoluteString == "https://github.com/CakeAL/mi-connect-lite")
 }
+
+@Test
+func mirrorParserSplitsAnnexBH264AndSeparatesParamSets() {
+    var annexB = Data()
+    // 4-byte start code SPS (type 7)
+    annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E])
+    // 3-byte start code PPS (type 8)
+    annexB.append(contentsOf: [0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80])
+    // 4-byte start code IDR slice (type 5)
+    annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21])
+
+    let nalus = MirrorVideoParser.splitAnnexBNALUs(annexB)
+    #expect(nalus.count == 3)
+
+    let parsed = MirrorVideoParser.parseAccessUnit(annexB, codec: .h264)
+    #expect(parsed.spsList.count == 1)
+    #expect(parsed.ppsList.count == 1)
+    #expect(parsed.vpsList.isEmpty)
+    #expect(parsed.containsMediaSlice)
+    // Length prefix (4 bytes BE = 4) + 4-byte IDR NALU
+    #expect(parsed.samplePayload == Data([0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21]))
+}
+
+@Test
+func mirrorParserSplitsAnnexBHevcAndSeparatesVpsSpsPps() {
+    var annexB = Data()
+    // VPS type 32 => byte0 = (32 << 1) = 0x40
+    annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C])
+    // SPS type 33 => byte0 = 0x42
+    annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01])
+    // PPS type 34 => byte0 = 0x44
+    annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1])
+    // IDR_W_RADL type 19 => byte0 = 0x26
+    annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x10])
+
+    let parsed = MirrorVideoParser.parseAccessUnit(annexB, codec: .hevc)
+    #expect(parsed.vpsList.count == 1)
+    #expect(parsed.spsList.count == 1)
+    #expect(parsed.ppsList.count == 1)
+    #expect(parsed.containsMediaSlice)
+    #expect(parsed.samplePayload == Data([0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xAF, 0x10]))
+}
+
+@Test
+func mirrorStateEventDecodesAllVariants() throws {
+    let decoder = JSONDecoder()
+    #expect(try decoder.decode(MirrorStateEvent.self, from: Data(#"{"kind":"connecting"}"#.utf8)) == .connecting)
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(#"{"kind":"awaiting_phone_confirmation"}"#.utf8))
+            == .awaitingPhoneConfirmation
+    )
+    #expect(
+        try decoder.decode(
+            MirrorStateEvent.self,
+            from: Data(#"{"kind":"configured","session_id":7,"screen_id":1,"width":1200,"height":2670,"mirror_port":37214,"is_landscape":false}"#.utf8)
+        )
+            == .configured(sessionId: 7, screenId: 1, width: 1200, height: 2670, mirrorPort: 37214, isLandscape: false)
+    )
+    #expect(
+        try decoder.decode(
+            MirrorStateEvent.self,
+            from: Data(#"{"kind":"streaming","width":1200,"height":2670,"codec":"h264"}"#.utf8)
+        )
+            == .streaming(width: 1200, height: 2670, codec: "h264")
+    )
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(#"{"kind":"stopped","reason":"stopped"}"#.utf8))
+            == .stopped(reason: "stopped")
+    )
+}
