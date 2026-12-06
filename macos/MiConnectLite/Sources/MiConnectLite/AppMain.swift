@@ -4,16 +4,25 @@ import Darwin
 import MiConnectCore
 import SwiftUI
 
+private final class KeyableMenuPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let appModel = AppModel()
     private lazy var dropShelf = DropShelfController(appModel: appModel)
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
+    private var menuPanel: KeyableMenuPanel?
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
     private var dragMonitor: DragMonitor?
     private var dropOverlay: StatusBarDropOverlayView?
     private var cancellables: Set<AnyCancellable> = []
+
+    private let panelSize = NSSize(width: 380, height: 540)
 
     static func main() {
         let app = NSApplication.shared
@@ -52,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        removePanelMonitors()
         dragMonitor?.stop()
         appModel.shutdown()
     }
@@ -101,31 +111,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         .store(in: &cancellables)
     }
 
-    private func ensurePopover() -> NSPopover {
-        if let existing = popover {
+    private func ensureMenuPanel() -> KeyableMenuPanel {
+        if let existing = menuPanel {
             return existing
         }
-        let pop = NSPopover()
-        pop.contentSize = NSSize(width: 400, height: 560)
-        pop.behavior = .transient
-        pop.animates = true
-        pop.appearance = nil
-        pop.delegate = self
+        let panel = KeyableMenuPanel(
+            contentRect: NSRect(origin: .zero, size: panelSize),
+            styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.transient, .moveToActiveSpace, .ignoresCycle]
+        panel.isMovable = false
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+
         let hosting = NSHostingController(rootView: PopoverRootView(appModel: appModel))
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
-        pop.contentViewController = hosting
-        self.popover = pop
-        return pop
+        panel.contentViewController = hosting
+        self.menuPanel = panel
+        return panel
     }
 
-    func popoverDidClose(_ notification: Notification) {
+    private func statusItemScreenRect() -> NSRect? {
+        guard let button = statusItem?.button, let window = button.window else { return nil }
+        let inWindow = button.convert(button.bounds, to: nil)
+        return window.convertToScreen(inWindow)
+    }
+
+    private func installPanelMonitors() {
+        removePanelMonitors()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.menuPanel, panel.isVisible else { return }
+                guard NSApp.modalWindow == nil else { return }
+                let mouseLoc = NSEvent.mouseLocation
+                if let itemRect = self.statusItemScreenRect(), itemRect.contains(mouseLoc) {
+                    return
+                }
+                if !panel.frame.contains(mouseLoc) {
+                    self.closeMenuPanel()
+                }
+            }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, let self, self.menuPanel?.isVisible == true, NSApp.modalWindow == nil {
+                self.closeMenuPanel()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removePanelMonitors() {
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+    }
+
+    private func closeMenuPanel() {
+        removePanelMonitors()
+        guard let panel = menuPanel else { return }
+        menuPanel = nil
+        panel.orderOut(nil)
+        panel.contentViewController = nil
         appModel.isPopoverVisible = false
-        popover?.contentViewController = nil
-        popover = nil
         DispatchQueue.main.async {
             malloc_zone_pressure_relief(nil, 0)
         }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === menuPanel else { return }
+        guard NSApp.modalWindow == nil else { return }
+        if let itemRect = statusItemScreenRect(), itemRect.contains(NSEvent.mouseLocation) {
+            return
+        }
+        closeMenuPanel()
     }
 
     private func setupDragMonitor() {
@@ -154,17 +228,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func showDropShelf() {
-        if popover?.isShown == true {
-            popover?.performClose(nil)
+        if menuPanel?.isVisible == true {
+            closeMenuPanel()
         }
-        let anchorRect: NSRect?
-        if let button = statusItem?.button, let window = button.window {
-            let inWindow = button.convert(button.bounds, to: nil)
-            anchorRect = window.convertToScreen(inWindow)
-        } else {
-            anchorRect = nil
-        }
-        dropShelf.showForIncomingDrag(anchorScreenRect: anchorRect)
+        dropShelf.showForIncomingDrag(anchorScreenRect: statusItemScreenRect())
     }
 
     @objc
@@ -181,23 +248,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func togglePopover() {
-        guard let button = statusItem?.button else { return }
-        if let popover, popover.isShown {
-            popover.performClose(nil)
-        } else {
-            let pop = ensurePopover()
-            dropShelf.hideImmediately()
-            appModel.isPopoverVisible = true
-            appModel.refreshStatusNow()
-            if appModel.peers.isEmpty && !appModel.isDiscovering {
-                appModel.refreshPeers(timeoutMs: 1800)
-            }
-            NSApp.activate(ignoringOtherApps: true)
-            pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        guard let button = statusItem?.button, let buttonWindow = button.window else { return }
+        if let panel = menuPanel, panel.isVisible {
+            closeMenuPanel()
+            return
         }
+
+        let panel = ensureMenuPanel()
+        dropShelf.hideImmediately()
+        appModel.isPopoverVisible = true
+        appModel.refreshStatusNow()
+        if appModel.peers.isEmpty && !appModel.isDiscovering {
+            appModel.refreshPeers(timeoutMs: 1800)
+        }
+
+        let anchorRect = statusItemScreenRect() ?? buttonWindow.frame
+        let screenFrame = (buttonWindow.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var x = anchorRect.midX - panelSize.width * 0.5
+        x = min(max(x, screenFrame.minX + 8), screenFrame.maxX - panelSize.width - 8)
+        var y = anchorRect.minY - panelSize.height - 6
+        if y < screenFrame.minY + 8 {
+            y = screenFrame.minY + 8
+        }
+        panel.setFrame(
+            NSRect(x: x.rounded(), y: y.rounded(), width: panelSize.width, height: panelSize.height),
+            display: true
+        )
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        installPanelMonitors()
     }
 
     private func showContextMenu() {
+        if menuPanel?.isVisible == true {
+            closeMenuPanel()
+        }
         let menu = NSMenu()
         menu.addItem(withTitle: "打开 MiConnectLite 面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "显示快速发送接收框", action: #selector(showShelfFromMenu), keyEquivalent: "")

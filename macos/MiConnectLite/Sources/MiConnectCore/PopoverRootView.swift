@@ -8,19 +8,6 @@ public enum RootTab: String, CaseIterable, Identifiable {
     case settings = "设置"
 
     public var id: String { rawValue }
-
-    public var symbol: String {
-        switch self {
-        case .transfer:
-            return "arrow.left.arrow.right"
-        case .clipboard:
-            return "doc.on.clipboard"
-        case .account:
-            return "person.crop.circle"
-        case .settings:
-            return "gearshape"
-        }
-    }
 }
 
 public struct PopoverRootView: View {
@@ -28,66 +15,69 @@ public struct PopoverRootView: View {
     @State private var selectedTab: RootTab = .transfer
     @State private var isInlineDropTargeted = false
 
-    private var tabItems: [MiGlassTabItem<RootTab>] {
-        RootTab.allCases.map { MiGlassTabItem(tab: $0, title: $0.rawValue, symbol: $0.symbol) }
-    }
-
     public init(appModel: AppModel) {
         self.appModel = appModel
     }
 
     public var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color.accentColor.opacity(0.07),
-                    Color.clear,
-                    Color.primary.opacity(0.03),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+        VStack(spacing: 0) {
+            headerBar
 
-            MiGlassContainer(spacing: 10) {
-                VStack(spacing: 10) {
-                    headerBar
-
-                    if let banner = appModel.bannerMessage {
-                        bannerView(text: banner, isError: appModel.bannerIsError)
-                    }
-
-                    MiGlassSegmentedTabs(items: tabItems, selection: $selectedTab)
-
-                    Group {
-                        switch selectedTab {
-                        case .transfer:
-                            transferTab
-                        case .clipboard:
-                            clipboardTab
-                        case .account:
-                            accountTab
-                        case .settings:
-                            settingsTab
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .padding(12)
+            if let banner = appModel.bannerMessage {
+                bannerView(text: banner, isError: appModel.bannerIsError)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
             }
+
+            Picker("", selection: $selectedTab) {
+                ForEach(RootTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+
+            Divider().opacity(0.45)
+
+            Group {
+                switch selectedTab {
+                case .transfer:
+                    transferTab
+                case .clipboard:
+                    clipboardTab
+                case .account:
+                    accountTab
+                case .settings:
+                    settingsTab
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Divider().opacity(0.45)
+            footerBar
         }
-        .frame(width: 400, height: 560)
+        .frame(width: 380, height: 540)
+        .miGlassPanel(cornerRadius: 22)
     }
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            AppBrandIconView(size: 28)
+            AppBrandIconView(size: 24)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text("MiConnectLite")
-                        .font(.system(size: 14, weight: .semibold))
-                    statusPill
+                        .font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(appModel.isServiceRunning ? Color.green : Color.secondary)
+                            .frame(width: 6, height: 6)
+                        Text(appModel.isServiceRunning ? "在线" : "未运行")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(appModel.isServiceRunning ? Color.primary : Color.secondary)
+                    }
                 }
                 Text(serviceSubtitle)
                     .font(.system(size: 11))
@@ -105,31 +95,50 @@ public struct PopoverRootView: View {
                 }
             } label: {
                 Text(appModel.isServiceRunning ? "停止" : "启动")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: .medium))
             }
-            .miGlassButtonStyle(
+            .miGlassControlButton(
                 prominent: !appModel.isServiceRunning,
                 tint: appModel.isServiceRunning ? .red : .accentColor
             )
             .controlSize(.small)
             .disabled(appModel.isServiceTransitioning)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .miGlassCard(cornerRadius: 16)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
     }
 
-    private var statusPill: some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(appModel.isServiceRunning ? Color.green : Color.gray)
-                .frame(width: 6, height: 6)
-            Text(appModel.isServiceRunning ? "在线" : "未运行")
-                .font(.system(size: 10, weight: .medium))
+    private var footerBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                appModel.openLogFile()
+            } label: {
+                Label("日志", systemImage: "doc.text")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Text("v\(appModel.appVersion)")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            Button {
+                appModel.shutdown()
+                NSApp.terminate(nil)
+            } label: {
+                Image(systemName: "power")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("退出 MiConnectLite")
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2)
-        .miGlassCapsule(tint: appModel.isServiceRunning ? Color.green.opacity(0.22) : nil)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 
     private var serviceSubtitle: String {
@@ -157,26 +166,34 @@ public struct PopoverRootView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .miGlassCard(cornerRadius: 12, tint: (isError ? Color.orange : Color.green).opacity(0.24))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill((isError ? Color.orange : Color.green).opacity(0.14))
+        )
     }
+
+    // MARK: - 互传
 
     private var transferTab: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 deviceListSection
+                Divider().opacity(0.45)
                 sendDropSection
+                Divider().opacity(0.45)
                 transferHistorySection
             }
-            .padding(.bottom, 4)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
     }
 
     private var deviceListSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("附近小米设备", systemImage: "iphone.radiowaves.left.and.right")
+                Text("附近小米设备")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 if appModel.isDiscovering {
@@ -189,8 +206,7 @@ public struct PopoverRootView: View {
                     Label("刷新", systemImage: "arrow.clockwise")
                         .font(.system(size: 11))
                 }
-                .miGlassButtonStyle()
-                .controlSize(.small)
+                .buttonStyle(.borderless)
                 .disabled(appModel.isDiscovering)
             }
 
@@ -204,9 +220,9 @@ public struct PopoverRootView: View {
                     Spacer()
                 }
                 .padding(10)
-                .miGlassCard(cornerRadius: 10)
+                .miSurfaceRow(cornerRadius: 10)
             } else {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     ForEach(appModel.peers) { peer in
                         let isSelected = appModel.selectedPeer?.id == peer.id
                         HStack(spacing: 8) {
@@ -221,10 +237,10 @@ public struct PopoverRootView: View {
                                         if peer.sameAccount {
                                             Text("同账号")
                                                 .font(.system(size: 9, weight: .semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.16), in: Capsule())
                                                 .foregroundStyle(.green)
-                                                .miGlassCapsule(tint: Color.green.opacity(0.25))
                                         }
                                     }
                                     Text("\(peer.did) · \(peer.socketAddress)")
@@ -245,7 +261,7 @@ public struct PopoverRootView: View {
                                     Label(appModel.isMirrorOpen ? "查看投屏" : "妙享桌面", systemImage: "iphone.and.arrow.forward")
                                         .font(.system(size: 10, weight: .semibold))
                                 }
-                                .miGlassButtonStyle(prominent: appModel.isMirrorOpen)
+                                .miGlassControlButton(prominent: appModel.isMirrorOpen)
                                 .controlSize(.mini)
                             }
                             if isSelected {
@@ -253,24 +269,18 @@ public struct PopoverRootView: View {
                                     .foregroundStyle(Color.accentColor)
                             }
                         }
-                        .padding(10)
-                        .miGlassCard(
-                            cornerRadius: 12,
-                            tint: isSelected ? Color.accentColor.opacity(0.22) : nil,
-                            interactive: true
-                        )
+                        .padding(8)
+                        .miSurfaceRow(cornerRadius: 10, highlighted: isSelected)
                     }
                 }
             }
         }
-        .padding(12)
-        .miGlassCard(cornerRadius: 16)
     }
 
     private var sendDropSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("发送文件", systemImage: "paperplane.fill")
+                Text("发送文件")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 if appModel.selectedPeer == nil, appModel.effectiveClipboardTargetAddress != nil {
@@ -280,21 +290,25 @@ public struct PopoverRootView: View {
                         Label("妙享桌面", systemImage: "iphone.and.arrow.forward")
                             .font(.system(size: 11))
                     }
-                    .miGlassButtonStyle()
+                    .miGlassControlButton()
                     .controlSize(.small)
                 }
                 Button("选择文件…") {
                     chooseFilesAndSend()
                 }
-                .miGlassButtonStyle(prominent: true)
+                .miGlassControlButton(prominent: true)
                 .controlSize(.small)
                 .disabled(appModel.isSending)
             }
 
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [5, 3]))
-                    .foregroundStyle(isInlineDropTargeted ? Color.accentColor : Color.secondary.opacity(0.4))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isInlineDropTargeted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.035))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [5, 3]))
+                            .foregroundStyle(isInlineDropTargeted ? Color.accentColor : Color.secondary.opacity(0.35))
+                    )
 
                 if appModel.isSending {
                     HStack(spacing: 8) {
@@ -319,28 +333,21 @@ public struct PopoverRootView: View {
                     }
                 }
             }
-            .frame(height: 78)
-            .miGlassCard(
-                cornerRadius: 12,
-                tint: isInlineDropTargeted ? Color.accentColor.opacity(0.24) : nil,
-                interactive: true
-            )
+            .frame(height: 76)
         }
-        .padding(12)
-        .miGlassCard(cornerRadius: 16)
     }
 
     private var transferHistorySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("传输记录", systemImage: "clock.arrow.circlepath")
+                Text("传输记录")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Button("打开接收目录") {
                     appModel.openInboxFolder()
                 }
-                .miGlassButtonStyle()
-                .controlSize(.small)
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
             }
 
             if appModel.transfers.isEmpty {
@@ -349,7 +356,7 @@ public struct PopoverRootView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
             } else {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     ForEach(appModel.transfers) { item in
                         HStack(spacing: 8) {
                             Image(systemName: item.direction == .incoming ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
@@ -382,25 +389,24 @@ public struct PopoverRootView: View {
                                     Image(systemName: "folder")
                                         .font(.system(size: 11))
                                 }
-                                .miGlassButtonStyle()
-                                .controlSize(.mini)
+                                .buttonStyle(.borderless)
                                 .help("在访达中显示")
                             }
                         }
-                        .padding(10)
-                        .miGlassCard(cornerRadius: 12, fillOpacity: 0.035)
+                        .padding(8)
+                        .miSurfaceRow(cornerRadius: 10)
                     }
                 }
             }
         }
-        .padding(12)
-        .miGlassCard(cornerRadius: 16)
     }
+
+    // MARK: - 剪贴板
 
     private var clipboardTab: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     Toggle("启用跨设备剪贴板同步", isOn: Binding(
                         get: { appModel.clipboardEnabled },
                         set: { newValue in
@@ -415,9 +421,8 @@ public struct PopoverRootView: View {
                         .foregroundStyle(.secondary)
 
                     TextField("可选直连地址 (例如 192.168.1.2:38911)", text: $appModel.manualPeerAddress)
-                        .textFieldStyle(.plain)
+                        .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11))
-                        .miGlassInputField(cornerRadius: 10)
 
                     HStack(spacing: 8) {
                         Button {
@@ -432,7 +437,7 @@ public struct PopoverRootView: View {
                                 Text(appModel.serviceStatus?.clipboardActive == true ? "重新连接剪贴板" : "主动连接手机剪贴板")
                             }
                         }
-                        .miGlassButtonStyle(prominent: true)
+                        .miGlassControlButton(prominent: true)
                         .controlSize(.small)
                         .disabled(!appModel.isServiceRunning || appModel.isConnectingClipboard || appModel.effectiveClipboardTargetAddress == nil)
 
@@ -440,7 +445,7 @@ public struct PopoverRootView: View {
                             Button("断开") {
                                 appModel.disconnectClipboard()
                             }
-                            .miGlassButtonStyle()
+                            .miGlassControlButton()
                             .controlSize(.small)
                         }
                     }
@@ -454,10 +459,6 @@ public struct PopoverRootView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .miGlassCapsule(tint: (status.meshSynced || status.clipboardActive) ? Color.green.opacity(0.18) : nil)
-
                         if let err = status.lastError, !err.isEmpty {
                             Text("最近错误: \(err)")
                                 .font(.system(size: 10))
@@ -466,11 +467,11 @@ public struct PopoverRootView: View {
                         }
                     }
                 }
-                .padding(12)
-                .miGlassCard(cornerRadius: 16)
 
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("剪贴板同步日志", systemImage: "list.bullet.rectangle")
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("剪贴板同步日志")
                         .font(.system(size: 12, weight: .semibold))
 
                     if appModel.clipboardLogs.isEmpty {
@@ -478,7 +479,7 @@ public struct PopoverRootView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     } else {
-                        VStack(spacing: 8) {
+                        VStack(spacing: 6) {
                             ForEach(appModel.clipboardLogs) { item in
                                 HStack(alignment: .top, spacing: 8) {
                                     Image(systemName: item.direction == .incoming ? "doc.on.clipboard.fill" : "arrow.up.forward.square")
@@ -493,16 +494,15 @@ public struct PopoverRootView: View {
                                     }
                                     Spacer()
                                 }
-                                .padding(10)
-                                .miGlassCard(cornerRadius: 12, fillOpacity: 0.035)
+                                .padding(8)
+                                .miSurfaceRow(cornerRadius: 10)
                             }
                         }
                     }
                 }
-                .padding(12)
-                .miGlassCard(cornerRadius: 16)
             }
-            .padding(.bottom, 4)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
     }
 
@@ -516,31 +516,35 @@ public struct PopoverRootView: View {
         return "等待手机或主动连接建立剪贴板通道"
     }
 
+    // MARK: - 账号
+
     private var accountTab: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 accountStatusCard
+                Divider().opacity(0.45)
                 qrLoginSection
             }
-            .padding(.bottom, 4)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
     }
 
     private var accountStatusCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("当前小米账号凭据", systemImage: "person.badge.shield.checkmark")
+                Text("当前小米账号凭据")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Button("刷新状态") {
                     appModel.refreshAccountStatus()
                 }
-                .miGlassButtonStyle()
-                .controlSize(.small)
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
             }
 
             if let acct = appModel.accountStatus {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     infoRow("登录状态", acct.loggedIn ? "已登录（\(acct.source)）" : "未登录")
                     if let uid = acct.userIdMasked {
                         infoRow("小米账号", uid)
@@ -561,13 +565,13 @@ public struct PopoverRootView: View {
                         Button(acct.certEnrolled ? "刷新设备证书" : "签发设备证书") {
                             appModel.enrollCert(force: acct.certEnrolled)
                         }
-                        .miGlassButtonStyle()
+                        .miGlassControlButton()
                         .controlSize(.small)
 
                         Button("退出账号") {
                             appModel.logout(removeCert: true)
                         }
-                        .miGlassButtonStyle(tint: .red)
+                        .miGlassControlButton(tint: .red)
                         .controlSize(.small)
                     }
                     .padding(.top, 2)
@@ -577,13 +581,11 @@ public struct PopoverRootView: View {
                     .controlSize(.small)
             }
         }
-        .padding(12)
-        .miGlassCard(cornerRadius: 16)
     }
 
     private var qrLoginSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("小米账号扫码登录", systemImage: "qrcode")
+            Text("小米账号扫码登录")
                 .font(.system(size: 12, weight: .semibold))
 
             switch appModel.qrState {
@@ -594,7 +596,7 @@ public struct PopoverRootView: View {
                 Button("生成登录二维码") {
                     appModel.startQrLogin()
                 }
-                .miGlassButtonStyle(prominent: true)
+                .miGlassControlButton(prominent: true)
                 .controlSize(.small)
             case .starting, .enrolling:
                 HStack(spacing: 8) {
@@ -603,7 +605,7 @@ public struct PopoverRootView: View {
                         .font(.system(size: 12))
                 }
             case let .waitingScan(session, remaining):
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     QRCodeView(content: session.loginUrl, size: 170)
                         .padding(8)
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -613,26 +615,23 @@ public struct PopoverRootView: View {
                     Text("剩余有效期 \(remaining)s")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3)
-                        .miGlassCapsule()
                     HStack(spacing: 8) {
                         Button("浏览器打开") {
                             if let url = URL(string: session.qrImageUrl) {
                                 NSWorkspace.shared.open(url)
                             }
                         }
-                        .miGlassButtonStyle()
+                        .miGlassControlButton()
                         .controlSize(.small)
                         Button("刷新二维码") {
                             appModel.startQrLogin()
                         }
-                        .miGlassButtonStyle()
+                        .miGlassControlButton()
                         .controlSize(.small)
                         Button("取消") {
                             appModel.cancelQrLogin()
                         }
-                        .miGlassButtonStyle()
+                        .buttonStyle(.borderless)
                         .controlSize(.small)
                     }
                 }
@@ -645,69 +644,60 @@ public struct PopoverRootView: View {
                     Button("重新生成二维码") {
                         appModel.startQrLogin()
                     }
-                    .miGlassButtonStyle(prominent: true)
+                    .miGlassControlButton(prominent: true)
                     .controlSize(.small)
                 }
             }
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .miGlassCard(cornerRadius: 16)
     }
+
+    // MARK: - 设置
 
     private var settingsTab: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("设备与存储", systemImage: "macbook")
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("本机广播名称")
                         .font(.system(size: 12, weight: .semibold))
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("本机广播名称")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            TextField("设备名称", text: $appModel.deviceName)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 11))
-                                .miGlassInputField(cornerRadius: 10)
-                            Button("应用并重启") {
-                                appModel.restartService()
-                            }
-                            .miGlassButtonStyle()
-                            .controlSize(.small)
+                    HStack(spacing: 8) {
+                        TextField("设备名称", text: $appModel.deviceName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                        Button("应用并重启") {
+                            appModel.restartService()
                         }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("接收目录")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Text(appModel.inboxDir)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("更改…") {
-                                chooseInboxDirectory()
-                            }
-                            .miGlassButtonStyle()
-                            .controlSize(.small)
-                        }
-                        Text("默认使用 ~/MiConnect（无需反复请求“下载”文件夹权限）；如需保存到“下载”目录可手动更改。")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                        .miGlassControlButton()
+                        .controlSize(.small)
                     }
                 }
-                .padding(12)
-                .miGlassCard(cornerRadius: 16)
 
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("互联行为", systemImage: "slider.horizontal.3")
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("接收目录")
                         .font(.system(size: 12, weight: .semibold))
+                    HStack {
+                        Text(appModel.inboxDir)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("更改…") {
+                            chooseInboxDirectory()
+                        }
+                        .miGlassControlButton()
+                        .controlSize(.small)
+                    }
+                    Text("默认使用 ~/MiConnect（无需反复请求“下载”文件夹权限）；如需保存到“下载”目录可手动更改。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
 
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 8) {
                     Toggle("自动接收手机发来的文件", isOn: Binding(
                         get: { appModel.autoAccept },
                         set: {
@@ -726,39 +716,22 @@ public struct PopoverRootView: View {
                     Toggle("接收/发送完成时发送系统通知", isOn: $appModel.notificationsEnabled)
                 }
                 .font(.system(size: 12))
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .miGlassCard(cornerRadius: 16)
+
+                Divider().opacity(0.45)
 
                 trustUnlockSettingsSection
 
-                VStack(alignment: .leading, spacing: 10) {
-                    aboutSection
+                Divider().opacity(0.45)
 
-                    HStack {
-                        Button("查看运行日志") {
-                            appModel.openLogFile()
-                        }
-                        .miGlassButtonStyle()
-                        .controlSize(.small)
-                        Spacer()
-                        Button("退出 MiConnectLite") {
-                            appModel.shutdown()
-                            NSApp.terminate(nil)
-                        }
-                        .miGlassButtonStyle(tint: .red)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(12)
-                .miGlassCard(cornerRadius: 16)
+                aboutSection
             }
-            .padding(.bottom, 4)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
     }
 
     private var trustUnlockSettingsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("跨端触控 ID 解锁", systemImage: "touchid")
                     .font(.system(size: 12, weight: .semibold))
@@ -766,36 +739,24 @@ public struct PopoverRootView: View {
                 Text(trustBadgeTitle)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(trustBadgeColor)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .miGlassCapsule(tint: trustBadgeTint)
             }
 
-            Text("开启妙享桌面时如遇手机锁屏，将通过独立 RSA-2048 密钥与本机触控 ID 协同认证解锁手机，绝不读取第三方应用钥匙串。")
+            Text("开启妙享桌面时如遇手机锁屏，将使用本机独立 RSA-2048 密钥（~/.config/mcl/trust_rsa.key）与 Mac 触控 ID 完成解锁。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 infoRow("生物识别", appModel.touchIdAvailable ? "Mac 触控 ID 可用" : "当前设备未启用触控 ID")
                 infoRow("本机密钥", appModel.hasLocalTrustKey ? "独立 RSA-2048 已保存 (0600)" : "尚未生成（首次绑定时创建）")
             }
 
-            HStack {
-                Button {
-                    appModel.resetTrustBinding()
-                } label: {
-                    Label("重置触控 ID 绑定", systemImage: "arrow.counterclockwise")
-                        .font(.system(size: 11))
-                }
-                .miGlassButtonStyle()
-                .controlSize(.small)
-                .disabled(!appModel.hasLocalTrustKey)
-                Spacer()
+            Button("重置触控 ID 绑定") {
+                appModel.resetTrustBinding()
             }
+            .miGlassControlButton()
+            .controlSize(.small)
+            .disabled(!appModel.hasLocalTrustKey)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .miGlassCard(cornerRadius: 16)
     }
 
     private var trustBadgeTitle: String {
@@ -812,13 +773,6 @@ public struct PopoverRootView: View {
         return appModel.hasLocalTrustKey ? .green : .secondary
     }
 
-    private var trustBadgeTint: Color? {
-        if !appModel.touchIdAvailable {
-            return Color.orange.opacity(0.24)
-        }
-        return appModel.hasLocalTrustKey ? Color.green.opacity(0.22) : nil
-    }
-
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("关于")
@@ -827,15 +781,8 @@ public struct PopoverRootView: View {
             HStack(spacing: 10) {
                 AppBrandIconView(size: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("MiConnectLite")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("v\(appModel.appVersion)")
-                            .font(.system(size: 10, weight: .medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .miGlassCapsule(fillOpacity: 0.08)
-                    }
+                    Text("MiConnectLite v\(appModel.appVersion)")
+                        .font(.system(size: 12, weight: .semibold))
                     Text("独立第三方跨端互操作客户端（Rust + SwiftUI，非官方）")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
@@ -850,7 +797,7 @@ public struct PopoverRootView: View {
                     Label("GitHub", systemImage: "arrow.up.right.square")
                         .font(.system(size: 11))
                 }
-                .miGlassButtonStyle()
+                .miGlassControlButton()
                 .controlSize(.small)
 
                 Button {
@@ -867,7 +814,7 @@ public struct PopoverRootView: View {
                     }
                     .font(.system(size: 11))
                 }
-                .miGlassButtonStyle()
+                .miGlassControlButton()
                 .controlSize(.small)
                 .disabled(appModel.updateState == .checking)
 

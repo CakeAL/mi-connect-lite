@@ -409,7 +409,14 @@ public final class AppModel: ObservableObject {
 
         Task.detached {
             oldService?.stop()
+            let cap = TrustKeyStore.default.currentCapability()
             let started = Result { try ManagedNativeService(config: config) }
+            if case let .success(handle) = started {
+                _ = handle.updateTrustCapability(
+                    rsaPubPKCS1Hex: cap.publicKeyPKCS1Hex,
+                    touchIdAvailable: cap.touchIdAvailable
+                )
+            }
             await MainActor.run {
                 self.isServiceTransitioning = false
                 switch started {
@@ -417,7 +424,8 @@ public final class AppModel: ObservableObject {
                     self.service = handle
                     self.serviceStatus = try? handle.status()
                     self.lastObservedServiceError = nil
-                    self.syncTrustCapability()
+                    self.touchIdAvailable = cap.touchIdAvailable
+                    self.hasLocalTrustKey = cap.hasStoredKey
                     self.maybeAutoConnectClipboard()
                 case let .failure(error):
                     self.serviceStatus = nil
