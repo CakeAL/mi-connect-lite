@@ -224,21 +224,13 @@ pub fn run_mirror_blocking(
 
     on_state(MirrorStateEvent::AwaitingPhoneConfirmation);
 
-    let initial_session_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(1))
-        .max(1);
+    let initial_session_id = fresh_session_id();
 
-    // Request main mirror screen from the phone.
+    // Match LiveScreen: send minimal OPEN_MIRROR_SCREEN on the main display.
     let open_action = ProtoScreenAction {
         session_id: initial_session_id,
         screen_id: 0,
         action: ScreenActionKind::OpenMirrorScreen as u32,
-        width: options.width,
-        height: options.height,
-        open_mirror_screen_from: 1,
-        density: 320,
-        is_support_display_adjust: true,
         ..ProtoScreenAction::default()
     };
     send_control(&mut channel, MSG_SCREEN_ACTION, &open_action.encode())?;
@@ -248,12 +240,15 @@ pub fn run_mirror_blocking(
     let mut active_width = options.width;
     let mut active_height = options.height;
     let mut active_mirror_port = 0_u32;
+    let mut got_config = false;
+    let mut retried_open = false;
 
     let video_cb = Arc::new(on_video);
     let mut rtsp_stop: Option<Arc<AtomicBool>> = None;
     let mut rtsp_handle: Option<JoinHandle<()>> = None;
     let (rtsp_ev_tx, rtsp_ev_rx) = mpsc::channel::<Result<(u32, u32, &'static str), String>>();
     let mut streaming_notified = false;
+    let mut active_codec: Option<&'static str> = None;
 
     while !stop.load(Ordering::Relaxed)
         && options
@@ -265,10 +260,35 @@ pub fn run_mirror_blocking(
             primary.send_keepalive_ping()?;
         }
 
+        if !got_config && !retried_open && started.elapsed() >= Duration::from_secs(3) {
+            retried_open = true;
+            eprintln!("-> mirror retrying OpenMirrorScreen after clearing stale session");
+            let close_action = ProtoScreenAction {
+                session_id: active_session_id,
+                screen_id: active_screen_id,
+                action: ScreenActionKind::CloseScreen as u32,
+                ..ProtoScreenAction::default()
+            };
+            let _ = send_control(&mut channel, MSG_SCREEN_ACTION, &close_action.encode());
+            for _ in 0..15 {
+                let _ = channel.poll_raw();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            active_session_id = fresh_session_id();
+            let reopen_action = ProtoScreenAction {
+                session_id: active_session_id,
+                screen_id: 0,
+                action: ScreenActionKind::OpenMirrorScreen as u32,
+                ..ProtoScreenAction::default()
+            };
+            send_control(&mut channel, MSG_SCREEN_ACTION, &reopen_action.encode())?;
+        }
+
         if let Ok(ev) = rtsp_ev_rx.try_recv() {
             match ev {
                 Ok((_, _, codec)) if !streaming_notified => {
                     streaming_notified = true;
+                    active_codec = Some(codec);
                     on_state(MirrorStateEvent::Streaming {
                         width: active_width,
                         height: active_height,
@@ -295,6 +315,16 @@ pub fn run_mirror_blocking(
             match msg_type {
                 MSG_SCREEN_CONFIG_CHANGED => {
                     if let Ok(cfg) = ProtoScreenConfigurationChanged::decode(body) {
+                        got_config = true;
+                        eprintln!(
+                            "<- mirror config screen={} cfg={} {}x{} port={} landscape={}",
+                            cfg.screen_id,
+                            cfg.configuration,
+                            cfg.width,
+                            cfg.height,
+                            cfg.port,
+                            cfg.is_landscape
+                        );
                         if cfg.session_id != 0 {
                             active_session_id = cfg.session_id;
                         }
@@ -330,14 +360,24 @@ pub fn run_mirror_blocking(
                             };
                             send_control(&mut channel, MSG_SCREEN_CONFIG_CHANGED, &ack.encode())?;
                         }
-                        on_state(MirrorStateEvent::Configured {
-                            session_id: active_session_id,
-                            screen_id: active_screen_id,
-                            width: active_width,
-                            height: active_height,
-                            mirror_port: cfg.port,
-                            is_landscape: cfg.is_landscape,
-                        });
+                        if streaming_notified && cfg.port == 0 {
+                            if let Some(codec) = active_codec {
+                                on_state(MirrorStateEvent::Streaming {
+                                    width: active_width,
+                                    height: active_height,
+                                    codec: codec.to_owned(),
+                                });
+                            }
+                        } else {
+                            on_state(MirrorStateEvent::Configured {
+                                session_id: active_session_id,
+                                screen_id: active_screen_id,
+                                width: active_width,
+                                height: active_height,
+                                mirror_port: cfg.port,
+                                is_landscape: cfg.is_landscape,
+                            });
+                        }
                         if cfg.port > 0 && cfg.port != active_mirror_port {
                             active_mirror_port = cfg.port;
                             if let Some(prev_stop) = rtsp_stop.take() {
@@ -362,7 +402,7 @@ pub fn run_mirror_blocking(
                                     let cfg = WfdConfig {
                                         server,
                                         connect_timeout: Duration::from_secs(5),
-                                        prefer_tcp_interleaved: true,
+                                        prefer_tcp_interleaved: false,
                                         auth_key: None,
                                     };
                                     let res = run_wfd_client(&cfg, &child_stop_bg, |ev| match ev {
@@ -438,7 +478,13 @@ pub fn run_mirror_blocking(
         }
     }
 
-    // Politely close remote mirror screen before shutting down.
+    if let Some(s) = rtsp_stop {
+        s.store(true, Ordering::Relaxed);
+    }
+    if let Some(h) = rtsp_handle {
+        let _ = h.join();
+    }
+    // Politely close remote mirror screen and flush KCP before tearing down the channel.
     let close_action = ProtoScreenAction {
         session_id: active_session_id,
         screen_id: active_screen_id,
@@ -446,13 +492,18 @@ pub fn run_mirror_blocking(
         ..ProtoScreenAction::default()
     };
     let _ = send_control(&mut channel, MSG_SCREEN_ACTION, &close_action.encode());
-    if let Some(s) = rtsp_stop {
-        s.store(true, Ordering::Relaxed);
-    }
-    if let Some(h) = rtsp_handle {
-        let _ = h.join();
+    for _ in 0..6 {
+        let _ = channel.poll_raw();
+        std::thread::sleep(Duration::from_millis(25));
     }
     Ok(())
+}
+
+fn fresh_session_id() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(1))
+        .max(1)
 }
 
 fn send_control(

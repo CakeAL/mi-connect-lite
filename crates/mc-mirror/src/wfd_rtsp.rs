@@ -228,6 +228,9 @@ pub fn run_wfd_client(
     let mut playing = false;
     let mut pending_method: Option<String> = None;
     let mut first_frame_logged = false;
+    let mut tcp_media_logged = false;
+    let mut udp_media_logged = false;
+    let mut non_rtsp_logged = false;
 
     let started = Instant::now();
     let mut tmp = vec![0_u8; 64 * 1024];
@@ -250,7 +253,7 @@ pub fn run_wfd_client(
                 cseq,
                 &[
                     ("Require", "org.wfa.wfd1.0"),
-                    ("lib_version", "4.0.6101515 miplaycast_os4_release1.2"),
+                    ("lib_version", "miplaycast_os4_release1.2 4.0.6101515"),
                 ],
                 "",
             )?;
@@ -273,6 +276,15 @@ pub fn run_wfd_client(
         while let Some(item) = reader.next_item()? {
             match item {
                 IncomingItem::Interleaved { channel, payload } => {
+                    if !tcp_media_logged {
+                        tcp_media_logged = true;
+                        let head_len = payload.len().min(16);
+                        eprintln!(
+                            "<- WFD TCP interleaved ch={channel} len={} head={:02x?}",
+                            payload.len(),
+                            &payload[..head_len]
+                        );
+                    }
                     if channel == 0 {
                         for au in demux.push_rtp_or_ts(&payload) {
                             if !first_frame_logged {
@@ -294,6 +306,14 @@ pub fn run_wfd_client(
                     body,
                     ..
                 }) => {
+                    if method == "OPTIONS" {
+                        eprintln!("<- WFD server OPTIONS headers={headers:?}");
+                    } else if method == "SET_PARAMETER" {
+                        eprintln!(
+                            "<- WFD server SET_PARAMETER: {}",
+                            body.trim().replace("\r\n", " | ")
+                        );
+                    }
                     let req_cseq = headers
                         .get("cseq")
                         .cloned()
@@ -322,7 +342,7 @@ pub fn run_wfd_client(
                             cseq,
                             &[
                                 ("Require", "org.wfa.wfd1.0"),
-                                ("lib_version", "4.0.6101515 miplaycast_os4_release1.2"),
+                                ("lib_version", "miplaycast_os4_release1.2 4.0.6101515"),
                             ],
                             "",
                         )?;
@@ -393,6 +413,11 @@ pub fn run_wfd_client(
                         }
                     }
                     if matches!(method.as_deref(), Some("SETUP")) && !play_sent {
+                        eprintln!(
+                            "<- WFD SETUP {status} transport={:?} session={:?}",
+                            headers.get("transport"),
+                            headers.get("session")
+                        );
                         if matches!(active_transport, RtpTransport::UdpUnicast { .. })
                             && let Some(p) = server_rtp_port
                         {
@@ -414,6 +439,7 @@ pub fn run_wfd_client(
                         pending_method = Some("PLAY".to_owned());
                         play_sent = true;
                     } else if matches!(method.as_deref(), Some("PLAY")) {
+                        eprintln!("<- WFD PLAY {status}");
                         if matches!(active_transport, RtpTransport::UdpUnicast { .. })
                             && let Some(p) = server_rtp_port
                         {
@@ -443,10 +469,36 @@ pub fn run_wfd_client(
             }
         }
 
+        if playing
+            && !non_rtsp_logged
+            && reader.buf.len() >= 32
+            && reader.buf[0] != b'$'
+            && !reader.buf.starts_with(b"RTSP/")
+            && !reader.buf.starts_with(b"SET_PARAMETER")
+            && !reader.buf.starts_with(b"GET_PARAMETER")
+            && !reader.buf.starts_with(b"OPTIONS")
+        {
+            non_rtsp_logged = true;
+            let head_len = reader.buf.len().min(16);
+            eprintln!(
+                "<- WFD non-$ TCP buffer ({} bytes): {:02x?}",
+                reader.buf.len(),
+                &reader.buf[..head_len]
+            );
+        }
+
         // Drain UDP RTP socket when UDP transport is active (or before negotiation completes).
         loop {
             match udp_sock.recv_from(&mut udp_buf) {
-                Ok((len, _)) if len > 0 => {
+                Ok((len, from)) if len > 0 => {
+                    if !udp_media_logged {
+                        udp_media_logged = true;
+                        let head_len = len.min(16);
+                        eprintln!(
+                            "<- WFD UDP packet from {from} len={len} head={:02x?}",
+                            &udp_buf[..head_len]
+                        );
+                    }
                     for au in demux.push_rtp_or_ts(&udp_buf[..len]) {
                         if !first_frame_logged {
                             first_frame_logged = true;
@@ -504,62 +556,7 @@ fn handle_server_request(
                     body: String::new(),
                 };
             }
-            let rtp_line = match transport {
-                RtpTransport::TcpInterleaved => {
-                    "wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n".to_owned()
-                }
-                RtpTransport::UdpUnicast { local_port } => {
-                    format!(
-                        "wfd_client_rtp_ports: RTP/AVP/UDP;unicast {local_port} 0 mode=play\r\n"
-                    )
-                }
-            };
-            let mut reply = String::new();
-            for req_line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                match req_line {
-                    "wfd_video_formats" => reply.push_str(
-                        // H.264 Constrained/High profile, 1920x1080p60 + 1280x720p60 + 3840x2160p30
-                        "wfd_video_formats: 00 00 02 04 0001FFFF 3FFFFFFF 00000FFF 00 0000 0000 00 none none\r\n",
-                    ),
-                    "wfd_video_enctype" => reply.push_str("wfd_video_enctype: 0 0\r\n"),
-                    "wfd_video_gamuttype" => reply.push_str("wfd_video_gamuttype: 0 0\r\n"),
-                    "wfd_video_bitrate" => reply.push_str("wfd_video_bitrate: 8000000\r\n"),
-                    "wfd_current_video_info" => {
-                        reply.push_str("wfd_current_video_info: 1920 1080 60 0\r\n");
-                    }
-                    "wfd_audio_codecs" => reply.push_str("wfd_audio_codecs: none\r\n"),
-                    "wfd_audio_codecs_v2" => reply.push_str("wfd_audio_codecs_v2: none\r\n"),
-                    "wfd_3d_video_formats" => reply.push_str("wfd_3d_video_formats: none\r\n"),
-                    "wfd_content_protection" => {
-                        reply.push_str("wfd_content_protection: none\r\n");
-                    }
-                    "wfd_content_SP_protection" => {
-                        reply.push_str("wfd_content_SP_protection: 0 0 0 0 0 0 0 0\r\n");
-                    }
-                    "wfd_display_edid" => reply.push_str("wfd_display_edid: none\r\n"),
-                    "wfd_coupled_sink" => reply.push_str("wfd_coupled_sink: 00 none\r\n"),
-                    "wfd_client_rtp_ports" => reply.push_str(&rtp_line),
-                    "wfd_uibc_capability" => reply.push_str("wfd_uibc_capability: none\r\n"),
-                    "wfd_standby_resume_capability" => {
-                        reply.push_str("wfd_standby_resume_capability: supported\r\n");
-                    }
-                    "wfd_idr_request_capability" => {
-                        reply.push_str("wfd_idr_request_capability: 1\r\n");
-                    }
-                    "wfd_connector_type" => reply.push_str("wfd_connector_type: 07\r\n"),
-                    "wfd_mirror_control_enable" => {
-                        reply.push_str("wfd_mirror_control_enable:enable\r\n");
-                    }
-                    "wfd_support_secure_win" => {
-                        reply.push_str("wfd_support_secure_win:enable\r\n");
-                    }
-                    _ => {}
-                }
-            }
-            if reply.is_empty() && body.contains("wfd_client_rtp_ports") {
-                reply =
-                    format!("wfd_client_rtp_ports: RTP/AVP/UDP;unicast {udp_port} 0 mode=play\r\n");
-            }
+            let reply = format_get_parameter_reply(body, transport, udp_port);
             ServerReply {
                 extra_headers: vec![("Content-Type", "text/parameters")],
                 body: reply,
@@ -589,6 +586,65 @@ fn handle_server_request(
             body: String::new(),
         },
     }
+}
+
+fn format_get_parameter_reply(body: &str, transport: RtpTransport, udp_port: u16) -> String {
+    let rtp_line = match transport {
+        RtpTransport::TcpInterleaved => {
+            "wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n".to_owned()
+        }
+        RtpTransport::UdpUnicast { local_port } => {
+            format!("wfd_client_rtp_ports: RTP/AVP/UDP;unicast {local_port} 0 mode=play\r\n")
+        }
+    };
+    let mut reply = String::new();
+    for req_line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match req_line {
+            "wfd_video_formats" => reply
+                .push_str("wfd_video_formats: 40 0 2 10 1ffff 1fffffff 0fff 0 0 0 0 none none\r\n"),
+            "wfd_video_enctype" => reply.push_str("wfd_video_enctype: 1 1\r\n"),
+            "wfd_video_gamuttype" => reply.push_str("wfd_video_gamuttype: 0 0\r\n"),
+            "wfd_slice_codec" => reply.push_str("wfd_slice_codec: none\r\n"),
+            "wfd_micc_options_v2" => reply.push_str("wfd_micc_options_v2: none\r\n"),
+            "wfd_video_bitrate" => reply.push_str("wfd_video_bitrate: 8000000\r\n"),
+            "wfd_current_video_info" => {
+                reply.push_str("wfd_current_video_info: -1 -1 -1 -1\r\n");
+            }
+            "wfd_audio_codecs" => reply.push_str("wfd_audio_codecs: LPCM 00000002 00\r\n"),
+            "wfd_audio_codecs_v2" => reply.push_str("wfd_audio_codecs_v2: 2 0 0 0 0\r\n"),
+            "wfd_3d_video_formats" => reply.push_str("wfd_3d_video_formats: none\r\n"),
+            "wfd_content_protection" => reply.push_str("wfd_content_protection: none\r\n"),
+            "wfd_content_SP_protection" => {
+                reply.push_str("wfd_content_SP_protection: 0 0 0 0 0 0 0 0\r\n");
+            }
+            "wfd_display_edid" => reply.push_str("wfd_display_edid: none\r\n"),
+            "wfd_coupled_sink" => reply.push_str("wfd_coupled_sink: 00 none\r\n"),
+            "wfd_client_rtp_ports" => reply.push_str(&rtp_line),
+            "wfd_tcp_enable" => {
+                if matches!(transport, RtpTransport::TcpInterleaved) {
+                    reply.push_str("wfd_tcp_enable: 1\r\n");
+                }
+            }
+            "miplay_support_image" => reply.push_str("miplay_support_image: none\r\n"),
+            "device_info" => reply.push_str("device_info: -1 -1 -1 -1 -1 -1 -1\r\n"),
+            "wfd_buffer_capabity" => reply.push_str("wfd_buffer_capabity: 7F\r\n"),
+            "wfd_uibc_capability" => reply.push_str("wfd_uibc_capability: none\r\n"),
+            "wfd_standby_resume_capability" => {
+                reply.push_str("wfd_standby_resume_capability: supported\r\n");
+            }
+            "wfd_idr_request_capability" => reply.push_str("wfd_idr_request_capability: 1\r\n"),
+            "wfd_connector_type" => reply.push_str("wfd_connector_type: 07\r\n"),
+            "wfd_mirror_control_enable" => {
+                reply.push_str("wfd_mirror_control_enable:enable\r\n");
+            }
+            "wfd_support_secure_win" => reply.push_str("wfd_support_secure_win:enable\r\n"),
+            _ => {}
+        }
+    }
+    if reply.is_empty() && body.contains("wfd_client_rtp_ports") {
+        reply = format!("wfd_client_rtp_ports: RTP/AVP/UDP;unicast {udp_port} 0 mode=play\r\n");
+    }
+    reply
 }
 
 fn send_setup(
@@ -875,12 +931,12 @@ mod tests {
             &mut presentation_url,
             &mut |_| {},
         );
-        assert!(reply.body.contains("wfd_video_enctype: 0 0\r\n"));
+        assert!(reply.body.contains("wfd_video_enctype: 1 1\r\n"));
         assert!(reply.body.contains("wfd_video_bitrate: 8000000\r\n"));
         assert!(
             reply
                 .body
-                .contains("wfd_current_video_info: 1920 1080 60 0\r\n")
+                .contains("wfd_current_video_info: -1 -1 -1 -1\r\n")
         );
         assert!(
             reply
