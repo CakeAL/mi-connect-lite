@@ -483,6 +483,9 @@ fn process_command<P: Pasteboard>(
             error_code,
         } => {
             let Some(pending) = trust_state.pending.remove(&request_id) else {
+                eprintln!(
+                    "<- MiTrustService SubmitTrustResponse request_id={request_id} not found"
+                );
                 return;
             };
             let Some(session) = links.get_mut(&pending.link_remote) else {
@@ -534,8 +537,17 @@ fn process_command<P: Pasteboard>(
             };
             if let Err(err) = ch.send_express_frame(peer, now, reply.as_bytes()) {
                 eprintln!("-> failed to send MiTrustService response: {err}");
-            } else if let Ok(dgrams) = ch.endpoint.flush_datagrams(now) {
-                let _ = send(&ch.socket, peer, dgrams);
+            } else {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&reply)
+                    && let Some(ev) = parsed.get("event_name").and_then(serde_json::Value::as_i64)
+                {
+                    println!(
+                        "-> MiTrustService submitted reply event={ev} id={request_id} ok={ok}"
+                    );
+                }
+                if let Ok(dgrams) = ch.endpoint.flush_datagrams(now) {
+                    let _ = send(&ch.socket, peer, dgrams);
+                }
             }
             session.last_seen = Instant::now();
         }
@@ -1160,10 +1172,19 @@ impl ChannelSocket {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
             && let Some(ev) = parsed.get("event_name").and_then(serde_json::Value::as_i64)
         {
+            let ov = parsed
+                .get("override_event_name")
+                .and_then(serde_json::Value::as_i64);
+            let keys: Vec<&str> = parsed
+                .as_object()
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
             if let Some(err) = parsed.get("error_code").and_then(serde_json::Value::as_i64) {
-                println!("<- MiTrustService event={ev} error_code={err}");
+                println!(
+                    "<- MiTrustService event={ev} override={ov:?} error_code={err} keys={keys:?}"
+                );
             } else {
-                println!("<- MiTrustService event={ev}");
+                println!("<- MiTrustService event={ev} override={ov:?} keys={keys:?}");
             }
         }
         match ts.handle_incoming_json(text) {
@@ -1182,6 +1203,7 @@ impl ChannelSocket {
             Ok(TrustStep::NeedBind { .. }) => {
                 let request_id =
                     trust_state.alloc_request(link_remote, channel_port, PendingTrustKind::Bind);
+                println!("-> MiTrustService queued TrustAuthRequest id={request_id} op=bind");
                 if let Some(cb) = on_event {
                     cb(crate::NativeEvent::TrustAuthRequest {
                         request_id,
@@ -1201,6 +1223,7 @@ impl ChannelSocket {
                 send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
                 let request_id =
                     trust_state.alloc_request(link_remote, channel_port, PendingTrustKind::Auth);
+                println!("-> MiTrustService queued TrustAuthRequest id={request_id} op=auth");
                 if let Some(cb) = on_event {
                     cb(crate::NativeEvent::TrustAuthRequest {
                         request_id,
