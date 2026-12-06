@@ -1,7 +1,7 @@
 //! Pure-Rust `MiTrustService` (`com.xiaomi.trustservice:mitrustservice`) state machine and TLV/crypto helpers.
 //!
 //! Aligns byte-for-byte with `MiTrustService.framework`:
-//! - TLS handshake events (`594 -> 593`, `595`),
+//! - TLS handshake events (`595 -> 593`, `594`),
 //! - capability / bind status check (`578 -> 577`),
 //! - one-time RSA-2048 identity binding (`546 -> 547`, AES-ECB-PKCS7 + HMAC-SHA256),
 //! - Touch ID challenge-response unlock (`562 -> 563 flash_timestamp + auth_token_A`).
@@ -19,12 +19,12 @@ use sha2::{Digest, Sha256};
 pub const DEFAULT_SESSION_KEY_HEX: &str =
     "1234567890123456123456789012345612345678901234561234567890123456";
 
-/// JSON `event_name` for `MiTrustService` TLS client hello (`594`).
-pub const EVENT_TLS1_REQ: i32 = 594;
+/// JSON `event_name` for `MiTrustService` TLS client hello (`595`).
+pub const EVENT_TLS1_REQ: i32 = 595;
 /// JSON `event_name` for `MiTrustService` TLS server done (`593`).
 pub const EVENT_TLS1_RESP: i32 = 593;
-/// JSON `event_name` for `MiTrustService` TLS session key update (`595`).
-pub const EVENT_TLS3_REQ: i32 = 595;
+/// JSON `event_name` for `MiTrustService` TLS session key update (`594`).
+pub const EVENT_TLS3_REQ: i32 = 594;
 
 /// JSON `event_name` for phone status check request (`578`).
 pub const EVENT_STATUS_REQ: i32 = 578;
@@ -168,7 +168,11 @@ impl TrustChannelSession {
             .unwrap_or(raw_event);
 
         if let Some(err_code) = val.get("error_code").and_then(Value::as_i64) {
-            self.clear_pending();
+            if matches!(event_name, EVENT_BIND_CANCEL | 544..=548) {
+                self.pending_bind = false;
+            } else if matches!(event_name, 560..=564) {
+                self.pending_auth_prefix = None;
+            }
             return Err(TrustError::InvalidJson(format!(
                 "remote reported error_code {err_code} on event {event_name}"
             )));
@@ -595,13 +599,25 @@ mod tests {
         let mut sess = TrustChannelSession::new("9BF3F9BB", "2400005107", None, true);
 
         let TrustStep::Reply { replies } = sess
-            .handle_incoming_json(r#"{"event_name":594,"client_hello":"hi"}"#)
+            .handle_incoming_json(r#"{"event_name":595,"client_hello":"hi"}"#)
             .expect("tls1")
         else {
             panic!("expected reply");
         };
         assert_eq!(replies.len(), 1);
         assert!(replies[0].contains("server_done"));
+
+        let custom_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let TrustStep::Reply { replies } = sess
+            .handle_incoming_json(&format!(
+                r#"{{"event_name":594,"sessionkey":"{custom_key}"}}"#
+            ))
+            .expect("tls3")
+        else {
+            panic!("expected empty reply");
+        };
+        assert_eq!(replies, [] as [String; 0]);
+        assert_eq!(sess.session_key_hex, custom_key);
 
         let TrustStep::Reply { replies } = sess
             .handle_incoming_json(r#"{"event_name":578}"#)
@@ -669,11 +685,11 @@ mod tests {
 
         let TrustStep::Reply { replies } = sess
             .handle_incoming_json(
-                r#"{"event_name":0,"override_event_name":594,"client_hello":"hi"}"#,
+                r#"{"event_name":0,"override_event_name":595,"client_hello":"hi"}"#,
             )
             .expect("override tls1")
         else {
-            panic!("expected reply for override 594");
+            panic!("expected reply for override 595");
         };
         let tls_json: Value = serde_json::from_str(&replies[0]).expect("json");
         assert_eq!(tls_json["event_name"], 593);
@@ -696,5 +712,44 @@ mod tests {
         };
         let bind_json: Value = serde_json::from_str(&replies[0]).expect("json");
         assert_eq!(bind_json["event_name"], 547);
+    }
+
+    #[test]
+    fn status_error_does_not_clear_pending_bind_or_auth() {
+        let pk = sample_pkcs1_pubkey();
+        let mut sess = TrustChannelSession::new("9BF3F9BB", "2400005107", None, true);
+
+        let step_bind = sess
+            .handle_incoming_json(r#"{"event_name":546,"shared_auth_id_B":"abcd"}"#)
+            .expect("bind");
+        assert!(matches!(step_bind, TrustStep::NeedBind { .. }));
+
+        let status_err = sess.handle_incoming_json(r#"{"event_name":576,"error_code":1793}"#);
+        assert!(status_err.is_err());
+
+        let bind_reply = sess.complete_bind(&pk).expect("pending_bind preserved");
+        let bind_json: Value = serde_json::from_str(&bind_reply).expect("bind json");
+        assert_eq!(bind_json["event_name"], 547);
+
+        let mut token_b = vec![1_u8];
+        push_auth_tlv(&mut token_b, TAG_CHALLENGE, &[0x55; 16]);
+        let req = json!({
+            "event_name": 562,
+            "auth_token_B": bytes_to_hex_lower(&token_b),
+        })
+        .to_string();
+        assert!(matches!(
+            sess.handle_incoming_json(&req).expect("auth"),
+            TrustStep::NeedTouchIdSign { .. }
+        ));
+
+        let status_err2 = sess.handle_incoming_json(r#"{"event_name":576,"error_code":1793}"#);
+        assert!(status_err2.is_err());
+
+        let auth_reply = sess
+            .complete_auth(&[0x99; 256])
+            .expect("pending_auth_prefix preserved");
+        let auth_json: Value = serde_json::from_str(&auth_reply).expect("auth json");
+        assert_eq!(auth_json["event_name"], 563);
     }
 }
