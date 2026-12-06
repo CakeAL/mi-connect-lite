@@ -143,6 +143,25 @@ char *mc_service_disconnect_clipboard(const McServiceHandle *handle);
 char *mc_service_push_clipboard_text(const McServiceHandle *handle, const char *text);
 
 /**
+ * Updates local Touch ID capability and cached RSA-2048 PKCS#1 public key (hex)
+ * advertised to peers via `com.xiaomi.trustservice:mitrustservice`.
+ */
+bool mc_service_update_trust_capability(
+    const McServiceHandle *handle,
+    const char *rsa_pub_pkcs1_hex,
+    bool touch_id_available);
+
+/**
+ * Delivers the host's response to a queued `TrustAuthRequest` event (`bind` or `auth`).
+ */
+bool mc_service_submit_trust_response(
+    const McServiceHandle *handle,
+    uint64_t request_id,
+    bool ok,
+    const char *data_hex,
+    int32_t error_code);
+
+/**
  * Signals the service (and any outbound clipboard worker) to stop, joins threads,
  * withdraws mDNS advertisement, and frees the handle. Passing NULL is a safe no-op.
  */
@@ -188,6 +207,11 @@ int32_t mc_mirror_send_key(
     int32_t meta,
     bool down,
     const char *text_utf8);
+
+/**
+ * Sends a `Duo_Screen_Trust` action (`1 = bind`, `2 = unlock`) over the mirror control channel.
+ */
+bool mc_mirror_send_trust_action(McMirrorHandle *handle, uint32_t action, bool unlock_ui);
 
 /**
  * Stops the mirror session, joins all worker/RTSP threads, and frees the handle.

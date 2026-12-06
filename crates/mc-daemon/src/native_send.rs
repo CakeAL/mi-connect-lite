@@ -1368,7 +1368,11 @@ fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> 
         .bytes(14, &encode_service_info("pcmanager", "universalClipboard"))
         .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast"))
         .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast-remote"))
-        .bytes(14, &encode_service_info("pcmanager", "synergy"));
+        .bytes(14, &encode_service_info("pcmanager", "synergy"))
+        .bytes(
+            14,
+            &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),
+        );
     if let Ok(group_info) = mc_identity::account_pair::build_same_account_trusted_group_info(bundle)
     {
         dev.bytes(15, &group_info);

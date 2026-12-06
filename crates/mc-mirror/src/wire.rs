@@ -18,6 +18,9 @@ pub const SERVICE_MIRROR_CAST: &str = "com.xiaomi.mirror:cast";
 /// Alternate synergy service name observed alongside `com.xiaomi.mirror:cast`.
 pub const SERVICE_PC_SYNERGY: &str = "pcmanager:synergy";
 
+/// Lyra service name for Xiaomi `MiTrustService` cross-device biometric unlock.
+pub const SERVICE_TRUST_SERVICE: &str = "com.xiaomi.trustservice:mitrustservice";
+
 /// Wire message type ID for `duo.screen.ProtoMouse`.
 pub const MSG_MOUSE: u8 = 3;
 /// Wire message type ID for `duo.screen.ProtoKeyboard`.
@@ -751,6 +754,383 @@ impl ProtoSimpleEvent {
     }
 }
 
+/// Property types carried by `duo.screen.ProtoValueChanged` (wire message [`MSG_VALUE_CHANGED`]).
+pub mod value_changed_type {
+    /// Display power lock state (`SCREEN_LOCK = 2`).
+    pub const SCREEN_LOCK: u32 = 2;
+    /// Sensitive/secure UI window active (`SECURITY_WINDOWS = 4`).
+    pub const SECURITY_WINDOWS: u32 = 4;
+    /// Android keyguard lockscreen state (`KEYGUARD_LOCK = 6`).
+    pub const KEYGUARD_LOCK: u32 = 6;
+    /// Request phone wake-up (`REQUEST_WAKE_UP = 9`).
+    pub const REQUEST_WAKE_UP: u32 = 9;
+    /// Request remote device lock (`REQUEST_LOCK = 15`).
+    pub const REQUEST_LOCK: u32 = 15;
+}
+
+/// `duo.screen.ProtoValueChanged` (wire message type [`MSG_VALUE_CHANGED`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtoValueChanged {
+    /// Changed property enum (see [`value_changed_type`]).
+    pub value_type: u32,
+    /// Virtual screen ID.
+    pub screen_id: u32,
+    /// Optional string value.
+    pub v_str: String,
+    /// Optional uint32 value.
+    pub v_uint32: u32,
+    /// Optional uint64 value.
+    pub v_uint64: u64,
+    /// Optional bool value (e.g. `true` = keyguard locked).
+    pub v_bool: bool,
+    /// Invisible mode flag.
+    pub is_invisible_mode: bool,
+}
+
+impl ProtoValueChanged {
+    /// Decodes from protobuf bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
+        let fields = decode_pb_lenient(bytes)?;
+        Ok(Self {
+            value_type: varint_u32(&fields, 1).unwrap_or(0),
+            screen_id: varint_u32(&fields, 2).unwrap_or(0),
+            v_str: pb::text(&fields, 3).unwrap_or_default(),
+            v_uint32: varint_u32(&fields, 4).unwrap_or(0),
+            v_uint64: pb::varint(&fields, 5).unwrap_or(0),
+            v_bool: pb::boolean(&fields, 6).unwrap_or(false),
+            is_invisible_mode: pb::boolean(&fields, 7).unwrap_or(false),
+        })
+    }
+}
+
+/// Top-level message kinds in `duo.screen.Duo_Screen_Trust` (wire message [`MSG_TRUST`]).
+pub mod trust_msg_type {
+    /// Client status query (`status_action = 0`).
+    pub const STATUS_ACTION: u32 = 0;
+    /// Phone status report (`status_event = 1`).
+    pub const STATUS_EVENT: u32 = 1;
+    /// Client bind/unbind trigger (`bind_action = 2`).
+    pub const BIND_ACTION: u32 = 2;
+    /// Phone bind result (`bind_event = 3`).
+    pub const BIND_EVENT: u32 = 3;
+    /// Client unlock/auth request (`auth_action = 4`).
+    pub const AUTH_ACTION: u32 = 4;
+    /// Phone auth/unlock result (`auth_event = 5`).
+    pub const AUTH_EVENT: u32 = 5;
+}
+
+/// Client capability query inside [`DuoScreenTrust::status_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrustStatusAction {
+    /// Requested auth features (`[1]` = keyguard unlock).
+    pub auth_features: Vec<u32>,
+    /// Supported auth method enums (`[4, 5]` = Touch ID / biometrics).
+    pub auth_methods: Vec<u32>,
+}
+
+/// Phone authentication status reported inside [`TrustStatusEvent::auth`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrustAuthStatus {
+    /// Supported feature list (`[1]`).
+    pub features: Vec<u32>,
+    /// Protocol support version (`2`).
+    pub support_version: u32,
+    /// Compatibility level (`0` default).
+    pub compatibility: u32,
+    /// Feature enable status on phone (`1` = enabled).
+    pub enable_status: u32,
+    /// Bind status on phone (`0` = bound, `1` = not bound).
+    pub bind_status: u32,
+    /// Local device risk score (`0` = normal).
+    pub local_risk: u32,
+    /// Remote device risk score (`0` = normal).
+    pub remote_risk: u32,
+}
+
+/// Phone status response inside [`DuoScreenTrust::status_event`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrustStatusEvent {
+    /// Status code (`0` = ok).
+    pub code: u32,
+    /// Phone keyguard lock status.
+    pub local_keyguard_status: u32,
+    /// Remote keyguard lock status.
+    pub remote_keyguard_status: u32,
+    /// Biometric trust capability & bind state.
+    pub auth: Option<TrustAuthStatus>,
+}
+
+/// Client bind trigger inside [`DuoScreenTrust::bind_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct TrustBindAction {
+    /// Whether to unbind rather than bind.
+    pub unbind: bool,
+    /// Whether to cancel an in-flight bind.
+    pub cancel: bool,
+    /// Feature identifier (`1` = unlock).
+    pub feature: u32,
+    /// Whether to raise unlock/bind confirmation UI on phone (`true`).
+    pub unlock_ui: bool,
+    /// Whether to ignore prior enable status (`false`).
+    pub ignore_auth_enable_status: bool,
+}
+
+/// Phone bind outcome inside [`DuoScreenTrust::bind_event`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrustBindEvent {
+    /// Whether event corresponds to an unbind action.
+    pub unbind: bool,
+    /// Result code (`0` = success).
+    pub code: u32,
+    /// Feature identifier (`1`).
+    pub feature: u32,
+}
+
+/// Client unlock trigger inside [`DuoScreenTrust::auth_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrustAuthAction {
+    /// Feature identifier (`1` = unlock).
+    pub feature: u32,
+    /// Cancel in-flight authentication.
+    pub cancel: bool,
+    /// Biometric method (`5` = Touch ID / local biometry).
+    pub method: u32,
+    /// Whether user explicitly tapped unlock UI (`unlock_ui`).
+    pub unlock_ui: bool,
+    /// Ignore auth enable status check (`true` when forcing prompt).
+    pub ignore_auth_enable_status: bool,
+}
+
+/// Phone unlock outcome inside [`DuoScreenTrust::auth_event`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrustAuthEvent {
+    /// Feature identifier (`1`).
+    pub feature: u32,
+    /// Result code (`0` = unlocked, `2` = cancelled/failed).
+    pub code: u32,
+}
+
+/// `LiveScreen.Duo_Screen_Trust` (wire message type [`MSG_TRUST`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DuoScreenTrust {
+    /// Event/action discriminator (see [`trust_msg_type`]).
+    pub msg_type: u32,
+    /// Per-request session identifier.
+    pub session_id: u64,
+    /// Query status action (`msg_type == 0`).
+    pub status_action: Option<TrustStatusAction>,
+    /// Reported phone status event (`msg_type == 1`).
+    pub status_event: Option<TrustStatusEvent>,
+    /// Bind action (`msg_type == 2`).
+    pub bind_action: Option<TrustBindAction>,
+    /// Bind event (`msg_type == 3`).
+    pub bind_event: Option<TrustBindEvent>,
+    /// Auth/unlock action (`msg_type == 4`).
+    pub auth_action: Option<TrustAuthAction>,
+    /// Auth/unlock event (`msg_type == 5`).
+    pub auth_event: Option<TrustAuthEvent>,
+}
+
+impl DuoScreenTrust {
+    /// Constructs a `status_action` query matching `LiveScreenTrustManager`.
+    #[must_use]
+    pub fn status_query(session_id: u64) -> Self {
+        Self {
+            msg_type: trust_msg_type::STATUS_ACTION,
+            session_id,
+            status_action: Some(TrustStatusAction {
+                auth_features: vec![1],
+                auth_methods: vec![4, 5],
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Constructs a `bind_action` message prompting one-time binding on the phone.
+    #[must_use]
+    pub fn bind_request(session_id: u64, unlock_ui: bool) -> Self {
+        Self {
+            msg_type: trust_msg_type::BIND_ACTION,
+            session_id,
+            bind_action: Some(TrustBindAction {
+                unbind: false,
+                cancel: false,
+                feature: 1,
+                unlock_ui,
+                ignore_auth_enable_status: false,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Constructs an `auth_action` message triggering biometric unlock via `MiTrustService`.
+    #[must_use]
+    pub fn auth_request(session_id: u64, unlock_ui: bool) -> Self {
+        Self {
+            msg_type: trust_msg_type::AUTH_ACTION,
+            session_id,
+            auth_action: Some(TrustAuthAction {
+                feature: 1,
+                cancel: false,
+                method: 5,
+                unlock_ui,
+                ignore_auth_enable_status: true,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Serializes to protobuf bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        if self.msg_type != 0 {
+            enc.varint(1, u64::from(self.msg_type));
+        }
+        if self.session_id != 0 {
+            enc.varint(2, self.session_id);
+        }
+        if let Some(status) = &self.status_action {
+            let mut inner = Encoder::new();
+            for &feat in &status.auth_features {
+                inner.varint(1, u64::from(feat));
+            }
+            for &method in &status.auth_methods {
+                inner.varint(4, u64::from(method));
+            }
+            enc.bytes(3, inner.as_slice());
+        }
+        if let Some(bind) = &self.bind_action {
+            let mut inner = Encoder::new();
+            if bind.unbind {
+                inner.varint(1, 1);
+            }
+            if bind.cancel {
+                inner.varint(2, 1);
+            }
+            if bind.feature != 0 {
+                inner.varint(3, u64::from(bind.feature));
+            }
+            if bind.unlock_ui {
+                inner.varint(5, 1);
+            }
+            if bind.ignore_auth_enable_status {
+                inner.varint(6, 1);
+            }
+            enc.bytes(5, inner.as_slice());
+        }
+        if let Some(auth) = &self.auth_action {
+            let mut inner = Encoder::new();
+            if auth.feature != 0 {
+                inner.varint(1, u64::from(auth.feature));
+            }
+            if auth.cancel {
+                inner.varint(2, 1);
+            }
+            if auth.method != 0 {
+                inner.varint(3, u64::from(auth.method));
+            }
+            if auth.unlock_ui {
+                inner.varint(5, 1);
+            }
+            if auth.ignore_auth_enable_status {
+                inner.varint(7, 1);
+            }
+            enc.bytes(7, inner.as_slice());
+        }
+        enc.into_vec()
+    }
+
+    /// Decodes from protobuf bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
+        let fields = decode_pb_lenient(bytes)?;
+        let status_event = pb::bytes(&fields, 4)
+            .map(decode_trust_status_event)
+            .transpose()?;
+        let bind_event = pb::bytes(&fields, 6)
+            .map(decode_trust_bind_event)
+            .transpose()?;
+        let auth_event = pb::bytes(&fields, 8)
+            .map(decode_trust_auth_event)
+            .transpose()?;
+        Ok(Self {
+            msg_type: varint_u32(&fields, 1).unwrap_or(0),
+            session_id: pb::varint(&fields, 2).unwrap_or(0),
+            status_action: None,
+            status_event,
+            bind_action: None,
+            bind_event,
+            auth_action: None,
+            auth_event,
+        })
+    }
+}
+
+fn decode_trust_status_event(bytes: &[u8]) -> Result<TrustStatusEvent, PbError> {
+    let fields = decode_pb_lenient(bytes)?;
+    let auth = pb::bytes(&fields, 4)
+        .map(|raw| {
+            let f = decode_pb_lenient(raw)?;
+            let mut features = Vec::new();
+            for item in &f {
+                if item.number == 1 {
+                    match &item.value {
+                        Field::Varint(v) => {
+                            if let Ok(u) = u32::try_from(*v) {
+                                features.push(u);
+                            }
+                        }
+                        Field::Bytes(packed) => {
+                            let mut off = 0;
+                            while off < packed.len() {
+                                let (v, used) = decode_varint(&packed[off..])?;
+                                off += used;
+                                if let Ok(u) = u32::try_from(v) {
+                                    features.push(u);
+                                }
+                            }
+                        }
+                        Field::Text(_) => {}
+                    }
+                }
+            }
+            Ok::<TrustAuthStatus, PbError>(TrustAuthStatus {
+                features,
+                support_version: varint_u32(&f, 2).unwrap_or(0),
+                compatibility: varint_u32(&f, 3).unwrap_or(0),
+                enable_status: varint_u32(&f, 4).unwrap_or(0),
+                bind_status: varint_u32(&f, 5).unwrap_or(0),
+                local_risk: varint_u32(&f, 6).unwrap_or(0),
+                remote_risk: varint_u32(&f, 7).unwrap_or(0),
+            })
+        })
+        .transpose()?;
+    Ok(TrustStatusEvent {
+        code: varint_u32(&fields, 1).unwrap_or(0),
+        local_keyguard_status: varint_u32(&fields, 2).unwrap_or(0),
+        remote_keyguard_status: varint_u32(&fields, 3).unwrap_or(0),
+        auth,
+    })
+}
+
+fn decode_trust_bind_event(bytes: &[u8]) -> Result<TrustBindEvent, PbError> {
+    let fields = decode_pb_lenient(bytes)?;
+    Ok(TrustBindEvent {
+        unbind: pb::boolean(&fields, 1).unwrap_or(false),
+        code: varint_u32(&fields, 2).unwrap_or(0),
+        feature: varint_u32(&fields, 3).unwrap_or(0),
+    })
+}
+
+fn decode_trust_auth_event(bytes: &[u8]) -> Result<TrustAuthEvent, PbError> {
+    let fields = decode_pb_lenient(bytes)?;
+    Ok(TrustAuthEvent {
+        feature: varint_u32(&fields, 1).unwrap_or(0),
+        code: varint_u32(&fields, 2).unwrap_or(0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,5 +1226,52 @@ mod tests {
         assert_eq!(pb::varint(&c_fields, 1), Some(1));
         assert_eq!(pb::varint(&c_fields, 2), Some(1));
         assert_eq!(pb::varint(&c_fields, 3), Some(1));
+    }
+
+    #[test]
+    fn proto_value_changed_and_duo_screen_trust_round_trip() {
+        let mut vc = Encoder::new();
+        vc.varint(1, u64::from(value_changed_type::KEYGUARD_LOCK))
+            .varint(2, 1)
+            .varint(6, 1);
+        let decoded_vc = ProtoValueChanged::decode(vc.as_slice()).expect("decode vc");
+        assert_eq!(decoded_vc.value_type, value_changed_type::KEYGUARD_LOCK);
+        assert_eq!(decoded_vc.screen_id, 1);
+        assert!(decoded_vc.v_bool);
+
+        let query = DuoScreenTrust::status_query(28_267_793).encode();
+        let fields = decode_pb_lenient(&query).expect("status query pb");
+        assert_eq!(pb::varint(&fields, 2), Some(28_267_793));
+        let sa = decode_pb_lenient(pb::bytes(&fields, 3).expect("status_action")).expect("sa pb");
+        assert_eq!(pb::varint(&sa, 1), Some(1));
+        let methods: Vec<u64> = sa
+            .iter()
+            .filter_map(|f| match (f.number, &f.value) {
+                (4, Field::Varint(v)) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(methods, vec![4, 5]);
+
+        let mut auth = Encoder::new();
+        auth.bytes(1, &[1]).varint(2, 2).varint(4, 1).varint(5, 1);
+        let mut status_ev = Encoder::new();
+        status_ev.varint(1, 0).bytes(4, auth.as_slice());
+        let mut trust_ev = Encoder::new();
+        trust_ev
+            .varint(1, u64::from(trust_msg_type::STATUS_EVENT))
+            .varint(2, 99)
+            .bytes(4, status_ev.as_slice());
+        let parsed = DuoScreenTrust::decode(trust_ev.as_slice()).expect("decode trust");
+        assert_eq!(parsed.msg_type, trust_msg_type::STATUS_EVENT);
+        let auth_st = parsed
+            .status_event
+            .expect("status_event")
+            .auth
+            .expect("auth");
+        assert_eq!(auth_st.features, vec![1]);
+        assert_eq!(auth_st.support_version, 2);
+        assert_eq!(auth_st.enable_status, 1);
+        assert_eq!(auth_st.bind_status, 1);
     }
 }

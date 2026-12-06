@@ -18,6 +18,7 @@ pub mod pake_message;
 pub mod passport;
 pub mod socket_crypto;
 pub mod tokens;
+pub mod trust;
 pub mod weaver;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
