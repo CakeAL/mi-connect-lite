@@ -156,11 +156,16 @@ impl TrustChannelSession {
     pub fn handle_incoming_json(&mut self, json_str: &str) -> Result<TrustStep, TrustError> {
         let val: Value =
             serde_json::from_str(json_str).map_err(|e| TrustError::InvalidJson(e.to_string()))?;
-        let event_name = val
+        let raw_event = val
             .get("event_name")
             .and_then(Value::as_i64)
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| TrustError::InvalidJson("missing integer event_name".to_owned()))?;
+        let event_name = val
+            .get("override_event_name")
+            .and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(raw_event);
 
         if let Some(err_code) = val.get("error_code").and_then(Value::as_i64) {
             self.clear_pending();
@@ -198,8 +203,15 @@ impl TrustChannelSession {
                 })
             }
             EVENT_BIND_REQ => {
-                self.pending_bind = true;
                 self.pending_auth_prefix = None;
+                if let Some(pk) = self.cached_rsa_pub_pkcs1.clone() {
+                    self.pending_bind = true;
+                    let reply = self.complete_bind(&pk)?;
+                    return Ok(TrustStep::Reply {
+                        replies: vec![reply],
+                    });
+                }
+                self.pending_bind = true;
                 let peer_said = val
                     .get("shared_auth_id_B")
                     .and_then(Value::as_str)
@@ -648,5 +660,41 @@ mod tests {
         let auth_json: Value = serde_json::from_str(&auth_reply).expect("auth json");
         assert_eq!(auth_json["event_name"], 563);
         assert!(auth_json["auth_token_A"].as_str().is_some());
+    }
+
+    #[test]
+    fn handle_incoming_json_honors_override_event_name_and_existing_key_bind() {
+        let pk = sample_pkcs1_pubkey();
+        let mut sess = TrustChannelSession::new("9BF3F9BB", "2400005107", Some(pk), true);
+
+        let TrustStep::Reply { replies } = sess
+            .handle_incoming_json(
+                r#"{"event_name":0,"override_event_name":594,"client_hello":"hi"}"#,
+            )
+            .expect("override tls1")
+        else {
+            panic!("expected reply for override 594");
+        };
+        let tls_json: Value = serde_json::from_str(&replies[0]).expect("json");
+        assert_eq!(tls_json["event_name"], 593);
+
+        let TrustStep::Reply { replies } = sess
+            .handle_incoming_json(r#"{"event_name":16,"override_event_name":578}"#)
+            .expect("override status")
+        else {
+            panic!("expected reply for override 578");
+        };
+        let status_json: Value = serde_json::from_str(&replies[0]).expect("json");
+        assert_eq!(status_json["event_name"], 577);
+        assert_eq!(status_json["shared_auth_status_A"], true);
+
+        let TrustStep::Reply { replies } = sess
+            .handle_incoming_json(r#"{"event_name":546,"shared_auth_id_B":"abcd"}"#)
+            .expect("direct bind with cached key")
+        else {
+            panic!("expected immediate bind reply when cached key exists");
+        };
+        let bind_json: Value = serde_json::from_str(&replies[0]).expect("json");
+        assert_eq!(bind_json["event_name"], 547);
     }
 }
