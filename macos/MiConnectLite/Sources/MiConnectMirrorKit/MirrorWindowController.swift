@@ -328,17 +328,26 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
+    override var preservesContentDuringLiveResize: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsPlacement = .scaleProportionallyToFit
         layerContentsRedrawPolicy = .never
         layer = CALayer()
         layer?.isOpaque = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
         displayLayer.videoGravity = .resizeAspect
+        displayLayer.isOpaque = true
+        displayLayer.masksToBounds = true
         displayLayer.backgroundColor = NSColor.black.cgColor
+        displayLayer.actions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "frame": NSNull(),
+        ]
         layer?.addSublayer(displayLayer)
     }
 
@@ -346,12 +355,21 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func layout() {
-        super.layout()
+    private func syncDisplayLayerFrame(_ rect: NSRect) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
+        displayLayer.frame = rect
         CATransaction.commit()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncDisplayLayerFrame(NSRect(origin: .zero, size: newSize))
+    }
+
+    override func layout() {
+        super.layout()
+        syncDisplayLayerFrame(bounds)
     }
 
     private func mapPointToPhone(_ event: NSEvent) -> (Int32, Int32)? {
@@ -567,7 +585,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 }
 
 public enum MirrorWindowLayout {
-    public static let topBarHeight: CGFloat = 38
+    public static let topBarHeight: CGFloat = 28
     public static let bottomDockAreaHeight: CGFloat = 54
 
     public static var chromeVerticalHeight: CGFloat {
@@ -637,6 +655,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var trustEnableStatus: UInt32 = 0
     private var trustAuthenticating = false
     private var lastFittedPhoneSize: CGSize = .zero
+    private var liveResizePreferWidth: Bool?
     private var statusAutoHideWorkItem: DispatchWorkItem?
     private let onClose: () -> Void
 
@@ -660,8 +679,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
+        window.isOpaque = true
+        window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 240, height: 420 + MirrorWindowLayout.chromeVerticalHeight)
         window.center()
@@ -686,10 +705,31 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         focusCanvas()
     }
 
+    public func windowWillStartLiveResize(_ notification: Notification) {
+        liveResizePreferWidth = nil
+    }
+
+    public func windowDidEndLiveResize(_ notification: Notification) {
+        liveResizePreferWidth = nil
+    }
+
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         let proposedContent = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
         let currentFrame = sender.frame
-        let preferWidth = abs(frameSize.height - currentFrame.height) < 1.0
+        let preferWidth: Bool
+        if let locked = liveResizePreferWidth {
+            preferWidth = locked
+        } else {
+            let dw = abs(frameSize.width - currentFrame.width)
+            let dh = abs(frameSize.height - currentFrame.height)
+            if dw >= 1.0 || dh >= 1.0 {
+                let computed = (dh < 1.0) || (dw > dh * 1.5)
+                liveResizePreferWidth = computed
+                preferWidth = computed
+            } else {
+                preferWidth = false
+            }
+        }
         let lockedContent = MirrorWindowLayout.aspectLockedContentSize(
             forProposedContentSize: proposedContent,
             phoneSize: canvasView.phoneSize,
@@ -957,6 +997,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     private func setupUI(in window: NSWindow) {
         let contentHost = NSView()
+        contentHost.wantsLayer = true
 
         let topBar = NSView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
@@ -1051,6 +1092,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         contentHost.addSubview(bottomDockTray)
         contentHost.addSubview(statusPill)
 
+        let titleCenter = titleLabel.centerXAnchor.constraint(equalTo: topBar.centerXAnchor)
+        titleCenter.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: contentHost.topAnchor),
             topBar.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
@@ -1058,8 +1102,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             topBar.heightAnchor.constraint(equalToConstant: MirrorWindowLayout.topBarHeight),
 
             titleLabel.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            titleLabel.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 72),
-            titleLabel.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
+            titleCenter,
+            titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: topBar.leadingAnchor, constant: 72),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: topBar.trailingAnchor, constant: -16),
 
             canvasView.topAnchor.constraint(equalTo: topBar.bottomAnchor),
             canvasView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
@@ -1090,15 +1135,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             statusStack.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -14),
         ])
 
-        let rootChrome = makeGlassContainer(with: contentHost, cornerRadius: 0)
-        window.contentView = rootChrome
-        contentHost.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            contentHost.topAnchor.constraint(equalTo: rootChrome.topAnchor),
-            contentHost.leadingAnchor.constraint(equalTo: rootChrome.leadingAnchor),
-            contentHost.trailingAnchor.constraint(equalTo: rootChrome.trailingAnchor),
-            contentHost.bottomAnchor.constraint(equalTo: rootChrome.bottomAnchor),
-        ])
+        window.contentView = contentHost
     }
 
     private func configureTrustButton() {
