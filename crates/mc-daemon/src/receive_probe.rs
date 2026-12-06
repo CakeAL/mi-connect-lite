@@ -22,6 +22,10 @@ use mc_identity::account_pair::{AccountPairInitiator, AccountPairResponder};
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_identity::logical_crypto::RecordKey;
 use mc_identity::socket_crypto::{self, FragmentReassembler};
+use mc_identity::trust::{
+    EVENT_AUTH_RESP, EVENT_BIND_RESP, TrustChannelSession, TrustStep, bytes_to_hex_lower,
+    hex_to_bytes,
+};
 use mc_proto::announce::{self, AccountPairMessage, Announcement, FileAuthRequest};
 use mc_proto::channel::{
     self, ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, SocketNegotiation,
@@ -65,6 +69,60 @@ enum ServiceKind {
     FileTransfer,
     Clipboard,
     Mesh,
+    TrustService,
+}
+
+#[derive(Clone, Copy)]
+enum PendingTrustKind {
+    Bind,
+    Auth,
+}
+
+struct PendingTrustRequest {
+    link_remote: SocketAddr,
+    channel_port: u16,
+    kind: PendingTrustKind,
+}
+
+struct TrustRuntimeState {
+    identity_did: String,
+    user_id: String,
+    rsa_pub_pkcs1: Option<Vec<u8>>,
+    touch_id_available: bool,
+    next_request_id: u64,
+    pending: HashMap<u64, PendingTrustRequest>,
+}
+
+impl TrustRuntimeState {
+    fn new(identity_did: String, user_id: String) -> Self {
+        Self {
+            identity_did,
+            user_id,
+            rsa_pub_pkcs1: None,
+            touch_id_available: false,
+            next_request_id: 1,
+            pending: HashMap::new(),
+        }
+    }
+
+    fn alloc_request(
+        &mut self,
+        link_remote: SocketAddr,
+        channel_port: u16,
+        kind: PendingTrustKind,
+    ) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        self.pending.insert(
+            id,
+            PendingTrustRequest {
+                link_remote,
+                channel_port,
+                kind,
+            },
+        );
+        id
+    }
 }
 
 /// How far to advance the phone-initiated exchange.
@@ -134,6 +192,25 @@ pub enum ServiceCommand {
     DisconnectMesh,
     /// Pushes a host-observed local clipboard update immediately to synced peers.
     PushClipboardText(String),
+    /// Synchronizes local Touch ID availability and cached RSA-2048 public key (270B DER hex)
+    /// used by `MiTrustService` status queries (`578 -> 577`).
+    UpdateTrustCapability {
+        /// Optional lowercase hex of the 270-byte PKCS#1 RSA public key (`None` if unbound).
+        rsa_pub_pkcs1_hex: Option<String>,
+        /// Whether macOS Touch ID is currently available on this host.
+        touch_id_available: bool,
+    },
+    /// Delivers the host's response to an earlier [`crate::NativeEvent::TrustAuthRequest`].
+    SubmitTrustResponse {
+        /// Correlation ID from [`crate::NativeEvent::TrustAuthRequest`].
+        request_id: u64,
+        /// Whether key generation (`bind`) or Touch ID signing (`auth`) succeeded.
+        ok: bool,
+        /// Lowercase hex 270B RSA pubkey (`bind`) or 256B RSA signature (`auth`).
+        data_hex: String,
+        /// Error code sent back to the phone when `ok == false` (e.g. `2` = user cancelled).
+        error_code: i32,
+    },
 }
 
 /// Runs the independent native Lyra receiver until `duration` expires or a stop signal arrives.
@@ -293,6 +370,7 @@ fn process_command<P: Pasteboard>(
     now: u32,
     options: &ReceiveOptions<'_>,
     links: &mut HashMap<SocketAddr, Link>,
+    trust_state: &mut TrustRuntimeState,
     clipboard: Option<&mut ClipboardBridge<P>>,
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) {
@@ -380,6 +458,87 @@ fn process_command<P: Pasteboard>(
                 }
             }
         }
+        ServiceCommand::UpdateTrustCapability {
+            rsa_pub_pkcs1_hex,
+            touch_id_available,
+        } => {
+            let decoded = rsa_pub_pkcs1_hex
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|hex| hex_to_bytes(hex).ok());
+            trust_state.rsa_pub_pkcs1.clone_from(&decoded);
+            trust_state.touch_id_available = touch_id_available;
+            for session in links.values_mut() {
+                for ch in &mut session.channel_sockets {
+                    if let Some(ts) = &mut ch.trust_session {
+                        ts.update_capability(decoded.clone(), touch_id_available);
+                    }
+                }
+            }
+        }
+        ServiceCommand::SubmitTrustResponse {
+            request_id,
+            ok,
+            data_hex,
+            error_code,
+        } => {
+            let Some(pending) = trust_state.pending.remove(&request_id) else {
+                return;
+            };
+            let Some(session) = links.get_mut(&pending.link_remote) else {
+                return;
+            };
+            let Some(ch) = session.channel_sockets.iter_mut().find(|c| {
+                c.socket.local_addr().ok().map(|a| a.port()) == Some(pending.channel_port)
+            }) else {
+                return;
+            };
+            let (Some(peer), Some(ts)) = (ch.remote, ch.trust_session.as_mut()) else {
+                return;
+            };
+            let reply = if ok {
+                match (pending.kind, hex_to_bytes(&data_hex)) {
+                    (PendingTrustKind::Bind, Ok(pk)) => match ts.complete_bind(&pk) {
+                        Ok(json_reply) => {
+                            trust_state.rsa_pub_pkcs1 = Some(pk);
+                            json_reply
+                        }
+                        Err(err) => {
+                            eprintln!("<- trust complete_bind failed: {err}");
+                            TrustChannelSession::build_error_reply(EVENT_BIND_RESP, -1)
+                        }
+                    },
+                    (PendingTrustKind::Auth, Ok(sig)) => match ts.complete_auth(&sig) {
+                        Ok(json_reply) => json_reply,
+                        Err(err) => {
+                            eprintln!("<- trust complete_auth failed: {err}");
+                            TrustChannelSession::build_error_reply(EVENT_AUTH_RESP, -1)
+                        }
+                    },
+                    (kind, Err(err)) => {
+                        eprintln!("<- invalid host trust hex response: {err}");
+                        let ev = match kind {
+                            PendingTrustKind::Bind => EVENT_BIND_RESP,
+                            PendingTrustKind::Auth => EVENT_AUTH_RESP,
+                        };
+                        TrustChannelSession::build_error_reply(ev, -1)
+                    }
+                }
+            } else {
+                ts.clear_pending();
+                let ev = match pending.kind {
+                    PendingTrustKind::Bind => EVENT_BIND_RESP,
+                    PendingTrustKind::Auth => EVENT_AUTH_RESP,
+                };
+                TrustChannelSession::build_error_reply(ev, error_code)
+            };
+            if let Err(err) = ch.send_express_frame(peer, now, reply.as_bytes()) {
+                eprintln!("-> failed to send MiTrustService response: {err}");
+            } else if let Ok(dgrams) = ch.endpoint.flush_datagrams(now) {
+                let _ = send(&ch.socket, peer, dgrams);
+            }
+            session.last_seen = Instant::now();
+        }
     }
 }
 
@@ -399,6 +558,13 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
     let started = Instant::now();
     let mut last_clip_poll = Instant::now();
     let mut links: HashMap<SocketAddr, Link> = HashMap::new();
+    let mut trust_state = TrustRuntimeState::new(
+        options.identity.to_text(),
+        options
+            .identity_bundle
+            .as_ref()
+            .map_or_else(String::new, |b| b.user_id.clone()),
+    );
     let mut summary = LoopSummary::default();
     let mut buffer = [0; 4096];
     let idle_interval = if options.duration.is_some() {
@@ -426,6 +592,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                     now,
                     options,
                     &mut links,
+                    &mut trust_state,
                     clipboard.as_deref_mut(),
                     on_event,
                 );
@@ -465,8 +632,12 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                 }
                 session.last_ping = Instant::now();
             }
-            let channel_active =
-                session.poll_channel_socket(now, clipboard.as_deref_mut(), on_event);
+            let channel_active = session.poll_channel_socket(
+                now,
+                &mut trust_state,
+                clipboard.as_deref_mut(),
+                on_event,
+            );
             if channel_active {
                 session.last_seen = Instant::now();
             }
@@ -619,6 +790,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                     &options.inbox_dir,
                     options.auto_accept,
                     options.identity_bundle.as_ref(),
+                    &trust_state,
                     clipboard.as_deref_mut(),
                     on_event,
                 )?);
@@ -690,14 +862,18 @@ struct ChannelSocket {
     express_server: Option<ExpressDataServer>,
     received_files: Vec<ReceivedFile>,
     completed_tasks: usize,
+    trust_session: Option<TrustChannelSession>,
 }
 
 impl ChannelSocket {
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn poll<P: Pasteboard>(
         &mut self,
+        link_remote: SocketAddr,
         allowed_peer: IpAddr,
+        peer_did: &str,
         now: u32,
+        trust_state: &mut TrustRuntimeState,
         mut clipboard: Option<&mut ClipboardBridge<P>>,
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -800,9 +976,12 @@ impl ChannelSocket {
             send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
             for message in messages {
                 self.handle_channel_message(
+                    link_remote,
                     peer,
+                    peer_did,
                     now,
                     &message.bytes,
+                    trust_state,
                     clipboard.as_deref_mut(),
                     on_event,
                 )?;
@@ -811,12 +990,15 @@ impl ChannelSocket {
         Ok(activity)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn handle_channel_message<P: Pasteboard>(
         &mut self,
+        link_remote: SocketAddr,
         peer: SocketAddr,
+        peer_did: &str,
         now: u32,
         bytes: &[u8],
+        trust_state: &mut TrustRuntimeState,
         clipboard: Option<&mut ClipboardBridge<P>>,
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -888,13 +1070,35 @@ impl ChannelSocket {
         };
         match payload {
             ChannelPayload::Bytes(express_bytes) => {
-                self.handle_express_control(peer, now, &express_bytes, on_event)?;
+                if self.service_kind == ServiceKind::TrustService {
+                    self.handle_trust_payload(
+                        link_remote,
+                        peer,
+                        peer_did,
+                        now,
+                        &express_bytes,
+                        trust_state,
+                        on_event,
+                    )?;
+                } else {
+                    self.handle_express_control(peer, now, &express_bytes, on_event)?;
+                }
             }
             ChannelPayload::Message {
                 payload,
                 message_type,
             } => {
-                if message_type == CLIP_MESSAGE_TYPE
+                if self.service_kind == ServiceKind::TrustService {
+                    self.handle_trust_payload(
+                        link_remote,
+                        peer,
+                        peer_did,
+                        now,
+                        &payload,
+                        trust_state,
+                        on_event,
+                    )?;
+                } else if message_type == CLIP_MESSAGE_TYPE
                     && let Some(bridge) = clipboard
                 {
                     match ClipPacket::decode(&payload) {
@@ -929,6 +1133,75 @@ impl ChannelSocket {
                         payload.len()
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_trust_payload(
+        &mut self,
+        link_remote: SocketAddr,
+        peer: SocketAddr,
+        peer_did: &str,
+        now: u32,
+        bytes: &[u8],
+        trust_state: &mut TrustRuntimeState,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(ts) = self.trust_session.as_mut() else {
+            return Ok(());
+        };
+        let Ok(raw_text) = std::str::from_utf8(bytes) else {
+            return Ok(());
+        };
+        let text = raw_text.trim_end_matches('\0');
+        let channel_port = self.socket.local_addr().map_or(0, |a| a.port());
+        match ts.handle_incoming_json(text) {
+            Ok(TrustStep::Reply { replies }) => {
+                for reply in replies {
+                    self.send_express_frame(peer, now, reply.as_bytes())?;
+                }
+                send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
+            }
+            Ok(TrustStep::NeedBind { .. }) => {
+                let request_id =
+                    trust_state.alloc_request(link_remote, channel_port, PendingTrustKind::Bind);
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::TrustAuthRequest {
+                        request_id,
+                        operation: "bind".to_owned(),
+                        peer_did: peer_did.to_owned(),
+                        payload_hex: String::new(),
+                    });
+                }
+            }
+            Ok(TrustStep::NeedTouchIdSign {
+                immediate_replies,
+                prefix_bytes,
+            }) => {
+                for reply in immediate_replies {
+                    self.send_express_frame(peer, now, reply.as_bytes())?;
+                }
+                send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
+                let request_id =
+                    trust_state.alloc_request(link_remote, channel_port, PendingTrustKind::Auth);
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::TrustAuthRequest {
+                        request_id,
+                        operation: "auth".to_owned(),
+                        peer_did: peer_did.to_owned(),
+                        payload_hex: bytes_to_hex_lower(&prefix_bytes),
+                    });
+                }
+            }
+            Ok(TrustStep::Cancelled) => {
+                trust_state.pending.retain(|_, p| {
+                    !(p.link_remote == link_remote && p.channel_port == channel_port)
+                });
+            }
+            Err(err) => {
+                eprintln!("<- MiTrustService payload error: {err}");
             }
         }
         Ok(())
@@ -1421,6 +1694,7 @@ impl Link {
         inbox_dir: &Path,
         auto_accept: bool,
         identity_bundle: Option<&IdentityCertBundle>,
+        trust_state: &TrustRuntimeState,
         clipboard: Option<&mut ClipboardBridge<P>>,
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -1522,6 +1796,7 @@ impl Link {
                         inbox_dir,
                         auto_accept,
                         identity_bundle,
+                        trust_state,
                     )?;
                 }
             } else {
@@ -1622,6 +1897,7 @@ impl Link {
         inbox_dir: &Path,
         auto_accept: bool,
         identity_bundle: Option<&IdentityCertBundle>,
+        trust_state: &TrustRuntimeState,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = frame.sent_at;
         let current = std::mem::replace(&mut self.offer, OfferStage::Idle);
@@ -1868,6 +2144,7 @@ impl Link {
                             mode == OfferMode::ReceiveFiles,
                             auto_accept,
                             inbox_dir.to_path_buf(),
+                            trust_state,
                         )?;
                         send(
                             socket,
@@ -1926,6 +2203,7 @@ impl Link {
     fn poll_channel_socket<P: Pasteboard>(
         &mut self,
         now: u32,
+        trust_state: &mut TrustRuntimeState,
         mut clipboard: Option<&mut ClipboardBridge<P>>,
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> bool {
@@ -1933,8 +2211,11 @@ impl Link {
         let mut idx = 0;
         while idx < self.channel_sockets.len() {
             match self.channel_sockets[idx].poll(
+                self.remote,
                 self.remote.ip(),
+                &self.peer_did,
                 now,
+                trust_state,
                 clipboard.as_deref_mut(),
                 on_event,
             ) {
@@ -2043,6 +2324,7 @@ fn inspect_protected(key: &RecordKey, body: &[u8], response_sent: bool) -> Prote
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_channel_socket(
     key: &RecordKey,
     request: &PortRequest,
@@ -2051,6 +2333,7 @@ fn open_channel_socket(
     receive_files: bool,
     auto_accept: bool,
     inbox_dir: PathBuf,
+    trust_state: &TrustRuntimeState,
 ) -> Result<(ChannelSocket, Vec<u8>), Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind(("0.0.0.0", 0))?;
     socket.set_nonblocking(true)?;
@@ -2067,6 +2350,14 @@ fn open_channel_socket(
     let mut body = vec![peer_seq, 1];
     body.extend_from_slice(&key.seal(&plaintext)?);
     let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+    let trust_session = (service_kind == ServiceKind::TrustService).then(|| {
+        TrustChannelSession::new(
+            &trust_state.identity_did,
+            &trust_state.user_id,
+            trust_state.rsa_pub_pkcs1.clone(),
+            trust_state.touch_id_available,
+        )
+    });
     let channel = ChannelSocket {
         socket,
         endpoint: Endpoint::new(),
@@ -2084,6 +2375,7 @@ fn open_channel_socket(
         express_server: None,
         received_files: Vec::new(),
         completed_tasks: 0,
+        trust_session,
     };
     Ok((channel, packet))
 }
@@ -2119,6 +2411,9 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
     }
     if raw == CLIPBOARD_SERVICE {
         return Some(ServiceKind::Clipboard);
+    }
+    if raw == mc_mirror::wire::SERVICE_TRUST_SERVICE {
+        return Some(ServiceKind::TrustService);
     }
     if ServiceName::parse(raw).is_some_and(|name| {
         matches!(name.app(), AppId::HyperConnect | AppId::MiShareConnectivity)
@@ -2285,6 +2580,7 @@ mod tests {
         assert!(Hello::parse(&msgs[0].bytes).is_ok());
 
         // Helper to pump one primary round-trip from phone -> mac -> phone
+        let mut trust_state = TrustRuntimeState::new("TESTMAC1".to_owned(), String::new());
         let mut primary_exchange = |payload: &[u8], now: &mut u32| -> Vec<Message> {
             *now += 10;
             send(
@@ -2307,6 +2603,7 @@ mod tests {
                                 &inbox,
                                 true,
                                 None,
+                                &trust_state,
                                 None,
                                 None,
                             )
@@ -2436,7 +2733,7 @@ mod tests {
                 .unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            link.poll_channel_socket::<MacPasteboard>(*now, None, None);
+            link.poll_channel_socket::<MacPasteboard>(*now, &mut trust_state, None, None);
             let mut out = Vec::new();
             loop {
                 match phone_ch_sock.recv_from(&mut buf) {
@@ -2645,6 +2942,7 @@ mod tests {
         };
 
         let mut phone_ep = Endpoint::new();
+        let trust_state = TrustRuntimeState::new("TESTMAC2".to_owned(), String::new());
         let mut buf = [0_u8; 4096];
         let mut now = 20_u32;
 
@@ -2661,6 +2959,7 @@ mod tests {
                         &inbox,
                         true,
                         None,
+                        &trust_state,
                         None,
                         None,
                     )

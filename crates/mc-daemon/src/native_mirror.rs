@@ -16,11 +16,12 @@ use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::ts_demux::VideoAccessUnit;
 use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client};
 use mc_mirror::wire::{
-    self, CommandType, MSG_COMMAND, MSG_FINGER, MSG_KEYBOARD, MSG_MOUSE, MSG_SCREEN_ACTION,
-    MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION, MSG_SIMPLE_EVENT, MouseAction, ProtoCommand,
-    ProtoFinger, ProtoKeyEvent, ProtoKeyboard, ProtoMouse, ProtoScreenAction,
-    ProtoScreenConfigurationChanged, ProtoScreenPermission, ProtoSimpleEvent, ScreenActionKind,
-    ScreenConfiguration, TouchAction,
+    self, CommandType, DuoScreenTrust, MSG_COMMAND, MSG_FINGER, MSG_KEYBOARD, MSG_MOUSE,
+    MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION, MSG_SIMPLE_EVENT,
+    MSG_TRUST, MSG_VALUE_CHANGED, MouseAction, ProtoCommand, ProtoFinger, ProtoKeyEvent,
+    ProtoKeyboard, ProtoMouse, ProtoScreenAction, ProtoScreenConfigurationChanged,
+    ProtoScreenPermission, ProtoSimpleEvent, ProtoValueChanged, ScreenActionKind,
+    ScreenConfiguration, TouchAction, trust_msg_type, value_changed_type,
 };
 use mc_proto::channel::ChannelPayload;
 use mc_proto::did::DidShort;
@@ -80,6 +81,19 @@ pub enum MirrorStateEvent {
         /// Video codec name (`"h264"` or `"hevc"`).
         codec: String,
     },
+    /// Cross-device unlock status reported by `ProtoValueChanged` / `Duo_Screen_Trust`.
+    TrustStatus {
+        /// Whether the phone keyguard is currently locked.
+        locked: bool,
+        /// Whether this Mac is bound for biometric unlock on the phone.
+        bound: bool,
+        /// Phone trust feature enable status (`1` = enabled).
+        enable_status: u32,
+        /// Whether Touch ID / remote authentication is in progress.
+        authenticating: bool,
+        /// Human-readable status text for the mirror window.
+        message: String,
+    },
     /// Mirror session ended cleanly or with an error.
     Stopped {
         /// Human-readable reason (`"stopped"` or error text).
@@ -127,6 +141,16 @@ pub enum MirrorInputCommand {
         down: bool,
         /// Optional UTF-8 character/string payload.
         text: String,
+    },
+    /// Triggers `Duo_Screen_Trust` one-time bind confirmation on the phone.
+    TrustBind {
+        /// Whether to show unlock/bind prompt UI on the phone.
+        unlock_ui: bool,
+    },
+    /// Triggers `Duo_Screen_Trust` Mac Touch ID unlock authentication.
+    TrustUnlock {
+        /// Whether user explicitly clicked unlock UI in the mirror window.
+        unlock_ui: bool,
     },
 }
 
@@ -226,7 +250,7 @@ pub fn run_mirror_blocking(
 
     let initial_session_id = fresh_session_id();
 
-    // Match LiveScreen: send minimal OPEN_MIRROR_SCREEN on the main display.
+    // Match LiveScreen: send minimal OPEN_MIRROR_SCREEN and query cross-device unlock status.
     let open_action = ProtoScreenAction {
         session_id: initial_session_id,
         screen_id: 0,
@@ -234,6 +258,8 @@ pub fn run_mirror_blocking(
         ..ProtoScreenAction::default()
     };
     send_control(&mut channel, MSG_SCREEN_ACTION, &open_action.encode())?;
+    let trust_query = DuoScreenTrust::status_query(fresh_session_id());
+    let _ = send_control(&mut channel, MSG_TRUST, &trust_query.encode());
 
     let mut active_session_id = initial_session_id;
     let mut active_screen_id = 0_u32;
@@ -242,6 +268,7 @@ pub fn run_mirror_blocking(
     let mut active_mirror_port = 0_u32;
     let mut got_config = false;
     let mut retried_open = false;
+    let mut trust_tracker = TrustUiTracker::default();
 
     let video_cb = Arc::new(on_video);
     let mut rtsp_stop: Option<Arc<AtomicBool>> = None;
@@ -462,6 +489,24 @@ pub fn run_mirror_blocking(
                         );
                     }
                 }
+                MSG_VALUE_CHANGED => {
+                    if let Ok(vc) = ProtoValueChanged::decode(body) {
+                        if vc.value_type == value_changed_type::KEYGUARD_LOCK {
+                            println!(
+                                "<- mirror KEYGUARD_LOCK={} (screen={})",
+                                vc.v_bool, vc.screen_id
+                            );
+                            trust_tracker.on_keyguard_lock(vc.v_bool, &mut channel, &mut on_state);
+                        } else if vc.value_type == value_changed_type::SECURITY_WINDOWS {
+                            println!("<- mirror SECURITY_WINDOWS={}", vc.v_bool);
+                        }
+                    }
+                }
+                MSG_TRUST => {
+                    if let Ok(trust) = DuoScreenTrust::decode(body) {
+                        trust_tracker.on_trust_message(&trust, &mut channel, &mut on_state);
+                    }
+                }
                 other => {
                     println!(
                         "<- mirror control message type={other} ({} bytes)",
@@ -473,6 +518,16 @@ pub fn run_mirror_blocking(
 
         if let Some(rx) = input_rx {
             while let Ok(cmd) = rx.try_recv() {
+                match &cmd {
+                    MirrorInputCommand::TrustBind { .. } => {
+                        trust_tracker.emit(&mut on_state, "请在手机上确认绑定 Mac 触控 ID…");
+                    }
+                    MirrorInputCommand::TrustUnlock { .. } => {
+                        trust_tracker.authenticating = true;
+                        trust_tracker.emit(&mut on_state, "正在拉起 Mac 触控 ID 解锁…");
+                    }
+                    _ => {}
+                }
                 dispatch_input(&mut channel, active_session_id, active_screen_id, &cmd)?;
             }
         }
@@ -571,5 +626,144 @@ fn dispatch_input(
             };
             send_control(channel, MSG_KEYBOARD, &msg.encode())
         }
+        MirrorInputCommand::TrustBind { unlock_ui } => {
+            let msg = DuoScreenTrust::bind_request(fresh_session_id(), *unlock_ui);
+            send_control(channel, MSG_TRUST, &msg.encode())
+        }
+        MirrorInputCommand::TrustUnlock { unlock_ui } => {
+            let msg = DuoScreenTrust::auth_request(fresh_session_id(), *unlock_ui);
+            send_control(channel, MSG_TRUST, &msg.encode())
+        }
+    }
+}
+
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct TrustUiTracker {
+    locked: bool,
+    bound: bool,
+    enable_status: u32,
+    authenticating: bool,
+    auto_unlock_sent: bool,
+    status_received: bool,
+}
+
+impl TrustUiTracker {
+    fn on_keyguard_lock(
+        &mut self,
+        locked: bool,
+        channel: &mut ChannelClient,
+        on_state: &mut impl FnMut(MirrorStateEvent),
+    ) {
+        self.locked = locked;
+        if !locked {
+            self.authenticating = false;
+            self.auto_unlock_sent = false;
+        }
+        self.maybe_auto_unlock(channel);
+        self.emit(
+            on_state,
+            if locked {
+                "手机已锁屏"
+            } else {
+                "手机已解锁"
+            },
+        );
+    }
+
+    fn on_trust_message(
+        &mut self,
+        msg: &DuoScreenTrust,
+        channel: &mut ChannelClient,
+        on_state: &mut impl FnMut(MirrorStateEvent),
+    ) {
+        match msg.msg_type {
+            trust_msg_type::STATUS_EVENT => {
+                if let Some(status) = &msg.status_event
+                    && let Some(auth) = &status.auth
+                {
+                    self.status_received = true;
+                    self.enable_status = auth.enable_status;
+                    self.bound = auth.bind_status == 0;
+                    println!(
+                        "<- mirror Duo_Screen_Trust status: enable={} bind_status={} (bound={})",
+                        auth.enable_status, auth.bind_status, self.bound
+                    );
+                    self.maybe_auto_unlock(channel);
+                    let note = if !self.locked {
+                        "跨端解锁就绪"
+                    } else if self.authenticating {
+                        "请使用 Mac 触控 ID 解锁手机…"
+                    } else if self.bound {
+                        "手机已锁屏，等待触控 ID 验证"
+                    } else {
+                        "首次使用需在手机上绑定 Mac 触控 ID"
+                    };
+                    self.emit(on_state, note);
+                }
+            }
+            trust_msg_type::BIND_EVENT => {
+                if let Some(ev) = &msg.bind_event {
+                    println!(
+                        "<- mirror Duo_Screen_Trust bind_event: unbind={} code={}",
+                        ev.unbind, ev.code
+                    );
+                    if !ev.unbind && ev.code == 0 {
+                        self.bound = true;
+                        self.auto_unlock_sent = false;
+                        self.maybe_auto_unlock(channel);
+                        self.emit(on_state, "触控 ID 绑定成功");
+                    } else if ev.code != 0 {
+                        self.emit(on_state, &format!("绑定未完成 (code={})", ev.code));
+                    }
+                    let q = DuoScreenTrust::status_query(fresh_session_id());
+                    let _ = send_control(channel, MSG_TRUST, &q.encode());
+                }
+            }
+            trust_msg_type::AUTH_EVENT => {
+                if let Some(ev) = &msg.auth_event {
+                    println!("<- mirror Duo_Screen_Trust auth_event: code={}", ev.code);
+                    self.authenticating = false;
+                    let note = if ev.code == 0 {
+                        self.locked = false;
+                        "触控 ID 解锁成功"
+                    } else {
+                        "触控 ID 解锁已取消或失败，可点击重试"
+                    };
+                    self.emit(on_state, note);
+                }
+            }
+            other => {
+                println!("<- mirror Duo_Screen_Trust type={other}");
+            }
+        }
+    }
+
+    fn maybe_auto_unlock(&mut self, channel: &mut ChannelClient) {
+        if self.locked
+            && self.status_received
+            && self.enable_status == 1
+            && self.bound
+            && !self.auto_unlock_sent
+        {
+            self.auto_unlock_sent = true;
+            self.authenticating = true;
+            println!("-> mirror requesting Mac Touch ID phone unlock");
+            let req = DuoScreenTrust::auth_request(fresh_session_id(), false);
+            if let Err(err) = send_control(channel, MSG_TRUST, &req.encode()) {
+                self.authenticating = false;
+                eprintln!("-> failed to send Duo_Screen_Trust auth_request: {err}");
+            }
+        }
+    }
+
+    fn emit(&self, on_state: &mut impl FnMut(MirrorStateEvent), message: &str) {
+        on_state(MirrorStateEvent::TrustStatus {
+            locked: self.locked,
+            bound: self.bound,
+            enable_status: self.enable_status,
+            authenticating: self.authenticating,
+            message: message.to_owned(),
+        });
     }
 }

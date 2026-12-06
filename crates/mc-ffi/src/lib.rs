@@ -524,7 +524,9 @@ fn push_event(
                     guard.clipboard_peer_addr = None;
                 }
             }
-            NativeEvent::ClipboardReceived { .. } | NativeEvent::ClipboardSent { .. } => {}
+            NativeEvent::ClipboardReceived { .. }
+            | NativeEvent::ClipboardSent { .. }
+            | NativeEvent::TrustAuthRequest { .. } => {}
         }
     }
     if let Ok(mut queue) = events.lock() {
@@ -771,6 +773,40 @@ fn service_push_clipboard_text_value(
     Ok(json!(true))
 }
 
+fn service_update_trust_capability(
+    handle: &McServiceHandle,
+    rsa_pub_pkcs1_hex: Option<&str>,
+    touch_id_available: bool,
+) -> bool {
+    send_command(
+        handle,
+        ServiceCommand::UpdateTrustCapability {
+            rsa_pub_pkcs1_hex: rsa_pub_pkcs1_hex.map(str::to_owned),
+            touch_id_available,
+        },
+    )
+    .is_ok()
+}
+
+fn service_submit_trust_response(
+    handle: &McServiceHandle,
+    request_id: u64,
+    ok: bool,
+    data_hex: &str,
+    error_code: i32,
+) -> bool {
+    send_command(
+        handle,
+        ServiceCommand::SubmitTrustResponse {
+            request_id,
+            ok,
+            data_hex: data_hex.to_owned(),
+            error_code,
+        },
+    )
+    .is_ok()
+}
+
 fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
     let req: MirrorStartRequest =
         serde_json::from_str(raw).map_err(|e| format!("invalid mirror options JSON: {e}"))?;
@@ -881,8 +917,8 @@ mod capi {
         map_command_type, map_mouse_action, map_touch_action, nudge_service_socket,
         parse_mirror_options, probe_peer_value, qr_login_poll_value, qr_login_start_value,
         run_json, send_files_value, service_connect_clipboard_value, service_poll_events_value,
-        service_push_clipboard_text_value, service_status_value, start_service_inner,
-        stop_outbound_clipboard, wrap_err,
+        service_push_clipboard_text_value, service_status_value, service_submit_trust_response,
+        service_update_trust_capability, start_service_inner, stop_outbound_clipboard, wrap_err,
     };
 
     /// Callback receiving Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access units.
@@ -1174,6 +1210,63 @@ mod capi {
         into_c_char(out)
     }
 
+    /// Updates local Touch ID capability and cached RSA-2048 PKCS#1 public key (hex)
+    /// used when phones query `com.xiaomi.trustservice:mitrustservice`.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`], and
+    /// `rsa_pub_pkcs1_hex` must be null or a valid NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_update_trust_capability(
+        handle: *const McServiceHandle,
+        rsa_pub_pkcs1_hex: *const c_char,
+        touch_id_available: bool,
+    ) -> bool {
+        // SAFETY: caller passes valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let pub_hex = if rsa_pub_pkcs1_hex.is_null() {
+            None
+        } else {
+            // SAFETY: caller passes valid NUL-terminated string.
+            let Ok(s) = (unsafe { read_c_str(rsa_pub_pkcs1_hex, "rsa_pub_pkcs1_hex") }) else {
+                return false;
+            };
+            Some(s)
+        };
+        service_update_trust_capability(handle, pub_hex, touch_id_available)
+    }
+
+    /// Submits the host's response to a queued `TrustAuthRequest` event (`bind` or `auth`).
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`], and
+    /// `data_hex` must be null or a valid NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_submit_trust_response(
+        handle: *const McServiceHandle,
+        request_id: u64,
+        ok: bool,
+        data_hex: *const c_char,
+        error_code: i32,
+    ) -> bool {
+        // SAFETY: caller passes valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let hex_str = if data_hex.is_null() {
+            ""
+        } else {
+            // SAFETY: caller passes valid NUL-terminated string.
+            let Ok(s) = (unsafe { read_c_str(data_hex, "data_hex") }) else {
+                return false;
+            };
+            s
+        };
+        service_submit_trust_response(handle, request_id, ok, hex_str, error_code)
+    }
+
     /// Stops all worker threads, withdraws mDNS advertisements, and frees the handle.
     ///
     /// # Safety
@@ -1394,6 +1487,29 @@ mod capi {
         }
     }
 
+    /// Sends a `Duo_Screen_Trust` action (`action`: `1 = bind`, `2 = unlock`) over the
+    /// active mirror control channel.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_trust_action(
+        handle: *mut McMirrorHandle,
+        action: u32,
+        unlock_ui: bool,
+    ) -> bool {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let cmd = match action {
+            1 => MirrorInputCommand::TrustBind { unlock_ui },
+            2 => MirrorInputCommand::TrustUnlock { unlock_ui },
+            _ => return false,
+        };
+        handle.controller.send_input(cmd)
+    }
+
     /// Stops the mirror session, joins worker/RTSP threads, and frees the handle.
     ///
     /// # Safety
@@ -1544,6 +1660,13 @@ mod tests {
             unsafe { mc_mirror_send_key(std::ptr::null_mut(), 0, 0, true, std::ptr::null()) },
             -1
         );
+        assert!(!unsafe {
+            mc_service_update_trust_capability(std::ptr::null(), std::ptr::null(), true)
+        });
+        assert!(!unsafe {
+            mc_service_submit_trust_response(std::ptr::null(), 1, false, std::ptr::null(), 2)
+        });
+        assert!(!unsafe { mc_mirror_send_trust_action(std::ptr::null_mut(), 1, true) });
         unsafe { mc_mirror_stop(std::ptr::null_mut()) };
     }
 }

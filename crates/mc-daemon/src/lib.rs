@@ -92,6 +92,17 @@ pub enum NativeEvent {
         /// Transport channel name (`"mesh"` or `"channel"`).
         channel: String,
     },
+    /// Remote phone requested `MiTrustService` biometric bind or Touch ID unlock signing.
+    TrustAuthRequest {
+        /// Unique correlation ID to pass back to [`receive_probe::ServiceCommand::SubmitTrustResponse`].
+        request_id: u64,
+        /// `"bind"` or `"auth"`.
+        operation: String,
+        /// Requesting phone short device ID.
+        peer_did: String,
+        /// Empty for `"bind"`; lowercase hex TLV prefix to sign via RSA PKCS#1 v1.5 SHA-256 for `"auth"`.
+        payload_hex: String,
+    },
 }
 
 /// Callback type receiving [`NativeEvent`] updates from long-running loops.
