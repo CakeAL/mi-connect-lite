@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::ts_demux::VideoAccessUnit;
@@ -224,19 +224,26 @@ pub fn run_mirror_blocking(
 
     on_state(MirrorStateEvent::AwaitingPhoneConfirmation);
 
+    let initial_session_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(1))
+        .max(1);
+
     // Request main mirror screen from the phone.
     let open_action = ProtoScreenAction {
-        session_id: 0,
+        session_id: initial_session_id,
         screen_id: 0,
         action: ScreenActionKind::OpenMirrorScreen as u32,
         width: options.width,
         height: options.height,
+        open_mirror_screen_from: 1,
+        density: 320,
         is_support_display_adjust: true,
         ..ProtoScreenAction::default()
     };
     send_control(&mut channel, MSG_SCREEN_ACTION, &open_action.encode())?;
 
-    let mut active_session_id = 0_u64;
+    let mut active_session_id = initial_session_id;
     let mut active_screen_id = 0_u32;
     let mut active_width = options.width;
     let mut active_height = options.height;
@@ -367,13 +374,23 @@ pub fn run_mirror_blocking(
                                             let _ = ev_tx.send(Ok((w, h, codec_name)));
                                             vcb(au);
                                         }
-                                        WfdEvent::Playing { .. } => {}
+                                        WfdEvent::Playing {
+                                            transport,
+                                            presentation_url,
+                                        } => {
+                                            eprintln!(
+                                                "<- WFD RTSP Playing via {transport:?} ({presentation_url})"
+                                            );
+                                        }
                                         WfdEvent::EncryptionParams { enc_type } => {
                                             eprintln!("<- WFD encryption params: {enc_type}");
                                         }
                                     });
-                                    if let Err(err) = res {
-                                        let _ = ev_tx.send(Err(err.to_string()));
+                                    match res {
+                                        Ok(()) => eprintln!("<- mirror WFD RTSP exited cleanly"),
+                                        Err(err) => {
+                                            let _ = ev_tx.send(Err(err.to_string()));
+                                        }
                                     }
                                 })
                                 .ok();
