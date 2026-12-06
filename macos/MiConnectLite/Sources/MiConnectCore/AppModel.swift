@@ -215,6 +215,8 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var userDisconnectedClipboard = false
     @Published public private(set) var updateState: UpdateCheckState = .idle
     @Published public private(set) var isMirrorOpen = false
+    @Published public private(set) var touchIdAvailable = false
+    @Published public private(set) var hasLocalTrustKey = false
     @Published public var bannerMessage: String?
     @Published public var bannerIsError = false
 
@@ -415,6 +417,7 @@ public final class AppModel: ObservableObject {
                     self.service = handle
                     self.serviceStatus = try? handle.status()
                     self.lastObservedServiceError = nil
+                    self.syncTrustCapability()
                     self.maybeAutoConnectClipboard()
                 case let .failure(error):
                     self.serviceStatus = nil
@@ -868,6 +871,29 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    public func syncTrustCapability() {
+        let store = TrustKeyStore.default
+        let activeService = service
+        Task.detached {
+            let cap = store.currentCapability()
+            _ = activeService?.updateTrustCapability(
+                rsaPubPKCS1Hex: cap.publicKeyPKCS1Hex,
+                touchIdAvailable: cap.touchIdAvailable
+            )
+            await MainActor.run {
+                self.touchIdAvailable = cap.touchIdAvailable
+                self.hasLocalTrustKey = cap.hasStoredKey
+            }
+        }
+    }
+
+    public func resetTrustBinding() {
+        TrustKeyStore.default.resetKey()
+        hasLocalTrustKey = false
+        syncTrustCapability()
+        showBanner("已清除本地触控 ID 解锁绑定密钥", isError: false)
+    }
+
     public func closeMirror() {
         if let existing = mirrorProcess, existing.isRunning {
             existing.terminate()
@@ -980,7 +1006,9 @@ public final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 let delayMs: Int
-                if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
+                if self.isMirrorOpen {
+                    delayMs = 200
+                } else if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
                     delayMs = 400
                 } else if self.clipboardEnabled
                     && (self.serviceStatus?.meshSynced == true || self.serviceStatus?.peerConnected == true)
@@ -1104,6 +1132,13 @@ public final class AppModel: ObservableObject {
             trimHistory()
         case .meshSynced, .serverStarted, .unknown:
             break
+        case let .trustAuthRequest(requestId, operation, peerDid, payloadHex):
+            handleTrustAuthRequest(
+                requestId: requestId,
+                operation: operation,
+                peerDid: peerDid,
+                payloadHex: payloadHex
+            )
         case let .peerConnected(peerDid, peerAddr, sameAccount):
             upsertObservedPeer(did: peerDid, socketAddress: peerAddr, sameAccount: sameAccount)
         case .peerDisconnected:
@@ -1112,6 +1147,79 @@ public final class AppModel: ObservableObject {
             maybeAutoConnectClipboard()
             if selectedPeer == nil {
                 refreshPeers(timeoutMs: 1500)
+            }
+        }
+    }
+
+    private func handleTrustAuthRequest(
+        requestId: UInt64,
+        operation: String,
+        peerDid: String,
+        payloadHex: String
+    ) {
+        guard let activeService = service else { return }
+        let store = TrustKeyStore.default
+        let targetName = peers.first(where: { $0.did == peerDid })?.name ?? "小米手机"
+
+        if operation == "bind" {
+            Task.detached {
+                do {
+                    let pubHex = try store.ensureKeyPairAndExportPublicKeyHex()
+                    let cap = store.currentCapability()
+                    _ = activeService.updateTrustCapability(
+                        rsaPubPKCS1Hex: pubHex,
+                        touchIdAvailable: cap.touchIdAvailable
+                    )
+                    _ = activeService.submitTrustResponse(
+                        requestId: requestId,
+                        ok: true,
+                        dataHex: pubHex,
+                        errorCode: 0
+                    )
+                    await MainActor.run {
+                        self.touchIdAvailable = cap.touchIdAvailable
+                        self.hasLocalTrustKey = true
+                        self.showBanner("正在与 \(targetName) 建立触控 ID 解锁绑定，请在手机上确认", isError: false)
+                    }
+                } catch {
+                    _ = activeService.submitTrustResponse(
+                        requestId: requestId,
+                        ok: false,
+                        dataHex: "",
+                        errorCode: 1
+                    )
+                    await MainActor.run {
+                        self.showBanner("生成触控 ID 信任密钥失败: \(error.localizedDescription)", isError: true)
+                    }
+                }
+            }
+        } else if operation == "auth" {
+            Task.detached {
+                let reason = "解锁 \(targetName) 以便开启妙享桌面"
+                let result = await store.authenticateAndSign(payloadHex: payloadHex, reason: reason)
+                switch result {
+                case let .success(sigHex):
+                    _ = activeService.submitTrustResponse(
+                        requestId: requestId,
+                        ok: true,
+                        dataHex: sigHex,
+                        errorCode: 0
+                    )
+                case let .failure(failure):
+                    _ = activeService.submitTrustResponse(
+                        requestId: requestId,
+                        ok: false,
+                        dataHex: "",
+                        errorCode: failure.wireErrorCode
+                    )
+                    await MainActor.run {
+                        if failure == .biometryChanged {
+                            self.hasLocalTrustKey = false
+                            self.syncTrustCapability()
+                            self.showBanner("检测到系统指纹变更，已重置绑定，请重新绑定手机", isError: true)
+                        }
+                    }
+                }
             }
         }
     }

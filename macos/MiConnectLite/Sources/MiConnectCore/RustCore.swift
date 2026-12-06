@@ -208,6 +208,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
     case fileReceiveFailed(streamId: Int32, error: String)
     case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
     case clipboardSent(sequence: UInt64, channel: String)
+    case trustAuthRequest(requestId: UInt64, operation: String, peerDid: String, payloadHex: String)
     case unknown(kind: String)
 
     enum CodingKeys: String, CodingKey {
@@ -230,6 +231,9 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case text
         case sequence
         case channel
+        case requestId = "request_id"
+        case operation
+        case payloadHex = "payload_hex"
     }
 
     public init(from decoder: Decoder) throws {
@@ -278,6 +282,13 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
             self = .clipboardSent(
                 sequence: try container.decode(UInt64.self, forKey: .sequence),
                 channel: try container.decode(String.self, forKey: .channel)
+            )
+        case "trust_auth_request":
+            self = .trustAuthRequest(
+                requestId: try container.decode(UInt64.self, forKey: .requestId),
+                operation: try container.decode(String.self, forKey: .operation),
+                peerDid: try container.decode(String.self, forKey: .peerDid),
+                payloadHex: try container.decode(String.self, forKey: .payloadHex)
             )
         default:
             self = .unknown(kind: kind)
@@ -454,6 +465,32 @@ public final class ManagedNativeService: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func updateTrustCapability(rsaPubPKCS1Hex: String?, touchIdAvailable: Bool) -> Bool {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return false }
+        if let rsaPubPKCS1Hex {
+            return rsaPubPKCS1Hex.withCString { cStr in
+                mc_service_update_trust_capability(ptr, cStr, touchIdAvailable)
+            }
+        }
+        return mc_service_update_trust_capability(ptr, nil, touchIdAvailable)
+    }
+
+    @discardableResult
+    public func submitTrustResponse(
+        requestId: UInt64,
+        ok: Bool,
+        dataHex: String,
+        errorCode: Int32
+    ) -> Bool {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return false }
+        return dataHex.withCString { cStr in
+            mc_service_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+        }
+    }
+
     public func stop() {
         let taken: OpaquePointer? = lock.withLock {
             let current = handle
@@ -532,6 +569,7 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
     case awaitingPhoneConfirmation
     case configured(sessionId: UInt64, screenId: UInt32, width: UInt32, height: UInt32, mirrorPort: UInt32, isLandscape: Bool)
     case streaming(width: UInt32, height: UInt32, codec: String)
+    case trustStatus(locked: Bool, bound: Bool, enableStatus: UInt32, authenticating: Bool, message: String)
     case stopped(reason: String)
 
     enum CodingKeys: String, CodingKey {
@@ -543,6 +581,11 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
         case mirrorPort = "mirror_port"
         case isLandscape = "is_landscape"
         case codec
+        case locked
+        case bound
+        case enableStatus = "enable_status"
+        case authenticating
+        case message
         case reason
     }
 
@@ -568,6 +611,14 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
                 width: try container.decode(UInt32.self, forKey: .width),
                 height: try container.decode(UInt32.self, forKey: .height),
                 codec: try container.decode(String.self, forKey: .codec)
+            )
+        case "trust_status":
+            self = .trustStatus(
+                locked: try container.decode(Bool.self, forKey: .locked),
+                bound: try container.decode(Bool.self, forKey: .bound),
+                enableStatus: try container.decode(UInt32.self, forKey: .enableStatus),
+                authenticating: try container.decode(Bool.self, forKey: .authenticating),
+                message: try container.decode(String.self, forKey: .message)
             )
         case "stopped":
             self = .stopped(reason: try container.decode(String.self, forKey: .reason))
@@ -674,6 +725,13 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         } else {
             _ = mc_mirror_send_key(ptr, code, meta, down, nil)
         }
+    }
+
+    public func sendTrustAction(bind: Bool, unlockUI: Bool = true) {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return }
+        let action: UInt32 = bind ? 1 : 2
+        _ = mc_mirror_send_trust_action(ptr, action, unlockUI)
     }
 
     public func stop() {
