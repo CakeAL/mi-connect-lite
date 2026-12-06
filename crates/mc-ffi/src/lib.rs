@@ -17,7 +17,8 @@ use mc_daemon::NativeEvent;
 use mc_daemon::config::Config;
 use mc_daemon::native_mirror::{MirrorController, MirrorInputCommand, MirrorOptions};
 use mc_daemon::native_send::{
-    SendOptions, discover_peer, discover_peers, probe_peer_hello, send_files,
+    SendOptions, default_peer_cache_path, discover_peer, discover_peers, load_cached_peers,
+    probe_peer_hello, save_cached_peers, send_files,
 };
 use mc_daemon::receive_probe::{
     OfferMode, ReceiveOptions, ServiceCommand, run_with_stop_and_commands,
@@ -339,6 +340,9 @@ fn discover_peers_value(timeout_ms: u32) -> Result<Value, String> {
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 15_000)));
     let peers = discover_peers(did, local_hash, timeout).map_err(|e| e.to_string())?;
+    if !peers.is_empty() {
+        let _ = save_cached_peers(&default_peer_cache_path(), &peers);
+    }
     serde_json::to_value(peers).map_err(|e| e.to_string())
 }
 
@@ -360,7 +364,44 @@ fn probe_peer_value(
         device_name.trim()
     };
     let peer = probe_peer_hello(did, name, peer, local_hash, timeout).map_err(|e| e.to_string())?;
+    let _ = save_cached_peers(&default_peer_cache_path(), std::slice::from_ref(&peer));
     serde_json::to_value(peer).map_err(|e| e.to_string())
+}
+
+fn probe_cached_peer_fallback(
+    self_did: DidShort,
+    device_name: &str,
+    local_hash: Option<&str>,
+    target: Option<&str>,
+) -> Option<(String, SocketAddr)> {
+    let needle = target.map(str::to_lowercase);
+    let cache_path = default_peer_cache_path();
+    for cached in load_cached_peers(&cache_path) {
+        let sock_text = format!("{}:{}", cached.ip, cached.port);
+        if let Some(needle) = &needle {
+            let matches = cached.did.to_lowercase().contains(needle)
+                || cached.name.to_lowercase().contains(needle)
+                || sock_text.to_lowercase() == *needle;
+            if !matches {
+                continue;
+            }
+        }
+        let Ok(addr) = sock_text.parse::<SocketAddr>() else {
+            continue;
+        };
+        if let Ok(probed) = probe_peer_hello(
+            self_did,
+            device_name,
+            addr,
+            local_hash,
+            Duration::from_millis(1500),
+        ) {
+            let label = format!("{} ({})", probed.name, probed.did);
+            let _ = save_cached_peers(&cache_path, std::slice::from_ref(&probed));
+            return Some((label, addr));
+        }
+    }
+    None
 }
 
 fn send_files_value(request_json: &str) -> Result<Value, String> {
@@ -377,10 +418,22 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
         .filter(|s| !s.is_empty());
 
     let explicit_addr = target.and_then(|raw| raw.parse::<SocketAddr>().ok());
+    let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let (mut peer_label, mut peer_addr) = if let Some(addr) = explicit_addr {
         (target.unwrap_or_default().to_owned(), addr)
     } else {
-        discover_peer(did, target, Duration::from_secs(5)).map_err(|e| e.to_string())?
+        match discover_peer(did, target, Duration::from_secs(5)) {
+            Ok(found) => found,
+            Err(err) => {
+                if let Some(found) =
+                    probe_cached_peer_fallback(did, &req.device_name, local_hash, target)
+                {
+                    found
+                } else {
+                    return Err(err.to_string());
+                }
+            }
+        }
     };
 
     let files: Vec<PathBuf> = req.files.into_iter().map(PathBuf::from).collect();

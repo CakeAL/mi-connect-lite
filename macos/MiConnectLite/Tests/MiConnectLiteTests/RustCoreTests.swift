@@ -269,3 +269,78 @@ func probePeerReportsErrorCleanlyForUnreachableLocalPort() {
         _ = try RustCore.probePeer(address: "127.0.0.1:9", deviceName: "TestMac", timeoutMs: 300)
     }
 }
+
+@Test
+func bleFc66ParserDecodesCapturedPayloadsAndRejectsInvalidInputs() {
+    let dec6 = Data([
+        0x02, 0x09, 0x01, 0x91, 0x60, 0xC3, 0x27, 0xAF,
+        0x5F, 0x04, 0x35, 0x3F, 0x64, 0x03, 0xA3, 0x81,
+        0xC8, 0xBA, 0xC0, 0xA8, 0x01, 0x02, 0x97, 0xFF,
+    ])
+    let parsedDec6 = XiaomiBleAdvertParser.parseFC66(dec6)
+    #expect(parsedDec6 == BleLyraHint(
+        did: "9160C327",
+        uidHashHex: "AF5F",
+        ip: "192.168.1.2",
+        port: 38911,
+        deviceType: 1
+    ))
+
+    let nov20 = Data([
+        0x02, 0x09, 0x01, 0x91, 0x60, 0xC3, 0x27, 0xAF,
+        0x5F, 0x04, 0x35, 0x3F, 0x89, 0x03, 0xA3, 0x81,
+        0x94, 0xB8, 0xC0, 0xA8, 0x01, 0x06, 0x8C, 0x17,
+    ])
+    let parsedNov20 = XiaomiBleAdvertParser.parseFC66(nov20)
+    #expect(parsedNov20 == BleLyraHint(
+        did: "9160C327",
+        uidHashHex: "AF5F",
+        ip: "192.168.1.6",
+        port: 35863,
+        deviceType: 1
+    ))
+
+    // Non-zero Data slice startIndex must still decode cleanly.
+    let prefixed = Data([0xAA, 0xBB]) + dec6
+    let slice = prefixed[2...]
+    #expect(XiaomiBleAdvertParser.parseFC66(slice) == parsedDec6)
+
+    // Short payload
+    #expect(XiaomiBleAdvertParser.parseFC66(dec6.prefix(23)) == nil)
+    // Wrong version
+    var wrongVersion = dec6
+    wrongVersion[0] = 0x01
+    #expect(XiaomiBleAdvertParser.parseFC66(wrongVersion) == nil)
+    // Zero port
+    var zeroPort = dec6
+    zeroPort[22] = 0x00
+    zeroPort[23] = 0x00
+    #expect(XiaomiBleAdvertParser.parseFC66(zeroPort) == nil)
+    // Loopback IP
+    var loopback = dec6
+    loopback[18] = 127
+    #expect(XiaomiBleAdvertParser.parseFC66(loopback) == nil)
+}
+
+@Test
+func rememberedPeerStoreFileRoundTripsInTempDir() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mcl-peer-cache-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let fileURL = dir.appendingPathComponent("peers.json")
+    #expect(RememberedPeerStore.loadFile(at: fileURL).isEmpty)
+
+    let xiaomi = DiscoveredPeer(
+        did: "9160C327",
+        name: "Xiaomi 16",
+        ip: "192.168.1.2",
+        port: 38911,
+        uidHashHex: "AF5F",
+        sameAccount: true
+    )
+    RememberedPeerStore.saveFile([xiaomi], to: fileURL)
+    let loaded = RememberedPeerStore.loadFile(at: fileURL)
+    #expect(loaded == [xiaomi])
+}

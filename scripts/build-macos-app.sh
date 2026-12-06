@@ -153,6 +153,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>MiConnectLite 需要本地网络权限以通过 mDNS 发现同一局域网内的小米手机并传输文件与剪贴板。</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>MiConnectLite 需要蓝牙权限以被动扫描附近小米手机的广播信息（仅提取局域网 IP 与端口，不建立蓝牙连接）。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_lyra-mdns._udp</string>

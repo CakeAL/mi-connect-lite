@@ -30,10 +30,14 @@ const READ_BUFFER: usize = 9000;
 /// How many unresolved instances to keep asking about per poll.
 const MAX_PENDING_RESOLVES: usize = 32;
 
+/// Maximum unicast-port datagrams drained per `poll()` call.
+const MAX_UNICAST_DRAIN: usize = 16;
+
 /// A running lyra discovery browser.
 #[derive(Debug)]
 pub struct Browser {
     socket: MdnsSocket,
+    unicast_socket: Option<MdnsSocket>,
     store: PeerStore,
     service: Name,
     interval: Duration,
@@ -46,8 +50,10 @@ impl Browser {
     /// Creates a browser, binding the mDNS port and joining the group.
     pub fn new() -> io::Result<Self> {
         let socket = MdnsSocket::bind()?;
+        let unicast_socket = MdnsSocket::bind_ephemeral(Duration::ZERO).ok();
         Ok(Self {
             socket,
+            unicast_socket,
             store: PeerStore::new(),
             service: wire::service_name(),
             interval: Duration::from_millis(u64::from(DEFAULT_DISCOVERY_FREQUENCY_MS)),
@@ -87,12 +93,18 @@ impl Browser {
         self.last_query = Some(Instant::now());
         let message = wire::query(&self.service, RecordType::PTR);
         self.socket.send_multicast(&encode(&message)?)?;
+        if let Some(unicast) = &self.unicast_socket {
+            let qu_message = wire::unicast_query(&self.service, RecordType::PTR);
+            if let Ok(encoded) = encode(&qu_message) {
+                let _ = unicast.send_multicast(&encoded);
+            }
+        }
         Ok(true)
     }
 
-    /// Reads and processes one datagram.
+    /// Reads and processes available datagrams.
     ///
-    /// Returns the changes this datagram caused. A read timeout yields an empty
+    /// Returns the changes received datagrams caused. A read timeout yields an empty
     /// vector, which makes this safe to call in a tight loop.
     pub fn poll(&mut self) -> io::Result<Vec<Change>> {
         let mut changes = Vec::new();
@@ -102,30 +114,55 @@ impl Browser {
         for instance in pending {
             let message = wire::any_query(&instance);
             self.socket.send_multicast(&encode(&message)?)?;
+            if let Some(unicast) = &self.unicast_socket {
+                let qu_message = wire::unicast_query(&instance, RecordType::ANY);
+                if let Ok(encoded) = encode(&qu_message) {
+                    let _ = unicast.send_multicast(&encoded);
+                }
+            }
+        }
+
+        if let Some(unicast) = &self.unicast_socket {
+            let mut drained = Vec::new();
+            for _ in 0..MAX_UNICAST_DRAIN {
+                match unicast.recv(&mut self.buffer) {
+                    Ok(Some((length, _from))) => drained.push(self.buffer[..length].to_vec()),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            for packet in drained {
+                changes.extend(self.process_datagram(&packet));
+            }
         }
 
         let Some((length, _from)) = self.socket.recv(&mut self.buffer)? else {
             return Ok(changes);
         };
-        let Ok(message) = Message::from_vec(&self.buffer[..length]) else {
+        let packet = self.buffer[..length].to_vec();
+        changes.extend(self.process_datagram(&packet));
+        Ok(changes)
+    }
+
+    fn process_datagram(&mut self, packet: &[u8]) -> Vec<Change> {
+        let mut changes = Vec::new();
+        let Ok(message) = Message::from_vec(packet) else {
             // Malformed or non-DNS traffic on the group is not our problem.
-            return Ok(changes);
+            return changes;
         };
 
         for found in wire::read(&message) {
-            if let wire::Found::Service { instance } = &found {
-                if let Ok(name) = Name::from_str(instance) {
-                    if !self.pending.contains(&name) {
-                        self.pending.push(name);
-                    }
-                }
+            if let wire::Found::Service { instance } = &found
+                && let Ok(name) = Name::from_str(instance)
+                && !self.pending.contains(&name)
+            {
+                self.pending.push(name);
             }
             let change = self.store.apply(&found);
             if change != Change::None {
                 changes.push(change);
             }
         }
-        Ok(changes)
+        changes
     }
 
     /// Runs the browser for a fixed amount of time, returning the peers found.

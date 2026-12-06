@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,8 +85,8 @@ pub struct SendReport {
     pub total_bytes: u64,
 }
 
-/// A nearby Lyra device discovered via `_lyra-mdns._udp`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+/// A nearby Lyra device discovered via `_lyra-mdns._udp`, BLE `FC66`, or direct probe.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveredPeer {
     /// Peer short device ID.
     pub did: String,
@@ -100,6 +100,76 @@ pub struct DiscoveredPeer {
     pub uid_hash_hex: String,
     /// Whether `uid_hash_hex` matches the local Xiaomi account hash.
     pub same_account: bool,
+}
+
+const MAX_CACHED_PEERS: usize = 8;
+
+/// Returns the shared peer cache path (`~/.config/mcl/peers.json`).
+#[must_use]
+pub fn default_peer_cache_path() -> PathBuf {
+    crate::config::Config::default_path()
+        .parent()
+        .map_or_else(|| PathBuf::from("peers.json"), |dir| dir.join("peers.json"))
+}
+
+fn normalize_cached_peers(peers: Vec<DiscoveredPeer>) -> Vec<DiscoveredPeer> {
+    let mut seen_dids = Vec::new();
+    let mut normalized = Vec::new();
+    for peer in peers {
+        if peer.did.trim().is_empty() || peer.ip.trim().is_empty() || peer.port == 0 {
+            continue;
+        }
+        if seen_dids
+            .iter()
+            .any(|seen: &String| seen.eq_ignore_ascii_case(&peer.did))
+        {
+            continue;
+        }
+        seen_dids.push(peer.did.clone());
+        normalized.push(peer);
+        if normalized.len() >= MAX_CACHED_PEERS {
+            break;
+        }
+    }
+    normalized
+}
+
+/// Loads cached peers from `path`, returning an empty list if missing or invalid.
+#[must_use]
+pub fn load_cached_peers(path: &Path) -> Vec<DiscoveredPeer> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(peers) = serde_json::from_slice::<Vec<DiscoveredPeer>>(&bytes) else {
+        return Vec::new();
+    };
+    normalize_cached_peers(peers)
+}
+
+/// Merges `fresh` peers ahead of any existing entries at `path` and atomically writes `peers.json`.
+pub fn save_cached_peers(path: &Path, fresh: &[DiscoveredPeer]) -> io::Result<()> {
+    let mut merged = fresh.to_vec();
+    merged.extend(load_cached_peers(path));
+    let normalized = normalize_cached_peers(merged);
+    let payload = serde_json::to_vec_pretty(&normalized).map_err(io::Error::other)?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(&payload)?;
+    tmp.write_all(b"\n")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// Discovers nearby Xiaomi / Lyra peers on `_lyra-mdns._udp`.
@@ -2523,5 +2593,46 @@ mod tests {
             Some("com.milink.service")
         );
         assert_eq!(mc_proto::pb::varint(&fields, 4), Some(1));
+    }
+
+    #[test]
+    fn peer_cache_round_trips_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("peers.json");
+        assert_eq!(load_cached_peers(&cache_path), Vec::new());
+
+        let stale = DiscoveredPeer {
+            did: "9160C327".to_owned(),
+            name: "Xiaomi 16".to_owned(),
+            ip: "192.168.1.2".to_owned(),
+            port: 35863,
+            uid_hash_hex: "AF5F".to_owned(),
+            same_account: true,
+        };
+        let other = DiscoveredPeer {
+            did: "11223344".to_owned(),
+            name: "Xiaomi Pad".to_owned(),
+            ip: "192.168.1.8".to_owned(),
+            port: 40000,
+            uid_hash_hex: "0000".to_owned(),
+            same_account: false,
+        };
+        save_cached_peers(&cache_path, &[stale, other.clone()]).unwrap();
+
+        let fresh = DiscoveredPeer {
+            did: "9160c327".to_owned(),
+            name: "Xiaomi 16".to_owned(),
+            ip: "192.168.1.2".to_owned(),
+            port: 38911,
+            uid_hash_hex: "AF5F".to_owned(),
+            same_account: true,
+        };
+        save_cached_peers(&cache_path, std::slice::from_ref(&fresh)).unwrap();
+
+        let loaded = load_cached_peers(&cache_path);
+        assert_eq!(loaded, vec![fresh, other]);
+
+        std::fs::write(&cache_path, b"not json").unwrap();
+        assert_eq!(load_cached_peers(&cache_path), Vec::new());
     }
 }
