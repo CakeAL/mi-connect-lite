@@ -649,6 +649,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var session: ManagedMirrorSession?
     private var isPinned = false
     private var isClosing = false
+    private var isStoppingSession = false
     private var isStreaming = false
     private var trustLocked = false
     private var trustBound = false
@@ -697,8 +698,20 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         fatalError("init(coder:) has not been implemented")
     }
 
+    public var hasPendingTeardown: Bool {
+        session != nil || isStoppingSession
+    }
+
     public func focusCanvas() {
         window?.makeFirstResponder(canvasView)
+    }
+
+    public func bringToFront() {
+        guard let window, !isClosing else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        focusCanvas()
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
@@ -823,12 +836,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             completion?()
             return
         }
+        isStoppingSession = true
         Task.detached {
             active.stop()
-            if let completion {
-                await MainActor.run {
-                    completion()
-                }
+            await MainActor.run { [weak self] in
+                self?.isStoppingSession = false
+                completion?()
             }
         }
     }
@@ -883,12 +896,17 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 updateStatus("\(codec.uppercased()) · \(width)×\(height)", hidden: true)
             }
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
+            let wasLocked = trustLocked
+            let wasAuthenticating = trustAuthenticating
             trustLocked = locked
             trustBound = bound
             trustEnableStatus = enableStatus
             trustAuthenticating = authenticating
             refreshTrustDockButton()
             statusAutoHideWorkItem?.cancel()
+            if (wasLocked && !locked) || (wasAuthenticating && !authenticating) {
+                bringToFront()
+            }
             if locked || authenticating {
                 updateTrustStatusPill(message: message.isEmpty ? nil : message)
             } else if !message.isEmpty {
@@ -982,6 +1000,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                             rsaPubPKCS1Hex: cap.publicKeyPKCS1Hex,
                             touchIdAvailable: cap.touchIdAvailable
                         )
+                    }
+                }
+                await MainActor.run { [weak self] in
+                    self?.bringToFront()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                        self?.bringToFront()
                     }
                 }
             }

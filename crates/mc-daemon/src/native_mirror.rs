@@ -638,13 +638,8 @@ pub fn run_mirror_blocking(
         }
     }
 
-    if let Some(s) = rtsp_stop {
-        s.store(true, Ordering::Relaxed);
-    }
-    if let Some(h) = rtsp_handle {
-        let _ = h.join();
-    }
-    // Politely close remote mirror screen and flush KCP before tearing down the channel.
+    // Signal both the control channel (CloseScreen) and WFD RTSP (TEARDOWN) promptly so the
+    // phone releases the mirror session cleanly before the next connection starts.
     let close_action = ProtoScreenAction {
         session_id: active_session_id,
         screen_id: active_screen_id,
@@ -652,9 +647,15 @@ pub fn run_mirror_blocking(
         ..ProtoScreenAction::default()
     };
     let _ = send_control(&mut channel, MSG_SCREEN_ACTION, &close_action.encode());
-    for _ in 0..6 {
+    if let Some(s) = rtsp_stop {
+        s.store(true, Ordering::Relaxed);
+    }
+    for _ in 0..5 {
         let _ = channel.poll_raw();
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if let Some(h) = rtsp_handle {
+        let _ = h.join();
     }
     Ok(())
 }
