@@ -86,6 +86,13 @@ char *mc_account_logout(bool remove_cert);
 char *mc_discover_peers(uint32_t timeout_ms);
 
 /**
+ * Probes a remembered `ip:port` directly via UDP/KCP `Hello` within `timeout_ms`.
+ * Returns `{"ok": { did, name, ip, port, uid_hash_hex, same_account }}`
+ * or `{"error": "..."}`.
+ */
+char *mc_probe_peer(const char *peer_addr, const char *device_name, uint32_t timeout_ms);
+
+/**
  * Sends one or more local files to a nearby Xiaomi device.
  * `request_json`: `{ target?: string, device_name: string, files: string[], timeout_secs?: number, use_account?: boolean }`.
  * Returns `{"ok": { task_id, files_sent, total_bytes, peer_addr, peer_label }}`

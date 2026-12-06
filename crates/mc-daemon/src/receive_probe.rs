@@ -51,6 +51,7 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MDNS_POLL_TIMEOUT: Duration = Duration::from_millis(2);
 const MESH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MESH_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const PROBE_CHANNEL_ID: u32 = 1;
 const EXPRESS_DATA_CONNECTIONS: i8 = 8;
 /// `ChannelPayload::Message` type tag carrying a native `ClipPacket`.
@@ -488,8 +489,12 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
             if let Some(pkt) = &clip_pkt {
                 session.broadcast_clip_packet(socket, now, pkt, on_event);
             }
-            if session.last_seen.elapsed() >= IDLE_TIMEOUT
-                || session.flush(socket, started).is_err()
+            let idle_limit = if session.keepalive_enabled {
+                MESH_IDLE_TIMEOUT
+            } else {
+                IDLE_TIMEOUT
+            };
+            if session.last_seen.elapsed() >= idle_limit || session.flush(socket, started).is_err()
             {
                 expired.push(remote);
             }
@@ -573,7 +578,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                     peer_did: hello.device.device_id,
                     peer_account_hash: hello.device.account_hash,
                     last_seen: Instant::now(),
-                    keepalive_enabled: false,
+                    keepalive_enabled: same_account,
                     last_ping: Instant::now(),
                     offer: OfferStage::Idle,
                     outbound_mesh: None,

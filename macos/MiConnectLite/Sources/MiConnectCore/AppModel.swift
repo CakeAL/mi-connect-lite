@@ -51,7 +51,7 @@ public func mergeDiscoveredPeers(
     lastSeen: inout [String: Date],
     discovered: [DiscoveredPeer],
     now: Date = Date(),
-    ttl: TimeInterval = 300
+    ttl: TimeInterval = 1800
 ) -> [DiscoveredPeer] {
     var byDid: [String: DiscoveredPeer] = [:]
     for peer in existing {
@@ -73,6 +73,54 @@ public func mergeDiscoveredPeers(
             return lhs.name < rhs.name
         }
         return lhs.did < rhs.did
+    }
+}
+
+public enum RememberedPeerStore {
+    public static let defaultKey = "mcl.rememberedPeers"
+
+    public static func load(
+        from defaults: UserDefaults = .standard,
+        key: String = defaultKey
+    ) -> [DiscoveredPeer] {
+        guard let data = defaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([DiscoveredPeer].self, from: data)
+        else {
+            return []
+        }
+        return normalize(decoded)
+    }
+
+    public static func save(
+        _ peers: [DiscoveredPeer],
+        to defaults: UserDefaults = .standard,
+        key: String = defaultKey
+    ) {
+        let normalized = normalize(peers)
+        guard let data = try? JSONEncoder().encode(normalized) else { return }
+        defaults.set(data, forKey: key)
+    }
+
+    public static func merge(
+        existing: [DiscoveredPeer],
+        fresh: [DiscoveredPeer],
+        limit: Int = 8
+    ) -> [DiscoveredPeer] {
+        normalize(fresh + existing, limit: limit)
+    }
+
+    private static func normalize(_ peers: [DiscoveredPeer], limit: Int = 8) -> [DiscoveredPeer] {
+        var seenDid = Set<String>()
+        var result: [DiscoveredPeer] = []
+        for peer in peers where !peer.did.isEmpty && !peer.ip.isEmpty && peer.port > 0 {
+            if seenDid.insert(peer.did).inserted {
+                result.append(peer)
+            }
+            if result.count >= limit {
+                break
+            }
+        }
+        return result
     }
 }
 
@@ -157,6 +205,7 @@ public final class AppModel: ObservableObject {
         static let notificationsEnabled = "mcl.notificationsEnabled"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
         static let manualPeerAddress = "mcl.manualPeerAddress"
+        static let rememberedPeers = RememberedPeerStore.defaultKey
     }
 
     public nonisolated static func isMacOSTCCProtectedPath(
@@ -199,6 +248,15 @@ public final class AppModel: ObservableObject {
         self.notificationsEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
+
+        let remembered = RememberedPeerStore.load(from: defaults, key: Keys.rememberedPeers)
+        if !remembered.isEmpty {
+            let now = Date()
+            self.peers = remembered
+            for peer in remembered {
+                self.peerLastSeen[peer.did] = now
+            }
+        }
     }
 
     public func setCustomInboxDir(_ path: String) {
@@ -328,8 +386,26 @@ public final class AppModel: ObservableObject {
     public func refreshPeers(timeoutMs: UInt32 = 2000) {
         guard !isDiscovering else { return }
         isDiscovering = true
+        let fallbackCandidates = RememberedPeerStore.merge(
+            existing: RememberedPeerStore.load(),
+            fresh: peers
+        )
+        let localName = deviceName
         Task.detached {
-            let result = Result { try RustCore.discoverPeers(timeoutMs: timeoutMs) }
+            let result = Result { () -> [DiscoveredPeer] in
+                var found = try RustCore.discoverPeers(timeoutMs: timeoutMs)
+                let foundDids = Set(found.map(\.did))
+                for candidate in fallbackCandidates where !foundDids.contains(candidate.did) {
+                    if let probed = try? RustCore.probePeer(
+                        address: candidate.socketAddress,
+                        deviceName: localName,
+                        timeoutMs: 1500
+                    ) {
+                        found.append(probed)
+                    }
+                }
+                return found
+            }
             await MainActor.run {
                 self.isDiscovering = false
                 switch result {
@@ -339,6 +415,11 @@ public final class AppModel: ObservableObject {
                         lastSeen: &self.peerLastSeen,
                         discovered: found
                     )
+                    let updatedRemembered = RememberedPeerStore.merge(
+                        existing: RememberedPeerStore.load(),
+                        fresh: self.peers
+                    )
+                    RememberedPeerStore.save(updatedRemembered)
                     if let pinned = self.pinnedPeerAddress,
                        !self.peers.contains(where: { $0.socketAddress == pinned || $0.did == pinned })
                     {
@@ -847,9 +928,44 @@ public final class AppModel: ObservableObject {
                 at: 0
             )
             trimHistory()
-        case .meshSynced, .peerConnected, .peerDisconnected, .serverStarted, .unknown:
+        case .meshSynced, .serverStarted, .unknown:
             break
+        case let .peerConnected(peerDid, peerAddr, sameAccount):
+            upsertObservedPeer(did: peerDid, socketAddress: peerAddr, sameAccount: sameAccount)
+        case .peerDisconnected:
+            clipboardBackoffSecs = 3
+            nextClipboardRetryAt = Date().addingTimeInterval(2)
+            maybeAutoConnectClipboard()
+            if selectedPeer == nil {
+                refreshPeers(timeoutMs: 1500)
+            }
         }
+    }
+
+    private func upsertObservedPeer(did: String, socketAddress: String, sameAccount: Bool) {
+        guard !did.isEmpty else { return }
+        let parts = socketAddress.split(separator: ":", maxSplits: 1)
+        guard parts.count == 2, let port = UInt16(parts[1]), port > 0 else { return }
+        let ip = String(parts[0])
+        let existing = peers.first(where: { $0.did == did })
+            ?? RememberedPeerStore.load().first(where: { $0.did == did })
+        let updated = DiscoveredPeer(
+            did: did,
+            name: existing?.name ?? did,
+            ip: ip,
+            port: port,
+            uidHashHex: existing?.uidHashHex ?? (sameAccount ? (accountStatus?.uidHashHex ?? "0000") : "0000"),
+            sameAccount: sameAccount
+        )
+        peers = mergeDiscoveredPeers(
+            existing: peers,
+            lastSeen: &peerLastSeen,
+            discovered: [updated]
+        )
+        RememberedPeerStore.save(
+            RememberedPeerStore.merge(existing: RememberedPeerStore.load(), fresh: [updated])
+        )
+        maybeAutoConnectClipboard()
     }
 
     private func trimHistory() {

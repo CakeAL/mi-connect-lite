@@ -316,6 +316,18 @@ public enum RustCore {
         try decodeResult(mc_discover_peers(timeoutMs), as: [DiscoveredPeer].self)
     }
 
+    public static func probePeer(
+        address: String,
+        deviceName: String,
+        timeoutMs: UInt32 = 1500
+    ) throws -> DiscoveredPeer {
+        try address.withCString { addrPtr in
+            try deviceName.withCString { namePtr in
+                try decodeResult(mc_probe_peer(addrPtr, namePtr, timeoutMs), as: DiscoveredPeer.self)
+            }
+        }
+    }
+
     public static func sendFiles(_ request: SendFilesRequest) throws -> SendReport {
         let data = try JSONEncoder().encode(request)
         guard let json = String(data: data, encoding: .utf8) else {

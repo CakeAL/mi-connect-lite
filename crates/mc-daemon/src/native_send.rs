@@ -222,6 +222,53 @@ pub fn discover_peer(
     })
 }
 
+/// Probes a known peer `SocketAddr` directly with a Lyra `Hello` handshake.
+///
+/// Useful when a peer has gone quiet on `_lyra-mdns._udp` (for example during
+/// screen-off / idle power save) while its UDP/KCP port is still listening.
+pub fn probe_peer_hello(
+    self_did: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    local_uid_hash_hex: Option<&str>,
+    timeout: Duration,
+) -> Result<DiscoveredPeer, Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut primary = PrimaryClient::open(peer, started)?;
+    let account_hash = local_uid_hash_hex.unwrap_or("0000");
+    let hello = initiator_hello(self_did, name, account_hash);
+    primary.send(&hello.to_bytes())?;
+    let peer_hello = primary
+        .wait_until(deadline, |msg| {
+            let h = Hello::parse(&msg.bytes).ok()?;
+            (h.role == 2 && h.body_field == 4).then_some(h)
+        })
+        .map_err(|_| format!("timed out waiting for peer Hello from {peer}"))?;
+    let did = peer_hello.device.device_id;
+    let peer_name = if peer_hello.device.name.trim().is_empty() {
+        did.clone()
+    } else {
+        peer_hello.device.name
+    };
+    let uid_hash_hex = if peer_hello.device.account_hash.is_empty() {
+        "0000".to_owned()
+    } else {
+        peer_hello.device.account_hash
+    };
+    let same_account = local_uid_hash_hex.is_some_and(|local| {
+        !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
+    });
+    Ok(DiscoveredPeer {
+        did,
+        name: peer_name,
+        ip: peer.ip().to_string(),
+        port: peer.port(),
+        uid_hash_hex,
+        same_account,
+    })
+}
+
 /// Sends one or more files to a Lyra peer over the independent native stack.
 #[allow(clippy::too_many_lines)]
 pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::error::Error>> {
@@ -269,10 +316,13 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         options.peer, options.name
     );
 
-    let peer_hello = primary.wait_until(deadline, |msg| {
-        let h = Hello::parse(&msg.bytes).ok()?;
-        (h.role == 2 && h.body_field == 4).then_some(h)
-    })?;
+    let hello_deadline = started + Duration::from_secs(6).min(options.timeout);
+    let peer_hello = primary
+        .wait_until(hello_deadline, |msg| {
+            let h = Hello::parse(&msg.bytes).ok()?;
+            (h.role == 2 && h.body_field == 4).then_some(h)
+        })
+        .map_err(|_| format!("timed out waiting for peer Hello from {}", options.peer))?;
     println!(
         "<- peer hello from {:?} (id {}, account {})",
         peer_hello.device.name, peer_hello.device.device_id, peer_hello.device.account_hash
@@ -2412,6 +2462,52 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         client_handle.join().unwrap();
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn probe_peer_hello_receives_peer_identity_over_udp() {
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        let receiver_handle = std::thread::spawn(move || {
+            let options = ReceiveOptions {
+                template: None,
+                identity: DidShort::parse("9160C327").unwrap(),
+                name: "Xiaomi 16",
+                phone: None,
+                port: 0,
+                duration: Some(Duration::from_secs(5)),
+                offer_mode: OfferMode::Observe,
+                inbox_dir: std::env::temp_dir(),
+                auto_accept: false,
+                clipboard: false,
+                external_clipboard: false,
+                identity_bundle: None,
+            };
+            receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
+        });
+
+        let peer = probe_peer_hello(
+            DidShort::parse("0F1E2D3C").unwrap(),
+            "MacBook Pro",
+            recv_addr,
+            None,
+            Duration::from_secs(3),
+        )
+        .expect("probe hello succeeds");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = receiver_handle.join().unwrap();
+
+        assert_eq!(peer.did, "9160C327");
+        assert_eq!(peer.name, "Xiaomi 16");
+        assert_eq!(peer.ip, "127.0.0.1");
+        assert_eq!(peer.port, recv_addr.port());
     }
 
     #[test]
