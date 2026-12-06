@@ -29,14 +29,16 @@ public struct PopoverRootView: View {
                     .padding(.bottom, 8)
             }
 
-            MiSlidingGlassTabBar(
-                tabs: RootTab.allCases,
-                selection: $selectedTab,
-                label: \.rawValue
-            )
+            Picker("", selection: $selectedTab) {
+                ForEach(RootTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.large)
+            .labelsHidden()
             .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .zIndex(10)
+            .padding(.bottom, 10)
 
             Divider().opacity(0.45)
 
