@@ -327,14 +327,18 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var lastClickPointInView: NSPoint?
 
     override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
         layer = CALayer()
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.22).cgColor
+        layer?.isOpaque = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.masksToBounds = true
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = NSColor.clear.cgColor
+        displayLayer.backgroundColor = NSColor.black.cgColor
         layer?.addSublayer(displayLayer)
     }
 
@@ -563,7 +567,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 }
 
 public enum MirrorWindowLayout {
-    public static let topBarHeight: CGFloat = 34
+    public static let topBarHeight: CGFloat = 38
     public static let bottomDockAreaHeight: CGFloat = 54
 
     public static var chromeVerticalHeight: CGFloat {
@@ -685,7 +689,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         let proposedContent = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
         let currentFrame = sender.frame
-        let preferWidth = abs(frameSize.width - currentFrame.width) > abs(frameSize.height - currentFrame.height)
+        let preferWidth = abs(frameSize.height - currentFrame.height) < 1.0
         let lockedContent = MirrorWindowLayout.aspectLockedContentSize(
             forProposedContentSize: proposedContent,
             phoneSize: canvasView.phoneSize,
@@ -696,7 +700,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     private func fitWindowToPhoneSize(_ size: CGSize, animated: Bool) {
         guard size.width > 0, size.height > 0, size != lastFittedPhoneSize else { return }
-        guard let window else { return }
+        guard let window, !window.inLiveResize else { return }
         lastFittedPhoneSize = size
 
         let visible = (window.screen ?? NSScreen.main)?.visibleFrame

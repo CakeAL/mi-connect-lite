@@ -1015,7 +1015,7 @@ public final class AppModel: ObservableObject {
                 guard let self else { return }
                 let delayMs: Int
                 if self.isMirrorOpen {
-                    delayMs = 200
+                    delayMs = 100
                 } else if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
                     delayMs = 400
                 } else if self.clipboardEnabled
@@ -1041,8 +1041,16 @@ public final class AppModel: ObservableObject {
             || seq != self.lastObservedEventSeq
 
         if needsSnapshot {
-            let snapshot = await Task.detached {
-                (try? activeService.status(), (try? activeService.pollEvents()) ?? [])
+            let snapshot: (ServiceStatus?, [NativeEvent]) = await Task.detached {
+                let st = try? activeService.status()
+                let evs: [NativeEvent]
+                do {
+                    evs = try activeService.pollEvents()
+                } catch {
+                    print("<- Swift pollEvents decode error: \(error)")
+                    evs = []
+                }
+                return (st, evs)
             }.value
             self.lastObservedEventSeq = seq
 
@@ -1168,6 +1176,7 @@ public final class AppModel: ObservableObject {
         guard let activeService = service else { return }
         let store = TrustKeyStore.default
         let targetName = peers.first(where: { $0.did == peerDid })?.name ?? "小米手机"
+        print("-> Swift TrustAuthRequest id=\(requestId) op=\(operation)")
 
         if operation == "bind" {
             Task.detached {
@@ -1184,12 +1193,14 @@ public final class AppModel: ObservableObject {
                         dataHex: pubHex,
                         errorCode: 0
                     )
+                    print("-> Swift TrustAuthRequest bind key ready id=\(requestId)")
                     await MainActor.run {
                         self.touchIdAvailable = cap.touchIdAvailable
                         self.hasLocalTrustKey = true
                         self.showBanner("正在与 \(targetName) 建立触控 ID 解锁绑定，请在手机上确认", isError: false)
                     }
                 } catch {
+                    print("<- Swift TrustAuthRequest bind failed id=\(requestId) err=\(error)")
                     _ = activeService.submitTrustResponse(
                         requestId: requestId,
                         ok: false,
@@ -1207,6 +1218,7 @@ public final class AppModel: ObservableObject {
                 let result = await store.authenticateAndSign(payloadHex: payloadHex, reason: reason)
                 switch result {
                 case let .success(sigHex):
+                    print("-> Swift TrustAuthRequest TouchID sign ok id=\(requestId)")
                     _ = activeService.submitTrustResponse(
                         requestId: requestId,
                         ok: true,
@@ -1214,6 +1226,7 @@ public final class AppModel: ObservableObject {
                         errorCode: 0
                     )
                 case let .failure(failure):
+                    print("<- Swift TrustAuthRequest TouchID sign failed id=\(requestId) failure=\(failure)")
                     _ = activeService.submitTrustResponse(
                         requestId: requestId,
                         ok: false,

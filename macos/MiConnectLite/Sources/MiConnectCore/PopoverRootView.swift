@@ -35,6 +35,7 @@ public struct PopoverRootView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .controlSize(.large)
             .labelsHidden()
             .padding(.horizontal, 14)
             .padding(.bottom, 10)
