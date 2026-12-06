@@ -120,6 +120,16 @@ cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
 strip -x "${MACOS_DIR}/${APP_NAME}" || true
 strip -x "${MACOS_DIR}/MiConnectMirror" || true
 
+SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || true)"
+SDK_NAME="$(xcrun --show-sdk-name 2>/dev/null || true)"
+if command -v vtool >/dev/null 2>&1 && [[ -n "${SDK_VER}" ]]; then
+    echo "==> Stamping LC_BUILD_VERSION sdk=${SDK_VER} (minos=14.0) for native Liquid Glass chrome..."
+    vtool -set-build-version macos 14.0 "${SDK_VER}" -replace \
+        -output "${MACOS_DIR}/${APP_NAME}" "${MACOS_DIR}/${APP_NAME}"
+    vtool -set-build-version macos 14.0 "${SDK_VER}" -replace \
+        -output "${MACOS_DIR}/MiConnectMirror" "${MACOS_DIR}/MiConnectMirror"
+fi
+
 ICONSET_DIR="${OUT_DIR}/AppIcon.iconset"
 rm -rf "${ICONSET_DIR}"
 echo "==> Generating AppIcon.icns..."
@@ -152,6 +162,10 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>DTPlatformVersion</key>
+    <string>${SDK_VER:-14.0}</string>
+    <key>DTSDKName</key>
+    <string>${SDK_NAME:-macosx}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
