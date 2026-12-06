@@ -719,7 +719,6 @@ dependencies = [
  "mc-clipboard",
  "mc-discovery",
  "mc-express",
- "mc-hyperconnect",
  "mc-identity",
  "mc-mirror",
  "mc-proto",
@@ -764,15 +763,6 @@ dependencies = [
  "mc-proto",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "mc-hyperconnect"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

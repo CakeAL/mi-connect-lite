@@ -215,7 +215,7 @@ pub enum ServiceCommand {
 
 /// Runs the independent native Lyra receiver until `duration` expires or a stop signal arrives.
 pub fn run_with_options(options: &ReceiveOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
-    let stop = super::hyperconnect::install_signal_flag().map_err(io::Error::other)?;
+    let stop = super::install_signal_flag().map_err(io::Error::other)?;
     run_with_stop(options, &stop, None)?;
     Ok(())
 }

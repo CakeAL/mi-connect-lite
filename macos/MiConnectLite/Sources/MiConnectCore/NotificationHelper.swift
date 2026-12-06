@@ -1,7 +1,6 @@
 import Foundation
 import UserNotifications
 
-@MainActor
 public enum NotificationHelper {
     private static var isAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -9,7 +8,7 @@ public enum NotificationHelper {
 
     public static func requestPermissionIfBundled() {
         guard isAppBundle else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, _ in }
     }
 
     public static func post(title: String, body: String) {
