@@ -14,7 +14,6 @@ use serde::Serialize;
 
 pub mod config;
 pub mod control;
-pub mod hyperconnect;
 pub mod native_mirror;
 pub mod native_send;
 pub mod receive_probe;
@@ -178,4 +177,14 @@ pub fn load_config(args: &[String]) -> Result<config::Config, config::ConfigErro
     let path = flag_value(args, "--config")
         .map_or_else(config::Config::default_path, std::path::PathBuf::from);
     config::Config::load(&path)
+}
+
+/// Registers termination signals and returns a shared stop flag.
+pub fn install_signal_flag() -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>, String> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::flag::register(signal, std::sync::Arc::clone(&stop))
+            .map_err(|error| format!("cannot install the signal handler: {error}"))?;
+    }
+    Ok(stop)
 }

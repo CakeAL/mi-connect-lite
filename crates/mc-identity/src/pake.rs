@@ -253,7 +253,6 @@ mod tests {
         );
         assert_eq!(
             hex(&tag),
-            // Produced by the vendor's own calculateTa, via tools/trust_oracle.cpp.
             "b9cedcef8f8f46aa33635b3ce0105bbf7b1cddfb863b2a516892c90980e921d741373d76ea434da6e24b04bacad296092c7c3c78dce76b40fa15d26cb353113a"
         );
     }

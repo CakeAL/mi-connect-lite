@@ -1,6 +1,6 @@
 # mi-connect-lite
 
-> **非官方项目。** 这是一个独立的互操作项目，与小米公司无关，也不受其认可或支持。仓库不分发任何厂商二进制、抓包、凭据或资源；协议事实均来自作者自有设备上的观察。配对/信任部分不做绕过，只实现标准 CPace / ECDH / MiTrust 协议，把信任决定留给设备所有者。
+> **非官方项目。** 这是一个独立的互操作项目，与小米公司无关，也不受其认可或支持。仓库不分发任何厂商二进制、抓包、凭据或资源。配对/信任部分不做绕过，只实现标准 CPace / ECDH / MiTrust 协议，把信任决定留给设备所有者。
 
 用 **Rust + SwiftUI** 独立实现的小米互联（HyperConnect / Lyra）macOS 客户端与后台服务。核心目标是**完全不运行 Electron、不依赖官方「小米互联服务.app」，也不要求手机端安装任何第三方伴侣 App**，直接与 HyperOS 系统自带的「小米互传」「跨设备剪贴板」与「妙享桌面（投屏）」原生互通。
 
@@ -21,7 +21,6 @@
 
 2. **独立账号登录与云端证书签发**
    - 支持 `mcl login` 通过小米 Passport 扫码独立登录，并签发本机 P-256 设备的 `Cert2`/`Cert3`（写入 `~/.config/mcl/identity.json`），实现同账号免确认互认（`trust_level = 10`）。
-   - 亦兼容通过 `mcl cert-enroll` 复用本机已登录官方 App 的钥匙串凭据。
 
 3. **双向原生文件收发**
    - 手机 → Mac 自动接收（`mcl native-serve` 或菜单栏应用），支持大文件并发 TCP AES-GCM 数据面（`mc-express`）与 SHA-256 校验原子落盘。
@@ -48,7 +47,6 @@
 | 纯 Rust 原生文件接收（手机 → Mac，`mcl native-serve`） | ✅ 真机实测：手机系统「小米互传」直传 Mac，落盘文件 SHA-256 一致 |
 | 纯 Rust 原生文件发送（Mac → 手机，`mcl native-send`） | ✅ 真机实测：同账号免确认发送至手机 `Download/MiShare/`，SHA-256 一致 |
 | 纯 Rust 原生跨设备剪贴板（`mcl native-clipboard` / `native-serve`） | ✅ 真机实测 Mac → 手机 `UniClipClient` 接收；双端真实 Socket 双向回环测试通过 |
-| 过渡后端（厂商 SDK 无 Electron 接收，`mcl serve`） | ✅ 保留兼容对照（非主线方向） |
 
 ---
 
@@ -79,7 +77,6 @@ open target/macos/MiConnectLite.app
 cargo build --release --locked -p mc-daemon
 
 # 2. 独立扫码登录小米账号并自动签发本机 Cert2/Cert3（写入 ~/.config/mcl/account.json 与 identity.json）
-#    （若本机曾登录过官方 App，也可运行 `./target/release/mcl cert-enroll` 复用钥匙串凭据）
 ./target/release/mcl login --open
 
 # 3. 启动独立原生后台服务（mDNS 广播 + 自动收文件 + 跨设备剪贴板桥接）
@@ -111,8 +108,6 @@ cargo build --release --locked -p mc-daemon
 | `mcl native-mirror [--to <did\|name\|ip:port>]` | 运行独立的 `LiveScreen` 投屏探测 |
 | `mcl discover [--seconds N]` | 浏览局域网内 `_lyra-mdns._udp` 小米设备 |
 | `mcl config [--init]` | 查看或生成默认配置文件（`~/.config/mcl/config.toml`） |
-| `mcl install` / `uninstall` / `status` | 安装 / 卸载 / 查看 `launchd` 后台服务（兼容过渡后端） |
-| `mcl serve` / `receive` / `send` / `doctor` / `devices` | M10 厂商 SDK 过渡后端命令（保留兼容对照） |
 | `mcl plan` / `crates` / `version` | 查看里程碑、workspace crate 清单与版本 |
 
 ---
@@ -141,13 +136,11 @@ crates/
   mc-mirror/        LiveScreen（妙享桌面）Protobuf 编解码、WFD RTSP 客户端与 MPEG-2 TS 解复用
   mc-ffi/           提供给 macOS SwiftUI 应用的 C-ABI 静态库（libmc_ffi.a）
   mc-daemon/        mcl 唯一命令行入口（CLI、native-*、launchd）
-  mc-hyperconnect/  M10 过渡后端（厂商 SDK Node 桥，仅保留兼容对照）
 macos/
   MiConnectLite/    macOS 原生菜单栏应用（SwiftUI）与 MiConnectMirror 投屏窗口进程
 scripts/
   build-macos-app.sh       一键编译 Rust 静态库、SwiftUI App 与生成 .app Bundle
   generate-app-icon.swift  生成 AppIcon.icns 图标
-docs/                      协议逆向分析、互操作进展与开发文档
 ```
 
 ---
@@ -163,14 +156,6 @@ cargo build --release --locked -p mc-daemon
 ```
 
 ---
-
-## 研究资料
-
-- [协议逆向分析主文档](docs/exploration-report.md)
-- [互操作进展与线缆格式](docs/next-steps.md)
-- [M10 过渡方案记录](docs/hyperconnect-addon-backend.md)
-- [旧 MiShare PC 模式笔记](docs/research-tandem.md)
-- [早期逆向笔记](docs/research-chatgpt.md)
 
 ## License
 

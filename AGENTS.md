@@ -13,7 +13,6 @@
 3. **跨设备剪贴板同步**：支持 `universalClipboard` 编解码与 macOS 剪贴板双向同步（`mcl native-clipboard` 及内置于 `native-serve`），具备密码管理器/敏感内容过滤与防回环机制。
 4. **投屏/镜像**：**当前不做**，留待后续里程碑规划。
 
-> 仓库内保留了 M10 过渡后端 `mc-hyperconnect`（`mcl serve` / `receive` / `send` 等）作为兼容对照，但新功能与主线开发应围绕**纯 Rust 独立原生协议栈**推进，不再新增对官方 App / Node 桥的运行时依赖。
 
 ---
 
@@ -42,25 +41,15 @@ crates/
   mc-express/       ExpressChannel 多连接 AES-GCM TCP 实时数据面（ExpressDataServer / ExpressDataClient）
   mc-clipboard/     dist_clipboard BroadcastCodec / MimeMapper 与零 unsafe macOS 剪贴板桥接
   mc-ble/           CoreBluetooth 广播扫描辅助
-  mc-hyperconnect/  M10 过渡后端（厂商 SDK Node 桥，仅维护兼容，不作为主线扩展方向）
   mc-daemon/        mcl 唯一可执行文件（CLI、native-serve/send/clipboard、receive-probe、launchd）
 
-docs/
-  exploration-report.md         协议逆向分析主文档
-  next-steps.md                 互操作进展、已验证线缆格式与待真机验收清单
-  hyperconnect-addon-backend.md M10 过渡方案记录
-  research-tandem.md            旧版 MiShare PC 模式笔记（另一套协议栈）
-  research-chatgpt.md           早期逆向笔记
-
-tools/
-  trust_oracle.cpp / verify_against_vendor.sh  与本机框架离线核验加密原语的辅助脚本
 ```
 
 ---
 
 ## 4. 纯 Rust 原生协议栈速查
 
-修改协议层代码前，先核对以下已验证的线缆层次（详细证据见 `docs/next-steps.md` 与 `docs/exploration-report.md`）：
+修改协议层代码前，先核对以下线缆层次：
 
 1. **发现层（`mc-discovery` + `mc-proto::discovery`）**
    - 服务名 `_lyra-mdns._udp.local.`，SRV 端口固定 `5353`。
