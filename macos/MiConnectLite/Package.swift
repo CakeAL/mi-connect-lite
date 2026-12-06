@@ -56,6 +56,7 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreImage"),
+                .linkedFramework("CoreBluetooth"),
                 .linkedFramework("UserNotifications"),
             ]
         ),

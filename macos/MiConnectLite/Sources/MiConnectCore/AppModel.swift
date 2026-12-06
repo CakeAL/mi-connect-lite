@@ -79,6 +79,13 @@ public func mergeDiscoveredPeers(
 public enum RememberedPeerStore {
     public static let defaultKey = "mcl.rememberedPeers"
 
+    public static var sharedCacheURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("mcl", isDirectory: true)
+            .appendingPathComponent("peers.json", isDirectory: false)
+    }
+
     public static func load(
         from defaults: UserDefaults = .standard,
         key: String = defaultKey
@@ -99,6 +106,44 @@ public enum RememberedPeerStore {
         let normalized = normalize(peers)
         guard let data = try? JSONEncoder().encode(normalized) else { return }
         defaults.set(data, forKey: key)
+    }
+
+    public static func loadFile(at url: URL = sharedCacheURL) -> [DiscoveredPeer] {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([DiscoveredPeer].self, from: data)
+        else {
+            return []
+        }
+        return normalize(decoded)
+    }
+
+    public static func saveFile(_ peers: [DiscoveredPeer], to url: URL = sharedCacheURL) {
+        let normalized = normalize(peers)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(normalized) else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    public static func loadCombined(
+        from defaults: UserDefaults = .standard,
+        key: String = defaultKey,
+        fileURL: URL = sharedCacheURL
+    ) -> [DiscoveredPeer] {
+        merge(existing: load(from: defaults, key: key), fresh: loadFile(at: fileURL))
+    }
+
+    public static func saveCombined(
+        _ peers: [DiscoveredPeer],
+        to defaults: UserDefaults = .standard,
+        key: String = defaultKey,
+        fileURL: URL = sharedCacheURL
+    ) {
+        let merged = merge(existing: loadCombined(from: defaults, key: key, fileURL: fileURL), fresh: peers)
+        save(merged, to: defaults, key: key)
+        saveFile(merged, to: fileURL)
     }
 
     public static func merge(
@@ -175,6 +220,7 @@ public final class AppModel: ObservableObject {
     }
 
     private var service: ManagedNativeService?
+    private let bleScanner = BlePeerScanner()
     private var mirrorWindowController: MirrorWindowController?
     private var pollTask: Task<Void, Never>?
     private var qrTask: Task<Void, Never>?
@@ -249,7 +295,7 @@ public final class AppModel: ObservableObject {
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
 
-        let remembered = RememberedPeerStore.load(from: defaults, key: Keys.rememberedPeers)
+        let remembered = RememberedPeerStore.loadCombined(from: defaults, key: Keys.rememberedPeers)
         if !remembered.isEmpty {
             let now = Date()
             self.peers = remembered
@@ -288,6 +334,12 @@ public final class AppModel: ObservableObject {
     public func bootstrap() {
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
         NotificationHelper.requestPermissionIfBundled()
+        bleScanner.onBecameReady = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.peers.isEmpty else { return }
+                self.refreshPeers(timeoutMs: 2000)
+            }
+        }
         refreshAccountStatus()
         startService()
         startPollingLoop()
@@ -295,6 +347,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func shutdown() {
+        bleScanner.stop()
         closeMirror()
         pollTask?.cancel()
         pollTask = nil
@@ -387,39 +440,95 @@ public final class AppModel: ObservableObject {
         guard !isDiscovering else { return }
         isDiscovering = true
         let fallbackCandidates = RememberedPeerStore.merge(
-            existing: RememberedPeerStore.load(),
+            existing: RememberedPeerStore.loadCombined(),
             fresh: peers
         )
         let localName = deviceName
+        let localDid = serviceStatus?.didShort ?? accountStatus?.didShort
+        let localHash = accountStatus?.uidHashHex
+        let scanner = bleScanner
         Task.detached {
-            let result = Result { () -> [DiscoveredPeer] in
-                var found = try RustCore.discoverPeers(timeoutMs: timeoutMs)
-                let foundDids = Set(found.map(\.did))
-                for candidate in fallbackCandidates where !foundDids.contains(candidate.did) {
-                    if let probed = try? RustCore.probePeer(
-                        address: candidate.socketAddress,
-                        deviceName: localName,
-                        timeoutMs: 1500
-                    ) {
-                        found.append(probed)
+            async let mdnsTask: Result<[DiscoveredPeer], Error> = Result {
+                try RustCore.discoverPeers(timeoutMs: timeoutMs)
+            }
+            async let bleTask: [BleLyraHint] = scanner.scanBriefly(
+                duration: min(1.8, max(0.8, Double(timeoutMs) / 1000.0))
+            )
+
+            let (mdnsResult, bleHints) = await (mdnsTask, bleTask)
+            let mdnsPeers = (try? mdnsResult.get()) ?? []
+            var seenAddresses = Set(mdnsPeers.map(\.socketAddress))
+            var probeTargets: [String] = []
+
+            let sortedBleHints = bleHints
+                .filter { hint in
+                    guard let localDid else { return true }
+                    return hint.did.caseInsensitiveCompare(localDid) != .orderedSame
+                }
+                .sorted { lhs, rhs in
+                    let lhsMatch = localHash.map { lhs.uidHashHex.caseInsensitiveCompare($0) == .orderedSame } ?? false
+                    let rhsMatch = localHash.map { rhs.uidHashHex.caseInsensitiveCompare($0) == .orderedSame } ?? false
+                    if lhsMatch != rhsMatch {
+                        return lhsMatch && !rhsMatch
+                    }
+                    return lhs.did < rhs.did
+                }
+
+            for hint in sortedBleHints where seenAddresses.insert(hint.socketAddress).inserted {
+                probeTargets.append(hint.socketAddress)
+            }
+
+            let mdnsDids = Set(mdnsPeers.map { $0.did.uppercased() })
+            for candidate in fallbackCandidates where !mdnsDids.contains(candidate.did.uppercased()) {
+                if seenAddresses.insert(candidate.socketAddress).inserted {
+                    probeTargets.append(candidate.socketAddress)
+                }
+            }
+
+            let probedPeers: [DiscoveredPeer] = await withTaskGroup(of: DiscoveredPeer?.self) { group in
+                for address in probeTargets {
+                    group.addTask {
+                        try? RustCore.probePeer(
+                            address: address,
+                            deviceName: localName,
+                            timeoutMs: 1500
+                        )
                     }
                 }
-                return found
+                var collected: [DiscoveredPeer] = []
+                for await peer in group {
+                    if let peer {
+                        collected.append(peer)
+                    }
+                }
+                return collected
             }
+
+            let finalResult: Result<[DiscoveredPeer], Error>
+            if case let .failure(error) = mdnsResult,
+               probedPeers.isEmpty,
+               sortedBleHints.isEmpty,
+               fallbackCandidates.isEmpty
+            {
+                finalResult = .failure(error)
+            } else {
+                var byDid: [String: DiscoveredPeer] = [:]
+                for peer in mdnsPeers + probedPeers {
+                    byDid[peer.did.uppercased()] = peer
+                }
+                finalResult = .success(Array(byDid.values))
+            }
+
             await MainActor.run {
                 self.isDiscovering = false
-                switch result {
+                switch finalResult {
                 case let .success(found):
                     self.peers = mergeDiscoveredPeers(
                         existing: self.peers,
                         lastSeen: &self.peerLastSeen,
                         discovered: found
                     )
-                    let updatedRemembered = RememberedPeerStore.merge(
-                        existing: RememberedPeerStore.load(),
-                        fresh: self.peers
-                    )
-                    RememberedPeerStore.save(updatedRemembered)
+                    RememberedPeerStore.saveCombined(self.peers)
                     if let pinned = self.pinnedPeerAddress,
                        !self.peers.contains(where: { $0.socketAddress == pinned || $0.did == pinned })
                     {
@@ -948,7 +1057,7 @@ public final class AppModel: ObservableObject {
         guard parts.count == 2, let port = UInt16(parts[1]), port > 0 else { return }
         let ip = String(parts[0])
         let existing = peers.first(where: { $0.did == did })
-            ?? RememberedPeerStore.load().first(where: { $0.did == did })
+            ?? RememberedPeerStore.loadCombined().first(where: { $0.did == did })
         let updated = DiscoveredPeer(
             did: did,
             name: existing?.name ?? did,
@@ -962,9 +1071,7 @@ public final class AppModel: ObservableObject {
             lastSeen: &peerLastSeen,
             discovered: [updated]
         )
-        RememberedPeerStore.save(
-            RememberedPeerStore.merge(existing: RememberedPeerStore.load(), fresh: [updated])
-        )
+        RememberedPeerStore.saveCombined([updated])
         maybeAutoConnectClipboard()
     }
 

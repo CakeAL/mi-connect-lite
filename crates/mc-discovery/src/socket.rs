@@ -61,6 +61,25 @@ impl MdnsSocket {
         })
     }
 
+    /// Binds an ephemeral UDP port (`0.0.0.0:0`) for sending `QU=1` mDNS queries
+    /// across all local IPv4 interfaces and receiving unicast replies.
+    ///
+    /// Pass `Duration::ZERO` for non-blocking reads.
+    pub fn bind_ephemeral(timeout: Duration) -> io::Result<Self> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
+        socket.set_multicast_ttl_v4(2)?;
+        if timeout.is_zero() {
+            socket.set_nonblocking(true)?;
+        } else {
+            socket.set_read_timeout(Some(timeout))?;
+        }
+        Ok(Self {
+            socket: socket.into(),
+            interfaces: local_ipv4(),
+        })
+    }
+
     /// The interfaces the group was joined on.
     #[must_use]
     pub fn interfaces(&self) -> &[Ipv4Addr] {

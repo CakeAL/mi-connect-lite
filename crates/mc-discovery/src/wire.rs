@@ -63,6 +63,20 @@ pub fn query(name: &Name, record_type: RecordType) -> Message {
     message
 }
 
+/// Builds a query message with the mDNS unicast-response bit (`QU`) set.
+///
+/// `HyperOS` `lyra-mdns-core` answers unicast-response queries sent from an
+/// ephemeral source port directly back to that port.
+#[must_use]
+pub fn unicast_query(name: &Name, record_type: RecordType) -> Message {
+    let mut message = Message::query();
+    message.metadata.id = 0;
+    let mut q = Query::query(name.clone(), record_type);
+    q.set_mdns_unicast_response(true);
+    message.add_query(q);
+    message
+}
+
 /// Builds an "any record" query, used to pull SRV, TXT and A in one round trip.
 #[must_use]
 pub fn any_query(name: &Name) -> Message {
@@ -296,6 +310,16 @@ mod tests {
         assert_eq!(message.metadata.message_type, MessageType::Query);
         assert_eq!(message.queries.len(), 1);
         assert_eq!(message.queries[0].query_type(), RecordType::ANY);
+        assert!(!message.queries[0].mdns_unicast_response());
+    }
+
+    #[test]
+    fn unicast_queries_set_the_qu_bit() {
+        let message = unicast_query(&service_name(), RecordType::PTR);
+        assert_eq!(message.metadata.id, 0);
+        assert_eq!(message.queries.len(), 1);
+        assert_eq!(message.queries[0].query_type(), RecordType::PTR);
+        assert!(message.queries[0].mdns_unicast_response());
     }
 
     #[test]
