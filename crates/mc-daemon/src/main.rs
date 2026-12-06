@@ -2485,6 +2485,8 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             width: 1080,
             height: 2400,
             duration,
+            trust_rsa_pub_pkcs1: None,
+            touch_id_available: false,
         },
         &stop,
         None,

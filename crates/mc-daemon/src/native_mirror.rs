@@ -27,6 +27,7 @@ use mc_proto::channel::ChannelPayload;
 use mc_proto::did::DidShort;
 
 use crate::native_send::{ChannelClient, negotiate_service_channel};
+use crate::receive_probe::MirrorPrimaryBridge;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -47,6 +48,10 @@ pub struct MirrorOptions {
     pub height: u32,
     /// Optional auto-stop timeout (used by CLI diagnostics).
     pub duration: Option<Duration>,
+    /// Optional cached local RSA-2048 PKCS#1 public key (270B DER) for `MiTrustService`.
+    pub trust_rsa_pub_pkcs1: Option<Vec<u8>>,
+    /// Whether macOS Touch ID is currently available on this host.
+    pub touch_id_available: bool,
 }
 
 /// Lifecycle state transitions reported to the UI / CLI.
@@ -93,6 +98,17 @@ pub enum MirrorStateEvent {
         authenticating: bool,
         /// Human-readable status text for the mirror window.
         message: String,
+    },
+    /// Host biometric/key action required by `MiTrustService` on the mirror primary link.
+    TrustAuthRequest {
+        /// Correlation ID for `MirrorInputCommand::SubmitTrustResponse`.
+        request_id: u64,
+        /// `"bind"` or `"auth"`.
+        operation: String,
+        /// Phone device ID.
+        peer_did: String,
+        /// Challenge prefix hex for `"auth"`, or empty string for `"bind"`.
+        payload_hex: String,
     },
     /// Mirror session ended cleanly or with an error.
     Stopped {
@@ -151,6 +167,24 @@ pub enum MirrorInputCommand {
     TrustUnlock {
         /// Whether user explicitly clicked unlock UI in the mirror window.
         unlock_ui: bool,
+    },
+    /// Delivers the host's Touch ID / RSA key response back into the embedded `MiTrustService`.
+    SubmitTrustResponse {
+        /// Correlation ID from [`MirrorStateEvent::TrustAuthRequest`].
+        request_id: u64,
+        /// Whether key generation (`bind`) or Touch ID signing (`auth`) succeeded.
+        ok: bool,
+        /// Lowercase hex 270B RSA pubkey (`bind`) or 256B RSA signature (`auth`).
+        data_hex: String,
+        /// Error code sent back to the phone when `ok == false`.
+        error_code: i32,
+    },
+    /// Updates cached RSA public key and Touch ID availability inside the embedded `MiTrustService`.
+    UpdateTrustCapability {
+        /// Optional lowercase hex of the 270-byte PKCS#1 RSA public key (`None` if unbound).
+        rsa_pub_pkcs1_hex: Option<String>,
+        /// Whether macOS Touch ID is currently available on this host.
+        touch_id_available: bool,
     },
 }
 
@@ -236,7 +270,7 @@ pub fn run_mirror_blocking(
     let started = Instant::now();
     let deadline = started + HANDSHAKE_TIMEOUT;
 
-    let (mut primary, mut channel) = negotiate_service_channel(
+    let (primary, mut channel, peer_hello) = negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
@@ -244,6 +278,20 @@ pub fn run_mirror_blocking(
         options.identity_bundle.as_ref(),
         started,
         deadline,
+    )?;
+    let user_id = options
+        .identity_bundle
+        .as_ref()
+        .map(|b| b.user_id.clone())
+        .unwrap_or_default();
+    let mut primary_bridge = MirrorPrimaryBridge::from_primary(
+        primary,
+        &peer_hello,
+        options.name.clone(),
+        options.identity,
+        user_id,
+        options.trust_rsa_pub_pkcs1.clone(),
+        options.touch_id_available,
     )?;
 
     on_state(MirrorStateEvent::AwaitingPhoneConfirmation);
@@ -267,7 +315,8 @@ pub fn run_mirror_blocking(
     let mut active_height = options.height;
     let mut active_mirror_port = 0_u32;
     let mut got_config = false;
-    let mut retried_open = false;
+    let mut reopen_attempts = 0_u8;
+    let mut last_open_attempt = started;
     let mut trust_tracker = TrustUiTracker::default();
 
     let video_cb = Arc::new(on_video);
@@ -282,14 +331,38 @@ pub fn run_mirror_blocking(
             .duration
             .is_none_or(|limit| started.elapsed() < limit)
     {
-        let _ = primary.tick()?;
-        if primary.last_ping.elapsed() >= Duration::from_secs(15) {
-            primary.send_keepalive_ping()?;
+        let bridge_events = std::cell::RefCell::new(Vec::new());
+        primary_bridge.poll(options.identity_bundle.as_ref(), &|ev| {
+            bridge_events.borrow_mut().push(ev);
+        })?;
+        for ev in bridge_events.into_inner() {
+            if let crate::NativeEvent::TrustAuthRequest {
+                request_id,
+                operation,
+                peer_did,
+                payload_hex,
+            } = ev
+            {
+                on_state(MirrorStateEvent::TrustAuthRequest {
+                    request_id,
+                    operation,
+                    peer_did,
+                    payload_hex,
+                });
+            }
         }
 
-        if !got_config && !retried_open && started.elapsed() >= Duration::from_secs(3) {
-            retried_open = true;
-            eprintln!("-> mirror retrying OpenMirrorScreen after clearing stale session");
+        let retry_wait = if reopen_attempts == 0 {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(5)
+        };
+        if !got_config && reopen_attempts < 2 && last_open_attempt.elapsed() >= retry_wait {
+            reopen_attempts += 1;
+            last_open_attempt = Instant::now();
+            eprintln!(
+                "-> mirror retrying OpenMirrorScreen after clearing stale session (attempt {reopen_attempts})"
+            );
             let close_action = ProtoScreenAction {
                 session_id: active_session_id,
                 screen_id: active_screen_id,
@@ -297,9 +370,9 @@ pub fn run_mirror_blocking(
                 ..ProtoScreenAction::default()
             };
             let _ = send_control(&mut channel, MSG_SCREEN_ACTION, &close_action.encode());
-            for _ in 0..15 {
+            for _ in 0..10 {
                 let _ = channel.poll_raw();
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(15));
             }
             active_session_id = fresh_session_id();
             let reopen_action = ProtoScreenAction {
@@ -528,17 +601,39 @@ pub fn run_mirror_blocking(
 
         if let Some(rx) = input_rx {
             while let Ok(cmd) = rx.try_recv() {
-                match &cmd {
-                    MirrorInputCommand::TrustBind { .. } => {
-                        trust_tracker.emit(&mut on_state, "请在手机上确认绑定 Mac 触控 ID…");
+                match cmd {
+                    MirrorInputCommand::SubmitTrustResponse {
+                        request_id,
+                        ok,
+                        data_hex,
+                        error_code,
+                    } => {
+                        primary_bridge.submit_trust_response(request_id, ok, &data_hex, error_code);
                     }
-                    MirrorInputCommand::TrustUnlock { .. } => {
-                        trust_tracker.authenticating = true;
-                        trust_tracker.emit(&mut on_state, "正在拉起 Mac 触控 ID 解锁…");
+                    MirrorInputCommand::UpdateTrustCapability {
+                        rsa_pub_pkcs1_hex,
+                        touch_id_available,
+                    } => {
+                        primary_bridge.update_trust_capability(
+                            rsa_pub_pkcs1_hex.as_deref(),
+                            touch_id_available,
+                        );
                     }
-                    _ => {}
+                    other => {
+                        match &other {
+                            MirrorInputCommand::TrustBind { .. } => {
+                                trust_tracker
+                                    .emit(&mut on_state, "请在手机上确认绑定 Mac 触控 ID…");
+                            }
+                            MirrorInputCommand::TrustUnlock { .. } => {
+                                trust_tracker.authenticating = true;
+                                trust_tracker.emit(&mut on_state, "正在拉起 Mac 触控 ID 解锁…");
+                            }
+                            _ => {}
+                        }
+                        dispatch_input(&mut channel, active_session_id, active_screen_id, &other)?;
+                    }
                 }
-                dispatch_input(&mut channel, active_session_id, active_screen_id, &cmd)?;
             }
         }
     }
@@ -644,6 +739,8 @@ fn dispatch_input(
             let msg = DuoScreenTrust::auth_request(fresh_session_id(), *unlock_ui);
             send_control(channel, MSG_TRUST, &msg.encode())
         }
+        MirrorInputCommand::SubmitTrustResponse { .. }
+        | MirrorInputCommand::UpdateTrustCapability { .. } => Ok(()),
     }
 }
 

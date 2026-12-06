@@ -462,19 +462,12 @@ fn process_command<P: Pasteboard>(
             rsa_pub_pkcs1_hex,
             touch_id_available,
         } => {
-            let decoded = rsa_pub_pkcs1_hex
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|hex| hex_to_bytes(hex).ok());
-            trust_state.rsa_pub_pkcs1.clone_from(&decoded);
-            trust_state.touch_id_available = touch_id_available;
-            for session in links.values_mut() {
-                for ch in &mut session.channel_sockets {
-                    if let Some(ts) = &mut ch.trust_session {
-                        ts.update_capability(decoded.clone(), touch_id_available);
-                    }
-                }
-            }
+            apply_trust_capability(
+                links.values_mut(),
+                trust_state,
+                rsa_pub_pkcs1_hex.as_deref(),
+                touch_id_available,
+            );
         }
         ServiceCommand::SubmitTrustResponse {
             request_id,
@@ -482,76 +475,116 @@ fn process_command<P: Pasteboard>(
             data_hex,
             error_code,
         } => {
-            let Some(pending) = trust_state.pending.remove(&request_id) else {
-                eprintln!(
-                    "<- MiTrustService SubmitTrustResponse request_id={request_id} not found"
-                );
-                return;
-            };
-            let Some(session) = links.get_mut(&pending.link_remote) else {
-                return;
-            };
-            let Some(ch) = session.channel_sockets.iter_mut().find(|c| {
-                c.socket.local_addr().ok().map(|a| a.port()) == Some(pending.channel_port)
-            }) else {
-                return;
-            };
-            let (Some(peer), Some(ts)) = (ch.remote, ch.trust_session.as_mut()) else {
-                return;
-            };
-            let reply = if ok {
-                match (pending.kind, hex_to_bytes(&data_hex)) {
-                    (PendingTrustKind::Bind, Ok(pk)) => match ts.complete_bind(&pk) {
-                        Ok(json_reply) => {
-                            trust_state.rsa_pub_pkcs1 = Some(pk);
-                            json_reply
-                        }
-                        Err(err) => {
-                            eprintln!("<- trust complete_bind failed: {err}");
-                            TrustChannelSession::build_error_reply(EVENT_BIND_RESP, -1)
-                        }
-                    },
-                    (PendingTrustKind::Auth, Ok(sig)) => match ts.complete_auth(&sig) {
-                        Ok(json_reply) => json_reply,
-                        Err(err) => {
-                            eprintln!("<- trust complete_auth failed: {err}");
-                            TrustChannelSession::build_error_reply(EVENT_AUTH_RESP, -1)
-                        }
-                    },
-                    (kind, Err(err)) => {
-                        eprintln!("<- invalid host trust hex response: {err}");
-                        let ev = match kind {
-                            PendingTrustKind::Bind => EVENT_BIND_RESP,
-                            PendingTrustKind::Auth => EVENT_AUTH_RESP,
-                        };
-                        TrustChannelSession::build_error_reply(ev, -1)
-                    }
+            let _ = apply_submit_trust_response(
+                links.iter_mut(),
+                trust_state,
+                now,
+                request_id,
+                ok,
+                &data_hex,
+                error_code,
+            );
+        }
+    }
+}
+
+fn apply_trust_capability<'a>(
+    links: impl Iterator<Item = &'a mut Link>,
+    trust_state: &mut TrustRuntimeState,
+    rsa_pub_pkcs1_hex: Option<&str>,
+    touch_id_available: bool,
+) {
+    let decoded = rsa_pub_pkcs1_hex
+        .filter(|s| !s.is_empty())
+        .and_then(|hex| hex_to_bytes(hex).ok());
+    trust_state.rsa_pub_pkcs1.clone_from(&decoded);
+    trust_state.touch_id_available = touch_id_available;
+    for session in links {
+        for ch in &mut session.channel_sockets {
+            if let Some(ts) = &mut ch.trust_session {
+                ts.update_capability(decoded.clone(), touch_id_available);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_submit_trust_response<'a>(
+    mut links: impl Iterator<Item = (&'a SocketAddr, &'a mut Link)>,
+    trust_state: &mut TrustRuntimeState,
+    now: u32,
+    request_id: u64,
+    ok: bool,
+    data_hex: &str,
+    error_code: i32,
+) -> bool {
+    let Some(pending) = trust_state.pending.remove(&request_id) else {
+        eprintln!("<- MiTrustService SubmitTrustResponse request_id={request_id} not found");
+        return false;
+    };
+    let Some((_, session)) = links.find(|(addr, _)| **addr == pending.link_remote) else {
+        return false;
+    };
+    let Some(ch) = session
+        .channel_sockets
+        .iter_mut()
+        .find(|c| c.socket.local_addr().ok().map(|a| a.port()) == Some(pending.channel_port))
+    else {
+        return false;
+    };
+    let (Some(peer), Some(ts)) = (ch.remote, ch.trust_session.as_mut()) else {
+        return false;
+    };
+    let reply = if ok {
+        match (pending.kind, hex_to_bytes(data_hex)) {
+            (PendingTrustKind::Bind, Ok(pk)) => match ts.complete_bind(&pk) {
+                Ok(json_reply) => {
+                    trust_state.rsa_pub_pkcs1 = Some(pk);
+                    json_reply
                 }
-            } else {
-                ts.clear_pending();
-                let ev = match pending.kind {
+                Err(err) => {
+                    eprintln!("<- trust complete_bind failed: {err}");
+                    TrustChannelSession::build_error_reply(EVENT_BIND_RESP, -1)
+                }
+            },
+            (PendingTrustKind::Auth, Ok(sig)) => match ts.complete_auth(&sig) {
+                Ok(json_reply) => json_reply,
+                Err(err) => {
+                    eprintln!("<- trust complete_auth failed: {err}");
+                    TrustChannelSession::build_error_reply(EVENT_AUTH_RESP, -1)
+                }
+            },
+            (kind, Err(err)) => {
+                eprintln!("<- invalid host trust hex response: {err}");
+                let ev = match kind {
                     PendingTrustKind::Bind => EVENT_BIND_RESP,
                     PendingTrustKind::Auth => EVENT_AUTH_RESP,
                 };
-                TrustChannelSession::build_error_reply(ev, error_code)
-            };
-            if let Err(err) = ch.send_express_frame(peer, now, reply.as_bytes()) {
-                eprintln!("-> failed to send MiTrustService response: {err}");
-            } else {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&reply)
-                    && let Some(ev) = parsed.get("event_name").and_then(serde_json::Value::as_i64)
-                {
-                    println!(
-                        "-> MiTrustService submitted reply event={ev} id={request_id} ok={ok}"
-                    );
-                }
-                if let Ok(dgrams) = ch.endpoint.flush_datagrams(now) {
-                    let _ = send(&ch.socket, peer, dgrams);
-                }
+                TrustChannelSession::build_error_reply(ev, -1)
             }
-            session.last_seen = Instant::now();
+        }
+    } else {
+        ts.clear_pending();
+        let ev = match pending.kind {
+            PendingTrustKind::Bind => EVENT_BIND_RESP,
+            PendingTrustKind::Auth => EVENT_AUTH_RESP,
+        };
+        TrustChannelSession::build_error_reply(ev, error_code)
+    };
+    if let Err(err) = ch.send_express_frame(peer, now, reply.as_bytes()) {
+        eprintln!("-> failed to send MiTrustService response: {err}");
+    } else {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&reply)
+            && let Some(ev) = parsed.get("event_name").and_then(serde_json::Value::as_i64)
+        {
+            println!("-> MiTrustService submitted reply event={ev} id={request_id} ok={ok}");
+        }
+        if let Ok(dgrams) = ch.endpoint.flush_datagrams(now) {
+            let _ = send(&ch.socket, peer, dgrams);
         }
     }
+    session.last_seen = Instant::now();
+    true
 }
 
 /// Core UDP receive loop shared by `run_with_stop`, `native-serve`, and loopback tests.
@@ -2274,6 +2307,160 @@ impl Link {
             }
         }
         any_active
+    }
+}
+
+pub(crate) struct MirrorPrimaryBridge {
+    socket: UdpSocket,
+    session: Link,
+    trust_state: TrustRuntimeState,
+    started: Instant,
+    local_name: String,
+    pending_messages: Vec<Message>,
+}
+
+impl MirrorPrimaryBridge {
+    pub(crate) fn from_primary(
+        mut primary: super::native_send::PrimaryClient,
+        peer_hello: &Hello,
+        local_name: String,
+        identity: DidShort,
+        user_id: String,
+        rsa_pub_pkcs1: Option<Vec<u8>>,
+        touch_id_available: bool,
+    ) -> io::Result<Self> {
+        let pending_messages = primary.take_queued();
+        let started = primary.started;
+        let socket = primary.socket;
+        socket.set_nonblocking(true)?;
+        let session = Link {
+            endpoint: primary.endpoint,
+            remote: primary.peer,
+            peer_did: peer_hello.device.device_id.clone(),
+            peer_account_hash: peer_hello.device.account_hash.clone(),
+            last_seen: primary.last_rx,
+            keepalive_enabled: true,
+            last_ping: primary.last_ping,
+            offer: OfferStage::Idle,
+            outbound_mesh: None,
+            channel_sockets: Vec::new(),
+            mesh: None,
+        };
+        let mut trust_state = TrustRuntimeState::new(identity.to_text(), user_id);
+        trust_state.rsa_pub_pkcs1 = rsa_pub_pkcs1;
+        trust_state.touch_id_available = touch_id_available;
+        Ok(Self {
+            socket,
+            session,
+            trust_state,
+            started,
+            local_name,
+            pending_messages,
+        })
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        identity_bundle: Option<&IdentityCertBundle>,
+        on_event: &dyn Fn(crate::NativeEvent),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        if self.session.last_ping.elapsed() >= Duration::from_secs(15) {
+            let own = self.session.endpoint.take_counter();
+            let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(own));
+            send(
+                &self.socket,
+                self.session.remote,
+                self.session.endpoint.send_datagrams(&ping, now)?,
+            )?;
+            self.session.last_ping = Instant::now();
+        }
+
+        let mut clipboard: Option<&mut ClipboardBridge<NoopPasteboard>> = None;
+        for message in std::mem::take(&mut self.pending_messages) {
+            self.session.last_seen = Instant::now();
+            let _ = self.session.handle_message(
+                &self.socket,
+                now,
+                &message,
+                &self.local_name,
+                OfferMode::ConfirmLink,
+                Path::new(""),
+                false,
+                identity_bundle,
+                &self.trust_state,
+                clipboard.as_deref_mut(),
+                Some(on_event),
+            )?;
+        }
+
+        let mut buf = [0_u8; 4096];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, from)) if from == self.session.remote => {
+                    self.session.last_seen = Instant::now();
+                    let messages = self.session.endpoint.receive(&buf[..len], now)?;
+                    let _ = self.session.flush(&self.socket, self.started);
+                    for message in messages {
+                        let _ = self.session.handle_message(
+                            &self.socket,
+                            now,
+                            &message,
+                            &self.local_name,
+                            OfferMode::ConfirmLink,
+                            Path::new(""),
+                            false,
+                            identity_bundle,
+                            &self.trust_state,
+                            clipboard.as_deref_mut(),
+                            Some(on_event),
+                        )?;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let _ = self.session.flush(&self.socket, self.started);
+        let _ =
+            self.session
+                .poll_channel_socket(now, &mut self.trust_state, clipboard, Some(on_event));
+        Ok(())
+    }
+
+    pub(crate) fn update_trust_capability(
+        &mut self,
+        rsa_pub_pkcs1_hex: Option<&str>,
+        touch_id_available: bool,
+    ) {
+        apply_trust_capability(
+            std::iter::once(&mut self.session),
+            &mut self.trust_state,
+            rsa_pub_pkcs1_hex,
+            touch_id_available,
+        );
+    }
+
+    pub(crate) fn submit_trust_response(
+        &mut self,
+        request_id: u64,
+        ok: bool,
+        data_hex: &str,
+        error_code: i32,
+    ) {
+        let now = super::link_tick(self.started);
+        let remote = self.session.remote;
+        let _ = apply_submit_trust_response(
+            std::iter::once((&remote, &mut self.session)),
+            &mut self.trust_state,
+            now,
+            request_id,
+            ok,
+            data_hex,
+            error_code,
+        );
     }
 }
 

@@ -420,6 +420,16 @@ func nativeEventAndMirrorStateDecodeTrustPayloads() throws {
     } else {
         Issue.record("Expected .trustStatus, got \(mirrorState)")
     }
+
+    let mirrorAuthReq = try decoder.decode(MirrorStateEvent.self, from: Data(authJson.utf8))
+    if case let .trustAuthRequest(requestId, operation, peerDid, payloadHex) = mirrorAuthReq {
+        #expect(requestId == 42)
+        #expect(operation == "auth")
+        #expect(peerDid == "9160C327")
+        #expect(payloadHex == "deadbeef")
+    } else {
+        Issue.record("Expected MirrorStateEvent.trustAuthRequest, got \(mirrorAuthReq)")
+    }
 }
 
 @Test

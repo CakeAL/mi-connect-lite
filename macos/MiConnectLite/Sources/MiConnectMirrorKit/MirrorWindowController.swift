@@ -906,10 +906,85 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             } else if isStreaming {
                 updateStatus("", hidden: true)
             }
+        case let .trustAuthRequest(requestId, operation, _, payloadHex):
+            handleTrustAuthRequest(
+                requestId: requestId,
+                operation: operation,
+                payloadHex: payloadHex
+            )
         case let .stopped(reason):
             isStreaming = false
             statusAutoHideWorkItem?.cancel()
             updateStatus(reason == "stopped" ? "投屏已断开" : "连接结束: \(reason)", hidden: false, symbol: "xmark.circle")
+        }
+    }
+
+    private func handleTrustAuthRequest(
+        requestId: UInt64,
+        operation: String,
+        payloadHex: String
+    ) {
+        guard let activeSession = session else { return }
+        let store = TrustKeyStore.default
+        let targetName = peerLabel
+        print("-> Mirror TrustAuthRequest id=\(requestId) op=\(operation)")
+
+        if operation == "bind" {
+            Task.detached {
+                do {
+                    let pubHex = try store.ensureKeyPairAndExportPublicKeyHex()
+                    let cap = store.currentCapability()
+                    _ = activeSession.updateTrustCapability(
+                        rsaPubPKCS1Hex: pubHex,
+                        touchIdAvailable: cap.touchIdAvailable
+                    )
+                    _ = activeSession.submitTrustResponse(
+                        requestId: requestId,
+                        ok: true,
+                        dataHex: pubHex,
+                        errorCode: 0
+                    )
+                    print("-> Mirror TrustAuthRequest bind key ready id=\(requestId)")
+                } catch {
+                    print("<- Mirror TrustAuthRequest bind failed id=\(requestId) err=\(error)")
+                    _ = activeSession.submitTrustResponse(
+                        requestId: requestId,
+                        ok: false,
+                        dataHex: "",
+                        errorCode: 1
+                    )
+                }
+            }
+        } else if operation == "auth" {
+            Task.detached {
+                let reason = "解锁 \(targetName) 以便开启妙享桌面"
+                let result = await store.authenticateAndSign(payloadHex: payloadHex, reason: reason)
+                switch result {
+                case let .success(sigHex):
+                    print("-> Mirror TrustAuthRequest TouchID sign ok id=\(requestId)")
+                    _ = activeSession.submitTrustResponse(
+                        requestId: requestId,
+                        ok: true,
+                        dataHex: sigHex,
+                        errorCode: 0
+                    )
+                case let .failure(failure):
+                    print("<- Mirror TrustAuthRequest TouchID sign failed id=\(requestId) failure=\(failure)")
+                    _ = activeSession.submitTrustResponse(
+                        requestId: requestId,
+                        ok: false,
+                        dataHex: "",
+                        errorCode: failure.wireErrorCode
+                    )
+                    if failure == .biometryChanged {
+                        let cap = store.currentCapability()
+                        _ = activeSession.updateTrustCapability(
+                            rsaPubPKCS1Hex: cap.publicKeyPKCS1Hex,
+                            touchIdAvailable: cap.touchIdAvailable
+                        )
+                    }
+                }
+            }
         }
     }
 

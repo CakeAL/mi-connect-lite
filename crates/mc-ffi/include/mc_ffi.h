@@ -169,7 +169,7 @@ void mc_service_stop(McServiceHandle *handle);
 
 /**
  * Starts a native PhoneMirror (秒享桌面) session to a peer.
- * `options_json`: `{ target?: string, device_name?: string, width?: number, height?: number, use_account?: boolean }`.
+ * `options_json`: `{ target?: string, device_name?: string, width?: number, height?: number, use_account?: boolean, trust_rsa_pub_pkcs1_hex?: string, touch_id_available?: boolean }`.
  * On failure returns NULL and writes `{"error": "..."}` into `*out_error_json`.
  */
 McMirrorHandle *mc_mirror_start(
@@ -212,6 +212,24 @@ int32_t mc_mirror_send_key(
  * Sends a `Duo_Screen_Trust` action (`1 = bind`, `2 = unlock`) over the mirror control channel.
  */
 bool mc_mirror_send_trust_action(McMirrorHandle *handle, uint32_t action, bool unlock_ui);
+
+/**
+ * Delivers a host Touch ID / RSA key response to the mirror session's embedded `MiTrustService`.
+ */
+bool mc_mirror_submit_trust_response(
+    McMirrorHandle *handle,
+    uint64_t request_id,
+    bool ok,
+    const char *data_hex,
+    int32_t error_code);
+
+/**
+ * Updates cached RSA-2048 public key and Touch ID availability on the mirror session.
+ */
+bool mc_mirror_update_trust_capability(
+    McMirrorHandle *handle,
+    const char *rsa_pub_pkcs1_hex,
+    bool touch_id_available);
 
 /**
  * Stops the mirror session, joins all worker/RTSP threads, and frees the handle.

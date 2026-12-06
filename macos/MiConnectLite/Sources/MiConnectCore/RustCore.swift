@@ -509,6 +509,8 @@ public struct MirrorStartOptions: Encodable, Sendable {
     public let width: UInt32
     public let height: UInt32
     public let useAccount: Bool
+    public let trustRsaPubPKCS1Hex: String?
+    public let touchIdAvailable: Bool
 
     enum CodingKeys: String, CodingKey {
         case target
@@ -516,6 +518,8 @@ public struct MirrorStartOptions: Encodable, Sendable {
         case width
         case height
         case useAccount = "use_account"
+        case trustRsaPubPKCS1Hex = "trust_rsa_pub_pkcs1_hex"
+        case touchIdAvailable = "touch_id_available"
     }
 
     public init(
@@ -523,13 +527,17 @@ public struct MirrorStartOptions: Encodable, Sendable {
         deviceName: String,
         width: UInt32 = 1080,
         height: UInt32 = 2400,
-        useAccount: Bool = true
+        useAccount: Bool = true,
+        trustRsaPubPKCS1Hex: String? = nil,
+        touchIdAvailable: Bool = false
     ) {
         self.target = target
         self.deviceName = deviceName
         self.width = width
         self.height = height
         self.useAccount = useAccount
+        self.trustRsaPubPKCS1Hex = trustRsaPubPKCS1Hex
+        self.touchIdAvailable = touchIdAvailable
     }
 }
 
@@ -570,6 +578,7 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
     case configured(sessionId: UInt64, screenId: UInt32, width: UInt32, height: UInt32, mirrorPort: UInt32, isLandscape: Bool)
     case streaming(width: UInt32, height: UInt32, codec: String)
     case trustStatus(locked: Bool, bound: Bool, enableStatus: UInt32, authenticating: Bool, message: String)
+    case trustAuthRequest(requestId: UInt64, operation: String, peerDid: String, payloadHex: String)
     case stopped(reason: String)
 
     enum CodingKeys: String, CodingKey {
@@ -586,6 +595,10 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
         case enableStatus = "enable_status"
         case authenticating
         case message
+        case requestId = "request_id"
+        case operation
+        case peerDid = "peer_did"
+        case payloadHex = "payload_hex"
         case reason
     }
 
@@ -619,6 +632,13 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
                 enableStatus: try container.decode(UInt32.self, forKey: .enableStatus),
                 authenticating: try container.decode(Bool.self, forKey: .authenticating),
                 message: try container.decode(String.self, forKey: .message)
+            )
+        case "trust_auth_request":
+            self = .trustAuthRequest(
+                requestId: try container.decode(UInt64.self, forKey: .requestId),
+                operation: try container.decode(String.self, forKey: .operation),
+                peerDid: try container.decode(String.self, forKey: .peerDid),
+                payloadHex: try container.decode(String.self, forKey: .payloadHex)
             )
         case "stopped":
             self = .stopped(reason: try container.decode(String.self, forKey: .reason))
@@ -732,6 +752,32 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         guard let ptr else { return }
         let action: UInt32 = bind ? 1 : 2
         _ = mc_mirror_send_trust_action(ptr, action, unlockUI)
+    }
+
+    @discardableResult
+    public func submitTrustResponse(
+        requestId: UInt64,
+        ok: Bool,
+        dataHex: String,
+        errorCode: Int32
+    ) -> Bool {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return false }
+        return dataHex.withCString { cStr in
+            mc_mirror_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+        }
+    }
+
+    @discardableResult
+    public func updateTrustCapability(rsaPubPKCS1Hex: String?, touchIdAvailable: Bool) -> Bool {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return false }
+        if let rsaPubPKCS1Hex {
+            return rsaPubPKCS1Hex.withCString { cStr in
+                mc_mirror_update_trust_capability(ptr, cStr, touchIdAvailable)
+            }
+        }
+        return mc_mirror_update_trust_capability(ptr, nil, touchIdAvailable)
     }
 
     public func stop() {
