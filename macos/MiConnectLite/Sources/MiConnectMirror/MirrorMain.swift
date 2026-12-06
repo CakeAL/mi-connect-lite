@@ -49,6 +49,7 @@ private struct MirrorLaunchArgs {
 final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
     private var controller: MirrorWindowController?
     private var signalSources: [DispatchSourceSignal] = []
+    private var awaitingTerminateReply = false
 
     static func main() {
         let app = NSApplication.shared
@@ -64,14 +65,17 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         installSignalHandlers()
 
         let parsed = MirrorLaunchArgs.parse(CommandLine.arguments)
-        let windowController = MirrorWindowController(peerLabel: parsed.peerLabel) {
-            NSApp.terminate(nil)
+        let windowController = MirrorWindowController(peerLabel: parsed.peerLabel) { [weak self] in
+            if self?.awaitingTerminateReply == true {
+                self?.awaitingTerminateReply = false
+                NSApp.reply(toApplicationShouldTerminate: true)
+            } else {
+                NSApp.terminate(nil)
+            }
         }
         self.controller = windowController
         windowController.showWindow(nil)
-        windowController.window?.makeKeyAndOrderFront(nil)
-        windowController.focusCanvas()
-        NSApp.activate(ignoringOtherApps: true)
+        windowController.bringToFront()
 
         let trustCap = TrustKeyStore.default.currentCapability()
         windowController.start(
@@ -96,7 +100,16 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller, controller.hasPendingTeardown else {
+            return .terminateNow
+        }
+        awaitingTerminateReply = true
+        controller.close()
+        return .terminateLater
     }
 
     private func installSignalHandlers() {
