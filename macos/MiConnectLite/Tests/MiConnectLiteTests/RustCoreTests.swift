@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 @testable import MiConnectCore
+@testable import MiConnectMirrorKit
 
 @Test
 func rustCoreAccountStatusAndServiceLifecycle() throws {
@@ -26,6 +27,7 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
     let status = try service.status()
     #expect(status.running)
     #expect(status.listenPort > 0)
+    #expect(service.eventSequence() >= 1)
     try service.pushClipboardText("hello MiConnectLite")
 
     let events = try service.pollEvents()

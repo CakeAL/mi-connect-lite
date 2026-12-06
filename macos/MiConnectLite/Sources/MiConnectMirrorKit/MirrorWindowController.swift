@@ -1,8 +1,9 @@
-import AVFoundation
 import AppKit
+import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import MiConnectCore
 
 public struct ParsedAccessUnit: Sendable, Equatable {
     public let vpsList: [Data]
@@ -431,8 +432,8 @@ private final class MirrorCanvasNSView: NSView {
     }
 }
 
-/// Strictly on-demand phone mirror window powered by Rust `mc_mirror` + VideoToolbox.
-/// Released completely when closed so idle RSS and CPU stay minimal.
+/// Phone mirror window powered by Rust `mc_mirror` + VideoToolbox, hosted inside
+/// the on-demand `MiConnectMirror` helper executable so closing releases 100% of resources.
 @MainActor
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let canvasView = MirrorCanvasNSView()
@@ -442,6 +443,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let pinButton = NSButton()
     private var session: ManagedMirrorSession?
     private var isPinned = false
+    private var isClosing = false
     private let onClose: () -> Void
 
     public init(peerLabel: String, onClose: @escaping () -> Void) {
@@ -506,7 +508,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
-    public func stopSession() {
+    public func stopSession(completion: (@MainActor @Sendable () -> Void)? = nil) {
         let active = session
         session = nil
         canvasView.onTouch = nil
@@ -514,16 +516,38 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         canvasView.onCommand = nil
         canvasView.onKey = nil
         renderer.reset()
-        if let active {
-            Task.detached {
-                active.stop()
+        guard let active else {
+            completion?()
+            return
+        }
+        Task.detached {
+            active.stop()
+            if let completion {
+                await MainActor.run {
+                    completion()
+                }
             }
         }
     }
 
     public func windowWillClose(_ notification: Notification) {
-        stopSession()
-        onClose()
+        guard !isClosing else { return }
+        isClosing = true
+        stopSession { [weak self] in
+            self?.onClose()
+        }
+    }
+
+    public override func close() {
+        guard !isClosing else { return }
+        if window?.isVisible == true {
+            super.close()
+        } else {
+            isClosing = true
+            stopSession { [weak self] in
+                self?.onClose()
+            }
+        }
     }
 
     private func handleState(_ state: MirrorStateEvent) {
@@ -556,15 +580,27 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         statusPill.isHidden = hidden
     }
 
+    private func makeToolbarContainer(with stack: NSView) -> NSView {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.contentView = stack
+            return glass
+        }
+        #endif
+        let fx = NSVisualEffectView()
+        fx.material = .hudWindow
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.addSubview(stack)
+        return fx
+    }
+
     private func setupUI(in window: NSWindow) {
         let root = NSView()
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.black.cgColor
-
-        let toolbar = NSVisualEffectView()
-        toolbar.material = .hudWindow
-        toolbar.blendingMode = .behindWindow
-        toolbar.state = .active
 
         let backBtn = makeNavButton(symbol: "chevron.backward", tooltip: "返回 (Esc)") { [weak self] in
             self?.session?.sendCommand(.back, down: true)
@@ -588,7 +624,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         stack.distribution = .fillEqually
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.addSubview(stack)
+        let toolbar = makeToolbarContainer(with: stack)
 
         statusPill.wantsLayer = true
         statusPill.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor

@@ -33,7 +33,9 @@ let package = Package(
     ],
     products: [
         .library(name: "MiConnectCore", targets: ["MiConnectCore"]),
+        .library(name: "MiConnectMirrorKit", targets: ["MiConnectMirrorKit"]),
         .executable(name: "MiConnectLite", targets: ["MiConnectLite"]),
+        .executable(name: "MiConnectMirror", targets: ["MiConnectMirror"]),
     ],
     targets: [
         .target(
@@ -52,12 +54,20 @@ let package = Package(
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("AppKit"),
-                .linkedFramework("AVFoundation"),
-                .linkedFramework("CoreMedia"),
-                .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("CoreBluetooth"),
                 .linkedFramework("UserNotifications"),
+            ]
+        ),
+        .target(
+            name: "MiConnectMirrorKit",
+            dependencies: ["MiConnectCore"],
+            path: "Sources/MiConnectMirrorKit",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
             ]
         ),
         .executableTarget(
@@ -65,9 +75,14 @@ let package = Package(
             dependencies: ["MiConnectCore"],
             path: "Sources/MiConnectLite"
         ),
+        .executableTarget(
+            name: "MiConnectMirror",
+            dependencies: ["MiConnectCore", "MiConnectMirrorKit"],
+            path: "Sources/MiConnectMirror"
+        ),
         .testTarget(
             name: "MiConnectLiteTests",
-            dependencies: ["MiConnectCore"],
+            dependencies: ["MiConnectCore", "MiConnectMirrorKit"],
             path: "Tests/MiConnectLiteTests"
         ),
     ]

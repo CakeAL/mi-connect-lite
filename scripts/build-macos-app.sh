@@ -102,8 +102,13 @@ MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" 
 
 BIN_DIR="$(MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite" --show-bin-path)"
 SWIFT_BIN="${BIN_DIR}/${APP_NAME}"
+MIRROR_BIN="${BIN_DIR}/MiConnectMirror"
 if [[ ! -x "${SWIFT_BIN}" ]]; then
     echo "error: built binary not found at ${SWIFT_BIN}" >&2
+    exit 1
+fi
+if [[ ! -x "${MIRROR_BIN}" ]]; then
+    echo "error: built mirror helper not found at ${MIRROR_BIN}" >&2
     exit 1
 fi
 
@@ -111,7 +116,9 @@ echo "==> Assembling ${APP_BUNDLE} (version=${APP_VERSION}, bundle_id=${BUNDLE_I
 rm -rf "${APP_BUNDLE}" "${STALE_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
+cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
 strip -x "${MACOS_DIR}/${APP_NAME}" || true
+strip -x "${MACOS_DIR}/MiConnectMirror" || true
 
 ICONSET_DIR="${OUT_DIR}/AppIcon.iconset"
 rm -rf "${ICONSET_DIR}"

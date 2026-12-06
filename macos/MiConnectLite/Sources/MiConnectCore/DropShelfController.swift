@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 /// AppKit NSViewRepresentable drop receiver so `.nonactivatingPanel` handles
@@ -163,7 +164,12 @@ public final class DropShelfController: ObservableObject {
         hideGraceTask = nil
         isDropTargeted = false
         panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
         phase = .awaitingDrop
+        DispatchQueue.main.async {
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     private func ensurePanel() -> NSPanel {
@@ -344,11 +350,7 @@ private struct DropShelfView: View {
         }
         .padding(14)
         .frame(width: 336, height: 224)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-        )
+        .miGlassPanel(cornerRadius: 16)
         .shadow(color: .black.opacity(0.22), radius: 18, x: 0, y: 8)
     }
 

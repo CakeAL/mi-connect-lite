@@ -1,0 +1,113 @@
+import AppKit
+import Darwin
+import Foundation
+import MiConnectCore
+import MiConnectMirrorKit
+
+private struct MirrorLaunchArgs {
+    let target: String?
+    let deviceName: String
+    let peerLabel: String
+    let useAccount: Bool
+
+    static func parse(_ args: [String]) -> MirrorLaunchArgs {
+        var target: String?
+        var deviceName = Host.current().localizedName ?? "MacBook"
+        var peerLabel = "小米设备"
+        var useAccount = true
+
+        var idx = 1
+        while idx < args.count {
+            switch args[idx] {
+            case "--target" where idx + 1 < args.count:
+                target = args[idx + 1]
+                idx += 2
+            case "--name" where idx + 1 < args.count:
+                deviceName = args[idx + 1]
+                idx += 2
+            case "--label" where idx + 1 < args.count:
+                peerLabel = args[idx + 1]
+                idx += 2
+            case "--no-account":
+                useAccount = false
+                idx += 1
+            default:
+                idx += 1
+            }
+        }
+        return MirrorLaunchArgs(
+            target: target,
+            deviceName: deviceName,
+            peerLabel: peerLabel,
+            useAccount: useAccount
+        )
+    }
+}
+
+@main
+@MainActor
+final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
+    private var controller: MirrorWindowController?
+    private var signalSources: [DispatchSourceSignal] = []
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = MirrorAppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        redirectLogsIfBundled()
+        NSApp.setActivationPolicy(.accessory)
+        installSignalHandlers()
+
+        let parsed = MirrorLaunchArgs.parse(CommandLine.arguments)
+        let windowController = MirrorWindowController(peerLabel: parsed.peerLabel) {
+            NSApp.terminate(nil)
+        }
+        self.controller = windowController
+        windowController.showWindow(nil)
+        windowController.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        windowController.start(
+            options: MirrorStartOptions(
+                target: parsed.target,
+                deviceName: parsed.deviceName,
+                useAccount: parsed.useAccount
+            )
+        )
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    private func installSignalHandlers() {
+        for sig in [SIGINT, SIGTERM] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.controller?.close()
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
+    private func redirectLogsIfBundled() {
+        let exePath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
+        guard exePath.contains(".app/") else { return }
+        let logDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/mcl")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("miconnectlite.log")
+        logURL.path.withCString { cPath in
+            _ = freopen(cPath, "a", stdout)
+            _ = freopen(cPath, "a", stderr)
+            setlinebuf(stdout)
+            setlinebuf(stderr)
+        }
+    }
+}

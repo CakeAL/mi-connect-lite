@@ -187,7 +187,10 @@ public final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(useAccount, forKey: Keys.useAccount) }
     }
     @Published public var dragAutoPopupEnabled: Bool {
-        didSet { UserDefaults.standard.set(dragAutoPopupEnabled, forKey: Keys.dragAutoPopupEnabled) }
+        didSet {
+            UserDefaults.standard.set(dragAutoPopupEnabled, forKey: Keys.dragAutoPopupEnabled)
+            onDragAutoPopupChanged?(dragAutoPopupEnabled)
+        }
     }
     @Published public var notificationsEnabled: Bool {
         didSet { UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
@@ -219,13 +222,17 @@ public final class AppModel: ObservableObject {
         AppMetadata.currentVersion
     }
 
+    public var isPopoverVisible = false
+    public var onDragAutoPopupChanged: ((Bool) -> Void)?
+
     private var service: ManagedNativeService?
     private let bleScanner = BlePeerScanner()
-    private var mirrorWindowController: MirrorWindowController?
+    private var mirrorProcess: Process?
     private var pollTask: Task<Void, Never>?
     private var qrTask: Task<Void, Never>?
     private var qrCountdownTask: Task<Void, Never>?
-    private var peerPollCounter = 0
+    private var lastObservedEventSeq: UInt64 = .max
+    private var lastBackgroundPeerRefreshAt = Date.distantPast
     private var peerLastSeen: [String: Date] = [:]
     private var lastObservedServiceError: String?
     private var nextClipboardRetryAt = Date.distantPast
@@ -807,10 +814,8 @@ public final class AppModel: ObservableObject {
     }
 
     public func openMirror(for peer: DiscoveredPeer? = nil) {
-        if let existing = mirrorWindowController, existing.window != nil {
-            existing.showWindow(nil)
-            existing.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        if let existing = mirrorProcess, existing.isRunning {
+            NSRunningApplication(processIdentifier: existing.processIdentifier)?.activate()
             return
         }
 
@@ -832,27 +837,55 @@ public final class AppModel: ObservableObject {
             label = manual
         }
 
-        let controller = MirrorWindowController(peerLabel: label) { [weak self] in
-            self?.mirrorWindowController = nil
-            self?.isMirrorOpen = false
+        guard let helperURL = resolveMirrorHelperURL() else {
+            showBanner("未找到 MiConnectMirror 投屏组件", isError: true)
+            return
         }
-        mirrorWindowController = controller
-        isMirrorOpen = true
-        controller.showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        controller.start(
-            options: MirrorStartOptions(
-                target: target,
-                deviceName: deviceName,
-                useAccount: useAccount
-            )
-        )
+
+        let proc = Process()
+        proc.executableURL = helperURL
+        var args = ["--name", deviceName, "--label", label]
+        if let target {
+            args.append(contentsOf: ["--target", target])
+        }
+        if !useAccount {
+            args.append("--no-account")
+        }
+        proc.arguments = args
+        proc.terminationHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.mirrorProcess = nil
+                self?.isMirrorOpen = false
+            }
+        }
+
+        do {
+            try proc.run()
+            mirrorProcess = proc
+            isMirrorOpen = true
+        } catch {
+            showBanner("启动妙享桌面失败: \(error.localizedDescription)", isError: true)
+        }
     }
 
     public func closeMirror() {
-        mirrorWindowController?.close()
-        mirrorWindowController = nil
+        if let existing = mirrorProcess, existing.isRunning {
+            existing.terminate()
+        }
+        mirrorProcess = nil
         isMirrorOpen = false
+    }
+
+    private func resolveMirrorHelperURL() -> URL? {
+        var candidates: [URL] = []
+        if let exeURL = Bundle.main.executableURL {
+            candidates.append(exeURL.deletingLastPathComponent().appendingPathComponent("MiConnectMirror"))
+        }
+        if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
+            let argURL = URL(fileURLWithPath: arg0).standardizedFileURL
+            candidates.append(argURL.deletingLastPathComponent().appendingPathComponent("MiConnectMirror"))
+        }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
     public func checkForUpdates() {
@@ -935,43 +968,75 @@ public final class AppModel: ObservableObject {
         lastPasteboardChangeCount = pb.changeCount
     }
 
+    public func refreshStatusNow() {
+        Task { [weak self] in
+            await self?.pollServiceTick(forceSnapshot: true)
+        }
+    }
+
     private func startPollingLoop() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(400))
+                guard let self else { return }
+                let delayMs: Int
+                if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
+                    delayMs = 400
+                } else if self.clipboardEnabled
+                    && (self.serviceStatus?.meshSynced == true || self.serviceStatus?.peerConnected == true)
+                {
+                    delayMs = 1500
+                } else {
+                    delayMs = 4000
+                }
+                try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
-                guard let self, let activeService = self.service else { continue }
-
-                let snapshot = await Task.detached {
-                    (try? activeService.status(), (try? activeService.pollEvents()) ?? [])
-                }.value
-
-                if let status = snapshot.0 {
-                    if self.serviceStatus != status {
-                        self.serviceStatus = status
-                    }
-                    if let err = status.lastError, !err.isEmpty, err != self.lastObservedServiceError {
-                        self.lastObservedServiceError = err
-                        self.showBanner("传输/剪贴板异常: \(err)", isError: true)
-                    }
-                    self.pollLocalPasteboardIfNeeded(service: activeService, status: status)
-                }
-                for event in snapshot.1 {
-                    self.handleNativeEvent(event)
-                }
-
-                self.maybeAutoConnectClipboard()
-
-                self.peerPollCounter += 1
-                let peerRefreshTicks = (self.serviceStatus?.meshSynced == true) ? 150 : 38
-                if self.peerPollCounter >= peerRefreshTicks {
-                    self.peerPollCounter = 0
-                    if !self.isDiscovering {
-                        self.refreshPeers(timeoutMs: 1600)
-                    }
-                }
+                await self.pollServiceTick(forceSnapshot: false)
             }
+        }
+    }
+
+    private func pollServiceTick(forceSnapshot: Bool) async {
+        guard let activeService = self.service else { return }
+        let seq = activeService.eventSequence()
+        let needsSnapshot = forceSnapshot
+            || self.isPopoverVisible
+            || self.serviceStatus == nil
+            || seq != self.lastObservedEventSeq
+
+        if needsSnapshot {
+            let snapshot = await Task.detached {
+                (try? activeService.status(), (try? activeService.pollEvents()) ?? [])
+            }.value
+            self.lastObservedEventSeq = seq
+
+            if let status = snapshot.0 {
+                if self.serviceStatus != status {
+                    self.serviceStatus = status
+                }
+                if let err = status.lastError, !err.isEmpty, err != self.lastObservedServiceError {
+                    self.lastObservedServiceError = err
+                    self.showBanner("传输/剪贴板异常: \(err)", isError: true)
+                }
+                self.pollLocalPasteboardIfNeeded(service: activeService, status: status)
+            }
+            for event in snapshot.1 {
+                self.handleNativeEvent(event)
+            }
+        } else if let status = self.serviceStatus {
+            self.pollLocalPasteboardIfNeeded(service: activeService, status: status)
+        }
+
+        self.maybeAutoConnectClipboard()
+
+        // Avoid periodic Bluetooth/mDNS radio scans while already connected or once a peer is cached.
+        if self.peers.isEmpty
+            && self.serviceStatus?.meshSynced != true
+            && !self.isDiscovering
+            && Date().timeIntervalSince(self.lastBackgroundPeerRefreshAt) >= 60
+        {
+            self.lastBackgroundPeerRefreshAt = Date()
+            self.refreshPeers(timeoutMs: 1600)
         }
     }
 

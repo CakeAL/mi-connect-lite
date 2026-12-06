@@ -47,8 +47,9 @@ use mc_transport::link::{Envelope, KIND_ENCRYPTED};
 use ring::rand::{SecureRandom as _, SystemRandom};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const MDNS_POLL_TIMEOUT: Duration = Duration::from_millis(2);
+const SHORT_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MDNS_POLL_TIMEOUT: Duration = Duration::ZERO;
 const MESH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MESH_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -400,6 +401,12 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
     let mut links: HashMap<SocketAddr, Link> = HashMap::new();
     let mut summary = LoopSummary::default();
     let mut buffer = [0; 4096];
+    let idle_interval = if options.duration.is_some() {
+        SHORT_IDLE_POLL_INTERVAL
+    } else {
+        IDLE_POLL_INTERVAL
+    };
+    let _ = socket.set_read_timeout(Some(idle_interval));
     let mut idle_timeout_active = true;
     while options
         .duration
@@ -509,11 +516,16 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
             }
         }
 
-        let want_idle = links.is_empty();
+        let want_idle = links.values().all(|session| {
+            session.channel_sockets.is_empty()
+                && matches!(session.offer, OfferStage::Idle)
+                && session.outbound_mesh.is_none()
+                && !session.endpoint.has_pending_work()
+        });
         if want_idle != idle_timeout_active {
             idle_timeout_active = want_idle;
             let _ = socket.set_read_timeout(Some(if want_idle {
-                IDLE_POLL_INTERVAL
+                idle_interval
             } else {
                 POLL_INTERVAL
             }));
@@ -526,6 +538,9 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
             }
             Err(error) => return Err(error.into()),
         };
+        if length <= 1 && from.ip().is_loopback() {
+            continue;
+        }
         if options.phone.is_some_and(|phone| from.ip() != phone) {
             continue;
         }

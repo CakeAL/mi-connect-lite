@@ -5,7 +5,7 @@
 //! pointer handling is isolated in [`capi`].
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -44,7 +44,9 @@ pub struct McServiceHandle {
     worker: Option<JoinHandle<()>>,
     state: Arc<Mutex<ServiceState>>,
     events: Arc<Mutex<VecDeque<NativeEvent>>>,
+    event_seq: Arc<AtomicU64>,
     cmd_tx: Mutex<Sender<ServiceCommand>>,
+    wake_socket: Option<UdpSocket>,
 }
 
 /// Opaque handle owning a native `PhoneMirror` (秒享桌面) worker session.
@@ -481,6 +483,7 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
 fn push_event(
     events: &Arc<Mutex<VecDeque<NativeEvent>>>,
     state: &Arc<Mutex<ServiceState>>,
+    event_seq: &Arc<AtomicU64>,
     event: NativeEvent,
 ) {
     if let Ok(mut guard) = state.lock() {
@@ -530,6 +533,24 @@ fn push_event(
         }
         queue.push_back(event);
     }
+    event_seq.fetch_add(1, Ordering::Release);
+}
+
+fn nudge_service_socket(handle: &McServiceHandle) {
+    let port = handle
+        .state
+        .lock()
+        .ok()
+        .map_or(0, |guard| guard.listen_port);
+    if port == 0 {
+        return;
+    }
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    if let Some(sock) = &handle.wake_socket {
+        let _ = sock.send_to(&[0_u8], target);
+    } else if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+        let _ = sock.send_to(&[0_u8], target);
+    }
 }
 
 fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String> {
@@ -570,10 +591,12 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
         last_error: None,
     }));
     let events = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+    let event_seq = Arc::new(AtomicU64::new(0));
 
     let stop_worker = Arc::clone(&stop);
     let state_worker = Arc::clone(&state);
     let events_worker = Arc::clone(&events);
+    let seq_worker = Arc::clone(&event_seq);
     let worker_name = cfg.device_name;
     let bundle_clone = identity_bundle.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -595,12 +618,13 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 external_clipboard: cfg.external_clipboard,
                 identity_bundle: bundle_clone,
             };
-            let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, ev);
+            let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, &seq_worker, ev);
             if let Err(error) =
                 run_with_stop_and_commands(&options, &stop_worker, Some(&cmd_rx), Some(&cb))
                 && let Ok(mut guard) = state_worker.lock()
             {
                 guard.last_error = Some(error.to_string());
+                seq_worker.fetch_add(1, Ordering::Release);
             }
             if let Ok(mut guard) = state_worker.lock() {
                 guard.running = false;
@@ -608,10 +632,30 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 guard.clipboard_peer_addr = None;
                 guard.mesh_synced = false;
             }
+            seq_worker.fetch_add(1, Ordering::Release);
         })
         .map_err(|e| format!("failed to spawn service thread: {e}"))?;
 
-    // Wait briefly for ServerStarted or early startup error.
+    let mut worker_slot = Some(worker);
+    wait_for_service_ready(&state, &stop, &mut worker_slot)?;
+
+    let wake_socket = UdpSocket::bind("127.0.0.1:0").ok();
+    Ok(Box::new(McServiceHandle {
+        stop,
+        worker: worker_slot,
+        state,
+        events,
+        event_seq,
+        cmd_tx: Mutex::new(cmd_tx),
+        wake_socket,
+    }))
+}
+
+fn wait_for_service_ready(
+    state: &Arc<Mutex<ServiceState>>,
+    stop: &AtomicBool,
+    worker: &mut Option<JoinHandle<()>>,
+) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(500);
     while Instant::now() < deadline {
         if let Ok(guard) = state.lock() {
@@ -622,23 +666,18 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                     .unwrap_or_else(|| "service failed to start".to_owned());
                 drop(guard);
                 stop.store(true, Ordering::SeqCst);
-                let _ = worker.join();
+                if let Some(handle) = worker.take() {
+                    let _ = handle.join();
+                }
                 return Err(err);
             }
             if guard.listen_port != 0 {
-                break;
+                return Ok(());
             }
         }
         thread::sleep(Duration::from_millis(10));
     }
-
-    Ok(Box::new(McServiceHandle {
-        stop,
-        worker: Some(worker),
-        state,
-        events,
-        cmd_tx: Mutex::new(cmd_tx),
-    }))
+    Ok(())
 }
 
 fn service_status_value(handle: &McServiceHandle) -> Result<Value, String> {
@@ -666,7 +705,10 @@ fn send_command(handle: &McServiceHandle, cmd: ServiceCommand) -> Result<(), Str
         .lock()
         .map_err(|_| "service command lock poisoned".to_owned())?;
     tx.send(cmd)
-        .map_err(|_| "service worker loop has stopped".to_owned())
+        .map_err(|_| "service worker loop has stopped".to_owned())?;
+    drop(tx);
+    nudge_service_socket(handle);
+    Ok(())
 }
 
 fn stop_outbound_clipboard(handle: &McServiceHandle) {
@@ -676,6 +718,7 @@ fn stop_outbound_clipboard(handle: &McServiceHandle) {
         state_guard.clipboard_peer_addr = None;
         state_guard.mesh_synced = false;
     }
+    handle.event_seq.fetch_add(1, Ordering::Release);
 }
 
 fn service_connect_clipboard_value(
@@ -693,6 +736,7 @@ fn service_connect_clipboard_value(
         state_guard.last_error = None;
         state_guard.mesh_synced = false;
     }
+    handle.event_seq.fetch_add(1, Ordering::Release);
 
     send_command(handle, ServiceCommand::ConnectMesh(peer))?;
 
@@ -834,9 +878,9 @@ mod capi {
     use super::{
         McMirrorHandle, McServiceHandle, MirrorController, MirrorInputCommand,
         account_logout_value, account_status_value, cert_enroll_value, discover_peers_value,
-        map_command_type, map_mouse_action, map_touch_action, parse_mirror_options,
-        probe_peer_value, qr_login_poll_value, qr_login_start_value, run_json, send_files_value,
-        service_connect_clipboard_value, service_poll_events_value,
+        map_command_type, map_mouse_action, map_touch_action, nudge_service_socket,
+        parse_mirror_options, probe_peer_value, qr_login_poll_value, qr_login_start_value,
+        run_json, send_files_value, service_connect_clipboard_value, service_poll_events_value,
         service_push_clipboard_text_value, service_status_value, start_service_inner,
         stop_outbound_clipboard, wrap_err,
     };
@@ -1024,6 +1068,21 @@ mod capi {
         }
     }
 
+    /// Returns a monotonically increasing atomic sequence counter for status/event changes.
+    ///
+    /// Allows the UI poller to skip JSON serialization completely while idle.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_event_seq(handle: *const McServiceHandle) -> u64 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return 0;
+        };
+        handle.event_seq.load(Ordering::Acquire)
+    }
+
     /// Returns a JSON snapshot of the running service status.
     ///
     /// # Safety
@@ -1129,6 +1188,7 @@ mod capi {
         let mut boxed = unsafe { Box::from_raw(handle) };
         stop_outbound_clipboard(&boxed);
         boxed.stop.store(true, Ordering::SeqCst);
+        nudge_service_socket(&boxed);
         if let Some(worker) = boxed.worker.take() {
             let _ = worker.join();
         }
@@ -1410,6 +1470,9 @@ mod tests {
             panic!("service failed to start: {err_json}");
         }
         assert!(!handle.is_null());
+        let seq_after_start = unsafe { mc_service_event_seq(handle) };
+        assert!(seq_after_start >= 1);
+        assert_eq!(unsafe { mc_service_event_seq(std::ptr::null()) }, 0);
 
         let svc_status_ptr = unsafe { mc_service_status(handle) };
         let svc_status = unsafe { CStr::from_ptr(svc_status_ptr) }
@@ -1444,7 +1507,13 @@ mod tests {
         let push_val: Value = serde_json::from_str(&push_json).unwrap();
         assert_eq!(push_val["ok"], true);
 
+        let t0 = Instant::now();
         unsafe { mc_service_stop(handle) };
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "expected prompt wake on stop, took {:?}",
+            t0.elapsed()
+        );
         let _ = std::fs::remove_dir_all(&inbox);
     }
 

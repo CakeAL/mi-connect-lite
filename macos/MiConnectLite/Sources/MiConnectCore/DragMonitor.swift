@@ -7,6 +7,7 @@ public final class DragMonitor {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var lastDragChangeCount: Int
+    private var lastDragCheckTime: TimeInterval = 0
     private let isEnabled: () -> Bool
     private let onFileDragStarted: () -> Void
     private let onMouseUp: () -> Void
@@ -25,12 +26,12 @@ public final class DragMonitor {
     public func start() {
         stop()
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleEvent(event)
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleEvent(event)
             }
             return event
@@ -52,6 +53,8 @@ public final class DragMonitor {
         switch event.type {
         case .leftMouseDragged:
             guard isEnabled() else { return }
+            guard event.timestamp - lastDragCheckTime >= 0.15 else { return }
+            lastDragCheckTime = event.timestamp
             let pasteboard = NSPasteboard(name: .drag)
             let count = pasteboard.changeCount
             guard count != lastDragChangeCount else { return }
