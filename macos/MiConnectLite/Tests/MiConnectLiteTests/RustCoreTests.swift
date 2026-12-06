@@ -209,3 +209,13 @@ func mirrorStateEventDecodesAllVariants() throws {
             == .stopped(reason: "stopped")
     )
 }
+
+@Test
+func tccProtectedPathDetectionMatchesProtectedFoldersOnly() {
+    let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+    #expect(AppModel.isMacOSTCCProtectedPath("/Users/example/Downloads", home: home))
+    #expect(AppModel.isMacOSTCCProtectedPath("/Users/example/Downloads/sub", home: home))
+    #expect(AppModel.isMacOSTCCProtectedPath("/Users/example/Desktop", home: home))
+    #expect(AppModel.isMacOSTCCProtectedPath("/Users/example/Documents", home: home))
+    #expect(!AppModel.isMacOSTCCProtectedPath("/Users/example/MiConnect", home: home))
+}

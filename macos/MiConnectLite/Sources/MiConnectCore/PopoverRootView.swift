@@ -177,9 +177,7 @@ public struct PopoverRootView: View {
                 VStack(spacing: 6) {
                     ForEach(appModel.peers) { peer in
                         let isSelected = appModel.selectedPeer?.id == peer.id
-                        Button {
-                            appModel.selectPeer(peer)
-                        } label: {
+                        HStack(spacing: 8) {
                             HStack(spacing: 8) {
                                 Image(systemName: "iphone")
                                     .font(.system(size: 15))
@@ -202,28 +200,32 @@ public struct PopoverRootView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if peer.sameAccount && (isSelected || appModel.peers.count == 1) {
-                                    Button {
-                                        appModel.openMirror(for: peer)
-                                    } label: {
-                                        Label(appModel.isMirrorOpen ? "查看投屏" : "妙享桌面", systemImage: "iphone.and.arrow.forward")
-                                            .font(.system(size: 10, weight: .semibold))
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.blue)
-                                }
                             }
-                            .padding(8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
-                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                appModel.selectPeer(peer)
+                            }
+                            if peer.sameAccount {
+                                Button {
+                                    appModel.selectPeer(peer)
+                                    appModel.openMirror(for: peer)
+                                } label: {
+                                    Label(appModel.isMirrorOpen ? "查看投屏" : "妙享桌面", systemImage: "iphone.and.arrow.forward")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.blue)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
+                        )
                     }
                 }
             }
@@ -634,7 +636,7 @@ public struct PopoverRootView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    Text("若 macOS 拦截写入 ~/Downloads，请授权“文件与文件夹”权限或改用 ~/MiConnect。")
+                    Text("默认使用 ~/MiConnect（无需反复请求“下载”文件夹权限）；如需保存到“下载”目录可手动更改。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
@@ -815,7 +817,7 @@ public struct PopoverRootView: View {
         panel.prompt = "选择目录"
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
-            appModel.inboxDir = url.path
+            appModel.setCustomInboxDir(url.path)
             appModel.restartService()
         }
     }
