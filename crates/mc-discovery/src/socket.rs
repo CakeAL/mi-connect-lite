@@ -53,7 +53,11 @@ impl MdnsSocket {
         // 224.0.0.251 is link-local, so one hop is all that is needed.
         socket.set_multicast_loop_v4(true)?;
         socket.set_multicast_ttl_v4(2)?;
-        socket.set_read_timeout(Some(timeout))?;
+        if timeout.is_zero() {
+            socket.set_nonblocking(true)?;
+        } else {
+            socket.set_read_timeout(Some(timeout))?;
+        }
 
         Ok(Self {
             socket: socket.into(),

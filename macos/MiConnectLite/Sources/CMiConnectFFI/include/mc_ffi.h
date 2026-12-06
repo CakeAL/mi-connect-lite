@@ -108,6 +108,12 @@ char *mc_send_files(const char *request_json);
 McServiceHandle *mc_service_start(const char *config_json, char **out_error_json);
 
 /**
+ * Returns a monotonically increasing sequence number whenever status or queued events change.
+ * Returning `0` indicates a NULL handle. Allows UI pollers to skip JSON work when idle.
+ */
+uint64_t mc_service_event_seq(const McServiceHandle *handle);
+
+/**
  * Returns a JSON snapshot of the running service status:
  * `{"ok": { running, listen_port, did_short, uid_hash_hex, peer_did, peer_connected, mesh_synced, received_count, clipboard_active, clipboard_peer_addr, last_error }}`.
  */

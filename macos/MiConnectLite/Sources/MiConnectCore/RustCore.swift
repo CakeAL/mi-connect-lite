@@ -404,6 +404,12 @@ public final class ManagedNativeService: @unchecked Sendable {
         stop()
     }
 
+    public func eventSequence() -> UInt64 {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return 0 }
+        return mc_service_event_seq(ptr)
+    }
+
     public func status() throws -> ServiceStatus {
         let ptr = lock.withLock { handle }
         guard let ptr else {

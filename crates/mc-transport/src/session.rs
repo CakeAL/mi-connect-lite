@@ -144,6 +144,12 @@ impl Session {
         self.pending.len()
     }
 
+    /// Returns `true` if segments, acknowledgements, or delivered payloads remain queued.
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        !self.pending.is_empty() || !self.acknowledgements.is_empty() || !self.delivered.is_empty()
+    }
+
     /// Queues a payload for delivery, returning its sequence number.
     ///
     /// The payload must fit one segment.

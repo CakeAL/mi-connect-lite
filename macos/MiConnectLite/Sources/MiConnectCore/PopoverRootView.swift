@@ -100,7 +100,7 @@ public struct PopoverRootView: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
-        .background(Color.primary.opacity(0.06), in: Capsule())
+        .miGlassCapsule()
     }
 
     private var serviceSubtitle: String {
@@ -172,7 +172,7 @@ public struct PopoverRootView: View {
                     Spacer()
                 }
                 .padding(10)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                .miGlassCard(cornerRadius: 8)
             } else {
                 VStack(spacing: 6) {
                     ForEach(appModel.peers) { peer in
@@ -349,7 +349,7 @@ public struct PopoverRootView: View {
                             }
                         }
                         .padding(8)
-                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                        .miGlassCard(cornerRadius: 8, fillOpacity: 0.035)
                     }
                 }
             }
@@ -423,7 +423,7 @@ public struct PopoverRootView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                .miGlassCard(cornerRadius: 10)
 
                 Text("剪贴板同步日志")
                     .font(.system(size: 12, weight: .semibold))
@@ -449,7 +449,7 @@ public struct PopoverRootView: View {
                                 Spacer()
                             }
                             .padding(8)
-                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                            .miGlassCard(cornerRadius: 8, fillOpacity: 0.035)
                         }
                     }
                 }
@@ -530,7 +530,7 @@ public struct PopoverRootView: View {
             }
         }
         .padding(12)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .miGlassCard(cornerRadius: 10)
     }
 
     private var qrLoginSection: some View {
@@ -699,7 +699,7 @@ public struct PopoverRootView: View {
                             .font(.system(size: 10, weight: .medium))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .miGlassCapsule(fillOpacity: 0.08)
                     }
                     Text("独立第三方跨端互操作客户端（Rust + SwiftUI，非官方）")
                         .font(.system(size: 10))

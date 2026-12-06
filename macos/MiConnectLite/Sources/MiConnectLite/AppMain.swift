@@ -6,7 +6,7 @@ import SwiftUI
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let appModel = AppModel()
     private lazy var dropShelf = DropShelfController(appModel: appModel)
     private var statusItem: NSStatusItem?
@@ -109,9 +109,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pop.contentSize = NSSize(width: 390, height: 540)
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         pop.contentViewController = NSHostingController(rootView: PopoverRootView(appModel: appModel))
         self.popover = pop
         return pop
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        appModel.isPopoverVisible = false
+        popover?.contentViewController = nil
+        popover = nil
+        DispatchQueue.main.async {
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     private func setupDragMonitor() {
@@ -126,7 +136,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.dropShelf.notifyMouseUp()
             }
         )
-        monitor.start()
+        if appModel.dragAutoPopupEnabled {
+            monitor.start()
+        }
+        appModel.onDragAutoPopupChanged = { [weak monitor] enabled in
+            if enabled {
+                monitor?.start()
+            } else {
+                monitor?.stop()
+            }
+        }
         self.dragMonitor = monitor
     }
 
@@ -164,6 +183,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             let pop = ensurePopover()
             dropShelf.hideImmediately()
+            appModel.isPopoverVisible = true
+            appModel.refreshStatusNow()
+            if appModel.peers.isEmpty && !appModel.isDiscovering {
+                appModel.refreshPeers(timeoutMs: 1800)
+            }
             NSApp.activate(ignoringOtherApps: true)
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }

@@ -336,6 +336,12 @@ impl Endpoint {
         self.flush_datagrams(now)
     }
 
+    /// Returns `true` if KCP has unacknowledged segments, ACKs, or delivered chunks queued.
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        self.session.has_pending_work()
+    }
+
     /// Packs due acknowledgements and segments into MTU-sized UDP datagrams.
     pub fn flush_datagrams(&mut self, now: u32) -> Result<Vec<Vec<u8>>, EndpointError> {
         let mut packets = Vec::new();
