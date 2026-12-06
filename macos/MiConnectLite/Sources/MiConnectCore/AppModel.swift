@@ -865,8 +865,12 @@ public final class AppModel: ObservableObject {
         proc.arguments = args
         proc.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.mirrorProcess = nil
-                self?.isMirrorOpen = false
+                guard let self else { return }
+                self.mirrorProcess = nil
+                self.isMirrorOpen = false
+                if self.service != nil {
+                    self.startPollingLoop()
+                }
             }
         }
 
@@ -874,6 +878,10 @@ public final class AppModel: ObservableObject {
             try proc.run()
             mirrorProcess = proc
             isMirrorOpen = true
+            if service != nil {
+                startPollingLoop()
+                refreshStatusNow()
+            }
         } catch {
             showBanner("启动妙享桌面失败: \(error.localizedDescription)", isError: true)
         }
@@ -908,6 +916,9 @@ public final class AppModel: ObservableObject {
         }
         mirrorProcess = nil
         isMirrorOpen = false
+        if service != nil {
+            startPollingLoop()
+        }
     }
 
     private func resolveMirrorHelperURL() -> URL? {
