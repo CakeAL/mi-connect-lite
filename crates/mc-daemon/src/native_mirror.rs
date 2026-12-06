@@ -270,7 +270,7 @@ pub fn run_mirror_blocking(
     let started = Instant::now();
     let deadline = started + HANDSHAKE_TIMEOUT;
 
-    let (primary, mut channel, peer_hello) = negotiate_service_channel(
+    let (primary, mut channel, peer_hello, mirror_tx) = negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
@@ -651,10 +651,10 @@ pub fn run_mirror_blocking(
         }
     }
 
-    // Signal both the control channel (CloseScreen) and WFD RTSP (TEARDOWN) promptly so the
-    // phone releases the mirror session cleanly before the next connection starts.
+    // Signal CloseScreen + WFD TEARDOWN + Kind-17 LOGI_CONN_DISCONNECT so the phone tears down
+    // both the mirror control stream and Wi-Fi Display server before the next connection.
     let close_action = ProtoScreenAction {
-        session_id: active_session_id,
+        session_id: fresh_session_id(),
         screen_id: active_screen_id,
         action: ScreenActionKind::CloseScreen as u32,
         ..ProtoScreenAction::default()
@@ -663,8 +663,26 @@ pub fn run_mirror_blocking(
     if let Some(s) = rtsp_stop {
         s.store(true, Ordering::Relaxed);
     }
-    for _ in 0..5 {
-        let _ = channel.poll_raw();
+    'drain_close: for _ in 0..16 {
+        let _ = primary_bridge.poll(options.identity_bundle.as_ref(), &|_| {});
+        if let Ok(raws) = channel.poll_raw() {
+            for raw in raws {
+                if let Ok(Some(
+                    ChannelPayload::Bytes(b) | ChannelPayload::Message { payload: b, .. },
+                )) = channel.decode_channel_payload(&raw)
+                    && let Ok((MSG_SCREEN_CONFIG_CHANGED, body)) = wire::decode_envelope(&b)
+                    && let Ok(cfg) = ProtoScreenConfigurationChanged::decode(body)
+                    && cfg.configuration == ScreenConfiguration::OnHide as u32
+                {
+                    break 'drain_close;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let _ = primary_bridge.send_disconnect(mirror_tx);
+    for _ in 0..8 {
+        let _ = primary_bridge.poll(options.identity_bundle.as_ref(), &|_| {});
         std::thread::sleep(Duration::from_millis(15));
     }
     if let Some(h) = rtsp_handle {
@@ -824,19 +842,37 @@ impl TrustUiTracker {
         );
     }
 
+    fn apply_keyguard_lock(&mut self, locked: bool) -> &'static str {
+        self.locked = locked;
+        if !locked {
+            self.authenticating = false;
+            self.auto_unlock_sent = false;
+        }
+        if locked { "手机已锁屏" } else { "" }
+    }
+
+    fn apply_auth_event(&mut self, code: u32) -> &'static str {
+        self.authenticating = false;
+        if code == 0 {
+            if self.locked {
+                "触控 ID 验证通过，正在解锁手机…"
+            } else {
+                ""
+            }
+        } else {
+            "触控 ID 解锁已取消或失败，可点击重试"
+        }
+    }
+
     fn on_keyguard_lock(
         &mut self,
         locked: bool,
         channel: &mut ChannelClient,
         on_state: &mut impl FnMut(MirrorStateEvent),
     ) {
-        self.locked = locked;
-        if !locked {
-            self.authenticating = false;
-            self.auto_unlock_sent = false;
-        }
+        let note = self.apply_keyguard_lock(locked);
         self.maybe_auto_unlock(channel);
-        self.emit(on_state, if locked { "手机已锁屏" } else { "" });
+        self.emit(on_state, note);
     }
 
     fn on_trust_message(
@@ -885,13 +921,7 @@ impl TrustUiTracker {
             trust_msg_type::AUTH_EVENT => {
                 if let Some(ev) = &msg.auth_event {
                     println!("<- mirror Duo_Screen_Trust auth_event: code={}", ev.code);
-                    self.authenticating = false;
-                    let note = if ev.code == 0 {
-                        self.locked = false;
-                        "触控 ID 解锁成功"
-                    } else {
-                        "触控 ID 解锁已取消或失败，可点击重试"
-                    };
+                    let note = self.apply_auth_event(ev.code);
                     self.emit(on_state, note);
                 }
             }
@@ -911,7 +941,7 @@ impl TrustUiTracker {
             self.auto_unlock_sent = true;
             self.authenticating = true;
             println!("-> mirror requesting Mac Touch ID phone unlock");
-            let req = DuoScreenTrust::auth_request(fresh_session_id(), false);
+            let req = DuoScreenTrust::auth_request(fresh_session_id(), true);
             if let Err(err) = send_control(channel, MSG_TRUST, &req.encode()) {
                 self.authenticating = false;
                 eprintln!("-> failed to send Duo_Screen_Trust auth_request: {err}");
@@ -954,5 +984,28 @@ mod tests {
         let mut unbound_tracker = TrustUiTracker::new(false);
         unbound_tracker.apply_status_event(1, 2);
         assert!(!unbound_tracker.bound);
+    }
+
+    #[test]
+    fn auth_event_zero_keeps_locked_until_keyguard_unlocks_and_sets_unlock_ui_flag() {
+        let mut tracker = TrustUiTracker::new(true);
+        assert_eq!(tracker.apply_keyguard_lock(true), "手机已锁屏");
+        tracker.authenticating = true;
+        tracker.auto_unlock_sent = true;
+
+        let msg = tracker.apply_auth_event(0);
+        assert!(tracker.locked);
+        assert!(!tracker.authenticating);
+        assert_eq!(msg, "触控 ID 验证通过，正在解锁手机…");
+
+        assert_eq!(tracker.apply_keyguard_lock(false), "");
+        assert!(!tracker.locked);
+        assert!(!tracker.auto_unlock_sent);
+
+        let encoded = mc_mirror::wire::DuoScreenTrust::auth_request(1234, true).encode();
+        let fields = mc_proto::pb::decode(&encoded).unwrap();
+        let auth_action = mc_proto::pb::bytes(&fields, 7).unwrap();
+        let action_fields = mc_proto::pb::decode(auth_action).unwrap();
+        assert_eq!(mc_proto::pb::varint(&action_fields, 5), Some(1));
     }
 }

@@ -2433,6 +2433,18 @@ impl MirrorPrimaryBridge {
         Ok(())
     }
 
+    pub(crate) fn send_disconnect(&mut self, tx: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        let frame = mc_proto::announce::build_disconnect(tx);
+        send(
+            &self.socket,
+            self.session.remote,
+            self.session.endpoint.send_datagrams(&frame, now)?,
+        )?;
+        let _ = self.session.flush(&self.socket, self.started);
+        Ok(())
+    }
+
     pub(crate) fn update_trust_capability(
         &mut self,
         rsa_pub_pkcs1_hex: Option<&str>,
