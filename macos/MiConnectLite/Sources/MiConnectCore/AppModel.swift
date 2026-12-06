@@ -230,6 +230,7 @@ public final class AppModel: ObservableObject {
     private var service: ManagedNativeService?
     private let bleScanner = BlePeerScanner()
     private var mirrorProcess: Process?
+    private var isLaunchingMirror = false
     private var pollTask: Task<Void, Never>?
     private var qrTask: Task<Void, Never>?
     private var qrCountdownTask: Task<Void, Never>?
@@ -829,6 +830,7 @@ public final class AppModel: ObservableObject {
             NSRunningApplication(processIdentifier: existing.processIdentifier)?.activate()
             return
         }
+        guard !isLaunchingMirror else { return }
 
         let target: String?
         let label: String
@@ -853,6 +855,27 @@ public final class AppModel: ObservableObject {
             return
         }
 
+        isLaunchingMirror = true
+        isMirrorOpen = true
+        if let activeService = service,
+           serviceStatus?.meshSynced == true || serviceStatus?.clipboardActive == true
+        {
+            Task { [weak self] in
+                await Task.detached {
+                    _ = try? activeService.disconnectClipboard()
+                    try? await Task.sleep(for: .milliseconds(80))
+                }.value
+                await MainActor.run {
+                    self?.launchMirrorHelper(helperURL: helperURL, target: target, label: label)
+                }
+            }
+        } else {
+            launchMirrorHelper(helperURL: helperURL, target: target, label: label)
+        }
+    }
+
+    private func launchMirrorHelper(helperURL: URL, target: String?, label: String) {
+        isLaunchingMirror = false
         let proc = Process()
         proc.executableURL = helperURL
         var args = ["--name", deviceName, "--label", label]
@@ -868,8 +891,10 @@ public final class AppModel: ObservableObject {
                 guard let self else { return }
                 self.mirrorProcess = nil
                 self.isMirrorOpen = false
+                self.nextClipboardRetryAt = Date().addingTimeInterval(1.0)
                 if self.service != nil {
                     self.startPollingLoop()
+                    self.maybeAutoConnectClipboard()
                 }
             }
         }
@@ -883,6 +908,7 @@ public final class AppModel: ObservableObject {
                 refreshStatusNow()
             }
         } catch {
+            isMirrorOpen = false
             showBanner("启动妙享桌面失败: \(error.localizedDescription)", isError: true)
         }
     }
@@ -911,13 +937,16 @@ public final class AppModel: ObservableObject {
     }
 
     public func closeMirror() {
+        isLaunchingMirror = false
         if let existing = mirrorProcess, existing.isRunning {
             existing.terminate()
         }
         mirrorProcess = nil
         isMirrorOpen = false
+        nextClipboardRetryAt = Date().addingTimeInterval(1.0)
         if service != nil {
             startPollingLoop()
+            maybeAutoConnectClipboard()
         }
     }
 
@@ -949,6 +978,7 @@ public final class AppModel: ObservableObject {
     private func maybeAutoConnectClipboard() {
         guard clipboardEnabled,
               isServiceRunning,
+              !isMirrorOpen,
               !isConnectingClipboard,
               !userDisconnectedClipboard,
               useAccount,

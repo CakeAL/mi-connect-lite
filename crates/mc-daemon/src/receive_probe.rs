@@ -446,6 +446,9 @@ fn process_command<P: Pasteboard>(
                 session.keepalive_enabled = false;
                 session.outbound_mesh = None;
                 session.mesh = None;
+                session
+                    .channel_sockets
+                    .retain(|ch| ch.service_kind == ServiceKind::FileTransfer);
                 !session.channel_sockets.is_empty()
             });
         }

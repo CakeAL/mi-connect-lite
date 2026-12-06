@@ -709,8 +709,17 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     public func bringToFront() {
         guard let window, !isClosing else { return }
         NSApp.activate(ignoringOtherApps: true)
+        if !isPinned {
+            window.level = .floating
+        }
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        if !isPinned {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self, !self.isPinned, !self.isClosing else { return }
+                self.window?.level = .normal
+            }
+        }
         focusCanvas()
     }
 
@@ -1004,7 +1013,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 }
                 await MainActor.run { [weak self] in
                     self?.bringToFront()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         self?.bringToFront()
                     }
                 }
