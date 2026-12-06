@@ -149,6 +149,7 @@ public final class AppModel: ObservableObject {
     private enum Keys {
         static let deviceName = "mcl.deviceName"
         static let inboxDir = "mcl.inboxDir"
+        static let inboxDirCustomized = "mcl.inboxDirCustomized"
         static let autoAccept = "mcl.autoAccept"
         static let clipboardEnabled = "mcl.clipboardEnabled"
         static let useAccount = "mcl.useAccount"
@@ -158,15 +159,39 @@ public final class AppModel: ObservableObject {
         static let manualPeerAddress = "mcl.manualPeerAddress"
     }
 
+    public nonisolated static func isMacOSTCCProtectedPath(
+        _ path: String,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let normalizedTarget = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            .standardizedFileURL.path
+        let protectedRoots = ["Downloads", "Desktop", "Documents"].map {
+            home.appendingPathComponent($0).standardizedFileURL.path
+        }
+        return protectedRoots.contains { root in
+            normalizedTarget == root || normalizedTarget.hasPrefix(root + "/")
+        }
+    }
+
     public init() {
         let defaults = UserDefaults.standard
+        let home = FileManager.default.homeDirectoryForCurrentUser
         let defaultName = Host.current().localizedName ?? "MacBook"
-        let defaultInbox = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Downloads")
-            .path
+        let defaultInbox = home.appendingPathComponent("MiConnect").path
+        let legacyDownloads = home.appendingPathComponent("Downloads").path
+        let storedInbox = defaults.string(forKey: Keys.inboxDir)
+        let customized = defaults.bool(forKey: Keys.inboxDirCustomized)
+
+        let resolvedInbox: String
+        if !customized, storedInbox == nil || storedInbox == legacyDownloads {
+            resolvedInbox = defaultInbox
+            defaults.set(resolvedInbox, forKey: Keys.inboxDir)
+        } else {
+            resolvedInbox = storedInbox ?? defaultInbox
+        }
 
         self.deviceName = defaults.string(forKey: Keys.deviceName) ?? defaultName
-        self.inboxDir = defaults.string(forKey: Keys.inboxDir) ?? defaultInbox
+        self.inboxDir = resolvedInbox
         self.autoAccept = defaults.object(forKey: Keys.autoAccept) as? Bool ?? true
         self.clipboardEnabled = defaults.object(forKey: Keys.clipboardEnabled) as? Bool ?? true
         self.useAccount = defaults.object(forKey: Keys.useAccount) as? Bool ?? true
@@ -174,6 +199,11 @@ public final class AppModel: ObservableObject {
         self.notificationsEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
+    }
+
+    public func setCustomInboxDir(_ path: String) {
+        UserDefaults.standard.set(true, forKey: Keys.inboxDirCustomized)
+        inboxDir = path
     }
 
     public var isServiceRunning: Bool {
@@ -231,24 +261,11 @@ public final class AppModel: ObservableObject {
     }
 
     private func ensureWritableInbox() {
-        let fm = FileManager.default
-        let probeTarget = URL(fileURLWithPath: inboxDir).appendingPathComponent(".mcl-write-probe")
-        do {
-            try fm.createDirectory(atPath: inboxDir, withIntermediateDirectories: true)
-            try Data("ok".utf8).write(to: probeTarget)
-            try? fm.removeItem(at: probeTarget)
+        guard !Self.isMacOSTCCProtectedPath(inboxDir) else {
+            // Do not probe or pre-touch TCC-protected folders on startup; files write on demand.
             return
-        } catch {
-            let downloadsPath = fm.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path
-            if inboxDir == downloadsPath {
-                let fallback = fm.homeDirectoryForCurrentUser.appendingPathComponent("MiConnect").path
-                try? fm.createDirectory(atPath: fallback, withIntermediateDirectories: true)
-                inboxDir = fallback
-                showBanner("系统限制后台写入“下载”目录，已自动改用 \(fallback)", isError: false)
-            } else {
-                showBanner("接收目录不可写 (\(inboxDir)): \(error.localizedDescription)", isError: true)
-            }
         }
+        try? FileManager.default.createDirectory(atPath: inboxDir, withIntermediateDirectories: true)
     }
 
     public func startService() {
