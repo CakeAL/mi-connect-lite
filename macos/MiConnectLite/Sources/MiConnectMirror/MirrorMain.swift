@@ -73,11 +73,14 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         windowController.focusCanvas()
         NSApp.activate(ignoringOtherApps: true)
 
+        let trustCap = TrustKeyStore.default.currentCapability()
         windowController.start(
             options: MirrorStartOptions(
                 target: parsed.target,
                 deviceName: parsed.deviceName,
-                useAccount: parsed.useAccount
+                useAccount: parsed.useAccount,
+                trustRsaPubPKCS1Hex: trustCap.publicKeyPKCS1Hex,
+                touchIdAvailable: trustCap.touchIdAvailable
             )
         )
     }

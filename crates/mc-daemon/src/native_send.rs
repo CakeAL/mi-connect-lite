@@ -803,7 +803,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         }
     }
 
-    let (mut primary, mut channel) = negotiate_service_channel(
+    let (mut primary, mut channel, _peer_hello) = negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
@@ -1561,7 +1561,7 @@ pub(crate) fn negotiate_service_channel(
     identity_bundle: Option<&IdentityCertBundle>,
     started: Instant,
     deadline: Instant,
-) -> Result<(PrimaryClient, ChannelClient), Box<dyn std::error::Error>> {
+) -> Result<(PrimaryClient, ChannelClient, Hello), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
     let hello = initiator_hello(identity, name, account_hash);
@@ -1674,7 +1674,7 @@ pub(crate) fn negotiate_service_channel(
         for raw in channel.poll_raw()? {
             if let Some(mtu) = decode_negotiation_mtu(&raw) {
                 channel.set_mtu(mtu);
-                return Ok((primary, channel));
+                return Ok((primary, channel, peer_hello));
             }
         }
     }
