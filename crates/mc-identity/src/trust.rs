@@ -163,6 +163,7 @@ impl TrustChannelSession {
             .ok_or_else(|| TrustError::InvalidJson("missing integer event_name".to_owned()))?;
 
         if let Some(err_code) = val.get("error_code").and_then(Value::as_i64) {
+            self.clear_pending();
             return Err(TrustError::InvalidJson(format!(
                 "remote reported error_code {err_code} on event {event_name}"
             )));
@@ -302,39 +303,43 @@ impl TrustChannelSession {
 
     fn build_status_response(&self) -> Result<String, TrustError> {
         let said_hex = bytes_to_hex_lower(&local_said(&self.did_short, &self.user_id));
-        let (has_key, pubkey_hash) = match &self.cached_rsa_pub_pkcs1 {
-            Some(pk) => (true, pubkey_hash_hex(pk)?),
-            None => (false, String::new()),
-        };
-        let finger_strength = if self.touch_id_available { 2 } else { 0 };
-        Ok(json!({
-            "event_name": EVENT_STATUS_RESP,
-            "quick_auth_version_max": 2,
-            "quick_auth_version_min": 2,
-            "shared_auth_id_A": said_hex,
-            "shared_auth_status_A": has_key,
-            "pubkey_hash_A": pubkey_hash,
-            "auth_support_A": self.touch_id_available,
-            "locksetting_password_type": true,
-            "locksetting_strength_A": 2,
-            "finger_status_A": self.touch_id_available,
-            "finger_strength_A": finger_strength,
-            "face_status_A": false,
-            "face_strength_A": 0,
-            "remote_password_is_support": false,
-            "remote_password_version_max": 2,
-            "remote_password_version_min": 2,
-        })
-        .to_string())
+        let mut map = serde_json::Map::new();
+        map.insert("event_name".to_owned(), Value::from(EVENT_STATUS_RESP));
+        map.insert("quick_auth_version_max".to_owned(), Value::from(2));
+        map.insert("quick_auth_version_min".to_owned(), Value::from(2));
+        map.insert("shared_auth_id_A".to_owned(), Value::String(said_hex));
+        if let Some(pk) = &self.cached_rsa_pub_pkcs1 {
+            map.insert("shared_auth_status_A".to_owned(), Value::Bool(true));
+            map.insert(
+                "pubkey_hash_A".to_owned(),
+                Value::String(pubkey_hash_hex(pk)?),
+            );
+        } else {
+            map.insert("shared_auth_status_A".to_owned(), Value::Bool(false));
+        }
+        map.insert(
+            "auth_support_A".to_owned(),
+            Value::Bool(self.touch_id_available),
+        );
+        map.insert("locksetting_password_type".to_owned(), Value::Bool(true));
+        map.insert("locksetting_strength_A".to_owned(), Value::from(2));
+        if self.touch_id_available {
+            map.insert("finger_status_A".to_owned(), Value::Bool(true));
+            map.insert("finger_strength_A".to_owned(), Value::from(2));
+        }
+        map.insert("remote_password_is_support".to_owned(), Value::Bool(true));
+        map.insert("remote_password_version_max".to_owned(), Value::from(2));
+        map.insert("remote_password_version_min".to_owned(), Value::from(2));
+        Ok(Value::Object(map).to_string())
     }
 }
 
-/// Computes `MiTrustService::getLocalSaid()` = `SHA-256(did_short || user_id)`.
+/// Computes `MiTrustService::getLocalSaid()` = `SHA-256(user_id || did_short)`.
 #[must_use]
 pub fn local_said(did_short: &str, user_id: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(did_short.as_bytes());
     hasher.update(user_id.as_bytes());
+    hasher.update(did_short.as_bytes());
     hasher.finalize().into()
 }
 
@@ -560,6 +565,8 @@ mod tests {
         assert_eq!(parsed, challenge);
 
         let said = local_said("9BF3F9BB", "2400005107");
+        let expected_said: [u8; 32] = Sha256::digest(b"24000051079BF3F9BB").into();
+        assert_eq!(said, expected_said);
         let prefix = build_auth_token_prefix(&said, &parsed);
         assert_eq!(prefix[0], 0x05);
         assert_eq!(prefix[1], TAG_SAID);
@@ -593,7 +600,12 @@ mod tests {
         let status_json: Value = serde_json::from_str(&replies[0]).expect("json");
         assert_eq!(status_json["event_name"], 577);
         assert_eq!(status_json["shared_auth_status_A"], false);
+        assert!(status_json.get("pubkey_hash_A").is_none());
         assert_eq!(status_json["auth_support_A"], true);
+        assert_eq!(status_json["finger_status_A"], true);
+        assert_eq!(status_json["finger_strength_A"], 2);
+        assert!(status_json.get("face_status_A").is_none());
+        assert_eq!(status_json["remote_password_is_support"], true);
 
         let step_bind = sess
             .handle_incoming_json(r#"{"event_name":546,"shared_auth_id_B":"abcd"}"#)
