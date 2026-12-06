@@ -35,8 +35,8 @@ public struct PopoverRootView: View {
                 label: \.rawValue
             )
             .padding(.horizontal, 14)
-            .padding(.top, 2)
-            .padding(.bottom, 10)
+            .padding(.vertical, 6)
+            .zIndex(10)
 
             Divider().opacity(0.45)
 

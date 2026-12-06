@@ -107,7 +107,7 @@ public struct MiSlidingGlassTabBar<Tab: Hashable & Identifiable>: View {
         tabs: [Tab],
         selection: Binding<Tab>,
         label: @escaping (Tab) -> String,
-        height: CGFloat = 32
+        height: CGFloat = 34
     ) {
         self.tabs = tabs
         self._selection = selection
@@ -133,54 +133,50 @@ public struct MiSlidingGlassTabBar<Tab: Hashable & Identifiable>: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.primary.opacity(0.06))
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.74))
                     .overlay(
                         Capsule()
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
                     )
+                    .shadow(color: .black.opacity(0.04), radius: 2, y: 1)
 
-                // 低版本回退材质放在文字下方，macOS 26+ 选中底衬保持轻柔和透亮
+                // 静态态选中底衬（图 2）：置于文字下方，按压/拖拽时平滑淡出，平时文字 100% 锐利
                 #if compiler(>=6.2)
                 if #available(macOS 26.0, *) {
                     Capsule()
-                        .fill(Color(nsColor: .controlBackgroundColor).opacity(isInteracting ? 0.14 : 0.42))
-                        .frame(width: max(0, segW - 4), height: max(0, height - 4))
-                        .offset(x: currentOffset + 2)
+                        .fill(Color.primary.opacity(0.085))
+                        .frame(width: max(0, segW - 6), height: max(0, height - 6))
+                        .offset(x: currentOffset + 3)
+                        .opacity(isInteracting ? 0 : 1)
                 } else {
-                    fallbackLens(width: max(0, segW - 4), height: max(0, height - 4))
-                        .offset(x: currentOffset + 2)
+                    fallbackLens(width: max(0, segW - 6), height: max(0, height - 6))
+                        .offset(x: currentOffset + 3)
                 }
                 #else
-                fallbackLens(width: max(0, segW - 4), height: max(0, height - 4))
-                    .offset(x: currentOffset + 2)
+                fallbackLens(width: max(0, segW - 6), height: max(0, height - 6))
+                    .offset(x: currentOffset + 3)
                 #endif
 
                 HStack(spacing: 0) {
                     ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
                         Text(label(tab))
                             .font(.system(size: 13, weight: idx == activeIndex ? .semibold : .medium))
-                            .foregroundStyle(idx == activeIndex ? Color.primary : Color.primary.opacity(0.78))
+                            .foregroundStyle(idx == activeIndex ? Color.primary : Color.primary.opacity(0.84))
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
 
+                // 仅在按下或左右拖拽时弹出放大透明 Liquid Glass 透镜（图 3）
                 #if compiler(>=6.2)
-                if #available(macOS 26.0, *) {
+                if #available(macOS 26.0, *), isInteracting {
                     Color.clear
-                        .frame(width: max(0, segW - 2), height: max(0, height - 2))
+                        .frame(width: segW + 14, height: height + 14)
                         .glassEffect(.clear.interactive(), in: .capsule)
-                        .scaleEffect(
-                            x: isInteracting ? 1.07 : 1.0,
-                            y: isInteracting ? 1.18 : 1.0
-                        )
-                        .shadow(
-                            color: .black.opacity(isInteracting ? 0.14 : 0.06),
-                            radius: isInteracting ? 8 : 3,
-                            y: isInteracting ? 2 : 1
-                        )
-                        .offset(x: currentOffset + 1)
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
+                        .offset(x: currentOffset - 7)
                         .allowsHitTesting(false)
+                        .transition(.scale(scale: 0.88).combined(with: .opacity))
                 }
                 #endif
             }
@@ -189,7 +185,11 @@ public struct MiSlidingGlassTabBar<Tab: Hashable & Identifiable>: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         guard !tabs.isEmpty else { return }
-                        isPressing = true
+                        if !isPressing {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) {
+                                isPressing = true
+                            }
+                        }
                         if dragStartOffset == nil {
                             let tappedIndex = min(
                                 max(Int(value.startLocation.x / max(1, segW)), 0),
@@ -205,16 +205,22 @@ public struct MiSlidingGlassTabBar<Tab: Hashable & Identifiable>: View {
                         }
                         if abs(value.translation.width) > 3 {
                             let base = dragStartOffset ?? (CGFloat(selectedIndex) * segW)
-                            dragOffset = min(max(base + value.translation.width, 0), maxOffset)
+                            var tx = Transaction(animation: nil)
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
+                                dragOffset = min(max(base + value.translation.width, 0), maxOffset)
+                            }
                         }
                     }
                     .onEnded { value in
                         defer {
-                            isPressing = false
                             dragStartOffset = nil
                         }
                         guard !tabs.isEmpty else {
-                            dragOffset = nil
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                                isPressing = false
+                                dragOffset = nil
+                            }
                             return
                         }
                         let finalOffset: CGFloat
@@ -231,13 +237,13 @@ public struct MiSlidingGlassTabBar<Tab: Hashable & Identifiable>: View {
                             max(Int(((finalOffset + segW * 0.5) / max(1, segW)).rounded(.down)), 0),
                             tabs.count - 1
                         )
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
                             selection = tabs[finalIndex]
                             dragOffset = nil
+                            isPressing = false
                         }
                     }
             )
-            .animation(.interactiveSpring(response: 0.24, dampingFraction: 0.8), value: isPressing)
         }
         .frame(height: height)
     }
