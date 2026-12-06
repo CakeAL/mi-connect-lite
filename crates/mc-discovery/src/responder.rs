@@ -47,6 +47,7 @@ pub struct Responder {
     host: Name,
     addresses: Vec<std::net::Ipv4Addr>,
     txt: TxtRecord,
+    refresh_addresses: bool,
     last_announce: Option<Instant>,
     buffer: Vec<u8>,
 }
@@ -61,7 +62,9 @@ impl Responder {
     pub fn with_timeout(did: DidShort, txt: TxtRecord, timeout: Duration) -> io::Result<Self> {
         let socket = MdnsSocket::bind_with_timeout(timeout)?;
         let addresses = crate::socket::local_ipv4();
-        Self::with_socket(socket, did, txt, addresses)
+        let mut responder = Self::with_socket(socket, did, txt, addresses)?;
+        responder.refresh_addresses = true;
+        Ok(responder)
     }
 
     /// Builds a responder on an existing socket. Split out so tests can avoid
@@ -81,6 +84,7 @@ impl Responder {
             host,
             addresses,
             txt,
+            refresh_addresses: false,
             last_announce: None,
             buffer: vec![0; READ_BUFFER],
         })
@@ -123,6 +127,12 @@ impl Responder {
 
     /// Sends an unsolicited announcement of every record.
     pub fn announce(&mut self) -> io::Result<()> {
+        if self.refresh_addresses {
+            let fresh = crate::socket::local_ipv4();
+            if !fresh.is_empty() {
+                self.addresses = fresh;
+            }
+        }
         self.last_announce = Some(Instant::now());
         self.multicast_records(wire::RECORD_TTL)
     }

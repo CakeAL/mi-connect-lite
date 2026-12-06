@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mc_daemon::NativeEvent;
 use mc_daemon::config::Config;
 use mc_daemon::native_mirror::{MirrorController, MirrorInputCommand, MirrorOptions};
-use mc_daemon::native_send::{SendOptions, discover_peer, discover_peers, send_files};
+use mc_daemon::native_send::{
+    SendOptions, discover_peer, discover_peers, probe_peer_hello, send_files,
+};
 use mc_daemon::receive_probe::{
     OfferMode, ReceiveOptions, ServiceCommand, run_with_stop_and_commands,
 };
@@ -340,6 +342,27 @@ fn discover_peers_value(timeout_ms: u32) -> Result<Value, String> {
     serde_json::to_value(peers).map_err(|e| e.to_string())
 }
 
+fn probe_peer_value(
+    peer_addr_raw: &str,
+    device_name: &str,
+    timeout_ms: u32,
+) -> Result<Value, String> {
+    let peer: SocketAddr = peer_addr_raw
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid peer socket address {peer_addr_raw:?}: {e}"))?;
+    let (did, bundle) = resolve_local_identity(true)?;
+    let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
+    let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
+    let name = if device_name.trim().is_empty() {
+        "MiConnectLite"
+    } else {
+        device_name.trim()
+    };
+    let peer = probe_peer_hello(did, name, peer, local_hash, timeout).map_err(|e| e.to_string())?;
+    serde_json::to_value(peer).map_err(|e| e.to_string())
+}
+
 fn send_files_value(request_json: &str) -> Result<Value, String> {
     let req: SendFilesRequest = serde_json::from_str(request_json)
         .map_err(|e| format!("invalid send request JSON: {e}"))?;
@@ -353,24 +376,45 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (peer_label, peer_addr) = if let Some(raw) = target
-        && let Ok(addr) = raw.parse::<SocketAddr>()
-    {
-        (raw.to_owned(), addr)
+    let explicit_addr = target.and_then(|raw| raw.parse::<SocketAddr>().ok());
+    let (mut peer_label, mut peer_addr) = if let Some(addr) = explicit_addr {
+        (target.unwrap_or_default().to_owned(), addr)
     } else {
         discover_peer(did, target, Duration::from_secs(5)).map_err(|e| e.to_string())?
     };
 
     let files: Vec<PathBuf> = req.files.into_iter().map(PathBuf::from).collect();
-    let report = send_files(&SendOptions {
+    let timeout = Duration::from_secs(req.timeout_secs.clamp(10, 600));
+    let mut attempt = send_files(&SendOptions {
         identity: did,
-        name: req.device_name,
+        name: req.device_name.clone(),
         peer: peer_addr,
-        files,
-        timeout: Duration::from_secs(req.timeout_secs.clamp(10, 600)),
-        identity_bundle: bundle,
-    })
-    .map_err(|e| e.to_string())?;
+        files: files.clone(),
+        timeout,
+        identity_bundle: bundle.clone(),
+    });
+
+    if let Err(err) = &attempt {
+        let msg = err.to_string();
+        if explicit_addr.is_some()
+            && (msg.contains("Hello") || msg.contains("timed out"))
+            && let Ok((fresh_label, fresh_addr)) = discover_peer(did, None, Duration::from_secs(4))
+            && fresh_addr != peer_addr
+        {
+            peer_label = fresh_label;
+            peer_addr = fresh_addr;
+            attempt = send_files(&SendOptions {
+                identity: did,
+                name: req.device_name,
+                peer: peer_addr,
+                files,
+                timeout,
+                identity_bundle: bundle,
+            });
+        }
+    }
+
+    let report = attempt.map_err(|e| e.to_string())?;
 
     Ok(json!({
         "task_id": report.task_id,
@@ -738,7 +782,7 @@ mod capi {
         McMirrorHandle, McServiceHandle, MirrorController, MirrorInputCommand,
         account_logout_value, account_status_value, cert_enroll_value, discover_peers_value,
         map_command_type, map_mouse_action, map_touch_action, parse_mirror_options,
-        qr_login_poll_value, qr_login_start_value, run_json, send_files_value,
+        probe_peer_value, qr_login_poll_value, qr_login_start_value, run_json, send_files_value,
         service_connect_clipboard_value, service_poll_events_value,
         service_push_clipboard_text_value, service_status_value, start_service_inner,
         stop_outbound_clipboard, wrap_err,
@@ -852,6 +896,30 @@ mod capi {
     #[unsafe(no_mangle)]
     pub extern "C" fn mc_discover_peers(timeout_ms: u32) -> *mut c_char {
         into_c_char(run_json(|| discover_peers_value(timeout_ms)))
+    }
+
+    /// Probes a remembered `ip:port` directly via a UDP/KCP `Hello` handshake.
+    ///
+    /// # Safety
+    /// `peer_addr` and `device_name` must be valid NUL-terminated UTF-8 C strings.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_probe_peer(
+        peer_addr: *const c_char,
+        device_name: *const c_char,
+        timeout_ms: u32,
+    ) -> *mut c_char {
+        let out = run_json(|| {
+            // SAFETY: caller passes valid NUL-terminated strings or NULL.
+            let addr = unsafe { read_c_str(peer_addr, "peer_addr") }?;
+            let name = if device_name.is_null() {
+                "MiConnectLite"
+            } else {
+                // SAFETY: non-null caller pointer is NUL-terminated UTF-8.
+                unsafe { read_c_str(device_name, "device_name") }?
+            };
+            probe_peer_value(addr, name, timeout_ms)
+        });
+        into_c_char(out)
     }
 
     /// Sends one or more local files to a nearby Xiaomi device.

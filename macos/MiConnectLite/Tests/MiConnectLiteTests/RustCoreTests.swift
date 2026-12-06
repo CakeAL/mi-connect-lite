@@ -219,3 +219,53 @@ func tccProtectedPathDetectionMatchesProtectedFoldersOnly() {
     #expect(AppModel.isMacOSTCCProtectedPath("/Users/example/Documents", home: home))
     #expect(!AppModel.isMacOSTCCProtectedPath("/Users/example/MiConnect", home: home))
 }
+
+@Test
+func rememberedPeerStorePersistsDeduplicatesAndCapsEntries() {
+    let suiteName = "mcl-test-remembered-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let oldXiaomi = DiscoveredPeer(
+        did: "9160C327",
+        name: "Xiaomi 16",
+        ip: "192.168.1.2",
+        port: 38000,
+        uidHashHex: "AF5F",
+        sameAccount: true
+    )
+    let updatedXiaomi = DiscoveredPeer(
+        did: "9160C327",
+        name: "Xiaomi 16",
+        ip: "192.168.1.2",
+        port: 38911,
+        uidHashHex: "AF5F",
+        sameAccount: true
+    )
+    let extra = (0..<10).map { idx in
+        DiscoveredPeer(
+            did: "D000000\(idx)",
+            name: "Peer \(idx)",
+            ip: "192.168.1.\(20 + idx)",
+            port: 39000 + UInt16(idx),
+            uidHashHex: "0000",
+            sameAccount: false
+        )
+    }
+
+    let merged = RememberedPeerStore.merge(existing: [oldXiaomi] + extra, fresh: [updatedXiaomi])
+    RememberedPeerStore.save(merged, to: defaults)
+    let loaded = RememberedPeerStore.load(from: defaults)
+
+    #expect(loaded.count == 8)
+    #expect(loaded.first == updatedXiaomi)
+    #expect(loaded.filter { $0.did == "9160C327" }.count == 1)
+}
+
+@Test
+func probePeerReportsErrorCleanlyForUnreachableLocalPort() {
+    #expect(throws: RustCoreError.self) {
+        _ = try RustCore.probePeer(address: "127.0.0.1:9", deviceName: "TestMac", timeoutMs: 300)
+    }
+}
