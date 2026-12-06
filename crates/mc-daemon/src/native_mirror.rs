@@ -296,6 +296,14 @@ pub fn run_mirror_blocking(
 
     on_state(MirrorStateEvent::AwaitingPhoneConfirmation);
 
+    // Give the phone's secondary-channel callback thread ~80ms to install SetSocketPacket
+    // before sending the first encrypted OpenMirrorScreen frame.
+    for _ in 0..4 {
+        let _ = primary_bridge.poll(options.identity_bundle.as_ref(), &|_| {});
+        let _ = channel.poll_raw();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     let initial_session_id = fresh_session_id();
 
     // Match LiveScreen: send minimal OPEN_MIRROR_SCREEN and query cross-device unlock status.
@@ -316,8 +324,8 @@ pub fn run_mirror_blocking(
     let mut active_mirror_port = 0_u32;
     let mut got_config = false;
     let mut reopen_attempts = 0_u8;
-    let mut last_open_attempt = started;
-    let mut trust_tracker = TrustUiTracker::default();
+    let mut last_open_attempt = Instant::now();
+    let mut trust_tracker = TrustUiTracker::new(options.trust_rsa_pub_pkcs1.is_some());
 
     let video_cb = Arc::new(on_video);
     let mut rtsp_stop: Option<Arc<AtomicBool>> = None;
@@ -353,9 +361,9 @@ pub fn run_mirror_blocking(
         }
 
         let retry_wait = if reopen_attempts == 0 {
-            Duration::from_secs(3)
+            Duration::from_secs(2)
         } else {
-            Duration::from_secs(5)
+            Duration::from_millis(3500)
         };
         if !got_config && reopen_attempts < 2 && last_open_attempt.elapsed() >= retry_wait {
             reopen_attempts += 1;
@@ -363,18 +371,20 @@ pub fn run_mirror_blocking(
             eprintln!(
                 "-> mirror retrying OpenMirrorScreen after clearing stale session (attempt {reopen_attempts})"
             );
-            let close_action = ProtoScreenAction {
-                session_id: active_session_id,
-                screen_id: active_screen_id,
-                action: ScreenActionKind::CloseScreen as u32,
-                ..ProtoScreenAction::default()
-            };
-            let _ = send_control(&mut channel, MSG_SCREEN_ACTION, &close_action.encode());
-            for _ in 0..10 {
-                let _ = channel.poll_raw();
-                std::thread::sleep(Duration::from_millis(15));
+            if reopen_attempts >= 2 {
+                let close_action = ProtoScreenAction {
+                    session_id: active_session_id,
+                    screen_id: active_screen_id,
+                    action: ScreenActionKind::CloseScreen as u32,
+                    ..ProtoScreenAction::default()
+                };
+                let _ = send_control(&mut channel, MSG_SCREEN_ACTION, &close_action.encode());
+                for _ in 0..8 {
+                    let _ = channel.poll_raw();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                active_session_id = fresh_session_id();
             }
-            active_session_id = fresh_session_id();
             let reopen_action = ProtoScreenAction {
                 session_id: active_session_id,
                 screen_id: 0,
@@ -383,6 +393,7 @@ pub fn run_mirror_blocking(
             };
             send_control(&mut channel, MSG_SCREEN_ACTION, &reopen_action.encode())?;
         }
+        trust_tracker.poll_status_retry(&mut channel);
 
         if let Ok(ev) = rtsp_ev_rx.try_recv() {
             match ev {
@@ -480,7 +491,9 @@ pub fn run_mirror_blocking(
                         }
                         if cfg.port > 0 && cfg.port != active_mirror_port {
                             active_mirror_port = cfg.port;
-                            if (!trust_tracker.status_received || trust_tracker.enable_status == 0)
+                            if (!trust_tracker.status_received
+                                || trust_tracker.enable_status == 0
+                                || !trust_tracker.bound)
                                 && !trust_tracker.re_queried_after_config
                             {
                                 trust_tracker.re_queried_after_config = true;
@@ -748,6 +761,7 @@ fn dispatch_input(
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 struct TrustUiTracker {
+    has_local_key: bool,
     locked: bool,
     bound: bool,
     enable_status: u32,
@@ -755,9 +769,61 @@ struct TrustUiTracker {
     auto_unlock_sent: bool,
     status_received: bool,
     re_queried_after_config: bool,
+    status_retry_count: u8,
+    next_status_retry_at: Option<Instant>,
 }
 
 impl TrustUiTracker {
+    fn new(has_local_key: bool) -> Self {
+        Self {
+            has_local_key,
+            bound: has_local_key,
+            ..Self::default()
+        }
+    }
+
+    fn poll_status_retry(&mut self, channel: &mut ChannelClient) {
+        if let Some(due) = self.next_status_retry_at
+            && Instant::now() >= due
+            && self.status_retry_count < 3
+        {
+            self.status_retry_count += 1;
+            self.next_status_retry_at = None;
+            let q = DuoScreenTrust::status_query(fresh_session_id());
+            let _ = send_control(channel, MSG_TRUST, &q.encode());
+        }
+    }
+
+    fn apply_status_event(&mut self, enable_status: u32, bind_status: u32) {
+        self.status_received = true;
+        self.enable_status = enable_status;
+        match bind_status {
+            0 => {
+                self.bound = true;
+                self.status_retry_count = 0;
+                self.next_status_retry_at = None;
+            }
+            1 => {
+                self.bound = false;
+                self.next_status_retry_at = None;
+            }
+            2 if self.has_local_key => {
+                // `bind_status == 2` can be a transient check failure before MiTrustService settles.
+                self.bound = true;
+                if self.status_retry_count < 3 {
+                    self.next_status_retry_at = Some(Instant::now() + Duration::from_millis(1200));
+                }
+            }
+            _ => {
+                self.bound = false;
+            }
+        }
+        println!(
+            "<- mirror Duo_Screen_Trust status: enable={enable_status} bind_status={bind_status} (bound={})",
+            self.bound
+        );
+    }
+
     fn on_keyguard_lock(
         &mut self,
         locked: bool,
@@ -784,13 +850,7 @@ impl TrustUiTracker {
                 if let Some(status) = &msg.status_event
                     && let Some(auth) = &status.auth
                 {
-                    self.status_received = true;
-                    self.enable_status = auth.enable_status;
-                    self.bound = auth.bind_status == 0;
-                    println!(
-                        "<- mirror Duo_Screen_Trust status: enable={} bind_status={} (bound={})",
-                        auth.enable_status, auth.bind_status, self.bound
-                    );
+                    self.apply_status_event(auth.enable_status, auth.bind_status);
                     self.maybe_auto_unlock(channel);
                     let note = if !self.locked {
                         ""
@@ -867,5 +927,32 @@ impl TrustUiTracker {
             authenticating: self.authenticating,
             message: message.to_owned(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrustUiTracker;
+
+    #[test]
+    fn trust_ui_tracker_keeps_bound_on_transient_status_2_until_confirmed() {
+        let mut tracker = TrustUiTracker::new(true);
+        assert!(tracker.bound);
+
+        tracker.apply_status_event(1, 2);
+        assert!(tracker.bound);
+        assert!(tracker.next_status_retry_at.is_some());
+
+        tracker.apply_status_event(1, 0);
+        assert!(tracker.bound);
+        assert!(tracker.next_status_retry_at.is_none());
+
+        tracker.apply_status_event(1, 1);
+        assert!(!tracker.bound);
+        assert!(tracker.next_status_retry_at.is_none());
+
+        let mut unbound_tracker = TrustUiTracker::new(false);
+        unbound_tracker.apply_status_event(1, 2);
+        assert!(!unbound_tracker.bound);
     }
 }
