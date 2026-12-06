@@ -16,10 +16,10 @@ use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::ts_demux::VideoAccessUnit;
 use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client};
 use mc_mirror::wire::{
-    self, CommandType, DuoScreenTrust, MSG_COMMAND, MSG_FINGER, MSG_KEYBOARD, MSG_MOUSE,
-    MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION, MSG_SIMPLE_EVENT,
-    MSG_TRUST, MSG_VALUE_CHANGED, MouseAction, ProtoCommand, ProtoFinger, ProtoKeyEvent,
-    ProtoKeyboard, ProtoMouse, ProtoScreenAction, ProtoScreenConfigurationChanged,
+    self, CommandType, DuoScreenTrust, MSG_COMMAND, MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD,
+    MSG_MOUSE, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION,
+    MSG_SIMPLE_EVENT, MSG_TRUST, MSG_VALUE_CHANGED, MouseAction, ProtoCommand, ProtoFinger,
+    ProtoKeyEvent, ProtoKeyboard, ProtoMouse, ProtoScreenAction, ProtoScreenConfigurationChanged,
     ProtoScreenPermission, ProtoSimpleEvent, ProtoValueChanged, ScreenActionKind,
     ScreenConfiguration, TouchAction, trust_msg_type, value_changed_type,
 };
@@ -407,6 +407,13 @@ pub fn run_mirror_blocking(
                         }
                         if cfg.port > 0 && cfg.port != active_mirror_port {
                             active_mirror_port = cfg.port;
+                            if (!trust_tracker.status_received || trust_tracker.enable_status == 0)
+                                && !trust_tracker.re_queried_after_config
+                            {
+                                trust_tracker.re_queried_after_config = true;
+                                let q = DuoScreenTrust::status_query(fresh_session_id());
+                                let _ = send_control(&mut channel, MSG_TRUST, &q.encode());
+                            }
                             if let Some(prev_stop) = rtsp_stop.take() {
                                 prev_stop.store(true, Ordering::Relaxed);
                             }
@@ -488,6 +495,9 @@ pub fn run_mirror_blocking(
                             ev.event, ev.v_str, ev.v_uint32
                         );
                     }
+                }
+                MSG_INPUT_STATE => {
+                    let _ = body;
                 }
                 MSG_VALUE_CHANGED => {
                     if let Ok(vc) = ProtoValueChanged::decode(body) {
@@ -646,6 +656,7 @@ struct TrustUiTracker {
     authenticating: bool,
     auto_unlock_sent: bool,
     status_received: bool,
+    re_queried_after_config: bool,
 }
 
 impl TrustUiTracker {
@@ -661,14 +672,7 @@ impl TrustUiTracker {
             self.auto_unlock_sent = false;
         }
         self.maybe_auto_unlock(channel);
-        self.emit(
-            on_state,
-            if locked {
-                "手机已锁屏"
-            } else {
-                "手机已解锁"
-            },
-        );
+        self.emit(on_state, if locked { "手机已锁屏" } else { "" });
     }
 
     fn on_trust_message(
@@ -691,7 +695,7 @@ impl TrustUiTracker {
                     );
                     self.maybe_auto_unlock(channel);
                     let note = if !self.locked {
-                        "跨端解锁就绪"
+                        ""
                     } else if self.authenticating {
                         "请使用 Mac 触控 ID 解锁手机…"
                     } else if self.bound {

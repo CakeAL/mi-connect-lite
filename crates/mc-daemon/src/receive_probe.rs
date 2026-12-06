@@ -1157,9 +1157,24 @@ impl ChannelSocket {
         };
         let text = raw_text.trim_end_matches('\0');
         let channel_port = self.socket.local_addr().map_or(0, |a| a.port());
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
+            && let Some(ev) = parsed.get("event_name").and_then(serde_json::Value::as_i64)
+        {
+            if let Some(err) = parsed.get("error_code").and_then(serde_json::Value::as_i64) {
+                println!("<- MiTrustService event={ev} error_code={err}");
+            } else {
+                println!("<- MiTrustService event={ev}");
+            }
+        }
         match ts.handle_incoming_json(text) {
             Ok(TrustStep::Reply { replies }) => {
                 for reply in replies {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&reply)
+                        && let Some(ev) =
+                            parsed.get("event_name").and_then(serde_json::Value::as_i64)
+                    {
+                        println!("-> MiTrustService reply event={ev}");
+                    }
                     self.send_express_frame(peer, now, reply.as_bytes())?;
                 }
                 send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
