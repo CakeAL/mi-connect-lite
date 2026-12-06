@@ -56,6 +56,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("CoreBluetooth"),
+                .linkedFramework("LocalAuthentication"),
                 .linkedFramework("UserNotifications"),
             ]
         ),

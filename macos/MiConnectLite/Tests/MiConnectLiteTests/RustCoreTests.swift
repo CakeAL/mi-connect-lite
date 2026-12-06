@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import Testing
 @testable import MiConnectCore
 @testable import MiConnectMirrorKit
@@ -345,4 +346,78 @@ func rememberedPeerStoreFileRoundTripsInTempDir() throws {
     RememberedPeerStore.saveFile([xiaomi], to: fileURL)
     let loaded = RememberedPeerStore.loadFile(at: fileURL)
     #expect(loaded == [xiaomi])
+}
+
+@Test
+func trustKeyStoreGenerates0600KeySignsAndResets() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mcl-trust-key-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = TrustKeyStore(directoryURL: dir)
+    #expect(store.currentPublicKeyPKCS1Hex(checkDomainState: false) == nil)
+
+    let pubHex = try store.ensureKeyPairAndExportPublicKeyHex()
+    #expect(pubHex.count == 540)
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: store.privateKeyURL.path)
+    let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+    #expect(mode == 0o600)
+
+    let challenge = Data("mcl-touchid-challenge-bytes".utf8)
+    let signature = try store.signPKCS1SHA256WithoutPrompt(payloadData: challenge)
+    #expect(signature.count == 256)
+
+    let pubData = try #require(TrustKeyStore.dataFromHex(pubHex))
+    let pubAttrs: [String: Any] = [
+        kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+        kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
+        kSecAttrKeySizeInBits as String: 2048,
+    ]
+    var cfErr: Unmanaged<CFError>?
+    let secPubKey = try #require(SecKeyCreateWithData(pubData as CFData, pubAttrs as CFDictionary, &cfErr))
+    let verified = SecKeyVerifySignature(
+        secPubKey,
+        .rsaSignatureMessagePKCS1v15SHA256,
+        challenge as CFData,
+        signature as CFData,
+        &cfErr
+    )
+    #expect(verified)
+
+    store.resetKey()
+    #expect(!FileManager.default.fileExists(atPath: store.privateKeyURL.path))
+    #expect(store.currentPublicKeyPKCS1Hex(checkDomainState: false) == nil)
+}
+
+@Test
+func nativeEventAndMirrorStateDecodeTrustPayloads() throws {
+    let decoder = JSONDecoder()
+
+    let authJson = """
+    {"kind":"trust_auth_request","request_id":42,"operation":"auth","peer_did":"9160C327","payload_hex":"deadbeef"}
+    """
+    let event = try decoder.decode(NativeEvent.self, from: Data(authJson.utf8))
+    if case let .trustAuthRequest(requestId, operation, peerDid, payloadHex) = event {
+        #expect(requestId == 42)
+        #expect(operation == "auth")
+        #expect(peerDid == "9160C327")
+        #expect(payloadHex == "deadbeef")
+    } else {
+        Issue.record("Expected .trustAuthRequest, got \(event)")
+    }
+
+    let statusJson = """
+    {"kind":"trust_status","locked":true,"bound":false,"enable_status":1,"authenticating":true,"message":"等待绑定确认"}
+    """
+    let mirrorState = try decoder.decode(MirrorStateEvent.self, from: Data(statusJson.utf8))
+    if case let .trustStatus(locked, bound, enableStatus, authenticating, message) = mirrorState {
+        #expect(locked)
+        #expect(!bound)
+        #expect(enableStatus == 1)
+        #expect(authenticating)
+        #expect(message == "等待绑定确认")
+    } else {
+        Issue.record("Expected .trustStatus, got \(mirrorState)")
+    }
 }

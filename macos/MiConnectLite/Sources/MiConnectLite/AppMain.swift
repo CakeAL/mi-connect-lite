@@ -106,11 +106,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return existing
         }
         let pop = NSPopover()
-        pop.contentSize = NSSize(width: 390, height: 540)
+        pop.contentSize = NSSize(width: 400, height: 560)
         pop.behavior = .transient
         pop.animates = true
+        pop.appearance = nil
         pop.delegate = self
-        pop.contentViewController = NSHostingController(rootView: PopoverRootView(appModel: appModel))
+        let hosting = NSHostingController(rootView: PopoverRootView(appModel: appModel))
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        pop.contentViewController = hosting
         self.popover = pop
         return pop
     }

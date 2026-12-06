@@ -267,91 +267,87 @@ private struct DropShelfView: View {
     @ObservedObject var controller: DropShelfController
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                AppBrandIconView(size: 22)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("MiConnectLite 快传接收框")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(targetLabel)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        MiGlassContainer(spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    AppBrandIconView(size: 24)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("MiConnectLite 快传接收框")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(targetLabel)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button {
+                        controller.hideImmediately()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .miGlassCapsule(interactive: true)
                 }
-                Spacer()
-                Button {
-                    controller.hideImmediately()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
 
-            if !appModel.peers.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(appModel.peers) { peer in
-                            let selected = appModel.selectedPeer?.id == peer.id
-                            Button {
-                                appModel.selectPeer(peer)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(peer.sameAccount ? Color.green : Color.orange)
-                                        .frame(width: 6, height: 6)
-                                    Text(peer.name)
-                                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                if !appModel.peers.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(appModel.peers) { peer in
+                                let selected = appModel.selectedPeer?.id == peer.id
+                                Button {
+                                    appModel.selectPeer(peer)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(peer.sameAccount ? Color.green : Color.orange)
+                                            .frame(width: 6, height: 6)
+                                        Text(peer.name)
+                                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(
-                                    Capsule()
-                                        .fill(selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06))
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 1)
+                                .buttonStyle(.plain)
+                                .miGlassCapsule(
+                                    tint: selected ? Color.accentColor.opacity(0.28) : nil,
+                                    interactive: true
                                 )
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
-            }
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        controller.isDropTargeted
-                            ? Color.accentColor.opacity(0.16)
-                            : Color.primary.opacity(0.04)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
-                            )
-                            .foregroundStyle(
-                                controller.isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.45)
-                            )
-                    )
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(
+                            style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                        )
+                        .foregroundStyle(
+                            controller.isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.45)
+                        )
 
-                phaseContent
+                    phaseContent
 
-                if case .awaitingDrop = controller.phase {
-                    FileDropTargetView(isTargeted: $controller.isDropTargeted) { urls in
-                        controller.handleDroppedFiles(urls)
+                    if case .awaitingDrop = controller.phase {
+                        FileDropTargetView(isTargeted: $controller.isDropTargeted) { urls in
+                            controller.handleDroppedFiles(urls)
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .miGlassCard(
+                    cornerRadius: 14,
+                    tint: controller.isDropTargeted ? Color.accentColor.opacity(0.22) : nil,
+                    interactive: true
+                )
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(14)
+            .frame(width: 344, height: 232)
+            .miGlassPanel(cornerRadius: 22)
+            .shadow(color: .black.opacity(0.22), radius: 18, x: 0, y: 8)
         }
-        .padding(14)
-        .frame(width: 336, height: 224)
-        .miGlassPanel(cornerRadius: 16)
-        .shadow(color: .black.opacity(0.22), radius: 18, x: 0, y: 8)
     }
 
     private var targetLabel: String {

@@ -438,12 +438,20 @@ private final class MirrorCanvasNSView: NSView {
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let canvasView = MirrorCanvasNSView()
     private let renderer: MirrorVideoRenderer
+    private let statusIconView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
-    private let statusPill = NSView()
+    private let trustActionButton = NSButton()
+    private var statusPill = NSView()
+    private let trustButton = NSButton()
     private let pinButton = NSButton()
     private var session: ManagedMirrorSession?
     private var isPinned = false
     private var isClosing = false
+    private var isStreaming = false
+    private var trustLocked = false
+    private var trustBound = false
+    private var trustEnableStatus: UInt32 = 0
+    private var trustAuthenticating = false
     private let onClose: () -> Void
 
     public init(peerLabel: String, onClose: @escaping () -> Void) {
@@ -474,7 +482,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func start(options: MirrorStartOptions) {
         stopSession()
-        updateStatus("正在连接控制通道…", hidden: false)
+        updateStatus("正在连接控制通道…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
 
         do {
             let newSession = try ManagedMirrorSession(
@@ -491,6 +499,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 }
             )
             self.session = newSession
+            refreshTrustDockButton()
             canvasView.onTouch = { [weak newSession] action, x, y in
                 newSession?.sendTouch(action: action, x: x, y: y)
             }
@@ -504,13 +513,17 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 newSession?.sendKey(code: code, meta: meta, down: down, text: text)
             }
         } catch {
-            updateStatus("连接失败: \(error.localizedDescription)", hidden: false)
+            updateStatus("连接失败: \(error.localizedDescription)", hidden: false, symbol: "exclamationmark.triangle")
         }
     }
 
     public func stopSession(completion: (@MainActor @Sendable () -> Void)? = nil) {
         let active = session
         session = nil
+        isStreaming = false
+        trustLocked = false
+        trustAuthenticating = false
+        refreshTrustDockButton()
         canvasView.onTouch = nil
         canvasView.onMouse = nil
         canvasView.onCommand = nil
@@ -553,46 +566,124 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private func handleState(_ state: MirrorStateEvent) {
         switch state {
         case .connecting:
-            updateStatus("正在建立加密连接…", hidden: false)
+            isStreaming = false
+            updateStatus("正在建立加密连接…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
         case .awaitingPhoneConfirmation:
-            updateStatus("请在手机上解锁并点击「允许」开启投屏", hidden: false)
+            isStreaming = false
+            updateStatus("请在手机上解锁并点击「允许」开启投屏", hidden: false, symbol: "iphone.radiowaves.left.and.right")
         case let .configured(_, _, width, height, _, _):
+            isStreaming = false
             if width > 0 && height > 0 {
                 let sz = CGSize(width: CGFloat(width), height: CGFloat(height))
                 canvasView.phoneSize = sz
                 window?.contentAspectRatio = sz
             }
-            updateStatus("手机已就绪，正在拉取视频流…", hidden: false)
+            updateStatus("手机已就绪，正在拉取视频流…", hidden: false, symbol: "video")
         case let .streaming(width, height, codec):
+            isStreaming = true
             if width > 0 && height > 0 {
                 let sz = CGSize(width: CGFloat(width), height: CGFloat(height))
                 canvasView.phoneSize = sz
                 window?.contentAspectRatio = sz
             }
-            updateStatus("\(codec.uppercased()) · \(width)×\(height)", hidden: true)
+            if trustLocked {
+                updateTrustStatusPill(message: nil)
+            } else {
+                updateStatus("\(codec.uppercased()) · \(width)×\(height)", hidden: true)
+            }
+        case let .trustStatus(locked, bound, enableStatus, authenticating, message):
+            trustLocked = locked
+            trustBound = bound
+            trustEnableStatus = enableStatus
+            trustAuthenticating = authenticating
+            refreshTrustDockButton()
+            if locked || authenticating || !message.isEmpty {
+                updateTrustStatusPill(message: message.isEmpty ? nil : message)
+            } else if isStreaming {
+                updateStatus("", hidden: true)
+            }
         case let .stopped(reason):
-            updateStatus(reason == "stopped" ? "投屏已断开" : "连接结束: \(reason)", hidden: false)
+            isStreaming = false
+            updateStatus(reason == "stopped" ? "投屏已断开" : "连接结束: \(reason)", hidden: false, symbol: "xmark.circle")
         }
     }
 
-    private func updateStatus(_ text: String, hidden: Bool) {
+    private func updateTrustStatusPill(message: String?) {
+        if trustAuthenticating {
+            updateStatus(
+                message ?? "正在验证 Mac 触控 ID…",
+                hidden: false,
+                symbol: "touchid"
+            )
+            return
+        }
+        if trustLocked {
+            if trustBound {
+                updateStatus(
+                    message ?? "手机已锁屏，可使用触控 ID 解锁",
+                    hidden: false,
+                    showTrustAction: true,
+                    actionTitle: "使用触控 ID 解锁",
+                    symbol: "touchid"
+                )
+            } else {
+                updateStatus(
+                    message ?? "手机已锁屏，绑定后可用触控 ID 解锁",
+                    hidden: false,
+                    showTrustAction: true,
+                    actionTitle: "绑定触控 ID 解锁",
+                    symbol: "lock.shield"
+                )
+            }
+            return
+        }
+        if let message, !message.isEmpty {
+            updateStatus(message, hidden: false, symbol: "touchid")
+        }
+    }
+
+    private func updateStatus(
+        _ text: String,
+        hidden: Bool,
+        showTrustAction: Bool = false,
+        actionTitle: String? = nil,
+        symbol: String? = nil
+    ) {
         statusLabel.stringValue = text
+        if let symbol {
+            statusIconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
+            statusIconView.isHidden = false
+        } else {
+            statusIconView.isHidden = true
+        }
+        if let actionTitle {
+            trustActionButton.title = actionTitle
+        }
+        trustActionButton.isHidden = !showTrustAction
+        trustActionButton.isEnabled = !trustAuthenticating
         statusPill.isHidden = hidden
     }
 
-    private func makeToolbarContainer(with stack: NSView) -> NSView {
+    private func makeGlassContainer(with stack: NSView, cornerRadius: CGFloat, tint: NSColor? = nil) -> NSView {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.style = .regular
+            glass.cornerRadius = cornerRadius
+            if let tint {
+                glass.tintColor = tint
+            }
             glass.contentView = stack
             return glass
         }
         #endif
         let fx = NSVisualEffectView()
         fx.material = .hudWindow
-        fx.blendingMode = .behindWindow
+        fx.blendingMode = .withinWindow
         fx.state = .active
+        fx.wantsLayer = true
+        fx.layer?.cornerRadius = cornerRadius
+        fx.layer?.masksToBounds = true
         fx.addSubview(stack)
         return fx
     }
@@ -614,29 +705,65 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             self?.session?.sendCommand(.menu, down: true)
             self?.session?.sendCommand(.menu, down: false)
         }
+        configureTrustButton()
         configurePinButton()
         let closeBtn = makeNavButton(symbol: "xmark.circle", tooltip: "断开并关闭") { [weak self] in
             self?.window?.close()
         }
 
-        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, pinButton, closeBtn])
+        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, trustButton, pinButton, closeBtn])
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let toolbar = makeToolbarContainer(with: stack)
+        let toolbar = makeGlassContainer(with: stack, cornerRadius: 21)
 
-        statusPill.wantsLayer = true
-        statusPill.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
-        statusPill.layer?.cornerRadius = 10
-        statusPill.translatesAutoresizingMaskIntoConstraints = false
+        statusIconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        statusIconView.contentTintColor = .white
+        statusIconView.isHidden = true
+        statusIconView.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
         statusLabel.textColor = .white
         statusLabel.alignment = .center
-        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.lineBreakMode = .byWordWrapping
+        statusLabel.maximumNumberOfLines = 2
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusPill.addSubview(statusLabel)
+
+        let topRow = NSStackView(views: [statusIconView, statusLabel])
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 7
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+
+        trustActionButton.bezelStyle = .rounded
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            trustActionButton.bezelStyle = .glass
+        }
+        #endif
+        trustActionButton.title = "使用触控 ID 解锁"
+        trustActionButton.image = NSImage(systemSymbolName: "touchid", accessibilityDescription: "触控 ID")
+        trustActionButton.imagePosition = .imageLeading
+        trustActionButton.contentTintColor = .white
+        trustActionButton.font = .systemFont(ofSize: 12, weight: .semibold)
+        trustActionButton.target = self
+        trustActionButton.action = #selector(triggerTrustAction)
+        trustActionButton.isHidden = true
+        trustActionButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let statusStack = NSStackView(views: [topRow, trustActionButton])
+        statusStack.orientation = .vertical
+        statusStack.alignment = .centerX
+        statusStack.spacing = 8
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+
+        statusPill = makeGlassContainer(
+            with: statusStack,
+            cornerRadius: 18,
+            tint: NSColor.black.withAlphaComponent(0.35)
+        )
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         toolbar.translatesAutoresizingMaskIntoConstraints = false
@@ -648,28 +775,53 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             canvasView.topAnchor.constraint(equalTo: root.topAnchor),
             canvasView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             canvasView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            canvasView.bottomAnchor.constraint(equalTo: toolbar.topAnchor),
+            canvasView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
 
-            toolbar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            toolbar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            toolbar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            toolbar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
             toolbar.heightAnchor.constraint(equalToConstant: 42),
 
-            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -12),
             stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
             statusPill.centerXAnchor.constraint(equalTo: canvasView.centerXAnchor),
-            statusPill.centerYAnchor.constraint(equalTo: canvasView.centerYAnchor),
-            statusPill.widthAnchor.constraint(lessThanOrEqualTo: canvasView.widthAnchor, constant: -32),
+            statusPill.centerYAnchor.constraint(equalTo: canvasView.centerYAnchor, constant: -24),
+            statusPill.widthAnchor.constraint(lessThanOrEqualTo: canvasView.widthAnchor, constant: -36),
 
-            statusLabel.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 8),
-            statusLabel.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -8),
-            statusLabel.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 14),
-            statusLabel.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -14),
+            statusStack.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 10),
+            statusStack.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -10),
+            statusStack.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 14),
+            statusStack.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -14),
         ])
 
         window.contentView = root
+    }
+
+    private func configureTrustButton() {
+        trustButton.bezelStyle = .accessoryBarAction
+        trustButton.isBordered = false
+        trustButton.image = NSImage(systemSymbolName: "touchid", accessibilityDescription: "触控 ID 解锁")
+        trustButton.target = self
+        trustButton.action = #selector(triggerTrustAction)
+        refreshTrustDockButton()
+    }
+
+    private func refreshTrustDockButton() {
+        trustButton.isEnabled = session != nil && !trustAuthenticating
+        if trustAuthenticating {
+            trustButton.contentTintColor = .systemBlue
+        } else if trustBound {
+            trustButton.contentTintColor = .systemGreen
+        } else {
+            trustButton.contentTintColor = .secondaryLabelColor
+        }
+        trustButton.toolTip = trustBound ? "使用 Mac 触控 ID 解锁手机" : "绑定 Mac 触控 ID 跨端解锁"
+    }
+
+    @objc private func triggerTrustAction() {
+        session?.sendTrustAction(bind: !trustBound, unlockUI: true)
     }
 
     private func configurePinButton() {
