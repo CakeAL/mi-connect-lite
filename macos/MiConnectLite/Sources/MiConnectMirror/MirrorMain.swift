@@ -60,6 +60,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         redirectLogsIfBundled()
         NSApp.setActivationPolicy(.accessory)
+        installMainMenu()
         installSignalHandlers()
 
         let parsed = MirrorLaunchArgs.parse(CommandLine.arguments)
@@ -69,6 +70,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         self.controller = windowController
         windowController.showWindow(nil)
         windowController.window?.makeKeyAndOrderFront(nil)
+        windowController.focusCanvas()
         NSApp.activate(ignoringOtherApps: true)
 
         windowController.start(
@@ -78,6 +80,16 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 useAccount: parsed.useAccount
             )
         )
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "退出妙享桌面", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+        NSApp.mainMenu = mainMenu
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

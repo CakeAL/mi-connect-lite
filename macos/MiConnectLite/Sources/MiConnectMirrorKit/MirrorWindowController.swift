@@ -312,13 +312,19 @@ private final class MirrorVideoRenderer {
 }
 
 @MainActor
-private final class MirrorCanvasNSView: NSView {
+private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     let displayLayer = AVSampleBufferDisplayLayer()
     var phoneSize = CGSize(width: 1080, height: 2400)
     var onTouch: ((MirrorTouchAction, Int32, Int32) -> Void)?
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
     var onCommand: ((MirrorCommandType, Bool) -> Void)?
     var onKey: ((Int32, Int32, Bool, String?) -> Void)?
+    var onCloseWindow: (() -> Void)?
+
+    private var markedText = NSMutableAttributedString()
+    private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+    private var selectedRangeStorage = NSRange(location: 0, length: 0)
+    private var lastClickPointInView: NSPoint?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -326,9 +332,9 @@ private final class MirrorCanvasNSView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer = CALayer()
-        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.22).cgColor
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = NSColor.black.cgColor
+        displayLayer.backgroundColor = NSColor.clear.cgColor
         layer?.addSublayer(displayLayer)
     }
 
@@ -371,6 +377,7 @@ private final class MirrorCanvasNSView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        lastClickPointInView = convert(event.locationInWindow, from: nil)
         guard let (x, y) = mapPointToPhone(event) else { return }
         onTouch?(.down, x, y)
     }
@@ -401,34 +408,205 @@ private final class MirrorCanvasNSView: NSView {
         onMouse?(action, x, y, dy)
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self, !hasMarkedText() else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.command), !mods.contains(.control), !mods.contains(.option) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "v":
+            if let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+                onKey?(0, 0, true, text)
+                return true
+            }
+            return false
+        case "c":
+            sendAndroidKeyTap(code: 31, meta: 0x3000)
+            return true
+        case "x":
+            sendAndroidKeyTap(code: 52, meta: 0x3000)
+            return true
+        case "a":
+            sendAndroidKeyTap(code: 29, meta: 0x3000)
+            return true
+        case "z":
+            sendAndroidKeyTap(code: 54, meta: 0x3000)
+            return true
+        case "w":
+            onCloseWindow?()
+            return true
+        default:
+            return super.performKeyEquivalent(with: event)
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
-        switch event.keyCode {
-        case 53: // Escape -> Back
+        interpretKeyEvents([event])
+    }
+
+    private func sendAndroidKeyTap(code: Int32, meta: Int32 = 0) {
+        onKey?(code, meta, true, nil)
+        onKey?(code, meta, false, nil)
+    }
+
+    // MARK: - NSTextInputClient
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let resolved: String
+        if let attr = string as? NSAttributedString {
+            resolved = attr.string
+        } else if let str = string as? String {
+            resolved = str
+        } else {
+            return
+        }
+        markedText = NSMutableAttributedString()
+        markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        selectedRangeStorage = NSRange(location: 0, length: 0)
+        guard !resolved.isEmpty else { return }
+        onKey?(0, 0, true, resolved)
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        if let attr = string as? NSAttributedString {
+            markedText = NSMutableAttributedString(attributedString: attr)
+        } else if let str = string as? String {
+            markedText = NSMutableAttributedString(string: str)
+        } else {
+            markedText = NSMutableAttributedString()
+        }
+        markedRangeStorage = markedText.length > 0
+            ? NSRange(location: 0, length: markedText.length)
+            : NSRange(location: NSNotFound, length: 0)
+        selectedRangeStorage = selectedRange
+    }
+
+    func unmarkText() {
+        markedText = NSMutableAttributedString()
+        markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        selectedRangeStorage = NSRange(location: 0, length: 0)
+    }
+
+    func hasMarkedText() -> Bool {
+        markedRangeStorage.location != NSNotFound && markedText.length > 0
+    }
+
+    func markedRange() -> NSRange {
+        markedRangeStorage
+    }
+
+    func selectedRange() -> NSRange {
+        selectedRangeStorage
+    }
+
+    func attributedSubstring(
+        forProposedRange range: NSRange,
+        actualRange: NSRangePointer?
+    ) -> NSAttributedString? {
+        nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        [.underlineStyle, .foregroundColor]
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let window else { return .zero }
+        let anchor = lastClickPointInView ?? NSPoint(x: bounds.midX, y: max(24, bounds.minY + 36))
+        let localRect = NSRect(x: anchor.x, y: anchor.y, width: 1, height: 18)
+        let inWindow = convert(localRect, to: nil)
+        return window.convertToScreen(inWindow)
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        NSNotFound
+    }
+
+    override func doCommand(by selector: Selector) {
+        switch selector {
+        case #selector(insertNewline(_:)), #selector(insertNewlineIgnoringFieldEditor(_:)):
+            sendAndroidKeyTap(code: 66)
+        case #selector(deleteBackward(_:)):
+            sendAndroidKeyTap(code: 67)
+        case #selector(deleteForward(_:)):
+            sendAndroidKeyTap(code: 112)
+        case #selector(insertTab(_:)):
+            sendAndroidKeyTap(code: 61)
+        case #selector(insertBacktab(_:)):
+            sendAndroidKeyTap(code: 61, meta: 1)
+        case #selector(moveLeft(_:)):
+            sendAndroidKeyTap(code: 21)
+        case #selector(moveRight(_:)):
+            sendAndroidKeyTap(code: 22)
+        case #selector(moveUp(_:)):
+            sendAndroidKeyTap(code: 19)
+        case #selector(moveDown(_:)):
+            sendAndroidKeyTap(code: 20)
+        case #selector(moveToBeginningOfLine(_:)), #selector(moveToBeginningOfDocument(_:)):
+            sendAndroidKeyTap(code: 122)
+        case #selector(moveToEndOfLine(_:)), #selector(moveToEndOfDocument(_:)):
+            sendAndroidKeyTap(code: 123)
+        case #selector(scrollPageUp(_:)), #selector(pageUp(_:)):
+            sendAndroidKeyTap(code: 92)
+        case #selector(scrollPageDown(_:)), #selector(pageDown(_:)):
+            sendAndroidKeyTap(code: 93)
+        case #selector(cancelOperation(_:)):
             onCommand?(.back, true)
             onCommand?(.back, false)
-        case 36, 76: // Return / Enter
-            onKey?(66, 0, true, nil)
-            onKey?(66, 0, false, nil)
-        case 51: // Delete / Backspace
-            onKey?(67, 0, true, nil)
-            onKey?(67, 0, false, nil)
-        case 123: // Left arrow
-            onKey?(21, 0, true, nil)
-            onKey?(21, 0, false, nil)
-        case 124: // Right arrow
-            onKey?(22, 0, true, nil)
-            onKey?(22, 0, false, nil)
-        case 125: // Down arrow
-            onKey?(20, 0, true, nil)
-            onKey?(20, 0, false, nil)
-        case 126: // Up arrow
-            onKey?(19, 0, true, nil)
-            onKey?(19, 0, false, nil)
         default:
-            if let chars = event.characters, !chars.isEmpty {
-                onKey?(0, 0, true, chars)
-            }
+            break
         }
+    }
+}
+
+public enum MirrorWindowLayout {
+    public static let topBarHeight: CGFloat = 34
+    public static let bottomDockAreaHeight: CGFloat = 54
+
+    public static var chromeVerticalHeight: CGFloat {
+        topBarHeight + bottomDockAreaHeight
+    }
+
+    public static func fittedContentSize(
+        forPhoneSize phoneSize: CGSize,
+        currentContentHeight: CGFloat? = nil,
+        visibleFrame: NSRect
+    ) -> NSSize {
+        let aspect = max(0.25, min(4.0, phoneSize.width / max(1, phoneSize.height)))
+        let maxCanvasH = max(360, (visibleFrame.height * 0.86) - chromeVerticalHeight)
+        let maxCanvasW = max(240, visibleFrame.width * 0.86)
+        let preferredCanvasH = currentContentHeight.map { max(360, $0 - chromeVerticalHeight) } ?? 720
+        var canvasH = min(maxCanvasH, max(360, preferredCanvasH))
+        var canvasW = canvasH * aspect
+        if canvasW > maxCanvasW {
+            let scale = maxCanvasW / canvasW
+            canvasW *= scale
+            canvasH *= scale
+        }
+        return NSSize(
+            width: max(220, canvasW.rounded()),
+            height: (canvasH + chromeVerticalHeight).rounded()
+        )
+    }
+
+    public static func aspectLockedContentSize(
+        forProposedContentSize proposed: NSSize,
+        phoneSize: CGSize,
+        preferWidth: Bool = false
+    ) -> NSSize {
+        let aspect = max(0.25, min(4.0, phoneSize.width / max(1, phoneSize.height)))
+        let canvasH: CGFloat
+        if preferWidth {
+            let canvasW = max(220, proposed.width)
+            canvasH = max(320, (canvasW / aspect).rounded())
+        } else {
+            canvasH = max(320, proposed.height - chromeVerticalHeight)
+        }
+        let canvasW = max(220, (canvasH * aspect).rounded())
+        return NSSize(width: canvasW, height: (canvasH + chromeVerticalHeight).rounded())
     }
 }
 
@@ -436,8 +614,10 @@ private final class MirrorCanvasNSView: NSView {
 /// the on-demand `MiConnectMirror` helper executable so closing releases 100% of resources.
 @MainActor
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
+    private let peerLabel: String
     private let canvasView = MirrorCanvasNSView()
     private let renderer: MirrorVideoRenderer
+    private let titleLabel = NSTextField(labelWithString: "")
     private let statusIconView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
     private let trustActionButton = NSButton()
@@ -452,32 +632,98 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var trustBound = false
     private var trustEnableStatus: UInt32 = 0
     private var trustAuthenticating = false
+    private var lastFittedPhoneSize: CGSize = .zero
+    private var statusAutoHideWorkItem: DispatchWorkItem?
     private let onClose: () -> Void
 
     public init(peerLabel: String, onClose: @escaping () -> Void) {
+        self.peerLabel = peerLabel
         self.renderer = MirrorVideoRenderer(displayLayer: canvasView.displayLayer)
         self.onClose = onClose
 
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initialSize = MirrorWindowLayout.fittedContentSize(
+            forPhoneSize: CGSize(width: 9, height: 20),
+            visibleFrame: visible
+        )
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 390, height: 844),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(origin: .zero, size: initialSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "妙享桌面 · \(peerLabel)"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 260, height: 480)
-        window.contentAspectRatio = NSSize(width: 9, height: 20)
-        window.backgroundColor = .black
+        window.minSize = NSSize(width: 240, height: 420 + MirrorWindowLayout.chromeVerticalHeight)
         window.center()
 
         super.init(window: window)
         window.delegate = self
+        canvasView.onCloseWindow = { [weak self] in
+            self?.window?.close()
+        }
         setupUI(in: window)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    public func focusCanvas() {
+        window?.makeFirstResponder(canvasView)
+    }
+
+    public func windowDidBecomeKey(_ notification: Notification) {
+        focusCanvas()
+    }
+
+    public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        let proposedContent = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
+        let currentFrame = sender.frame
+        let preferWidth = abs(frameSize.width - currentFrame.width) > abs(frameSize.height - currentFrame.height)
+        let lockedContent = MirrorWindowLayout.aspectLockedContentSize(
+            forProposedContentSize: proposedContent,
+            phoneSize: canvasView.phoneSize,
+            preferWidth: preferWidth
+        )
+        return sender.frameRect(forContentRect: NSRect(origin: .zero, size: lockedContent)).size
+    }
+
+    private func fitWindowToPhoneSize(_ size: CGSize, animated: Bool) {
+        guard size.width > 0, size.height > 0, size != lastFittedPhoneSize else { return }
+        guard let window else { return }
+        lastFittedPhoneSize = size
+
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let currentContentHeight = window.contentLayoutRect.height > 0 ? window.contentLayoutRect.height : nil
+        let targetContentSize = MirrorWindowLayout.fittedContentSize(
+            forPhoneSize: size,
+            currentContentHeight: currentContentHeight,
+            visibleFrame: visible
+        )
+        let oldFrame = window.frame
+        var newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetContentSize))
+        newFrame.origin.x = (oldFrame.midX - newFrame.width * 0.5).rounded()
+        newFrame.origin.y = (oldFrame.maxY - newFrame.height).rounded()
+        if newFrame.maxX > visible.maxX {
+            newFrame.origin.x = visible.maxX - newFrame.width
+        }
+        if newFrame.minX < visible.minX {
+            newFrame.origin.x = visible.minX
+        }
+        if newFrame.minY < visible.minY {
+            newFrame.origin.y = visible.minY
+        }
+        if newFrame.maxY > visible.maxY {
+            newFrame.origin.y = visible.maxY - newFrame.height
+        }
+        window.setFrame(newFrame, display: true, animate: animated)
     }
 
     public func start(options: MirrorStartOptions) {
@@ -576,7 +822,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             if width > 0 && height > 0 {
                 let sz = CGSize(width: CGFloat(width), height: CGFloat(height))
                 canvasView.phoneSize = sz
-                window?.contentAspectRatio = sz
+                fitWindowToPhoneSize(sz, animated: true)
             }
             updateStatus("手机已就绪，正在拉取视频流…", hidden: false, symbol: "video")
         case let .streaming(width, height, codec):
@@ -584,11 +830,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             if width > 0 && height > 0 {
                 let sz = CGSize(width: CGFloat(width), height: CGFloat(height))
                 canvasView.phoneSize = sz
-                window?.contentAspectRatio = sz
+                fitWindowToPhoneSize(sz, animated: true)
             }
-            if trustLocked {
+            if trustLocked || trustAuthenticating {
                 updateTrustStatusPill(message: nil)
             } else {
+                statusAutoHideWorkItem?.cancel()
                 updateStatus("\(codec.uppercased()) · \(width)×\(height)", hidden: true)
             }
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
@@ -597,13 +844,27 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             trustEnableStatus = enableStatus
             trustAuthenticating = authenticating
             refreshTrustDockButton()
-            if locked || authenticating || !message.isEmpty {
+            statusAutoHideWorkItem?.cancel()
+            if locked || authenticating {
                 updateTrustStatusPill(message: message.isEmpty ? nil : message)
+            } else if !message.isEmpty {
+                updateTrustStatusPill(message: message)
+                if isStreaming {
+                    let hideWork = DispatchWorkItem { [weak self] in
+                        guard let self, !self.trustLocked, !self.trustAuthenticating, self.isStreaming else {
+                            return
+                        }
+                        self.updateStatus("", hidden: true)
+                    }
+                    statusAutoHideWorkItem = hideWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: hideWork)
+                }
             } else if isStreaming {
                 updateStatus("", hidden: true)
             }
         case let .stopped(reason):
             isStreaming = false
+            statusAutoHideWorkItem?.cancel()
             updateStatus(reason == "stopped" ? "投屏已断开" : "连接结束: \(reason)", hidden: false, symbol: "xmark.circle")
         }
     }
@@ -664,7 +925,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         statusPill.isHidden = hidden
     }
 
-    private func makeGlassContainer(with stack: NSView, cornerRadius: CGFloat, tint: NSColor? = nil) -> NSView {
+    private func makeGlassContainer(with content: NSView, cornerRadius: CGFloat, tint: NSColor? = nil) -> NSView {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
@@ -673,7 +934,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             if let tint {
                 glass.tintColor = tint
             }
-            glass.contentView = stack
+            glass.contentView = content
             return glass
         }
         #endif
@@ -681,17 +942,27 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         fx.material = .hudWindow
         fx.blendingMode = .withinWindow
         fx.state = .active
-        fx.wantsLayer = true
-        fx.layer?.cornerRadius = cornerRadius
-        fx.layer?.masksToBounds = true
-        fx.addSubview(stack)
+        if cornerRadius > 0 {
+            fx.wantsLayer = true
+            fx.layer?.cornerRadius = cornerRadius
+            fx.layer?.masksToBounds = true
+        }
+        fx.addSubview(content)
         return fx
     }
 
     private func setupUI(in window: NSWindow) {
-        let root = NSView()
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor.black.cgColor
+        let contentHost = NSView()
+
+        let topBar = NSView()
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.stringValue = "妙享桌面 · \(peerLabel)"
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(titleLabel)
 
         let backBtn = makeNavButton(symbol: "chevron.backward", tooltip: "返回 (Esc)") { [weak self] in
             self?.session?.sendCommand(.back, down: true)
@@ -716,7 +987,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         stack.distribution = .fillEqually
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let toolbar = makeGlassContainer(with: stack, cornerRadius: 21)
+        let toolbar = makeGlassContainer(with: stack, cornerRadius: 19)
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+
+        let bottomDockTray = NSView()
+        bottomDockTray.translatesAutoresizingMaskIntoConstraints = false
+        bottomDockTray.addSubview(toolbar)
 
         statusIconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         statusIconView.contentTintColor = .white
@@ -766,28 +1042,42 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         statusPill.translatesAutoresizingMaskIntoConstraints = false
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(canvasView)
-        root.addSubview(statusPill)
-        root.addSubview(toolbar)
+        contentHost.addSubview(topBar)
+        contentHost.addSubview(canvasView)
+        contentHost.addSubview(bottomDockTray)
+        contentHost.addSubview(statusPill)
 
         NSLayoutConstraint.activate([
-            canvasView.topAnchor.constraint(equalTo: root.topAnchor),
-            canvasView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            canvasView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            canvasView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            topBar.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: MirrorWindowLayout.topBarHeight),
 
-            toolbar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            toolbar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            toolbar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
-            toolbar.heightAnchor.constraint(equalToConstant: 42),
+            titleLabel.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            titleLabel.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 72),
+            titleLabel.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
 
-            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -12),
+            canvasView.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            canvasView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            canvasView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            canvasView.bottomAnchor.constraint(equalTo: bottomDockTray.topAnchor),
+
+            bottomDockTray.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            bottomDockTray.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            bottomDockTray.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+            bottomDockTray.heightAnchor.constraint(equalToConstant: MirrorWindowLayout.bottomDockAreaHeight),
+
+            toolbar.leadingAnchor.constraint(equalTo: bottomDockTray.leadingAnchor, constant: 10),
+            toolbar.trailingAnchor.constraint(equalTo: bottomDockTray.trailingAnchor, constant: -10),
+            toolbar.centerYAnchor.constraint(equalTo: bottomDockTray.centerYAnchor),
+            toolbar.heightAnchor.constraint(equalToConstant: 38),
+
+            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
             stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
             statusPill.centerXAnchor.constraint(equalTo: canvasView.centerXAnchor),
-            statusPill.centerYAnchor.constraint(equalTo: canvasView.centerYAnchor, constant: -24),
+            statusPill.centerYAnchor.constraint(equalTo: canvasView.centerYAnchor),
             statusPill.widthAnchor.constraint(lessThanOrEqualTo: canvasView.widthAnchor, constant: -36),
 
             statusStack.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 10),
@@ -796,7 +1086,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             statusStack.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -14),
         ])
 
-        window.contentView = root
+        let rootChrome = makeGlassContainer(with: contentHost, cornerRadius: 0)
+        window.contentView = rootChrome
+        contentHost.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            contentHost.topAnchor.constraint(equalTo: rootChrome.topAnchor),
+            contentHost.leadingAnchor.constraint(equalTo: rootChrome.leadingAnchor),
+            contentHost.trailingAnchor.constraint(equalTo: rootChrome.trailingAnchor),
+            contentHost.bottomAnchor.constraint(equalTo: rootChrome.bottomAnchor),
+        ])
     }
 
     private func configureTrustButton() {

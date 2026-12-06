@@ -421,3 +421,28 @@ func nativeEventAndMirrorStateDecodeTrustPayloads() throws {
         Issue.record("Expected .trustStatus, got \(mirrorState)")
     }
 }
+
+@Test
+func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
+    let screen = NSRect(x: 0, y: 0, width: 1512, height: 944)
+    let portrait = CGSize(width: 1200, height: 2668)
+    let fitted = MirrorWindowLayout.fittedContentSize(
+        forPhoneSize: portrait,
+        currentContentHeight: nil,
+        visibleFrame: screen
+    )
+    let canvasH = fitted.height - MirrorWindowLayout.chromeVerticalHeight
+    let ratioDiff = abs((fitted.width / canvasH) - (portrait.width / portrait.height))
+    #expect(ratioDiff < 0.004)
+
+    let landscape = CGSize(width: 2668, height: 1200)
+    let landscapeFitted = MirrorWindowLayout.fittedContentSize(
+        forPhoneSize: landscape,
+        currentContentHeight: fitted.height,
+        visibleFrame: screen
+    )
+    #expect(landscapeFitted.width <= screen.width * 0.86 + 1)
+    let lCanvasH = landscapeFitted.height - MirrorWindowLayout.chromeVerticalHeight
+    let lRatioDiff = abs((landscapeFitted.width / lCanvasH) - (landscape.width / landscape.height))
+    #expect(lRatioDiff < 0.004)
+}
