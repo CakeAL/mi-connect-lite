@@ -932,6 +932,14 @@ pub fn build_account_server_finished(session_proof: &[u8], transaction: u64) -> 
     wrap_account_pair(&pair_frame.into_vec(), transaction, true)
 }
 
+/// Builds a plaintext initiator `LOGI_CONN_DISCONNECT` (`category = 4`) for `transaction`.
+#[must_use]
+pub fn build_disconnect(transaction: u64) -> Vec<u8> {
+    let mut five = pb::Encoder::new();
+    five.varint(1, 4).bytes(5, &[]);
+    wrap_initiator(transaction, &five.into_vec())
+}
+
 /// Wraps a responder body in the three levels of announcement nesting.
 fn wrap(sent_at: u64, five: &[u8]) -> Vec<u8> {
     encode_envelope(sent_at, five, false, true)
@@ -1306,5 +1314,14 @@ mod tests {
             signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02],
         };
         assert_eq!(AccountCredMessage::decode(&cred.encode()).unwrap(), cred);
+    }
+
+    #[test]
+    fn build_disconnect_round_trips_as_category_four() {
+        let tx = 42_000_002;
+        let parsed = Announcement::parse(&build_disconnect(tx)).unwrap();
+        assert_eq!(parsed.sent_at, tx);
+        assert_eq!(parsed.category, 4);
+        assert!(parsed.protected_body.is_none());
     }
 }

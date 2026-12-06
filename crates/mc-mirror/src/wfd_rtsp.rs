@@ -519,14 +519,38 @@ pub fn run_wfd_client(
 
     if let Some(sess) = session_id {
         let cseq = take_cseq(&mut next_cseq);
-        let _ = send_request(
+        if send_request(
             &mut tcp,
             "TEARDOWN",
             &presentation_url,
             cseq,
             &[("Session", &sess)],
             "",
-        );
+        )
+        .is_ok()
+        {
+            let teardown_deadline = Instant::now() + Duration::from_millis(500);
+            'teardown: while Instant::now() < teardown_deadline {
+                match tcp.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        reader.feed(&tmp[..n]);
+                        while let Ok(Some(item)) = reader.next_item() {
+                            if let IncomingItem::Rtsp(RtspMessage::Response { .. }) = item {
+                                break 'teardown;
+                            }
+                        }
+                    }
+                    Err(err)
+                        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = tcp.shutdown(std::net::Shutdown::Write);
     }
     Ok(())
 }
@@ -959,5 +983,170 @@ mod tests {
             Some(5000)
         );
         assert_eq!(parse_server_rtp_port("RTP/AVP/TCP;interleaved=0-1;"), None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn teardown_waits_for_200_response_before_closing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = RtspReader::new();
+            let mut buf = [0_u8; 4096];
+
+            // M1 OPTIONS
+            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+                .unwrap();
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                reader.feed(&buf[..n]);
+                let mut got_opt = false;
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "OPTIONS"
+                    {
+                        let cseq = headers.get("cseq").cloned().unwrap_or_default();
+                        sock.write_all(
+                            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes(),
+                        )
+                        .unwrap();
+                        got_opt = true;
+                    }
+                }
+                if got_opt {
+                    break;
+                }
+            }
+
+            // M3 + M5 trigger SETUP
+            sock.write_all(
+                b"GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: 39\r\n\r\nwfd_video_formats\r\nwfd_client_rtp_ports\r\n",
+            )
+            .unwrap();
+            let n = sock.read(&mut buf).unwrap();
+            reader.feed(&buf[..n]);
+            let _ = reader.next_item().unwrap();
+
+            let m5 = format!(
+                "wfd_presentation_URL: rtsp://127.0.0.1:{}/wfd1.0/streamid=0 none\r\nwfd_trigger_method: SETUP\r\n",
+                addr.port()
+            );
+            sock.write_all(
+                format!(
+                    "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{m5}",
+                    m5.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            let mut setup_cseq = None;
+            while setup_cseq.is_none() {
+                let n = sock.read(&mut buf).unwrap();
+                reader.feed(&buf[..n]);
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "SETUP"
+                    {
+                        setup_cseq = headers.get("cseq").cloned();
+                    }
+                }
+            }
+            sock.write_all(
+                format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: 998877;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n",
+                    setup_cseq.unwrap()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            let mut play_cseq = None;
+            while play_cseq.is_none() {
+                let n = sock.read(&mut buf).unwrap();
+                reader.feed(&buf[..n]);
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "PLAY"
+                    {
+                        play_cseq = headers.get("cseq").cloned();
+                    }
+                }
+            }
+            sock.write_all(
+                format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: 998877\r\n\r\n",
+                    play_cseq.unwrap()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            let mut teardown_cseq = None;
+            while teardown_cseq.is_none() {
+                let n = sock.read(&mut buf).unwrap();
+                assert!(n > 0, "client closed before TEARDOWN");
+                reader.feed(&buf[..n]);
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "TEARDOWN"
+                    {
+                        teardown_cseq = headers.get("cseq").cloned();
+                    }
+                }
+            }
+
+            // Delay TEARDOWN 200 OK slightly to confirm client waits for response instead of
+            // closing the socket immediately after writing TEARDOWN.
+            std::thread::sleep(Duration::from_millis(40));
+            let r_td = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: 998877\r\n\r\n",
+                teardown_cseq.unwrap()
+            );
+            let write_ok = sock.write_all(r_td.as_bytes()).is_ok();
+            let eof_after_resp = matches!(sock.read(&mut buf), Ok(0) | Err(_));
+            done_tx.send((write_ok, eof_after_resp)).unwrap();
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        run_wfd_client(
+            &WfdConfig {
+                server: addr,
+                connect_timeout: Duration::from_secs(3),
+                prefer_tcp_interleaved: true,
+                auth_key: None,
+            },
+            &stop,
+            |ev| {
+                if matches!(ev, WfdEvent::Playing { .. }) {
+                    stop_clone.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .expect("wfd client");
+
+        server_thread.join().expect("server thread");
+        let (write_ok, eof_after_resp) = done_rx.recv().expect("server report");
+        assert!(
+            write_ok,
+            "client dropped TCP before receiving TEARDOWN 200 OK"
+        );
+        assert!(
+            eof_after_resp,
+            "client did not shut down write side after TEARDOWN 200 OK"
+        );
     }
 }

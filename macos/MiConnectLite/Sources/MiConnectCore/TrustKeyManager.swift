@@ -167,6 +167,7 @@ public struct TrustKeyStore: Sendable {
         }
 
         let context = LAContext()
+        context.touchIDAuthenticationAllowableReuseDuration = 3
         var evalErr: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalErr) else {
             return .failure(.biometryUnavailable(evalErr?.localizedDescription ?? "Touch ID unavailable"))
