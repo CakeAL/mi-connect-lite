@@ -18,14 +18,16 @@ permissions:
 jobs:
   build:
     name: Build macOS (${{ matrix.arch }})
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
+            runner: xcode-27
             rust_target: aarch64-apple-darwin
           - arch: x86_64
+            runner: macos-26-intel
             rust_target: x86_64-apple-darwin
 
     steps:

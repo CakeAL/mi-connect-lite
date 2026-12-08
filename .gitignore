@@ -4,3 +4,4 @@
 .mcl-dev/
 macos/*/.build/
 macos/*/.swiftpm/
+/backup/
