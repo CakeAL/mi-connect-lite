@@ -1,0 +1,589 @@
+//! Root panel view: service switches, live log and the in-app QR login.
+//!
+//! UI pieces come from `crate::ui`; this module holds the state, the
+//! in-process service handle and the login flow wiring.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgb,
+};
+
+use crate::login::{self, LoginEvent, QrMatrix};
+use crate::service::{Service, ServiceEvent};
+use crate::settings::Settings;
+use crate::ui;
+
+/// Receiver state as the panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Status {
+    /// Not running.
+    Stopped,
+    /// Running and listening on the given port.
+    Running(u16),
+}
+
+/// Login screen state.
+#[derive(Debug, Clone)]
+enum LoginView {
+    /// No login in flight.
+    Idle,
+    /// QR code is on screen waiting for the phone.
+    Waiting {
+        /// Rasterised code.
+        matrix: QrMatrix,
+        /// Prompt from Passport.
+        tips: String,
+    },
+    /// Signed in.
+    Done(String),
+    /// Could not sign in.
+    Failed(String),
+}
+
+/// Panel view model.
+pub struct RootView {
+    appearance: gpui::WindowAppearance,
+    settings: Settings,
+    service: Service,
+    status: Status,
+    log: Vec<String>,
+    login: LoginView,
+    login_events: Arc<Mutex<Vec<(usize, LoginEvent)>>>,
+    login_generation: usize,
+    login_in_flight: bool,
+    account: bool,
+    /// Set while the pointer is over the close button (drives the white glyph).
+    close_hovered: bool,
+    /// Bumped every time the panel is revealed, so the fade-in replays.
+    reveal_epoch: usize,
+}
+
+impl RootView {
+    /// Builds the panel, starts the receiver if configured, and polls events.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = cx.window_appearance();
+        let settings = Settings::load();
+        let mut service = Service::new();
+        let mut log = Vec::new();
+        log.push("面板已就绪，点击开关启动互传接收".to_owned());
+        if settings.autostart_service {
+            match service.start(
+                &settings.device_name,
+                Settings::inbox_dir(),
+                settings.clipboard,
+            ) {
+                Ok(()) => log.push("正在启动互传接收服务…".to_owned()),
+                Err(error) => log.push(format!("启动失败：{error}")),
+            }
+        }
+        let view = Self {
+            appearance,
+            close_hovered: false,
+            reveal_epoch: 0,
+            settings,
+            service,
+            status: Status::Stopped,
+            log,
+            login: LoginView::Idle,
+            login_events: Arc::new(Mutex::new(Vec::new())),
+            login_generation: 0,
+            login_in_flight: false,
+            account: login::account_present(),
+        };
+
+        cx.observe_window_appearance(window, |this, _window, cx| {
+            this.appearance = cx.window_appearance();
+            cx.notify();
+        })
+        .detach();
+
+        view.spawn_poller(cx);
+        view
+    }
+
+    /// Background poll loop that folds worker events into the view.
+    fn spawn_poller(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(150)).await;
+                let _ = this.update(cx, |view, cx| {
+                    let mut changed = view.poll();
+                    if crate::tray::take_show_request() {
+                        // Position and size the window *before* it becomes
+                        // visible: showing it first paints one frame at the
+                        // creation position and then jumps (a visible flicker).
+                        crate::tray::position_panel_bottom_right();
+                        crate::tray::show_panel_via_existing();
+                        view.reveal_epoch = view.reveal_epoch.wrapping_add(1);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Folds pending worker events into the view; returns whether it changed.
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        for event in self.service.drain() {
+            changed = true;
+            match event {
+                ServiceEvent::Started { port } => {
+                    self.status = Status::Running(port);
+                    self.log.push(format!("服务已启动，UDP 端口 {port}"));
+                }
+                ServiceEvent::Stopped => {
+                    self.status = Status::Stopped;
+                    self.log.push("服务已停止".to_owned());
+                }
+                ServiceEvent::FileReceived { name, bytes } => {
+                    self.log.push(format!("已接收 {name}（{bytes} 字节）"));
+                }
+                ServiceEvent::PeerConnected { did } => {
+                    self.log.push(format!("设备已连接：{did}"));
+                }
+                ServiceEvent::Log(line) => self.log.push(line),
+            }
+        }
+        let events = self
+            .login_events
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for (generation, event) in events {
+            if generation != self.login_generation {
+                continue; // stale poll thread (cancelled / retried)
+            }
+            changed = true;
+            match event {
+                LoginEvent::Qr { matrix, tips } => {
+                    self.login = LoginView::Waiting { matrix, tips };
+                }
+                LoginEvent::Enrolling => {
+                    self.log.push("正在签发小米证书（Cert2/Cert3）…".to_owned());
+                }
+                LoginEvent::Done { user, did } => {
+                    self.login_in_flight = false;
+                    self.login = LoginView::Done(user.clone());
+                    self.account = true;
+                    self.log.push(format!("登录成功：{user}，设备号 {did}"));
+                    self.restart_service();
+                }
+                LoginEvent::Failed(error) => {
+                    self.login = LoginView::Failed(error.clone());
+                    self.login_in_flight = false;
+                    self.log.push(format!("登录失败：{error}"));
+                }
+            }
+        }
+        if self.log.len() > 200 {
+            let drop = self.log.len() - 200;
+            self.log.drain(0..drop);
+        }
+        changed
+    }
+
+    /// Starts the QR login worker (ignored while one is already running).
+    fn begin_login(&mut self) {
+        if self.login_in_flight {
+            return;
+        }
+        if let Ok(mut queue) = self.login_events.lock() {
+            queue.clear();
+        }
+        self.login_generation += 1;
+        self.login_in_flight = true;
+        self.login = LoginView::Idle;
+        login::start(
+            Arc::clone(&self.login_events),
+            self.login_generation,
+            Arc::new(|| {}),
+        );
+    }
+
+    /// Toggles the receiver.
+    fn toggle_service(&mut self) {
+        if self.service.is_running() {
+            self.service.stop();
+            self.status = Status::Stopped;
+            self.log.push("正在停止服务…".to_owned());
+        } else {
+            match self.service.start(
+                &self.settings.device_name,
+                Settings::inbox_dir(),
+                self.settings.clipboard,
+            ) {
+                Ok(()) => self.log.push("正在启动互传接收服务…".to_owned()),
+                Err(error) => self.log.push(format!("启动失败：{error}")),
+            }
+        }
+    }
+
+    /// Flips the clipboard switch and restarts the receiver.
+    fn toggle_clipboard(&mut self) {
+        self.settings.clipboard = !self.settings.clipboard;
+        self.settings.save();
+        self.log.push(format!(
+            "跨设备剪贴板已{}",
+            if self.settings.clipboard {
+                "开启"
+            } else {
+                "关闭"
+            }
+        ));
+        self.restart_service();
+    }
+
+    /// Restarts the receiver so fresh settings take effect.
+    fn restart_service(&mut self) {
+        if self.service.is_running() {
+            self.service.stop();
+        }
+        if let Err(error) = self.service.start(
+            &self.settings.device_name,
+            Settings::inbox_dir(),
+            self.settings.clipboard,
+        ) {
+            self.log.push(format!("服务重启失败：{error}"));
+        }
+    }
+
+    /// Opens the inbox folder in Explorer.
+    fn open_inbox(&mut self) {
+        let dir = Settings::inbox_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    /// The shared titlebar strip (from `ui`), fed with live status.
+    fn render_titlebar(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let status = match self.status {
+            Status::Running(port) => format!("运行中 · UDP {port}"),
+            Status::Stopped => "未运行".to_owned(),
+        };
+        let running = self.service.is_running();
+
+        let on_close_hover = cx.listener(|this, hovered: &bool, _window, cx| {
+            if this.close_hovered != *hovered {
+                this.close_hovered = *hovered;
+                cx.notify();
+            }
+        });
+        ui::titlebar(&status, running, p, self.close_hovered, on_close_hover)
+    }
+
+    /// Renders the QR waiting screen.
+    fn render_login(
+        &self,
+        p: &ui::Palette,
+        matrix: &QrMatrix,
+        tips: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let cell = px(4.);
+        let rows: Vec<_> = (0..matrix.width)
+            .map(|y| {
+                let row: Vec<_> = (0..matrix.width)
+                    .map(|x| {
+                        div()
+                            .w(cell)
+                            .h(cell)
+                            .flex_shrink_0()
+                            .bg(rgb(if matrix.row(y)[x] { 0x000000 } else { 0xffffff }))
+                    })
+                    .collect();
+                div().flex().flex_row().children(row)
+            })
+            .collect();
+        let cancel = cx.listener(|this, _, _window, cx| {
+            this.login_generation += 1; // stale poll results are dropped
+            this.login_in_flight = false;
+            this.login = LoginView::Idle;
+            cx.notify();
+        });
+
+        div()
+            .size_full()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
+            .flex()
+            .flex_col()
+            .child(self.render_titlebar(p, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .pt(px(8.))
+                    .child(
+                        div()
+                            .p(px(6.))
+                            .rounded(px(8.))
+                            .bg(rgb(p.qr_card))
+                            .flex()
+                            .flex_col()
+                            .children(rows)
+                            .with_animation(
+                                ("qr-card", self.login_generation),
+                                Animation::new(Duration::from_millis(220))
+                                    .with_easing(ease_out_quint()),
+                                |el, delta| el.opacity(delta),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .max_w(px(300.))
+                            .child(tips.to_owned()),
+                    )
+                    .child(ui::step_list(
+                        &[
+                            "打开手机「设置 → 小米账号」",
+                            "点右上角「扫一扫」",
+                            "扫描本窗口的二维码",
+                            "手机点「确认登录」",
+                        ],
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child("等待手机确认…")
+                            .with_animation(
+                                ("qr-waiting", self.login_generation),
+                                Animation::new(Duration::from_millis(1400))
+                                    .repeat()
+                                    .with_easing(gpui::ease_in_out),
+                                |el, delta| {
+                                    // Triangle wave: fade out and back in.
+                                    let pulse = 1.0 - (2.0 * delta - 1.0).abs();
+                                    el.opacity(0.35 + 0.65 * pulse)
+                                },
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .pb(px(14.))
+                    .flex()
+                    .flex_row()
+                    .child(ui::button(
+                        "cancel-login",
+                        "取消登录",
+                        &ui::secondary_button_style(p),
+                        cancel,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// A settings-style row with a switch on the right.
+    fn switch_row(
+        &self,
+        id: &'static str,
+        title: &str,
+        subtitle: &str,
+        on: bool,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let svc = id == "svc-row";
+        let on_toggle = cx.listener(move |this, _, _window, cx| {
+            if svc {
+                this.toggle_service();
+            } else {
+                this.toggle_clipboard();
+            }
+            cx.notify();
+        });
+        let _ = on;
+        ui::switch_row(id, title, subtitle, on, p, on_toggle)
+    }
+
+    /// Renders the log card.
+    fn render_log_card(&self, p: &ui::Palette) -> gpui::AnyElement {
+        let log_lines: Vec<_> = self
+            .log
+            .iter()
+            .rev()
+            .take(9)
+            .rev()
+            .map(|line| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.log_text))
+                    .child(line.clone())
+            })
+            .collect();
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .rounded(px(8.))
+            .bg(rgb(p.surface))
+            .border_1()
+            .border_color(rgb(p.border))
+            .p(px(10.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .children(log_lines)
+            .into_any_element()
+    }
+
+    /// Main panel layout.
+    fn render_panel(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let login_note = match &self.login {
+            LoginView::Done(user) => format!("已登录 {user}"),
+            LoginView::Failed(error) => format!("登录失败：{error}"),
+            _ if self.account => "已登录小米账号".to_owned(),
+            _ => "未登录（仅支持陌生设备确认接收）".to_owned(),
+        };
+        let login_click = cx.listener(|this, _, _window, cx| {
+            this.begin_login();
+            cx.notify();
+        });
+        let inbox_click_card = cx.listener(|this, _, _window, cx| {
+            this.open_inbox();
+            cx.notify();
+        });
+        let inbox_click_footer = cx.listener(|this, _, _window, cx| {
+            this.open_inbox();
+            cx.notify();
+        });
+
+        div()
+            .size_full()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .p(px(14.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .rounded(px(8.))
+                    .bg(rgb(p.surface))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.switch_row(
+                        "svc-row",
+                        "互传接收服务",
+                        "手机通过小米互传发送文件到本机",
+                        self.service.is_running(),
+                        p,
+                        cx,
+                    ))
+                    .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
+                    .child(self.switch_row(
+                        "clip-row",
+                        "跨设备剪贴板",
+                        "与同账号设备双向同步剪贴板",
+                        self.settings.clipboard,
+                        p,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(rgb(p.muted)).child(
+                                "接收目录：".to_owned() + &Settings::inbox_dir().to_string_lossy(),
+                            ))
+                            .child(
+                                div()
+                                    .id("inbox")
+                                    .text_xs()
+                                    .text_color(rgb(p.link))
+                                    .cursor_pointer()
+                                    .on_click(inbox_click_card)
+                                    .child("打开"),
+                            ),
+                    ),
+            )
+            .child(self.render_log_card(p))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(ui::button(
+                        "login",
+                        "扫码登录小米账号",
+                        &ui::primary_button_style(p),
+                        login_click,
+                    ))
+                    .child(ui::button(
+                        "inbox-btn",
+                        "打开接收目录",
+                        &ui::secondary_button_style(p),
+                        inbox_click_footer,
+                    )),
+            )
+            .child(div().text_xs().text_color(rgb(p.muted)).child(login_note))
+            .into_any_element()
+    }
+}
+impl Render for RootView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ui::palette(self.appearance);
+        // Track the pointer over the whole window, titlebar included: the close
+        // button paints its white glyph from this position, and gpui hover
+        // refinements do not cascade colour into child text runs.
+        // Keep the panel at its design size: Aero Snap (dragging the titlebar
+        // to a screen edge) can leave the window stretched, and Win32-side
+        // SetWindowPos does not always make gpui re-lay out the content.
+        let design = gpui::size(px(ui::PANEL_W), px(ui::PANEL_H));
+        if _window.bounds().size != design {
+            _window.resize(design);
+        }
+
+        if let LoginView::Waiting { matrix, tips } = &self.login {
+            let matrix = matrix.clone();
+            let tips = tips.clone();
+            return self.render_login(p, &matrix, &tips, cx);
+        }
+
+        let epoch = self.reveal_epoch;
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.bg))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_titlebar(p, cx))
+                    .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
+                    .child(self.render_panel(p, cx))
+                    .with_animation(
+                        ("panel-reveal", epoch),
+                        Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
+                        |el, delta| {
+                            // Fade and rise slightly; the outer div keeps the
+                            // window background opaque throughout.
+                            el.opacity(delta).mb(px(-6.0 * (1.0 - delta)))
+                        },
+                    ),
+            )
+            .into_any_element()
+    }
+}

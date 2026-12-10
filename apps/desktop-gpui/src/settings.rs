@@ -1,0 +1,65 @@
+//! Persisted user preferences for the desktop shell.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// User preferences stored as JSON under the roaming app-data directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Name advertised over mDNS and shown in Xiaomi Share.
+    pub device_name: String,
+    /// Whether the cross-device clipboard channel is served.
+    pub clipboard: bool,
+    /// Whether the receiver starts with the shell.
+    pub autostart_service: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device_name: "MiConnectLite-Windows".to_owned(),
+            clipboard: true,
+            autostart_service: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Path of the settings file under the roaming app-data directory.
+    #[must_use]
+    pub fn path() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
+        base.join("MiConnectLite").join("settings.json")
+    }
+
+    /// Loads the settings, falling back to defaults on any error.
+    #[must_use]
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Writes the settings back to disk, ignoring failures.
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    /// Directory received files are published to.
+    #[must_use]
+    pub fn inbox_dir() -> PathBuf {
+        std::env::var_os("USERPROFILE")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("Downloads")
+            .join("MiConnect")
+    }
+}

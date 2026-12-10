@@ -1,0 +1,401 @@
+//! Win32 notification-area icon for the GPUI shell.
+//!
+//! The tray owns a hidden message window on its own thread. Left click
+//! raises the GPUI panel window, right click opens a small menu with an
+//! exit entry that posts WM_CLOSE so the receiver winds down gracefully.
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, HICON, IMAGE_ICON, IsWindowVisible, LR_LOADFROMFILE, LoadImageW,
+    MENU_ITEM_FLAGS, PostMessageW, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS,
+    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+/// Set when the tray menu asks the app to exit; the close interceptor then
+/// lets the window go instead of hiding it.
+pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Process id of the shell, captured at startup so the tray callback can
+/// restrict its window search to this process.
+static MAIN_PID: OnceLock<u32> = OnceLock::new();
+
+/// Window handle of the panel, stored as an isize because HWND is !Send.
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Window class of the GPUI panel window.
+const PANEL_CLASS: &str = "Zed::Window";
+/// Window title of the GPUI panel window.
+const PANEL_TITLE: &str = "MiConnect Lite";
+/// Base message id for tray callback events.
+const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+/// Menu command: show the panel.
+const CMD_SHOW: usize = 1;
+/// Menu command: quit the app.
+const CMD_QUIT: usize = 2;
+
+/// Whether the tray menu asked for an exit.
+#[must_use]
+pub fn quit_requested() -> bool {
+    QUIT_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Starts the tray icon thread.
+pub fn start() -> Result<(), String> {
+    let _ = MAIN_PID.set(std::process::id());
+    let icon_path = write_icon_file()?;
+    std::thread::Builder::new()
+        .name("mcl-tray".to_owned())
+        .spawn(move || tray_thread(icon_path))
+        .map_err(|error| format!("无法启动托盘线程：{error}"))?;
+    Ok(())
+}
+
+/// Tray thread body: register the class, add the icon, pump messages.
+fn tray_thread(icon_path: PathBuf) {
+    eprintln!("[tray] 线程已启动");
+    unsafe {
+        let class_name = w!("MclTrayHost");
+        let hinstance = HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW failed").0);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_wndproc),
+            lpszClassName: class_name,
+            hInstance: hinstance,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("MclTrayHost"),
+            WINDOW_STYLE(0),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .expect("CreateWindowExW for tray host");
+
+        let hicon = LoadImageW(
+            None,
+            PCWSTR(to_wide(&icon_path.to_string_lossy()).as_ptr()),
+            IMAGE_ICON,
+            32,
+            32,
+            LR_LOADFROMFILE,
+        )
+        .unwrap_or_default();
+
+        let mut tips = [0_u16; 128];
+        for (slot, unit) in tips.iter_mut().zip("MiConnect Lite".encode_utf16()) {
+            *slot = unit;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0),
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: HICON(hicon.0),
+            szTip: tips,
+            ..Default::default()
+        };
+        let added = Shell_NotifyIconW(NIM_ADD, &nid);
+        eprintln!("[tray] Shell_NotifyIconW = {:?}", added);
+        if !added.as_bool() {
+            eprintln!("<- 托盘图标注册失败");
+            return;
+        }
+        eprintln!("[tray] 图标已注册");
+
+        let mut msg = Default::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+/// The tray host window procedure.
+unsafe extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_TRAY_CALLBACK {
+        match (lparam.0 & 0xFFFF) as u32 {
+            WM_LBUTTONUP => {
+                eprintln!("[tray] 左键消息到达");
+                toggle_panel();
+            }
+            WM_RBUTTONUP => unsafe { show_menu(hwnd) },
+            _ => {}
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Requests the gpui main loop to reveal the panel.
+///
+/// The poll loop positions the window first and only then shows it, so the
+/// panel never paints a frame at its creation position before moving.
+fn show_panel() {
+    SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Consumes a pending show request (polled from the gpui main loop).
+pub fn take_show_request() -> bool {
+    SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Left click toggles: visible panels hide, hidden ones show.
+fn toggle_panel() {
+    let Some(hwnd) = find_panel_hwnd() else {
+        eprintln!("[tray] toggle: find_panel_hwnd = None");
+        return;
+    };
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            eprintln!("[tray] toggle: hidden");
+        } else {
+            eprintln!("[tray] toggle: requesting show");
+            show_panel();
+        }
+    }
+}
+
+/// Hides the panel window (used by the close interceptor).
+pub fn hide_panel() {
+    if let Some(hwnd) = find_panel_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Resting position of the panel in DIPs: bottom-right of the primary work
+/// area, leaving a small margin so it sits just above the tray.
+///
+/// Uses the work area rather than the full display bounds so the panel never
+/// hides behind the taskbar, and the system DPI so the result is in the same
+/// logical coordinate space the window is created in.
+#[must_use]
+pub fn panel_origin_dips() -> Option<(f32, f32)> {
+    unsafe {
+        let mut area = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut area as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if !ok.is_ok() {
+            return None;
+        }
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32;
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        let width = 380.0 * scale;
+        let height = 560.0 * scale;
+        let x = (area.right as f32 - width - 12.0) / scale;
+        let y = (area.bottom as f32 - height - 12.0) / scale;
+        Some((x, y))
+    }
+}
+
+/// Moves the panel to the bottom-right corner of the primary work area,
+/// i.e. right above the tray where the user clicked it, and resets it to
+/// the design size (380x560 DIP) at the window DPI — undoing any Aero Snap
+/// maximize or manual resize that happened while dragging the titlebar.
+pub fn position_panel_bottom_right() {
+    let Some(hwnd) = find_panel_hwnd() else {
+        return;
+    };
+    unsafe {
+        let mut area = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut area as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if !ok.is_ok() {
+            eprintln!("[pos] SystemParametersInfoW 失败");
+            return;
+        }
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        let width = (380.0 * scale) as i32;
+        let height = (560.0 * scale) as i32;
+        let x = area.right - width - 12;
+        let y = area.bottom - height - 12;
+        eprintln!(
+            "[pos] work={}-{} rect={}x{} -> 移动到 {},{}",
+            area.right, area.bottom, width, height, x, y
+        );
+        eprintln!("[pos] v2 resize to {}x{} (cx/cy 参数已传)", width, height);
+        let moved = SetWindowPos(
+            hwnd,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+            x,
+            y,
+            height,
+            width,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+        );
+        eprintln!("[pos] SetWindowPos = {}", moved.is_ok());
+    }
+}
+
+/// Right-click menu at the cursor.
+unsafe fn show_menu(tray_hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap_or_default();
+        if menu.is_invalid() {
+            return;
+        }
+        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHOW, w!("显示面板"));
+        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_QUIT, w!("退出"));
+
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(tray_hwnd);
+        let flags = TRACK_POPUP_MENU_FLAGS(TPM_RETURNCMD.0 | TPM_BOTTOMALIGN.0 | TPM_RIGHTALIGN.0);
+        let chosen = TrackPopupMenuEx(menu, flags.0, point.x, point.y, tray_hwnd, None);
+        let _ = DestroyMenu(menu);
+
+        match if chosen.as_bool() { chosen.0 } else { 0 } as usize {
+            CMD_SHOW => show_panel(),
+            CMD_QUIT => {
+                QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                if let Some(hwnd) = find_panel_hwnd() {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                let tid = find_panel_thread();
+                if let Some(tid) = tid {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The GPUI panel window handle, if it exists right now.
+///
+/// Re-enumerates on every call so a recreated window is always found.
+#[must_use]
+pub fn find_panel_hwnd() -> Option<HWND> {
+    PANEL_HWND.store(0, Ordering::SeqCst);
+    unsafe {
+        let _ = EnumWindows(Some(enumerate_panel), LPARAM(0));
+    }
+    let ptr = PANEL_HWND.load(Ordering::SeqCst);
+    if ptr == 0 {
+        None
+    } else {
+        Some(HWND(ptr as *mut core::ffi::c_void))
+    }
+}
+
+/// The thread id that owns the panel window (the GPUI main thread).
+fn find_panel_thread() -> Option<u32> {
+    find_panel_hwnd().map(|hwnd| unsafe { GetWindowThreadProcessId(hwnd, None) })
+}
+
+/// Second-instance path: search all processes for the panel and raise it.
+pub fn show_panel_via_existing() {
+    SHOW_ANY.store(true, Ordering::SeqCst);
+    unsafe {
+        let _ = EnumWindows(Some(enumerate_panel), LPARAM(0));
+    }
+    SHOW_ANY.store(false, Ordering::SeqCst);
+}
+
+static SHOW_ANY: AtomicBool = AtomicBool::new(false);
+
+/// EnumWindows callback: match panel class + title (+ this process unless
+/// scanning for a second-instance raise).
+unsafe extern "system" fn enumerate_panel(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if !SHOW_ANY.load(Ordering::SeqCst) {
+        let Some(target) = MAIN_PID.get() else {
+            return BOOL(1);
+        };
+        if pid != *target {
+            return BOOL(1);
+        }
+    }
+    let mut class = [0_u16; 64];
+    let class_len =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
+    let class = String::from_utf16_lossy(&class[..class_len.max(0) as usize]);
+    if class != PANEL_CLASS {
+        return BOOL(1);
+    }
+    let mut title = [0_u16; 128];
+    let title_len =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut title) };
+    let title = String::from_utf16_lossy(&title[..title_len.max(0) as usize]);
+    if title != PANEL_TITLE {
+        return BOOL(1);
+    }
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+    }
+    if (rect.right - rect.left) < 100 {
+        return BOOL(1);
+    }
+    if SHOW_ANY.load(Ordering::SeqCst) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    } else {
+        PANEL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    }
+    BOOL(0)
+}
+
+/// Writes the embedded icon to the settings directory for LoadImage.
+fn write_icon_file() -> Result<PathBuf, String> {
+    const ICON: &[u8] = include_bytes!("../assets/icon.ico");
+    let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let dir = base.join("MiConnectLite");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建数据目录：{error}"))?;
+    let path = dir.join("icon.ico");
+    std::fs::write(&path, ICON).map_err(|error| format!("无法写入图标：{error}"))?;
+    Ok(path)
+}
+
+/// UTF-16 helper for Win32 string parameters.
+fn to_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}

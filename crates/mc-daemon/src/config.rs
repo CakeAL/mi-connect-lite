@@ -153,11 +153,14 @@ impl Default for Hyperconnect {
 }
 
 impl Config {
-    /// `~/.config/mcl/config.toml`.
+    /// `~/.config/mcl/config.toml` on macOS and Unix, `%APPDATA%\mcl\config.toml`
+    /// on Windows.
     #[must_use]
     pub fn default_path() -> PathBuf {
-        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        home.join(".config").join("mcl").join("config.toml")
+        if let Some(base) = std::env::var_os("APPDATA") {
+            return PathBuf::from(base).join("mcl").join("config.toml");
+        }
+        home_dir().join(".config").join("mcl").join("config.toml")
     }
 
     /// Loads the configuration, falling back to defaults when the file is absent.
@@ -241,18 +244,27 @@ impl Config {
     }
 }
 
-/// Expands a leading `~` to `$HOME`.
+/// The user's home directory (`$HOME`, falling back to `%USERPROFILE%` on
+/// Windows), or the current directory when it is unknown.
+#[must_use]
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Expands a leading `~` to the home directory.
 #[must_use]
 pub fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
+        if std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some() {
+            return home_dir().join(rest);
         }
     }
-    if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home);
-        }
+    if path == "~"
+        && (std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some())
+    {
+        return home_dir();
     }
     PathBuf::from(path)
 }

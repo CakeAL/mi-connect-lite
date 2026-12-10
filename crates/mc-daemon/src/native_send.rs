@@ -17,7 +17,7 @@ use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as SERVICE_CLIPBOARD,
     decode_message_center_clipboard, encode_message_center_clipboard,
 };
-use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
+use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::browser::Browser;
 use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataClient};
@@ -701,7 +701,7 @@ pub fn sync_clipboard_with_events(
     stop: &AtomicBool,
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bridge = ClipboardBridge::new(options.identity.to_text(), MacPasteboard::new())?;
+    let bridge = ClipboardBridge::new(options.identity.to_text(), SystemPasteboard::new())?;
     sync_clipboard_with_bridge_and_events(options, bridge, stop, on_event)
 }
 

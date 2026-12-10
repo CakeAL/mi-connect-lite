@@ -612,7 +612,9 @@ pub struct QrLoginParams {
 pub struct QrLoginSession {
     /// URL encoded inside the QR code (`https://*.account.xiaomi.com/longPolling/login?...`).
     pub login_url: String,
-    /// Direct PNG QR image URL rendered by Xiaomi Passport.
+    /// Phone-side QR payload (`.../pass/qr/login?ticket=...`): the URL the
+    /// phone must open to reach the confirmation prompt. (Named after the
+    /// server's `qr` JSON key.)
     pub qr_image_url: String,
     /// Long-polling endpoint that resolves once the user scans and confirms.
     pub lp_url: String,
@@ -928,5 +930,67 @@ mod qr_tests {
         let id = generate_passport_device_id();
         assert!(id.starts_with("wb_"));
         assert_eq!(id.len(), 35);
+    }
+}
+/// Manual diagnosis for the QR login transport chain. Run with:
+///
+/// ```text
+/// cargo test -p mc-identity -- --ignored --nocapture qr_flow_probe
+/// ```
+///
+/// It prints the three URLs Xiaomi hands back and what each one answers, so
+/// a broken step (session creation / QR payload / long-poll) is obvious.
+#[cfg(test)]
+mod qr_probe_tests {
+    use super::*;
+
+    const UA: &str = "HyperConnect/1.0";
+
+    #[test]
+    #[ignore = "requires internet access to account.xiaomi.com"]
+    fn qr_flow_probe() {
+        let session = start_qr_login(PASSPORT_ORIGIN, crate::tokens::SID_LYRA, UA)
+            .expect("Passport must issue a QR session");
+        println!("login_url  = {}", session.login_url);
+        println!("qr_page    = {}", session.qr_image_url);
+        println!("lp_url     = {}", session.lp_url);
+        println!("tips       = {}", session.qr_tips);
+
+        // The QR payload is what the phone's account scanner consumes. A
+        // browsable reply means it is a web page, not a scan target.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .user_agent(UA)
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build()
+            .into();
+        match agent.get(&session.login_url).call() {
+            Ok(response) => {
+                let mime = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("?")
+                    .to_owned();
+                let body = response.into_body().read_to_string().unwrap_or_default();
+                println!("QR payload -> {mime}, {} bytes", body.len());
+            }
+            Err(error) => println!("QR payload -> {error}"),
+        }
+
+        // The long-poll only resolves after the phone confirms, so a timeout
+        // here is the expected result for an unconfirmed session.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .user_agent(UA)
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .into();
+        match agent.get(&session.lp_url).call() {
+            Ok(response) => {
+                let body = response.into_body().read_to_string().unwrap_or_default();
+                let head: String = body.chars().take(200).collect();
+                println!("long-poll -> {} bytes: {head}", body.len());
+            }
+            Err(error) => println!("long-poll -> {error} (expected before confirmation)"),
+        }
     }
 }

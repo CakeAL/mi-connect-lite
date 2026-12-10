@@ -31,6 +31,9 @@
 ## 3. 仓库结构与 Crate 职责
 
 ```text
+apps/desktop-gpui/  GPUI 纯 Rust Windows 托盘壳（进程内驱动协议栈，浅深双主题，
+                    内嵌扫码登录 + Cert 签发闭环；构建见其 README 与 build.ps1）
+
 crates/
   mc-proto/         纯 wire 编解码：mDNS AppData、KCP、Hello/Keepalive、Kind-17/41、
                     ChannelFrame、Express TLV、FileSendProtocol Protobuf
@@ -42,6 +45,10 @@ crates/
   mc-clipboard/     dist_clipboard BroadcastCodec / MimeMapper 与零 unsafe macOS 剪贴板桥接
   mc-ble/           CoreBluetooth 广播扫描辅助
   mc-daemon/        mcl 唯一可执行文件（CLI、native-serve/send/clipboard、receive-probe、launchd）
+
+tools/
+  windows/setup-firewall.ps1   Windows 网络放行（专用网络切换 + 防火墙规则，
+                               需管理员运行一次）
 
 ```
 
@@ -91,6 +98,21 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --release --locked -p mc-daemon
 ```
+
+Windows 上可用一键门禁（额外覆盖 `apps/desktop-gpui` 独立 workspace 的
+fmt/clippy/test）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File gate.ps1
+```
+
+### Windows 构建约定
+
+- GPUI 壳的构建**必须**走 `apps/desktop-gpui/build.ps1`（初始化 MSVC 环境、
+  固定产物到 ASCII 路径 `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编）。
+- `build.ps1` 支持 `-Release` / `-Test` / `-Clean` 开关。
+- PowerShell 脚本必须以 **UTF-8 BOM** 保存，且 `param()` 块内最后一项不得带
+  尾逗号，注释中避免出现花括号（PowerShell 5.1 解析器限制）。
 
 > 说明：在 macOS 本地网络隐私受限的测试进程中，向 `224.0.0.251:5353` 发送 mDNS 多播可能返回 `EHOSTUNREACH`（Errno 65）；涉及真实局域网多播的测试需像 `mc-discovery/src/browser.rs` 那样兼容受限宿主环境，而核心协议与双端收发测试应通过本地 `127.0.0.1:0` 真实 Socket 闭环验证。
 
