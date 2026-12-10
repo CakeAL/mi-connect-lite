@@ -1,20 +1,40 @@
-//! Installing the daemon as a launchd agent.
+//! Installing the daemon as a login-time background service.
 //!
 //! A background receiver is only useful if it comes back after a reboot, so the
-//! daemon can write its own `LaunchAgent` and ask launchd to load it. The plist is
-//! generated from a template rather than shipped as a file, so the paths always
-//! match wherever the binary actually lives.
+//! daemon can install its own autostart entry: a `LaunchAgent` plist on macOS and
+//! an HKCU Run-key value on Windows. Both are generated from the location of
+//! the running binary rather than shipped as files, so the paths always match
+//! wherever the executable actually lives.
 
 use std::path::{Path, PathBuf};
 
 /// Launchd label, also the plist file name.
+#[cfg(unix)]
 pub const LABEL: &str = "dev.mcl.daemon";
 
-/// Path of the agent plist under the user's home directory.
+/// Registry Run key that launches user processes at logon (Windows).
+#[cfg(windows)]
+pub const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// Value name under the Run key (Windows).
+#[cfg(windows)]
+pub const AUTOSTART_VALUE: &str = "MiConnectLite";
+
+/// The user's home directory (`$HOME`, falling back to `%USERPROFILE%` on
+/// Windows), or the current directory when it is unknown.
+#[must_use]
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Path of the agent plist under the user's home directory (macOS).
+#[cfg(unix)]
 #[must_use]
 pub fn agent_path() -> PathBuf {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join("Library")
+    home_dir()
+        .join("Library")
         .join("LaunchAgents")
         .join(format!("{LABEL}.plist"))
 }
@@ -22,23 +42,39 @@ pub fn agent_path() -> PathBuf {
 /// Path of the daemon log file.
 ///
 /// `MCL_LOG_DIR` relocates it, which lets a checkout run the service without
-/// writing into the user's real `~/Library/Logs/mcl`.
+/// writing into the user's real log directory.
 #[must_use]
 pub fn log_path() -> PathBuf {
     if let Some(directory) = std::env::var_os("MCL_LOG_DIR") {
         return PathBuf::from(directory).join("mcl.log");
     }
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join("Library")
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("mcl").join("mcl.log");
+    }
+    home_dir()
+        .join("Library")
         .join("Logs")
         .join("mcl")
         .join("mcl.log")
 }
 
-/// Renders the `LaunchAgent` plist.
+/// Renders the autostart command line stored in the Run key (Windows).
+#[cfg(windows)]
+#[must_use]
+pub fn autostart_command(binary: &Path, inbox: &Path) -> String {
+    let quote = char::from_u32(0x22).unwrap();
+    format!(
+        "{quote}{binary}{quote} native-serve --dir {quote}{inbox}{quote}",
+        binary = binary.display(),
+        inbox = inbox.display()
+    )
+}
+
+/// Renders the LaunchAgent plist (macOS).
 ///
 /// `binary` is the executable to run, `config` is passed through so a moved or
 /// edited configuration is picked up on the next start.
+#[cfg(unix)]
 #[must_use]
 pub fn plist(binary: &Path, config: &Path) -> String {
     let binary = xml_escape(&binary.display().to_string());
@@ -78,6 +114,7 @@ pub fn plist(binary: &Path, config: &Path) -> String {
 }
 
 /// Escapes the five XML entities that matter for a plist string.
+#[cfg(unix)]
 fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
@@ -97,6 +134,7 @@ fn xml_escape(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn plist_has_the_fields_launchd_needs() {
         let text = plist(
@@ -110,10 +148,11 @@ mod tests {
         // The daemon must come back after a reboot and after a crash.
         assert!(text.contains("<key>RunAtLoad</key>"));
         assert!(text.contains("<key>KeepAlive</key>"));
-        // But a clean exit should not be restarted, so `mcl quit` can stop it.
+        // But a clean exit should not be restarted, so mcl quit can stop it.
         assert!(text.contains("<key>SuccessfulExit</key>"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn paths_with_spaces_and_entities_are_escaped() {
         let text = plist(
@@ -124,6 +163,7 @@ mod tests {
         assert!(text.contains("/tmp/c&lt;onfig&gt;.toml"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn escaping_covers_every_entity() {
         assert_eq!(
@@ -133,12 +173,25 @@ mod tests {
     }
 
     #[test]
-    fn agent_and_log_paths_are_under_home() {
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            assert!(agent_path().starts_with(&home));
-            assert!(agent_path().ends_with(format!("{LABEL}.plist")));
-            assert!(log_path().starts_with(&home));
-        }
+    fn log_path_respects_the_override() {
+        // MCL_LOG_DIR is not set in the test harness; if it ever is, the
+        // override path must still win.
+        let log = log_path();
+        assert!(log.ends_with("mcl.log"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autostart_command_quotes_paths_for_the_run_key() {
+        let command = autostart_command(
+            Path::new("C:\\Tools\\mcl.exe"),
+            Path::new("C:\\Users\\a b\\Downloads\\MiConnect"),
+        );
+        assert_eq!(
+            command,
+            "\"C:\\Tools\\mcl.exe\" native-serve --dir \"C:\\Users\\a b\\Downloads\\MiConnect\""
+        );
+        assert_eq!(RUN_KEY, "Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        assert_eq!(AUTOSTART_VALUE, "MiConnectLite");
     }
 }

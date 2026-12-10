@@ -160,8 +160,12 @@ pub fn txt_record(name: Name, txt: &TxtRecord, ttl: u32) -> Record {
         .into_iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    let borrowed: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
-    Record::from_rdata(name, ttl, RData::TXT(TXT::from_bytes(borrowed)))
+    // hickory 0.26 deprecates both TXT constructors while shipping no
+    // replacement (try_new/try_from arrive in a later release); silence the
+    // lint until the dependency upgrade provides one.
+    #[allow(deprecated)]
+    let txt = TXT::new(owned);
+    Record::from_rdata(name, ttl, RData::TXT(txt))
 }
 
 /// Builds the PTR record that says "this instance publishes the lyra service".

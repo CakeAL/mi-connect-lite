@@ -14,7 +14,7 @@ use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as CLIPBOARD_SERVICE,
     decode_message_center_clipboard, encode_message_center_clipboard,
 };
-use mc_clipboard::pasteboard::{MacPasteboard, NoopPasteboard, Pasteboard};
+use mc_clipboard::pasteboard::{NoopPasteboard, Pasteboard, SystemPasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::responder::Responder;
 use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
@@ -307,7 +307,7 @@ pub fn run_with_stop_and_commands(
         let mut bridge = if options.clipboard {
             Some(ClipboardBridge::new(
                 options.identity.to_text(),
-                MacPasteboard::new(),
+                SystemPasteboard::new(),
             )?)
         } else {
             None
@@ -349,7 +349,7 @@ pub(crate) fn run_udp_loop(
     options: &ReceiveOptions<'_>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
-    run_udp_loop_with_clipboard::<MacPasteboard>(socket, responder, options, None, stop)
+    run_udp_loop_with_clipboard::<SystemPasteboard>(socket, responder, options, None, stop)
 }
 
 #[cfg(test)]
@@ -2834,7 +2834,7 @@ mod tests {
                     Ok((n, _)) => {
                         let incoming = link.endpoint.receive(&buf[..n], *now).unwrap();
                         for msg in incoming {
-                            link.handle_message::<MacPasteboard>(
+                            link.handle_message::<SystemPasteboard>(
                                 &mac_sock,
                                 *now,
                                 &msg,
@@ -2973,7 +2973,7 @@ mod tests {
                 .unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            link.poll_channel_socket::<MacPasteboard>(*now, &mut trust_state, None, None);
+            link.poll_channel_socket::<SystemPasteboard>(*now, &mut trust_state, None, None);
             let mut out = Vec::new();
             loop {
                 match phone_ch_sock.recv_from(&mut buf) {
@@ -3190,7 +3190,7 @@ mod tests {
             *now += 10;
             for dgram in phone_ep.send_datagrams(payload, *now).unwrap() {
                 for msg in link.endpoint.receive(&dgram, *now).unwrap() {
-                    link.handle_message::<MacPasteboard>(
+                    link.handle_message::<SystemPasteboard>(
                         &mac_sock,
                         *now,
                         &msg,

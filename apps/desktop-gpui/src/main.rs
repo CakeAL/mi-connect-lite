@@ -1,0 +1,99 @@
+//! MiConnect Lite - Windows desktop shell built on GPUI.
+//!
+//! The shell drives the pure-Rust Lyra protocol stack in-process: the receiver
+//! runs on a worker thread, the QR login runs on another, and every control is
+//! rendered by GPUI with no WebView, no XAML and no child process. A Win32
+//! tray icon keeps the shell resident; closing the panel hides it.
+
+mod app;
+mod login;
+mod service;
+mod settings;
+mod tray;
+mod ui;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use app::RootView;
+use gpui::{
+    App, AppContext, Application, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
+};
+
+/// Set while a graceful quit is in progress.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Named mutex guard: a second launch activates the existing panel instead.
+struct SingleInstance(#[allow(dead_code)] windows::Win32::Foundation::HANDLE);
+
+impl SingleInstance {
+    /// Creates the mutex; returns None when another instance already holds it.
+    fn acquire() -> Option<Self> {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::core::w;
+        // GetLastError is only meaningful right after the call, and a stale
+        // ERROR_ALREADY_ERRORS from earlier APIs would misread as "already
+        // running" — reset it before creating.
+        unsafe { SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
+        let handle = unsafe { CreateMutexW(None, false, w!("MiConnectLiteSingleInstance")).ok()? };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        Some(Self(handle))
+    }
+}
+
+/// Handle to the panel window, shared with the tray thread via the poller.
+static PANEL_HANDLE: std::sync::OnceLock<gpui::WindowHandle<app::RootView>> =
+    std::sync::OnceLock::new();
+
+fn main() {
+    // Second instance: raise the existing panel and leave.
+    if SingleInstance::acquire().is_none() {
+        tray::hide_panel();
+        tray::show_panel_via_existing();
+        return;
+    }
+
+    Application::new().run(|cx: &mut App| {
+        // Create the panel already at its resting place (bottom-right of the
+        // work area) so the very first show does not jump across the screen.
+        let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));
+        let bounds = Bounds::new(point(px(panel_x), px(panel_y)), size(px(380.), px(560.)));
+        let panel = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(360.), px(520.))),
+                    is_resizable: false,
+                    show: false,
+                    kind: WindowKind::PopUp,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from("MiConnect Lite")),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window.on_window_should_close(cx, |_window, _cx| {
+                        if tray::quit_requested() || QUITTING.load(Ordering::SeqCst) {
+                            return true;
+                        }
+                        tray::hide_panel();
+                        false
+                    });
+                    cx.new(|cx| RootView::new(window, cx))
+                },
+            )
+            .expect("open the MiConnect Lite panel");
+        let _ = PANEL_HANDLE.set(panel);
+
+        if let Err(error) = tray::start() {
+            eprintln!("<- 托盘图标不可用：{error}");
+        }
+        // 面板初始隐藏；托盘左键呼出时才定位到托盘上方（隐藏状态下
+        // SetWindowPos 的尺寸变更不会触发 gpui 渲染管线跟随）
+    });
+}

@@ -39,6 +39,9 @@ impl MdnsSocket {
     pub fn bind_with_timeout(timeout: Duration) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
+        // SO_REUSEPORT is Unix-only; on Windows SO_REUSEADDR already lets
+        // several UDP sockets share the multicast port.
+        #[cfg(unix)]
         socket.set_reuse_port(true)?;
         socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
 
@@ -136,7 +139,22 @@ impl MdnsSocket {
     }
 }
 
-/// Every non-loopback IPv4 address this host has.
+/// Interface-name fragments that mark virtual adapters (Hyper-V, WSL, ...).
+///
+/// Advertising their addresses makes phones dial unreachable IPs first, so
+/// they are filtered out of discovery just like loopback.
+const VIRTUAL_IF_HINTS: &[&str] = &[
+    "vethernet",
+    "wsl",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "docker",
+    "loopback",
+    "tap-",
+];
+
+/// Every reachable non-loopback, non-virtual IPv4 address this host has.
 #[must_use]
 pub fn local_ipv4() -> Vec<Ipv4Addr> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
@@ -145,6 +163,10 @@ pub fn local_ipv4() -> Vec<Ipv4Addr> {
     let mut addresses: Vec<Ipv4Addr> = interfaces
         .into_iter()
         .filter(|interface| !interface.is_loopback())
+        .filter(|interface| {
+            let name = interface.name.to_ascii_lowercase();
+            !VIRTUAL_IF_HINTS.iter().any(|hint| name.contains(hint))
+        })
         .filter_map(|interface| match interface.addr {
             if_addrs::IfAddr::V4(v4) => Some(v4.ip),
             if_addrs::IfAddr::V6(_) => None,
