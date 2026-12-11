@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SwiftUI
 
 public struct TransferItem: Identifiable, Sendable {
@@ -214,6 +215,9 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var isConnectingClipboard = false
     @Published public private(set) var userDisconnectedClipboard = false
     @Published public private(set) var updateState: UpdateCheckState = .idle
+    @Published public private(set) var startsAtLogin = false
+    @Published public private(set) var loginItemNeedsApproval = false
+    @Published public private(set) var loginItemError: String?
     @Published public private(set) var isMirrorOpen = false
     @Published public private(set) var touchIdAvailable = false
     @Published public private(set) var hasLocalTrustKey = false
@@ -232,6 +236,11 @@ public final class AppModel: ObservableObject {
     private var mirrorProcess: Process?
     private var isLaunchingMirror = false
     private var pollTask: Task<Void, Never>?
+    private lazy var nextUpdateCheck: Date = {
+        let lastCheck = UserDefaults.standard.object(forKey: Keys.lastUpdateCheck) as? Date
+        return lastCheck?.addingTimeInterval(Self.updateCheckInterval) ?? .distantPast
+    }()
+    private static let updateCheckInterval: TimeInterval = 7 * 24 * 60 * 60
     private var qrTask: Task<Void, Never>?
     private var qrCountdownTask: Task<Void, Never>?
     private var lastObservedEventSeq: UInt64 = .max
@@ -259,6 +268,8 @@ public final class AppModel: ObservableObject {
         static let useAccount = "mcl.useAccount"
         static let dragAutoPopupEnabled = "mcl.dragAutoPopupEnabled"
         static let notificationsEnabled = "mcl.notificationsEnabled"
+        static let lastUpdateCheck = "mcl.lastUpdateCheck"
+        static let lastNotifiedRelease = "mcl.lastNotifiedRelease"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
         static let manualPeerAddress = "mcl.manualPeerAddress"
         static let rememberedPeers = RememberedPeerStore.defaultKey
@@ -344,6 +355,7 @@ public final class AppModel: ObservableObject {
     public func bootstrap() {
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
         NotificationHelper.requestPermissionIfBundled()
+        checkForUpdatesIfDue()
         bleScanner.onBecameReady = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.peers.isEmpty else { return }
@@ -963,16 +975,64 @@ public final class AppModel: ObservableObject {
     }
 
     public func checkForUpdates() {
-        if case .checking = updateState {
-            return
-        }
+        checkForUpdates(automatically: false)
+    }
+
+    private func checkForUpdatesIfDue() {
+        guard Bundle.main.bundleURL.pathExtension == "app", Date() >= nextUpdateCheck else { return }
+        checkForUpdates(automatically: true)
+    }
+
+    private func checkForUpdates(automatically: Bool) {
+        guard updateState != .checking else { return }
+        let now = Date()
+        UserDefaults.standard.set(now, forKey: Keys.lastUpdateCheck)
+        nextUpdateCheck = now.addingTimeInterval(Self.updateCheckInterval)
         let version = appVersion
         updateState = .checking
         Task { [weak self] in
             let result = await UpdateChecker.checkLatestRelease(currentVersion: version)
             guard let self else { return }
             self.updateState = result
+            if automatically, self.notificationsEnabled,
+               case let .updateAvailable(latest, _, _) = result,
+               UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != latest
+            {
+                UserDefaults.standard.set(latest, forKey: Keys.lastNotifiedRelease)
+                NotificationHelper.post(title: "MiConnectLite 有新版本", body: "版本 \(latest) 已发布，可前往设置下载。")
+            }
         }
+    }
+
+    public var canStartAtLogin: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    public func refreshLoginItemStatus() {
+        guard canStartAtLogin else { return }
+        let status = SMAppService.mainApp.status
+        loginItemNeedsApproval = status == .requiresApproval
+        startsAtLogin = status == .enabled || loginItemNeedsApproval
+    }
+
+    public func setStartsAtLogin(_ enabled: Bool) {
+        guard canStartAtLogin else { return }
+        loginItemError = nil
+        let item = SMAppService.mainApp
+        do {
+            if enabled {
+                try item.register()
+            } else {
+                try item.unregister()
+            }
+        } catch {
+            loginItemError = "无法更改登录项：\(error.localizedDescription)"
+        }
+        refreshLoginItemStatus()
+    }
+
+    public func openLoginItemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     private func maybeAutoConnectClipboard() {
@@ -1068,6 +1128,7 @@ public final class AppModel: ObservableObject {
                 }
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
+                self.checkForUpdatesIfDue()
                 await self.pollServiceTick(forceSnapshot: false)
             }
         }

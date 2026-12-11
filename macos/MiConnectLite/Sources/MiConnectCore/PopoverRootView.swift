@@ -714,7 +714,23 @@ public struct PopoverRootView: View {
                         }
                     ))
                     Toggle("拖拽文件时自动弹出顶部接收框", isOn: $appModel.dragAutoPopupEnabled)
-                    Toggle("接收/发送完成时发送系统通知", isOn: $appModel.notificationsEnabled)
+                    Toggle("发送传输与更新通知", isOn: $appModel.notificationsEnabled)
+                    Toggle("登录时自动启动", isOn: Binding(
+                        get: { appModel.startsAtLogin },
+                        set: { appModel.setStartsAtLogin($0) }
+                    ))
+                    .disabled(!appModel.canStartAtLogin)
+                    if appModel.loginItemNeedsApproval {
+                        Button("前往系统设置允许登录时启动") {
+                            appModel.openLoginItemSettings()
+                        }
+                        .buttonStyle(.link)
+                    }
+                    if let error = appModel.loginItemError {
+                        Text(error)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    }
                 }
                 .font(.system(size: 12))
 
@@ -728,6 +744,10 @@ public struct PopoverRootView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
+        }
+        .onAppear { appModel.refreshLoginItemStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appModel.refreshLoginItemStatus()
         }
     }
 
@@ -823,6 +843,9 @@ public struct PopoverRootView: View {
             }
 
             updateStatusView
+            Text("每 7 天自动检查更新")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
         }
     }
 
