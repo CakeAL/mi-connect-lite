@@ -264,11 +264,14 @@ impl LogLevel {
 }
 
 /// One log row: a small coloured level pill followed by the message.
+///
+/// The row centres vertically so the pill and the message text share one
+/// baseline regardless of the pill's padding.
 pub fn log_row(level: LogLevel, message: &str, p: &Palette) -> gpui::AnyElement {
     div()
         .flex()
         .flex_row()
-        .items_start()
+        .items_center()
         .gap(px(6.))
         .child(
             div()
