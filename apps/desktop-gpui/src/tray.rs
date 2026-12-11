@@ -174,6 +174,18 @@ pub fn take_show_request() -> bool {
 
 static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Screen coordinates of the last tray click (the tray icon position).
+static CLICK_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static CLICK_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Consumes the last tray-click position (physical pixels).
+#[must_use]
+pub fn take_click_point() -> Option<(i32, i32)> {
+    let x = CLICK_X.swap(0, Ordering::SeqCst);
+    let y = CLICK_Y.swap(0, Ordering::SeqCst);
+    if x == 0 && y == 0 { None } else { Some((x, y)) }
+}
+
 /// Tray host window, stored once the icon is registered so other threads can
 /// raise balloon notifications through it.
 static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -249,7 +261,16 @@ fn notify_balloon(title: &str, body: &str) {
 }
 
 /// Left click toggles: visible panels hide, hidden ones show.
+///
+/// The click point is captured because the panel is anchored to the tray
+/// icon: the window centres horizontally on it and sits just above.
 fn toggle_panel() {
+    let mut point = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+    }
+    CLICK_X.store(point.x, Ordering::SeqCst);
+    CLICK_Y.store(point.y, Ordering::SeqCst);
     let Some(hwnd) = find_panel_hwnd() else {
         eprintln!("[tray] toggle: find_panel_hwnd = None");
         return;
@@ -303,11 +324,14 @@ pub fn panel_origin_dips() -> Option<(f32, f32)> {
     }
 }
 
-/// Moves the panel to the bottom-right corner of the primary work area,
-/// i.e. right above the tray where the user clicked it, and resets it to
-/// the design size (380x560 DIP) at the window DPI — undoing any Aero Snap
-/// maximize or manual resize that happened while dragging the titlebar.
-pub fn position_panel_bottom_right() {
+/// Positions the panel just above the tray click point, centred on it
+/// horizontally, and resets it to the design size (380x560 DIP) at the
+/// window DPI — undoing any Aero Snap maximize or manual resize that
+/// happened while dragging the titlebar.
+///
+/// When `cursor` is `None` (no click recorded, e.g. first show), the panel
+/// falls back to the bottom-right corner of the primary work area.
+pub fn position_panel_near(cursor: Option<(i32, i32)>) {
     let Some(hwnd) = find_panel_hwnd() else {
         return;
     };
@@ -320,27 +344,45 @@ pub fn position_panel_bottom_right() {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
         if !ok.is_ok() {
-            eprintln!("[pos] SystemParametersInfoW 失败");
+            eprintln!("[pos] SystemParametersInfoW failed");
             return;
         }
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
         let width = (380.0 * scale) as i32;
         let height = (560.0 * scale) as i32;
-        let x = area.right - width - 12;
-        let y = area.bottom - height - 12;
+
+        // Anchor: above the click point, centred on it; fall back to the
+        // bottom-right corner when there is no click to anchor to.
+        let (anchor_x, anchor_y) =
+            cursor.unwrap_or((area.right - width / 2 - 12, area.bottom - 12));
+        let mut x = anchor_x - width / 2;
+        let mut y = anchor_y - height - 12;
+
+        // Clamp inside the work area so the panel never hangs off-screen.
+        if x < area.left + 8 {
+            x = area.left + 8;
+        }
+        if x + width > area.right - 8 {
+            x = area.right - width - 8;
+        }
+        if y < area.top + 8 {
+            y = area.top + 8;
+        }
+        if y + height > area.bottom - 8 {
+            y = area.bottom - height - 8;
+        }
         eprintln!(
-            "[pos] work={}-{} rect={}x{} -> 移动到 {},{}",
-            area.right, area.bottom, width, height, x, y
+            "[pos] near ({}, {}) -> {},{} {}x{}",
+            anchor_x, anchor_y, x, y, width, height
         );
-        eprintln!("[pos] v2 resize to {}x{} (cx/cy 参数已传)", width, height);
         let moved = SetWindowPos(
             hwnd,
             Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
             x,
             y,
-            height,
             width,
+            height,
             windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
         );
         eprintln!("[pos] SetWindowPos = {}", moved.is_ok());
@@ -361,10 +403,9 @@ pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
     let mut info = BROWSEINFOW {
         pszDisplayName: windows::core::PWSTR(display.as_mut_ptr()),
         lpszTitle: windows::core::PCWSTR(title_buf.as_mut_ptr()),
-        ulFlags: 0x0040, // BIF_NEWDIALOGSTYLE: resizable, has "New folder"
+        ulFlags: 0x0040, // BIF_NEWDIALOGSTYLE: resizable, has a "New folder" button
         ..Default::default()
     };
-    let _ = &mut info;
     unsafe {
         info.hwndOwner = GetForegroundWindow();
         let id = SHBrowseForFolderW(&info);
