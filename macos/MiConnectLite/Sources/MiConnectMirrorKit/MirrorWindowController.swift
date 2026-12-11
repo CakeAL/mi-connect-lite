@@ -27,6 +27,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var lastTrackpadTouch: MirrorTouchPoint?
     private var trackpadScrollStart = MirrorTrackpadScrollStart()
     private var trackpadNavigation = MirrorTrackpadNavigation()
+    private var indirectTouchCount = 0
     private weak var activeTransformRecognizer: NSGestureRecognizer?
     private var trackpadTransform: MirrorTrackpadTransform?
     private var lastTransformPoints: [MirrorTouchPoint] = []
@@ -333,6 +334,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         let points = event.touches(matching: .touching, in: self)
             .filter { $0.type == .indirect }
             .map(\.normalizedPosition)
+        indirectTouchCount = points.count
         let command = trackpadNavigation.update(points)
         if trackpadNavigation.isTracking && !wasTracking {
             finishTrackpadTouch(.cancel)
@@ -366,8 +368,17 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         onTouchFrame?(action, directTouches.map(\.point))
     }
 
+    var canCaptureDockSwipe: Bool {
+        guard onCommand != nil, indirectTouchCount == 3, NSApp.isActive, let window, window.isKeyWindow else {
+            return false
+        }
+        let cursor = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        return videoRect.contains(cursor)
+    }
+
     func cancelPointerInput() {
         trackpadNavigation = MirrorTrackpadNavigation()
+        indirectTouchCount = 0
         if let point = mousePoint {
             onTouch?(.cancel, point.x, point.y)
             mousePoint = nil
@@ -618,6 +629,9 @@ private final class MirrorWindowDragView: NSView {
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let peerLabel: String
     private let canvasView = MirrorCanvasNSView()
+    private lazy var dockSwipeTap = MirrorDockSwipeTap { [weak self] in
+        self?.canvasView.canCaptureDockSwipe == true
+    }
     private let renderer: MirrorVideoRenderer
     private let audioPlayer = MirrorAudioPlayer()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -708,6 +722,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func windowDidBecomeKey(_ notification: Notification) {
         focusCanvas()
+        if AXIsProcessTrusted() { dockSwipeTap.start() }
+    }
+
+    @objc private func enableWindowGestures(_ sender: NSMenuItem) {
+        if dockSwipeTap.start() { return }
+        let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        if AXIsProcessTrustedWithOptions(prompt), !CGPreflightListenEventAccess() {
+            CGRequestListenEventAccess()
+        }
     }
 
     public func windowWillStartLiveResize(_ notification: Notification) {
@@ -863,6 +886,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     public func windowWillClose(_ notification: Notification) {
         guard !isClosing else { return }
         isClosing = true
+        dockSwipeTap.stop()
         stopSession { [weak self] in
             self?.onClose()
         }
@@ -874,6 +898,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             super.close()
         } else {
             isClosing = true
+            dockSwipeTap.stop()
             stopSession { [weak self] in
                 self?.onClose()
             }
@@ -1123,6 +1148,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
         let topBar = MirrorWindowDragView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBar.toolTip = "右键设置窗口内三指手势"
+        let gestureMenu = NSMenu()
+        let gestureItem = gestureMenu.addItem(
+            withTitle: "接管窗口内三指手势", action: #selector(enableWindowGestures(_:)), keyEquivalent: ""
+        )
+        gestureItem.target = self
+        topBar.menu = gestureMenu
         titleLabel.stringValue = "妙享桌面 · \(peerLabel)"
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLabel.textColor = .secondaryLabelColor
