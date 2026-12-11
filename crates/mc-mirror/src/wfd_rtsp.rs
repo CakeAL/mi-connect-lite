@@ -192,6 +192,28 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+#[cfg(unix)]
+fn wait_for_stream_data(tcp: &TcpStream, udp: &UdpSocket) -> io::Result<(bool, bool)> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut sockets = [
+        PollFd::new(tcp, PollFlags::IN),
+        PollFd::new(udp, PollFlags::IN),
+    ];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: i64::from(READ_SLICE.subsec_nanos()),
+    };
+    match poll(&mut sockets, Some(&timeout)) {
+        // Let the TCP read report EOF or the socket error on HUP/ERR.
+        Ok(_) => Ok((
+            !sockets[0].revents().is_empty(),
+            !sockets[1].revents().is_empty(),
+        )),
+        Err(rustix::io::Errno::INTR) => Ok((false, false)),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Runs a blocking WFD RTSP/1.0 mirror receiver loop until `stop` becomes `true` or the
 /// peer closes the stream.
 #[allow(clippy::too_many_lines)]
@@ -205,6 +227,9 @@ pub fn run_wfd_client(
     tcp.set_nodelay(true)?;
 
     let udp_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
+    #[cfg(unix)]
+    udp_sock.set_nonblocking(true)?;
+    #[cfg(not(unix))]
     udp_sock.set_read_timeout(Some(Duration::from_millis(5)))?;
     let udp_port = udp_sock.local_addr()?.port();
 
@@ -261,16 +286,22 @@ pub fn run_wfd_client(
             m2_sent = true;
         }
 
-        match tcp.read(&mut tmp) {
-            Ok(0) => {
-                if let Some(tail) = demux.flush() {
-                    on_event(WfdEvent::Video(tail));
+        #[cfg(unix)]
+        let (tcp_ready, udp_ready) = wait_for_stream_data(&tcp, &udp_sock)?;
+        #[cfg(not(unix))]
+        let (tcp_ready, udp_ready) = (true, true);
+        if tcp_ready {
+            match tcp.read(&mut tmp) {
+                Ok(0) => {
+                    if let Some(tail) = demux.flush() {
+                        on_event(WfdEvent::Video(tail));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                Ok(n) => reader.feed(&tmp[..n]),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(err) => return Err(err.into()),
             }
-            Ok(n) => reader.feed(&tmp[..n]),
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(err) => return Err(err.into()),
         }
 
         while let Some(item) = reader.next_item()? {
@@ -487,8 +518,11 @@ pub fn run_wfd_client(
             );
         }
 
-        // Drain UDP RTP socket when UDP transport is active (or before negotiation completes).
-        loop {
+        if !udp_ready {
+            continue;
+        }
+        // Bound the drain so a burst of RTP cannot starve RTSP control or teardown.
+        for _ in 0..64 {
             match udp_sock.recv_from(&mut udp_buf) {
                 Ok((len, from)) if len > 0 => {
                     if !udp_media_logged {
@@ -775,6 +809,19 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[test]
+    fn udp_media_wakes_stream_without_tcp_control_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server_tcp, _) = listener.accept().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+        source.send_to(b"RTP", udp.local_addr().unwrap()).unwrap();
+
+        assert_eq!(wait_for_stream_data(&tcp, &udp).unwrap(), (false, true));
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]
