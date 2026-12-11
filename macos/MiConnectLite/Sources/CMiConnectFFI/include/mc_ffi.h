@@ -32,6 +32,21 @@ typedef void (*McMirrorVideoCallback)(
     void *user_data);
 
 /**
+ * Callback for raw AAC-LC (codec=0) or interleaved S16LE PCM (codec=1).
+ * The packet data is valid for the duration of the callback.
+ */
+typedef void (*McMirrorAudioCallback)(
+    const uint8_t *data,
+    uintptr_t len,
+    uint8_t codec,
+    uint32_t sample_rate,
+    uint8_t channels,
+    uint32_t frame_count,
+    uint64_t pts_90khz,
+    bool has_pts,
+    void *user_data);
+
+/**
  * Callback receiving JSON-encoded MirrorStateEvent updates.
  */
 typedef void (*McMirrorStateCallback)(
@@ -175,6 +190,17 @@ void mc_service_stop(McServiceHandle *handle);
 McMirrorHandle *mc_mirror_start(
     const char *options_json,
     McMirrorVideoCallback video_cb,
+    McMirrorStateCallback state_cb,
+    void *user_data,
+    char **out_error_json);
+
+/**
+ * Starts a mirror session with an additional optional media audio callback.
+ */
+McMirrorHandle *mc_mirror_start_with_audio(
+    const char *options_json,
+    McMirrorVideoCallback video_cb,
+    McMirrorAudioCallback audio_cb,
     McMirrorStateCallback state_cb,
     void *user_data,
     char **out_error_json);

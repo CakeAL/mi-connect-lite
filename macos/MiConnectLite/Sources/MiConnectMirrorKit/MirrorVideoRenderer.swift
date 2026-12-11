@@ -123,6 +123,7 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     private var cachedPps: [Data] = []
     private var fallbackFrameIndex: Int64 = 0
     private var decoderBusySince: TimeInterval?
+    private var refreshAtNextKeyframe = false
 
     @MainActor
     init(displayLayer: AVSampleBufferDisplayLayer) {
@@ -131,6 +132,10 @@ final class MirrorVideoRenderer: @unchecked Sendable {
 
     func begin(streamID: UUID) {
         lock.withLock { self.streamID = streamID }
+    }
+
+    func refreshAfterUnlock() {
+        lock.withLock { refreshAtNextKeyframe = true }
     }
 
     func enqueue(annexB: Data, codec: MirrorCodec, pts90kHz: UInt64?, isKeyframe: Bool, streamID: UUID) {
@@ -166,10 +171,15 @@ final class MirrorVideoRenderer: @unchecked Sendable {
 
         guard parsed.containsMediaSlice, let formatDescription else { return }
         var displayFrame = true
-        if renderer.status == .failed {
+        if isKeyframe && refreshAtNextKeyframe {
+            renderer.flush(removingDisplayedImage: false)
+            refreshAtNextKeyframe = false
+            decoderBusySince = nil
+        } else if renderer.status == .failed {
             guard isKeyframe else { return }
             renderer.flush(removingDisplayedImage: false)
             decoderBusySince = nil
+            refreshAtNextKeyframe = false
         } else if renderer.isReadyForMoreMediaData {
             decoderBusySince = nil
         } else {
@@ -212,6 +222,7 @@ final class MirrorVideoRenderer: @unchecked Sendable {
             cachedPps = []
             fallbackFrameIndex = 0
             decoderBusySince = nil
+            refreshAtNextKeyframe = false
         }
     }
 

@@ -616,6 +616,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let peerLabel: String
     private let canvasView = MirrorCanvasNSView()
     private let renderer: MirrorVideoRenderer
+    private let audioPlayer = MirrorAudioPlayer()
     private let titleLabel = NSTextField(labelWithString: "")
     private let statusIconView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
@@ -777,6 +778,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         let streamID = UUID()
         self.streamID = streamID
         renderer.begin(streamID: streamID)
+        audioPlayer.begin(streamID: streamID)
 
         do {
             let newSession = try ManagedMirrorSession(
@@ -789,6 +791,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                         isKeyframe: isKeyframe,
                         streamID: streamID
                     )
+                },
+                onAudio: { [audioPlayer] packet in
+                    audioPlayer.enqueue(packet, streamID: streamID)
                 },
                 onState: { [weak self] state in
                     Task { @MainActor [weak self] in
@@ -817,6 +822,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         } catch {
             self.streamID = nil
             renderer.reset()
+            audioPlayer.reset()
             updateStatus("连接失败: \(error.localizedDescription)", hidden: false, symbol: "exclamationmark.triangle")
         }
     }
@@ -836,6 +842,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         canvasView.onCommand = nil
         canvasView.onKey = nil
         renderer.reset()
+        audioPlayer.reset()
         guard let active else {
             completion?()
             return
@@ -908,6 +915,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             trustAuthenticating = authenticating
             refreshTrustDockButton()
             statusAutoHideWorkItem?.cancel()
+            if wasLocked && !locked {
+                renderer.refreshAfterUnlock()
+            }
             if (wasLocked && !locked) || (wasAuthenticating && !authenticating) {
                 bringToFront()
             }
@@ -936,6 +946,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             )
         case let .stopped(reason):
             isStreaming = false
+            audioPlayer.reset()
             canvasView.cancelPointerInput()
             statusAutoHideWorkItem?.cancel()
             updateStatus(reason == "stopped" ? "投屏已断开" : "连接结束: \(reason)", hidden: false, symbol: "xmark.circle")

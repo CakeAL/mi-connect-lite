@@ -13,8 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mc_identity::cloud_cert::IdentityCertBundle;
+use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
-use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client};
+use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client_with_refresh};
 use mc_mirror::wire::{
     self, CommandType, DuoScreenTrust, MSG_COMMAND, MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD,
     MSG_MOUSE, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION,
@@ -205,6 +206,16 @@ impl MirrorController {
         on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
         on_state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_audio(options, on_video, |_| {}, on_state)
+    }
+
+    /// Launches a mirror session with separate video, audio and state callbacks.
+    pub fn start_with_audio(
+        options: MirrorOptions,
+        on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+        on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
+        on_state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (input_tx, input_rx) = mpsc::channel();
         let stop_bg = Arc::clone(&stop);
@@ -215,11 +226,12 @@ impl MirrorController {
             .spawn(move || {
                 let video_cb = Arc::clone(&on_video);
                 let state_cb = Arc::clone(&on_state);
-                match run_mirror_blocking(
+                match run_mirror_with_audio(
                     &options,
                     &stop_bg,
                     Some(&input_rx),
                     move |au| video_cb(au),
+                    on_audio,
                     move |st| state_cb(st),
                 ) {
                     Ok(()) => on_state(MirrorStateEvent::Stopped {
@@ -261,12 +273,23 @@ impl Drop for MirrorController {
 }
 
 /// Runs a blocking mirror session until `stop` becomes `true` or `options.duration` elapses.
-#[allow(clippy::too_many_lines)]
 pub fn run_mirror_blocking(
     options: &MirrorOptions,
     stop: &AtomicBool,
     input_rx: Option<&mpsc::Receiver<MirrorInputCommand>>,
     on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+    on_state: impl FnMut(MirrorStateEvent),
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_mirror_with_audio(options, stop, input_rx, on_video, |_| {}, on_state)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_mirror_with_audio(
+    options: &MirrorOptions,
+    stop: &AtomicBool,
+    input_rx: Option<&mpsc::Receiver<MirrorInputCommand>>,
+    on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+    on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
     mut on_state: impl FnMut(MirrorStateEvent),
 ) -> Result<(), Box<dyn std::error::Error>> {
     on_state(MirrorStateEvent::Connecting);
@@ -336,6 +359,8 @@ pub fn run_mirror_blocking(
     let mut trust_tracker = TrustUiTracker::new(options.trust_rsa_pub_pkcs1.is_some());
 
     let video_cb = Arc::new(on_video);
+    let audio_cb = Arc::new(on_audio);
+    let request_keyframe = Arc::new(AtomicBool::new(false));
     let mut rtsp_stop: Option<Arc<AtomicBool>> = None;
     let mut rtsp_handle: Option<JoinHandle<()>> = None;
     let (rtsp_ev_tx, rtsp_ev_rx) = mpsc::channel::<Result<&'static str, String>>();
@@ -516,6 +541,8 @@ pub fn run_mirror_blocking(
                             let child_stop = Arc::new(AtomicBool::new(false));
                             let child_stop_bg = Arc::clone(&child_stop);
                             let vcb = Arc::clone(&video_cb);
+                            let acb = Arc::clone(&audio_cb);
+                            let refresh = Arc::clone(&request_keyframe);
                             let ev_tx = rtsp_ev_tx.clone();
                             let handle = std::thread::Builder::new()
                                 .name("mcl-wfd-rtsp".to_owned())
@@ -530,7 +557,7 @@ pub fn run_mirror_blocking(
                                     let mut measured_since = Instant::now();
                                     let mut video_bytes = 0_u64;
                                     let mut video_frames = 0_u64;
-                                    let res = run_wfd_client(&cfg, &child_stop_bg, |ev| match ev {
+                                    let res = run_wfd_client_with_refresh(&cfg, &child_stop_bg, &refresh, |ev| match ev {
                                         WfdEvent::Video(au) => {
                                             let codec_name = match au.codec {
                                                 mc_mirror::ts_demux::VideoCodec::H264 => "h264",
@@ -559,6 +586,7 @@ pub fn run_mirror_blocking(
                                                 video_frames = 0;
                                             }
                                         }
+                                        WfdEvent::Audio(au) => acb(au),
                                         WfdEvent::Playing {
                                             transport,
                                             presentation_url,
@@ -617,7 +645,11 @@ pub fn run_mirror_blocking(
                                 "<- mirror KEYGUARD_LOCK={} (screen={})",
                                 vc.v_bool, vc.screen_id
                             );
+                            let just_unlocked = trust_tracker.locked && !vc.v_bool;
                             trust_tracker.on_keyguard_lock(vc.v_bool, &mut channel, &mut on_state);
+                            if just_unlocked {
+                                request_keyframe.store(true, Ordering::Relaxed);
+                            }
                         } else if vc.value_type == value_changed_type::SECURITY_WINDOWS {
                             println!("<- mirror SECURITY_WINDOWS={}", vc.v_bool);
                         }
