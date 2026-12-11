@@ -54,7 +54,7 @@
 
 ### 方式一：构建并运行 macOS 菜单栏应用（推荐）
 
-需要 macOS 14.0+、Xcode / Swift 工具链与 Rust 工具链（1.85+）：
+发布版在 Apple Silicon 上使用 macOS 27 与 Xcode 27 构建，在 Intel 上使用 macOS 26 与 Xcode 26 构建。应用可运行于 macOS 14.0 及以上，原生 Liquid Glass 界面需要 macOS 26 及以上。本地构建另需 Rust 1.85 或更新版本。
 
 ```sh
 ./scripts/build-macos-app.sh
