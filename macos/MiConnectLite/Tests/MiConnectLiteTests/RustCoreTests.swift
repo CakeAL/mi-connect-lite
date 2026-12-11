@@ -237,6 +237,27 @@ func mirrorTrackpadTransformKeepsBothFingersOrderedAndWithinThePhone() {
 }
 
 @Test
+func mirrorPinchStartsWideAndCanShrinkOrSpreadNearScreenEdges() {
+    for size in [CGSize(width: 1080, height: 2400), CGSize(width: 2400, height: 1080)] {
+        let gesture = MirrorTrackpadTransform(
+            anchor: MirrorTouchPoint(id: 0, x: 8, y: 16), phoneSize: size, kind: .pinch
+        )
+        let start = gesture.points()
+        let spread = gesture.points(scale: 1.8)
+        let pinch = gesture.points(scale: 0.7)
+        func span(_ points: [MirrorTouchPoint]) -> Double {
+            hypot(Double(points[1].x - points[0].x), Double(points[1].y - points[0].y))
+        }
+        #expect(span(start) > 0.4 * min(size.width, size.height))
+        #expect(span(spread) > 1.75 * span(start))
+        #expect(span(pinch) < 0.75 * span(start))
+        #expect(spread.allSatisfy { $0.x >= 0 && $0.y >= 0 && $0.x < Int32(size.width) && $0.y < Int32(size.height) })
+        #expect(abs((spread[0].x + spread[1].x) - (start[0].x + start[1].x)) <= 1)
+        #expect(abs((pinch[0].y + pinch[1].y) - (start[0].y + start[1].y)) <= 1)
+    }
+}
+
+@Test
 func mirrorTrackpadNavigationSendsOneCommandPerThreeFingerDrag() {
     func touches(y: CGFloat) -> [CGPoint] {
         [CGPoint(x: 0.2, y: y), CGPoint(x: 0.5, y: y), CGPoint(x: 0.8, y: y)]

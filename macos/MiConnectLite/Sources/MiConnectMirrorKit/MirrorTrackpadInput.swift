@@ -61,19 +61,37 @@ struct MirrorTrackpadNavigation {
 
 /// Two virtual fingers with a fixed midpoint in phone coordinates for a pinch or rotation.
 struct MirrorTrackpadTransform {
+    enum Kind {
+        case pinch, rotation
+    }
+
     private let center: CGPoint
     private let bounds: CGRect
     private let initialRadius: CGFloat
+    private let initialAngle: CGFloat
 
-    init(anchor: MirrorTouchPoint, phoneSize: CGSize) {
+    init(anchor: MirrorTouchPoint, phoneSize: CGSize, kind: Kind = .rotation) {
         bounds = CGRect(x: 0, y: 0, width: phoneSize.width - 1, height: phoneSize.height - 1)
-        let inset = min(bounds.width, bounds.height) * 0.18
-        let centerBounds = bounds.insetBy(dx: inset, dy: inset)
+        let shortSide = min(bounds.width, bounds.height)
+        let centerBounds: CGRect
+        switch kind {
+        case .pinch:
+            // A wide initial span clears Android's minimum span and leaves room to pinch inward.
+            initialRadius = shortSide * 0.22
+            let angle: CGFloat = bounds.width < bounds.height ? .pi / 3 : .pi / 6
+            initialAngle = angle
+            let spreadRadius = initialRadius * 1.8
+            centerBounds = bounds.insetBy(dx: spreadRadius * cos(angle), dy: spreadRadius * sin(angle))
+        case .rotation:
+            let inset = shortSide * 0.18
+            initialRadius = inset * 0.45
+            initialAngle = 0
+            centerBounds = bounds.insetBy(dx: inset, dy: inset)
+        }
         center = CGPoint(
             x: min(max(CGFloat(anchor.x), centerBounds.minX), centerBounds.maxX),
             y: min(max(CGFloat(anchor.y), centerBounds.minY), centerBounds.maxY)
         )
-        initialRadius = inset * 0.45
     }
 
     static func scale(forMagnification magnification: CGFloat) -> CGFloat {
@@ -81,8 +99,8 @@ struct MirrorTrackpadTransform {
     }
 
     func points(scale: CGFloat = 1, rotation: CGFloat = 0) -> [MirrorTouchPoint] {
-        let horizontal = cos(rotation)
-        let vertical = -sin(rotation) // AppKit rotation uses an upward Y axis.
+        let horizontal = cos(initialAngle + rotation)
+        let vertical = -sin(initialAngle + rotation) // AppKit rotation uses an upward Y axis.
         let width = min(center.x - bounds.minX, bounds.maxX - center.x)
         let height = min(center.y - bounds.minY, bounds.maxY - center.y)
         let radius = min(
