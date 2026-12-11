@@ -529,6 +529,7 @@ pub enum TouchAction {
 
 /// Single pointer coordinate in `duo.screen.ProtoFinger`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct FingerCoord {
     /// X coordinate in target screen pixels.
     pub x: i32,
@@ -545,7 +546,7 @@ pub struct ProtoFinger {
     pub session_id: u64,
     /// Target screen ID.
     pub screen_id: u32,
-    /// Touch action (`0` = down, `1` = up, `2` = move).
+    /// Android touch action, including the pointer index for pointer-down/up.
     pub action: u32,
     /// Pointer coordinates.
     pub coords: Vec<FingerCoord>,
@@ -558,6 +559,9 @@ pub struct ProtoFinger {
 }
 
 impl ProtoFinger {
+    /// Maximum number of Android touch pointers in one event.
+    pub const MAX_POINTERS: usize = 32;
+
     /// Convenience constructor for a single-finger touch event.
     #[must_use]
     pub fn single(session_id: u64, screen_id: u32, action: TouchAction, x: i32, y: i32) -> Self {
@@ -574,6 +578,36 @@ impl ProtoFinger {
             y_precision: 1,
             pointer_count: 1,
         }
+    }
+
+    /// Creates a touch frame from the complete, ordered pointer list.
+    #[must_use]
+    pub fn from_pointers(action: u32, coords: &[FingerCoord]) -> Option<Self> {
+        match (action & 0xff, action >> 8) {
+            (0 | 1, 0) if coords.len() == 1 => {}
+            (2 | 3, 0) if (1..=Self::MAX_POINTERS).contains(&coords.len()) => {}
+            (5 | 6, index)
+                if (2..=Self::MAX_POINTERS).contains(&coords.len())
+                    && (index as usize) < coords.len() => {}
+            _ => return None,
+        }
+        let mut seen = 0_u32;
+        for coord in coords {
+            let bit = 1_u32.checked_shl(u32::try_from(coord.pointer_id).ok()?)?;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+        }
+        Some(Self {
+            session_id: 0,
+            screen_id: 0,
+            action,
+            coords: coords.to_vec(),
+            x_precision: 1,
+            y_precision: 1,
+            pointer_count: i32::try_from(coords.len()).ok()?,
+        })
     }
 
     /// Serializes to protobuf bytes.
@@ -1195,6 +1229,42 @@ mod tests {
         assert_eq!(varint_i32(&c_fields, 1), Some(300));
         assert_eq!(varint_i32(&c_fields, 2), Some(700));
         assert_eq!(varint_i32(&c_fields, 3), Some(0));
+    }
+
+    #[test]
+    fn proto_finger_preserves_pointer_order_and_changed_index() {
+        let coords = [
+            FingerCoord {
+                x: 100,
+                y: 200,
+                pointer_id: 3,
+            },
+            FingerCoord {
+                x: 120,
+                y: 250,
+                pointer_id: 7,
+            },
+        ];
+        for action in [0x105, 2, 0x106] {
+            let frame = ProtoFinger::from_pointers(action, &coords).expect("two pointers");
+            let fields = decode_pb_lenient(&frame.encode()).expect("finger pb");
+            assert_eq!(pb::varint(&fields, 3), Some(u64::from(action)));
+            assert_eq!(varint_i32(&fields, 7), Some(2));
+            let pointer_ids: Vec<_> = fields
+                .iter()
+                .filter_map(|field| {
+                    if let Field::Bytes(bytes) = &field.value
+                        && field.number == 4
+                    {
+                        return varint_i32(&decode_pb_lenient(bytes).expect("coord pb"), 3);
+                    }
+                    None
+                })
+                .collect();
+            assert_eq!(pointer_ids, [3, 7]);
+        }
+        assert!(ProtoFinger::from_pointers(0x205, &coords).is_none());
+        assert!(ProtoFinger::from_pointers(2, &[coords[0], coords[0]]).is_none());
     }
 
     #[test]

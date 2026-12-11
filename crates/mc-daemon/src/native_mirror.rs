@@ -140,6 +140,8 @@ pub enum MirrorInputCommand {
         /// Phone Y pixel coordinate.
         y: i32,
     },
+    /// One Android touch event with every current pointer.
+    TouchFrame(ProtoFinger),
     /// Android navigation command (`Home`, `Back`, `Menu`).
     Command {
         /// Navigation button command.
@@ -734,6 +736,14 @@ fn dispatch_input(
         }
         MirrorInputCommand::Touch { action, x, y } => {
             let msg = ProtoFinger::single(session_id, screen_id, *action, *x, *y);
+            send_control(channel, MSG_FINGER, &msg.encode())
+        }
+        MirrorInputCommand::TouchFrame(frame) => {
+            let msg = ProtoFinger {
+                session_id,
+                screen_id,
+                ..frame.clone()
+            };
             send_control(channel, MSG_FINGER, &msg.encode())
         }
         MirrorInputCommand::Command { command_type, down } => {

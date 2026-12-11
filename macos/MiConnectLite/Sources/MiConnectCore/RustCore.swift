@@ -566,6 +566,18 @@ public enum MirrorTouchAction: Int32, Sendable {
     case cancel = 3
 }
 
+public struct MirrorTouchPoint {
+    public let id: Int32
+    public let x: Int32
+    public let y: Int32
+
+    public init(id: Int32, x: Int32, y: Int32) {
+        self.id = id
+        self.x = x
+        self.y = y
+    }
+}
+
 public enum MirrorCommandType: Int32, Sendable {
     case home = 0
     case back = 1
@@ -727,6 +739,16 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         let ptr = lock.withLock { handle }
         guard let ptr else { return }
         _ = mc_mirror_send_touch(ptr, action.rawValue, x, y)
+    }
+
+    public func sendTouchFrame(action: UInt32, points: [MirrorTouchPoint]) {
+        let coords = points.map { McMirrorTouchPoint(x: $0.x, y: $0.y, pointer_id: $0.id) }
+        lock.withLock {
+            guard let handle else { return }
+            _ = coords.withUnsafeBufferPointer {
+                mc_mirror_send_touch_frame(handle, action, $0.baseAddress, $0.count)
+            }
+        }
     }
 
     public func sendCommand(_ command: MirrorCommandType, down: Bool) {

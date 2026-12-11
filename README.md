@@ -15,9 +15,10 @@
 1. **macOS 原生菜单栏应用（`MiConnectLite.app`）**
    - 基于 SwiftUI 与 Liquid Glass 风格构建，通过 `mc-ffi` C-ABI 静态库直接驱动纯 Rust 协议栈。
    - **互传面板**：自动发现局域网内的小米设备（mDNS + BLE 辅助扫描），支持同账号免确认收发、传输历史记录，以及**全局拖拽文件触发顶部悬浮发送框**。
-   - **妙享桌面（手机投屏）**：独立原生投屏窗口（`MiConnectMirror`），基于 `LiveScreen` + WFD RTSP/MPEG-2 TS 解码实时渲染手机画面，支持鼠键触控操作、底部导航栏（返回 / 桌面 / 多任务 / 触控 ID / 置顶 / 关闭）与 **`MiTrustService` 触控 ID（Touch ID）绑定及远程解锁手机**。
+   - **妙享桌面（手机投屏）**：在镜像窗口中可用鼠标点击或滚轮、触控板双指四向滑动，以及 macOS 识别为直接触控的设备进行多点操作。支持底部快捷导航、置顶和 `MiTrustService` 触控 ID 绑定及远程解锁手机。
    - **剪贴板面板**：进程内 `NSPasteboard` 零子进程监听与写入，支持开关控制、手动重连与同步日志查看。
    - **账号面板**：内嵌小米 Passport 二维码渲染，扫码登录后自动保存凭据（`~/.config/mcl/account.json`，`0600` 权限）并签发本机设备证书。
+   - **设置**：可开启「登录时自动启动」。应用运行时每七天检查一次 GitHub 正式版本，也可手动检查。
 
 2. **独立账号登录与云端证书签发**
    - 支持 `mcl login` 通过小米 Passport 扫码独立登录，并签发本机 P-256 设备的 `Cert2`/`Cert3`（写入 `~/.config/mcl/identity.json`），实现同账号免确认互认（`trust_level = 10`）。
