@@ -29,6 +29,36 @@ struct MirrorTrackpadScrollStart {
     }
 }
 
+/// Recognizes a single vertical navigation action for a three-finger trackpad drag.
+struct MirrorTrackpadNavigation {
+    private var start: CGPoint?
+    private var triggered = false
+
+    var isTracking: Bool { start != nil || triggered }
+
+    mutating func update(_ points: [CGPoint]) -> MirrorCommandType? {
+        guard points.count == 3 else {
+            start = nil
+            if points.isEmpty { triggered = false }
+            return nil
+        }
+        guard !triggered else { return nil }
+        let center = CGPoint(
+            x: points.reduce(0) { $0 + $1.x } / 3,
+            y: points.reduce(0) { $0 + $1.y } / 3
+        )
+        guard let start else {
+            self.start = center
+            return nil
+        }
+        let dx = center.x - start.x
+        let dy = center.y - start.y
+        guard abs(dy) >= 0.14, abs(dy) >= 1.5 * abs(dx) else { return nil }
+        triggered = true
+        return dy > 0 ? .menu : .home
+    }
+}
+
 /// Two virtual fingers with a fixed midpoint in phone coordinates for a pinch or rotation.
 struct MirrorTrackpadTransform {
     private let center: CGPoint
@@ -43,7 +73,11 @@ struct MirrorTrackpadTransform {
             x: min(max(CGFloat(anchor.x), centerBounds.minX), centerBounds.maxX),
             y: min(max(CGFloat(anchor.y), centerBounds.minY), centerBounds.maxY)
         )
-        initialRadius = inset * 0.6
+        initialRadius = inset * 0.45
+    }
+
+    static func scale(forMagnification magnification: CGFloat) -> CGFloat {
+        pow(max(0.1, 1 + magnification), 1.65)
     }
 
     func points(scale: CGFloat = 1, rotation: CGFloat = 0) -> [MirrorTouchPoint] {

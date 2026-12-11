@@ -26,6 +26,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var trackpadPoint: NSPoint?
     private var lastTrackpadTouch: MirrorTouchPoint?
     private var trackpadScrollStart = MirrorTrackpadScrollStart()
+    private var trackpadNavigation = MirrorTrackpadNavigation()
     private weak var activeTransformRecognizer: NSGestureRecognizer?
     private var trackpadTransform: MirrorTrackpadTransform?
     private var lastTransformPoints: [MirrorTouchPoint] = []
@@ -38,7 +39,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        allowedTouchTypes = [.direct]
+        allowedTouchTypes = [.direct, .indirect]
         let magnification = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnification(_:)))
         let rotation = NSRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
         for recognizer in [magnification, rotation] as [NSGestureRecognizer] {
@@ -150,7 +151,8 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard mousePoint == nil, trackpadTransform == nil, directTouches.isEmpty else { return }
+        guard mousePoint == nil, trackpadTransform == nil, directTouches.isEmpty,
+              !trackpadNavigation.isTracking else { return }
         let location = convert(event.locationInWindow, from: nil)
         if event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
             handleTrackpadScroll(event, location: location)
@@ -218,7 +220,9 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     @objc private func handleMagnification(_ recognizer: NSMagnificationGestureRecognizer) {
-        handleTrackpadTransform(recognizer, scale: 1 + recognizer.magnification, rotation: 0)
+        handleTrackpadTransform(
+            recognizer, scale: MirrorTrackpadTransform.scale(forMagnification: recognizer.magnification), rotation: 0
+        )
     }
 
     @objc private func handleRotation(_ recognizer: NSRotationGestureRecognizer) {
@@ -229,6 +233,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         if recognizer.state == .began {
             let location = recognizer.location(in: self)
             guard activeTransformRecognizer == nil, onTouchFrame != nil, mousePoint == nil,
+                  !trackpadNavigation.isTracking,
                   directTouches.isEmpty, videoRect.contains(location), let anchor = phonePoint(location)
             else { return }
 
@@ -247,15 +252,15 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             finishTrackpadTransform(cancelled: true)
             return
         }
-        if scale.isFinite, rotation.isFinite {
+        if recognizer.state == .ended {
+            // AppKit can reset the recognizer's values when the fingers lift.
+            finishTrackpadTransform(cancelled: false)
+        } else if scale.isFinite, rotation.isFinite {
             let points = transform.points(scale: scale, rotation: rotation)
             if points != lastTransformPoints {
                 lastTransformPoints = points
                 onTouchFrame?(2, points)
             }
-        }
-        if recognizer.state == .ended {
-            finishTrackpadTransform(cancelled: false)
         }
     }
 
@@ -273,6 +278,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func touchesBegan(with event: NSEvent) {
+        updateTrackpadNavigation(event)
         updateDirectTouchLocations(event)
         for touch in event.touches(matching: .began, in: self) where touch.type == .direct {
             let location = touch.location(in: self)
@@ -295,11 +301,13 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func touchesMoved(with event: NSEvent) {
+        updateTrackpadNavigation(event)
         guard !directTouches.isEmpty, updateDirectTouchLocations(event) else { return }
         sendDirectTouchAction(2)
     }
 
     override func touchesEnded(with event: NSEvent) {
+        updateTrackpadNavigation(event)
         updateDirectTouchLocations(event)
         for touch in event.touches(matching: .ended, in: self) where touch.type == .direct {
             guard let index = directTouchIndex(touch) else { continue }
@@ -309,10 +317,28 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func touchesCancelled(with event: NSEvent) {
+        updateTrackpadNavigation(event)
         guard !directTouches.isEmpty else { return }
         updateDirectTouchLocations(event)
         sendDirectTouchAction(3)
         directTouches.removeAll()
+    }
+
+    private func updateTrackpadNavigation(_ event: NSEvent) {
+        guard event.touches(matching: .any, in: self).contains(where: { $0.type == .indirect }) else { return }
+        let wasTracking = trackpadNavigation.isTracking
+        let points = event.touches(matching: .touching, in: self)
+            .filter { $0.type == .indirect }
+            .map(\.normalizedPosition)
+        let command = trackpadNavigation.update(points)
+        if trackpadNavigation.isTracking && !wasTracking {
+            finishTrackpadTouch(.cancel)
+            finishTrackpadTransform(cancelled: true)
+        }
+        if let command {
+            onCommand?(command, true)
+            onCommand?(command, false)
+        }
     }
 
     private func directTouchIndex(_ touch: NSTouch) -> Int? {
@@ -338,6 +364,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     func cancelPointerInput() {
+        trackpadNavigation = MirrorTrackpadNavigation()
         if let point = mousePoint {
             onTouch?(.cancel, point.x, point.y)
             mousePoint = nil

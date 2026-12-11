@@ -232,6 +232,26 @@ func mirrorTrackpadTransformKeepsBothFingersOrderedAndWithinThePhone() {
     #expect(pinch[0].x > start[0].x && pinch[1].x < start[1].x)
     #expect(spread[0].x >= 0 && spread[1].x < 1080)
     #expect(rotated[0].x == rotated[1].x && rotated[0].y > rotated[1].y)
+    #expect(MirrorTrackpadTransform.scale(forMagnification: 0.25) > 1.4)
+    #expect(MirrorTrackpadTransform.scale(forMagnification: -0.25) < 0.7)
+}
+
+@Test
+func mirrorTrackpadNavigationSendsOneCommandPerThreeFingerDrag() {
+    func touches(y: CGFloat) -> [CGPoint] {
+        [CGPoint(x: 0.2, y: y), CGPoint(x: 0.5, y: y), CGPoint(x: 0.8, y: y)]
+    }
+    var navigation = MirrorTrackpadNavigation()
+    let began = navigation.update(touches(y: 0.4))
+    let smallMovement = navigation.update(touches(y: 0.44))
+    let up = navigation.update(touches(y: 0.6))
+    let held = navigation.update(touches(y: 0.8))
+    _ = navigation.update([])
+    let secondBegin = navigation.update(touches(y: 0.6))
+    let down = navigation.update(touches(y: 0.4))
+    #expect(began == nil && smallMovement == nil && secondBegin == nil)
+    #expect(up == .menu && held == nil)
+    #expect(down == .home)
 }
 
 @Test
