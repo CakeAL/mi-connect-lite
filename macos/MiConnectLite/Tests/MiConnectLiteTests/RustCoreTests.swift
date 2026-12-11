@@ -195,6 +195,46 @@ func mirrorParserHandlesSlicedDataAndSkipsMetadataOnlyFrames() {
 }
 
 @Test
+func mirrorTrackpadSwipeStartsWithEnoughRoomForSlowHorizontalDrags() throws {
+    let video = CGRect(x: 20, y: 10, width: 300, height: 600)
+    let cursor = CGPoint(x: video.midX, y: video.midY)
+    var right = MirrorTrackpadScrollStart()
+    let belowThreshold = right.accumulate(CGPoint(x: 3, y: 1), at: cursor, in: video)
+    #expect(belowThreshold == nil)
+    let rightSwipe = right.accumulate(CGPoint(x: 5, y: 0), at: cursor, in: video)
+    let rightStart = try #require(rightSwipe)
+    #expect(video.maxX - rightStart.position.x >= video.width * 0.77)
+    #expect(rightStart.position.y == cursor.y)
+    #expect(rightStart.delta.x == 8)
+
+    var left = MirrorTrackpadScrollStart()
+    let leftSwipe = left.accumulate(CGPoint(x: -8, y: 1), at: cursor, in: video)
+    let leftStart = try #require(leftSwipe)
+    #expect(leftStart.position.x - video.minX >= video.width * 0.77)
+    var vertical = MirrorTrackpadScrollStart()
+    let verticalSwipe = vertical.accumulate(CGPoint(x: 1, y: 8), at: cursor, in: video)
+    let verticalStart = try #require(verticalSwipe)
+    #expect(verticalStart.position == cursor)
+}
+
+@Test
+func mirrorTrackpadTransformKeepsBothFingersOrderedAndWithinThePhone() {
+    let gesture = MirrorTrackpadTransform(
+        anchor: MirrorTouchPoint(id: 0, x: 16, y: 1199),
+        phoneSize: CGSize(width: 1080, height: 2400)
+    )
+    let start = gesture.points()
+    let spread = gesture.points(scale: 2)
+    let pinch = gesture.points(scale: 0.4)
+    let rotated = gesture.points(rotation: .pi / 2)
+    #expect(spread.map(\.id) == [0, 1])
+    #expect(spread[0].x < start[0].x && spread[1].x > start[1].x)
+    #expect(pinch[0].x > start[0].x && pinch[1].x < start[1].x)
+    #expect(spread[0].x >= 0 && spread[1].x < 1080)
+    #expect(rotated[0].x == rotated[1].x && rotated[0].y > rotated[1].y)
+}
+
+@Test
 func mirrorStateEventDecodesAllVariants() throws {
     let decoder = JSONDecoder()
     #expect(try decoder.decode(MirrorStateEvent.self, from: Data(#"{"kind":"connecting"}"#.utf8)) == .connecting)

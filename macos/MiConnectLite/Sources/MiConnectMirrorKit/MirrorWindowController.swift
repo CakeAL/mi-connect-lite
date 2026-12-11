@@ -6,7 +6,11 @@ import MiConnectCore
 @MainActor
 private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     let displayLayer = AVSampleBufferDisplayLayer()
-    var phoneSize = CGSize(width: 1080, height: 2400)
+    var phoneSize = CGSize(width: 1080, height: 2400) {
+        didSet {
+            if phoneSize != oldValue { cancelPointerInput() }
+        }
+    }
     var onTouch: ((MirrorTouchAction, Int32, Int32) -> Void)?
     var onTouchFrame: ((UInt32, [MirrorTouchPoint]) -> Void)?
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
@@ -21,6 +25,10 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var mousePoint: MirrorTouchPoint?
     private var trackpadPoint: NSPoint?
     private var lastTrackpadTouch: MirrorTouchPoint?
+    private var trackpadScrollStart = MirrorTrackpadScrollStart()
+    private weak var activeTransformRecognizer: NSGestureRecognizer?
+    private var trackpadTransform: MirrorTrackpadTransform?
+    private var lastTransformPoints: [MirrorTouchPoint] = []
     private var wheelRemainder = NSPoint.zero
     private var directTouches: [(touch: NSTouch, point: MirrorTouchPoint)] = []
 
@@ -31,6 +39,13 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         allowedTouchTypes = [.direct]
+        let magnification = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnification(_:)))
+        let rotation = NSRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
+        for recognizer in [magnification, rotation] as [NSGestureRecognizer] {
+            // Forward direct touchscreen contacts through touchesBegan/Moved/Ended.
+            recognizer.allowedTouchTypes = []
+            addGestureRecognizer(recognizer)
+        }
         wantsLayer = true
         layerContentsPlacement = .scaleProportionallyToFit
         layerContentsRedrawPolicy = .never
@@ -104,6 +119,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     override func mouseDown(with event: NSEvent) {
         guard directTouches.isEmpty, mousePoint == nil else { return }
         finishTrackpadTouch(.cancel)
+        finishTrackpadTransform(cancelled: true)
         window?.makeFirstResponder(self)
         let location = convert(event.locationInWindow, from: nil)
         guard let point = phonePoint(location) else { return }
@@ -134,7 +150,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard mousePoint == nil, directTouches.isEmpty else { return }
+        guard mousePoint == nil, trackpadTransform == nil, directTouches.isEmpty else { return }
         let location = convert(event.locationInWindow, from: nil)
         if event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
             handleTrackpadScroll(event, location: location)
@@ -165,20 +181,23 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             finishTrackpadTouch(.cancel)
         }
         let direction: CGFloat = event.isDirectionInvertedFromDevice ? -1 : 1
-        let dx = -event.scrollingDeltaX * direction
-        let dy = event.scrollingDeltaY * direction
-        if dx != 0 || dy != 0 {
+        var delta = CGPoint(x: -event.scrollingDeltaX * direction, y: event.scrollingDeltaY * direction)
+        if delta != .zero {
             let rect = videoRect
-            var position = trackpadPoint ?? location
-            if lastTrackpadTouch == nil, rect.contains(position), let point = phonePoint(position) {
+            if lastTrackpadTouch == nil, !event.phase.contains(.ended),
+               let start = trackpadScrollStart.accumulate(delta, at: location, in: rect),
+               let point = phonePoint(start.position)
+            {
                 lastTrackpadTouch = point
+                trackpadPoint = start.position
+                delta = start.delta
                 onTouch?(.down, point.x, point.y)
             }
-            if let previous = lastTrackpadTouch {
-                position.x = min(max(position.x + dx, rect.minX), rect.maxX)
-                position.y = min(max(position.y + dy, rect.minY), rect.maxY)
+            if let previous = lastTrackpadTouch, var position = trackpadPoint {
+                position.x = min(max(position.x + delta.x, rect.minX), rect.maxX)
+                position.y = min(max(position.y + delta.y, rect.minY), rect.maxY)
                 trackpadPoint = position
-                if let point = phonePoint(position), point.x != previous.x || point.y != previous.y {
+                if let point = phonePoint(position), point != previous {
                     lastTrackpadTouch = point
                     onTouch?(.move, point.x, point.y)
                 }
@@ -195,6 +214,62 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         }
         lastTrackpadTouch = nil
         trackpadPoint = nil
+        trackpadScrollStart = MirrorTrackpadScrollStart()
+    }
+
+    @objc private func handleMagnification(_ recognizer: NSMagnificationGestureRecognizer) {
+        handleTrackpadTransform(recognizer, scale: 1 + recognizer.magnification, rotation: 0)
+    }
+
+    @objc private func handleRotation(_ recognizer: NSRotationGestureRecognizer) {
+        handleTrackpadTransform(recognizer, scale: 1, rotation: recognizer.rotation)
+    }
+
+    private func handleTrackpadTransform(_ recognizer: NSGestureRecognizer, scale: CGFloat, rotation: CGFloat) {
+        if recognizer.state == .began {
+            let location = recognizer.location(in: self)
+            guard activeTransformRecognizer == nil, onTouchFrame != nil, mousePoint == nil,
+                  directTouches.isEmpty, videoRect.contains(location), let anchor = phonePoint(location)
+            else { return }
+
+            finishTrackpadTouch(.cancel)
+            let transform = MirrorTrackpadTransform(anchor: anchor, phoneSize: phoneSize)
+            let points = transform.points()
+            activeTransformRecognizer = recognizer
+            trackpadTransform = transform
+            lastTransformPoints = points
+            onTouchFrame?(0, [points[0]])
+            onTouchFrame?(5 | (1 << 8), points)
+        }
+
+        guard activeTransformRecognizer === recognizer, let transform = trackpadTransform else { return }
+        if recognizer.state == .cancelled || recognizer.state == .failed {
+            finishTrackpadTransform(cancelled: true)
+            return
+        }
+        if scale.isFinite, rotation.isFinite {
+            let points = transform.points(scale: scale, rotation: rotation)
+            if points != lastTransformPoints {
+                lastTransformPoints = points
+                onTouchFrame?(2, points)
+            }
+        }
+        if recognizer.state == .ended {
+            finishTrackpadTransform(cancelled: false)
+        }
+    }
+
+    private func finishTrackpadTransform(cancelled: Bool) {
+        guard trackpadTransform != nil else { return }
+        if cancelled {
+            onTouchFrame?(3, lastTransformPoints)
+        } else {
+            onTouchFrame?(6 | (1 << 8), lastTransformPoints)
+            onTouchFrame?(1, [lastTransformPoints[0]])
+        }
+        activeTransformRecognizer = nil
+        trackpadTransform = nil
+        lastTransformPoints = []
     }
 
     override func touchesBegan(with event: NSEvent) {
@@ -268,6 +343,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             mousePoint = nil
         }
         finishTrackpadTouch(.cancel)
+        finishTrackpadTransform(cancelled: true)
         if !directTouches.isEmpty {
             sendDirectTouchAction(3)
             directTouches.removeAll()
@@ -489,8 +565,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
     private let trustActionButton = NSButton()
     private var statusPill = NSView()
-    private let trustButton = NSButton()
-    private let pinButton = NSButton()
+    private let trustButton = MirrorDockButton()
+    private let pinButton = MirrorDockButton()
     private var session: ManagedMirrorSession?
     private var streamID: UUID?
     private var isPinned = false
@@ -1007,6 +1083,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         stack.distribution = .fillEqually
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate(stack.arrangedSubviews.map { $0.heightAnchor.constraint(equalTo: stack.heightAnchor) })
         let toolbar = makeGlassContainer(with: stack, cornerRadius: 19)
         toolbar.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1098,7 +1175,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
             stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 10),
             stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
-            stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            stack.topAnchor.constraint(equalTo: toolbar.topAnchor, constant: 3),
+            stack.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: -3),
 
             statusPill.centerXAnchor.constraint(equalTo: canvasView.centerXAnchor),
             statusPill.centerYAnchor.constraint(equalTo: canvasView.centerYAnchor),
@@ -1114,8 +1192,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func configureTrustButton() {
-        trustButton.bezelStyle = .accessoryBarAction
-        trustButton.isBordered = false
         trustButton.image = NSImage(systemSymbolName: "touchid", accessibilityDescription: "触控 ID 解锁")
         trustButton.target = self
         trustButton.action = #selector(triggerTrustAction)
@@ -1139,8 +1215,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func configurePinButton() {
-        pinButton.bezelStyle = .accessoryBarAction
-        pinButton.isBordered = false
         pinButton.image = NSImage(systemSymbolName: "pin", accessibilityDescription: "置顶")
         pinButton.contentTintColor = .secondaryLabelColor
         pinButton.toolTip = "窗口置顶"
@@ -1164,8 +1238,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         action: @escaping @MainActor () -> Void
     ) -> NSButton {
         let btn = ActionButton(actionBlock: action)
-        btn.bezelStyle = .accessoryBarAction
-        btn.isBordered = false
         btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
         btn.contentTintColor = .labelColor
         btn.toolTip = tooltip
@@ -1174,7 +1246,35 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 }
 
 @MainActor
-private final class ActionButton: NSButton {
+private class MirrorDockButton: NSButton {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        cell = MirrorDockButtonCell(textCell: "")
+        setButtonType(.momentaryLight)
+        isBordered = false
+        bezelStyle = .accessoryBarAction
+        imagePosition = .imageOnly
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+@MainActor
+private final class MirrorDockButtonCell: NSButtonCell {
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
+        if isHighlighted && isEnabled {
+            let highlight = cellFrame.insetBy(dx: 1, dy: 1)
+            NSColor.labelColor.withAlphaComponent(0.18).setFill()
+            NSBezierPath(roundedRect: highlight, xRadius: 10, yRadius: 10).fill()
+        }
+        super.draw(withFrame: cellFrame, in: controlView)
+    }
+}
+
+@MainActor
+private final class ActionButton: MirrorDockButton {
     private let actionBlock: @MainActor () -> Void
 
     init(actionBlock: @escaping @MainActor () -> Void) {

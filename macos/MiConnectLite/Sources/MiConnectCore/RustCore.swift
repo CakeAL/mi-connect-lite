@@ -566,7 +566,7 @@ public enum MirrorTouchAction: Int32, Sendable {
     case cancel = 3
 }
 
-public struct MirrorTouchPoint {
+public struct MirrorTouchPoint: Equatable {
     public let id: Int32
     public let x: Int32
     public let y: Int32
