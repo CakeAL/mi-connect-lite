@@ -67,6 +67,9 @@ open target/macos/MiConnectLite.app
 ```sh
 # 指定架构或版本号打包
 ./scripts/build-macos-app.sh --arch arm64 --version 0.1.0
+
+# 在 Apple Silicon 上使用已安装的 macOS 26 SDK 交叉构建 Intel 版
+./scripts/build-macos-app.sh --arch x86_64 --sdk /path/to/MacOSX26.sdk --out-dir target/macos/x86_64
 ```
 
 > 首次启动请在系统弹窗中授予 **本地网络** 与 **蓝牙** 权限，以便通过 mDNS 与 BLE 发现同一局域网内的小米手机。

@@ -6,6 +6,7 @@ APP_NAME="MiConnectLite"
 BUNDLE_ID="com.cakeal.miconnectlite"
 APP_VERSION="0.1.0"
 OUT_DIR="${ROOT_DIR}/target/macos"
+SDK_PATH=""
 
 raw_host_arch="$(uname -m)"
 case "${raw_host_arch}" in
@@ -59,8 +60,16 @@ while [[ $# -gt 0 ]]; do
             OUT_DIR="$2"
             shift 2
             ;;
+        --sdk)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --sdk requires a path to a macOS SDK" >&2
+                exit 1
+            fi
+            SDK_PATH="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--arch arm64|x86_64] [--version 0.1.0] [--out-dir <dir>]"
+            echo "Usage: $0 [--arch arm64|x86_64] [--sdk <path>] [--version 0.1.0] [--out-dir <dir>]"
             exit 0
             ;;
         *)
@@ -72,19 +81,24 @@ done
 
 if [[ "${TARGET_ARCH}" == "arm64" ]]; then
     RUST_TARGET="aarch64-apple-darwin"
-    MIN_SDK_MAJOR=27
+    SDK_MAJOR=27
 else
     RUST_TARGET="x86_64-apple-darwin"
-    MIN_SDK_MAJOR=26
+    SDK_MAJOR=26
 fi
 
-SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
-SDK_NAME="macosx${SDK_VER}"
-if (( ${SDK_VER%%.*} < MIN_SDK_MAJOR )); then
-    echo "error: ${TARGET_ARCH} requires macOS SDK ${MIN_SDK_MAJOR} or later (found ${SDK_VER})" >&2
+if [[ -z "${SDK_PATH}" ]]; then
+    SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+else
+    SDK_PATH="$(cd "${SDK_PATH}" && pwd)"
+fi
+SDK_VER="$(/usr/libexec/PlistBuddy -c 'Print :Version' "${SDK_PATH}/SDKSettings.plist")"
+SDK_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CanonicalName' "${SDK_PATH}/SDKSettings.plist")"
+if [[ "${SDK_VER%%.*}" != "${SDK_MAJOR}" ]]; then
+    echo "error: ${TARGET_ARCH} requires macOS SDK ${SDK_MAJOR} (found ${SDK_VER})" >&2
     exit 1
 fi
-export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export SDKROOT="${SDK_PATH}"
 
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 STALE_BUNDLE="${ROOT_DIR}/target/macos/MiConnectBar.app"
@@ -109,7 +123,7 @@ fi
 
 echo "==> Building Swift menu bar app (${APP_NAME} release, arch=${TARGET_ARCH})..."
 # Swift Build in Xcode 27 records the deployment target as the linked SDK.
-SWIFT_BUILD=(swift build --build-system native -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite")
+SWIFT_BUILD=(swift build --build-system native -c release --arch "${TARGET_ARCH}" --sdk "${SDK_PATH}" --package-path "${ROOT_DIR}/macos/MiConnectLite")
 export MC_FFI_LIB_DIR="${RUST_LIB_DIR}"
 "${SWIFT_BUILD[@]}"
 
