@@ -3,9 +3,23 @@ import AppKit
 import Foundation
 
 guard CommandLine.arguments.count == 2 else {
-    fputs("usage: generate-app-icon.swift <output.jpg>\n", stderr)
+    fputs("usage: generate-app-icon.swift <output-iconset-dir>\n", stderr)
     exit(1)
 }
+
+let outputDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+let specs: [(String, Int)] = [
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+]
 
 func renderIcon(pixels: Int) -> Data? {
     guard let rep = NSBitmapImageRep(
@@ -34,8 +48,26 @@ func renderIcon(pixels: Int) -> Data? {
     let s = CGFloat(pixels)
     let inset = s * 0.098
     let tile = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
+    let corner = tile.width * 0.225
+    let squircle = CGPath(roundedRect: tile, cornerWidth: corner, cornerHeight: corner, transform: nil)
 
-    // JPEG is opaque, so extend the brand gradient across the canvas.
+    // Soft outer macOS icon shadow
+    cg.saveGState()
+    cg.setShadow(
+        offset: CGSize(width: 0, height: -s * 0.022),
+        blur: s * 0.045,
+        color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.26)
+    )
+    cg.addPath(squircle)
+    cg.setFillColor(CGColor(red: 1.0, green: 0.42, blue: 0.14, alpha: 1.0))
+    cg.fillPath()
+    cg.restoreGState()
+
+    // Gradient fill inside clipped squircle
+    cg.saveGState()
+    cg.addPath(squircle)
+    cg.clip()
+
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     let gradientColors = [
         CGColor(red: 1.00, green: 0.61, blue: 0.22, alpha: 1.0),
@@ -47,7 +79,7 @@ func renderIcon(pixels: Int) -> Data? {
             gradient,
             start: CGPoint(x: tile.minX, y: tile.maxY),
             end: CGPoint(x: tile.maxX, y: tile.minY),
-            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            options: []
         )
     }
 
@@ -67,6 +99,12 @@ func renderIcon(pixels: Int) -> Data? {
             options: []
         )
     }
+
+    // Subtle inner rim highlight
+    cg.addPath(squircle)
+    cg.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.28))
+    cg.setLineWidth(max(1.0, s * 0.014))
+    cg.strokePath()
 
     // Subtle background signal arcs in bottom-right
     cg.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.16))
@@ -120,13 +158,16 @@ func renderIcon(pixels: Int) -> Data? {
 
     cg.strokePath()
     cg.restoreGState()
+    cg.restoreGState()
     NSGraphicsContext.restoreGraphicsState()
 
-    return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.83])
+    return rep.representation(using: .png, properties: [:])
 }
 
-guard let data = renderIcon(pixels: 512) else {
-    fputs("failed to render app icon\n", stderr)
-    exit(1)
+for (filename, px) in specs {
+    guard let data = renderIcon(pixels: px) else {
+        fputs("failed to render \(filename)\n", stderr)
+        exit(1)
+    }
+    try data.write(to: outputDir.appendingPathComponent(filename))
 }
-try data.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))

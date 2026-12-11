@@ -144,7 +144,7 @@ macos/
   MiConnectLite/    macOS 原生菜单栏应用（SwiftUI）与 MiConnectMirror 投屏窗口进程
 scripts/
   build-macos-app.sh       一键编译 Rust 静态库、SwiftUI App 与生成 .app Bundle
-  generate-app-icon.swift  生成 512×512 JPEG 应用图标
+  generate-app-icon.swift  生成 AppIcon.icns 所需的 PNG 图层（最大 512×512）
 ```
 
 ---
