@@ -221,15 +221,18 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 
     @objc private func handleMagnification(_ recognizer: NSMagnificationGestureRecognizer) {
         handleTrackpadTransform(
-            recognizer, scale: MirrorTrackpadTransform.scale(forMagnification: recognizer.magnification), rotation: 0
+            recognizer, kind: .pinch,
+            scale: MirrorTrackpadTransform.scale(forMagnification: recognizer.magnification), rotation: 0
         )
     }
 
     @objc private func handleRotation(_ recognizer: NSRotationGestureRecognizer) {
-        handleTrackpadTransform(recognizer, scale: 1, rotation: recognizer.rotation)
+        handleTrackpadTransform(recognizer, kind: .rotation, scale: 1, rotation: recognizer.rotation)
     }
 
-    private func handleTrackpadTransform(_ recognizer: NSGestureRecognizer, scale: CGFloat, rotation: CGFloat) {
+    private func handleTrackpadTransform(
+        _ recognizer: NSGestureRecognizer, kind: MirrorTrackpadTransform.Kind, scale: CGFloat, rotation: CGFloat
+    ) {
         if recognizer.state == .began {
             let location = recognizer.location(in: self)
             guard activeTransformRecognizer == nil, onTouchFrame != nil, mousePoint == nil,
@@ -238,7 +241,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             else { return }
 
             finishTrackpadTouch(.cancel)
-            let transform = MirrorTrackpadTransform(anchor: anchor, phoneSize: phoneSize)
+            let transform = MirrorTrackpadTransform(anchor: anchor, phoneSize: phoneSize, kind: kind)
             let points = transform.points()
             activeTransformRecognizer = recognizer
             trackpadTransform = transform
