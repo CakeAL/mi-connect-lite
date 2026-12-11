@@ -50,8 +50,8 @@ pub struct Palette {
     pub log_error_bg: u32,
     /// Error level pill text.
     pub log_error_fg: u32,
-    /// Caption close hover background (red).
-    pub caption_close_hover: u32,
+    /// Caption button hover backdrop (neutral, notification style).
+    pub caption_hover: u32,
     /// Caption close glyph colour while hovering (white).
     pub caption_close_glyph_hover: u32,
     /// QR quiet-zone card background.
@@ -81,7 +81,7 @@ const DARK: Palette = Palette {
     log_warn_fg: 0xf5c451,
     log_error_bg: 0x4a2222,
     log_error_fg: 0xff8a80,
-    caption_close_hover: 0xc42b1c,
+    caption_hover: 0x3a3a40,
     caption_close_glyph_hover: 0xffffff,
     qr_card: 0xffffff,
     link: 0x6cb2ff,
@@ -108,7 +108,7 @@ const LIGHT: Palette = Palette {
     log_warn_fg: 0x8a6100,
     log_error_bg: 0xfde8e8,
     log_error_fg: 0xb3261e,
-    caption_close_hover: 0xc42b1c,
+    caption_hover: 0xe4e4e4,
     caption_close_glyph_hover: 0xffffff,
     qr_card: 0xffffff,
     link: 0x0067c0,
@@ -181,6 +181,9 @@ pub fn titlebar(
                 ),
         )
         .child(
+            // Notification-card style close: a plain, unboxed glyph that only
+            // gains a subtle rounded backdrop on hover. Deliberately not the
+            // red Win32 caption button — this panel reads as a notification.
             div()
                 .id("caption-close")
                 .window_control_area(gpui::WindowControlArea::Close)
@@ -189,14 +192,18 @@ pub fn titlebar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(if close_hovered {
-                    p.caption_close_hover
-                } else {
-                    p.bg
-                }))
-                .text_color(rgb(glyph))
                 .on_hover(on_close_hover)
-                .child(div().w(px(14.)).h(px(14.)).child(close_glyph(glyph))),
+                .child(
+                    div()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(if close_hovered { p.caption_hover } else { p.bg }))
+                        .child(close_glyph(glyph)),
+                ),
         )
         .into_any_element()
 }

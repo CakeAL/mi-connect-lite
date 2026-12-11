@@ -178,11 +178,52 @@ static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// raise balloon notifications through it.
 static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// Shows a Windows notification (balloon/toast) for an arriving file.
+/// Shows a Windows 11 toast notification for an arriving file.
 ///
-/// Uses `NIF_INFO` on the existing tray icon, which needs no extra crate and
-/// surfaces as a standard Windows 11 notification banner.
+/// Uses the WinRT toast API rather than the legacy `NIF_INFO` balloon: the
+/// balloon is silently swallowed into the notification centre on Windows 11,
+/// while a WinRT toast pops immediately. Requires an `AppUserModelID` on the
+/// process (set in `main`), otherwise Windows drops the toast.
 pub fn notify(title: &str, body: &str) {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    let xml = format!(
+        "<toast><visual><binding template=\"ToastGeneric\">\
+         <text>{}</text><text>{}</text></binding></visual></toast>",
+        escape_xml(title),
+        escape_xml(body)
+    );
+    let xml = xml.replace("\\\n", "").replace("  ", "");
+
+    let result = (|| -> windows::core::Result<()> {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(xml.as_str()))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+            crate::APP_USER_MODEL_ID,
+        ))?;
+        notifier.Show(&toast)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // Fall back to the tray balloon so the user still gets *something*.
+        notify_balloon(title, body);
+    }
+}
+
+/// Escapes the five XML entities so a filename cannot break the toast payload.
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Legacy `NIF_INFO` balloon, used only if the WinRT toast path fails.
+fn notify_balloon(title: &str, body: &str) {
     let raw = TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
     if raw == 0 {
         return;
@@ -303,6 +344,43 @@ pub fn position_panel_bottom_right() {
             windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
         );
         eprintln!("[pos] SetWindowPos = {}", moved.is_ok());
+    }
+}
+
+/// Opens the native folder picker and returns the chosen directory.
+///
+/// Uses `SHBrowseForFolderW` so the shell shows the familiar Windows tree
+/// dialog; returns `None` when the user cancels.
+#[must_use]
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let mut display = [0_u16; 260];
+    let mut title_buf: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = BROWSEINFOW {
+        pszDisplayName: windows::core::PWSTR(display.as_mut_ptr()),
+        lpszTitle: windows::core::PCWSTR(title_buf.as_mut_ptr()),
+        ulFlags: 0x0040, // BIF_NEWDIALOGSTYLE: resizable, has "New folder"
+        ..Default::default()
+    };
+    let _ = &mut info;
+    unsafe {
+        info.hwndOwner = GetForegroundWindow();
+        let id = SHBrowseForFolderW(&info);
+        if id.is_null() {
+            return None;
+        }
+        let mut path = [0_u16; 260];
+        let ok = SHGetPathFromIDListW(id, &mut path);
+        windows::Win32::System::Com::CoTaskMemFree(Some(id.cast()));
+        if !ok.as_bool() {
+            return None;
+        }
+        let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(
+            &path[..end],
+        )))
     }
 }
 
