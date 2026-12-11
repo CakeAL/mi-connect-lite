@@ -736,6 +736,21 @@ public struct PopoverRootView: View {
 
                 Divider().opacity(0.45)
 
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("妙享桌面")
+                        .fontWeight(.semibold)
+                    Toggle("接管三指手势", isOn: $appModel.mirrorGestureTakeoverEnabled)
+                    if appModel.mirrorGestureTakeoverEnabled {
+                        Button("系统手势授权…") {
+                            appModel.openMirrorGesturePermissionSettings()
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                .font(.system(size: 12))
+
+                Divider().opacity(0.45)
+
                 trustUnlockSettingsSection
 
                 Divider().opacity(0.45)

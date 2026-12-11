@@ -664,7 +664,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var statusPill = NSView()
     private let trustButton = MirrorDockButton()
     private let pinButton = MirrorDockButton()
-    private let gesturesButton = MirrorDockButton()
     private var session: ManagedMirrorSession?
     private var streamID: UUID?
     private var isPinned = false
@@ -751,47 +750,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func refreshWindowGestures() {
         guard !isClosing else { return }
+        guard MirrorGesturePreference.isEnabled else {
+            dockSwipeTap.stop()
+            return
+        }
         let focused = NSApp.isActive && window?.isKeyWindow == true
         if focused, AXIsProcessTrusted() || CGPreflightListenEventAccess() {
             dockSwipeTap.start()
         }
         dockSwipeTap.setContactTracking(focused)
-        updateGestureButton()
-    }
-
-    @objc private func enableWindowGestures(_ sender: Any?) {
-        if dockSwipeTap.start() {
-            refreshWindowGestures()
-            return
-        }
-        let pane: String
-        if !AXIsProcessTrusted() {
-            let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(prompt)
-            pane = "Privacy_Accessibility"
-        } else if !CGPreflightListenEventAccess() {
-            _ = CGRequestListenEventAccess()
-            pane = "Privacy_ListenEvent"
-        } else {
-            let error = NSAlert()
-            error.messageText = "无法接管三指手势"
-            error.informativeText = "系统没有启用手势拦截。请关闭这个投屏窗口，重新连接后再试。"
-            if let window { error.beginSheetModal(for: window) }
-            return
-        }
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private func updateGestureButton() {
-        let enabled = dockSwipeTap.isEnabled
-        let label = enabled ? "三指手势接管已开启" : "启用三指手势接管"
-        gesturesButton.image = NSImage(
-            systemSymbolName: enabled ? "hand.raised.fill" : "hand.raised", accessibilityDescription: label
-        )
-        gesturesButton.toolTip = label
-        gesturesButton.setAccessibilityLabel(label)
     }
 
     public func windowWillStartLiveResize(_ notification: Notification) {
@@ -1210,13 +1177,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
         let topBar = MirrorWindowDragView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
-        topBar.toolTip = "右键设置窗口内三指手势"
-        let gestureMenu = NSMenu()
-        let gestureItem = gestureMenu.addItem(
-            withTitle: "接管窗口内三指手势", action: #selector(enableWindowGestures(_:)), keyEquivalent: ""
-        )
-        gestureItem.target = self
-        topBar.menu = gestureMenu
         titleLabel.stringValue = "妙享桌面 · \(peerLabel)"
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLabel.textColor = .secondaryLabelColor
@@ -1243,10 +1203,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             self?.window?.close()
         }
 
-        gesturesButton.target = self
-        gesturesButton.action = #selector(enableWindowGestures(_:))
-        updateGestureButton()
-        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, gesturesButton, trustButton, pinButton, closeBtn])
+        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, trustButton, pinButton, closeBtn])
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
         stack.spacing = 6
