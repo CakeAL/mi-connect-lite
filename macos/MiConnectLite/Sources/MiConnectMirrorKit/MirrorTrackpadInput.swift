@@ -35,6 +35,7 @@ struct MirrorTrackpadNavigation {
     private var triggered = false
 
     var isTracking: Bool { start != nil || triggered }
+    var hasTriggered: Bool { triggered }
 
     mutating func update(_ points: [CGPoint]) -> MirrorCommandType? {
         guard points.count == 3 else {
@@ -56,6 +57,27 @@ struct MirrorTrackpadNavigation {
         guard abs(dy) >= 0.14, abs(dy) >= 1.5 * abs(dx) else { return nil }
         triggered = true
         return dy > 0 ? .menu : .home
+    }
+}
+
+/// Chooses one phone command during a Dock swipe captured by the mirror.
+struct MirrorCapturedNavigation {
+    private var sent = false
+    private var dockProgress = 0.0
+
+    mutating func update(travel: Double?, progress: Double, ended: Bool) -> MirrorCommandType? {
+        guard !sent else { return nil }
+        if progress.isFinite, progress != 0 { dockProgress = progress }
+        let direction: Double
+        if let travel, travel.isFinite, abs(travel) >= (ended ? 0.015 : 0.045) {
+            direction = travel
+        } else if ended, abs(dockProgress) >= 0.015 {
+            direction = dockProgress
+        } else {
+            return nil
+        }
+        sent = true
+        return direction > 0 ? .menu : .home
     }
 }
 
