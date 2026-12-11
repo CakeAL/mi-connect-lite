@@ -343,8 +343,8 @@ fn contains_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
             return false;
         };
         match codec {
-            VideoCodec::H264 => matches!(b0 & 0x1f, 5 | 7 | 8),
-            VideoCodec::Hevc => matches!((b0 >> 1) & 0x3f, 19 | 20 | 32 | 33 | 34),
+            VideoCodec::H264 => b0 & 0x1f == 5,
+            VideoCodec::Hevc => matches!((b0 >> 1) & 0x3f, 16..=21),
         }
     })
 }
