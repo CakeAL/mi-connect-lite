@@ -147,12 +147,8 @@ cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
 strip -x "${MACOS_DIR}/${APP_NAME}" || true
 strip -x "${MACOS_DIR}/MiConnectMirror" || true
 
-ICONSET_DIR="${OUT_DIR}/AppIcon.iconset"
-rm -rf "${ICONSET_DIR}"
-echo "==> Generating AppIcon.icns..."
-swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICONSET_DIR}"
-iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
-rm -rf "${ICONSET_DIR}"
+echo "==> Generating AppIcon.jpg..."
+swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${RESOURCES_DIR}/AppIcon.jpg"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -164,7 +160,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
+    <string>AppIcon.jpg</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
