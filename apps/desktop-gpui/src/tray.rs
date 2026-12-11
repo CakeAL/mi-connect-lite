@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -125,6 +125,7 @@ fn tray_thread(icon_path: PathBuf) {
             return;
         }
         eprintln!("[tray] 图标已注册");
+        TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
 
         let mut msg = Default::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -172,6 +173,39 @@ pub fn take_show_request() -> bool {
 }
 
 static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tray host window, stored once the icon is registered so other threads can
+/// raise balloon notifications through it.
+static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Shows a Windows notification (balloon/toast) for an arriving file.
+///
+/// Uses `NIF_INFO` on the existing tray icon, which needs no extra crate and
+/// surfaces as a standard Windows 11 notification banner.
+pub fn notify(title: &str, body: &str) {
+    let raw = TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NOTIFY_ICON_DATA_FLAGS(NIF_INFO.0),
+        ..Default::default()
+    };
+    for (slot, unit) in nid.szInfo.iter_mut().zip(body.encode_utf16()) {
+        *slot = unit;
+    }
+    for (slot, unit) in nid.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+        *slot = unit;
+    }
+    nid.dwInfoFlags = NOTIFY_ICON_INFOTIP_FLAGS(NIIF_INFO.0);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
 
 /// Left click toggles: visible panels hide, hidden ones show.
 fn toggle_panel() {

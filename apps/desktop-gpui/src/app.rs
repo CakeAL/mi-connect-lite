@@ -43,13 +43,62 @@ enum LoginView {
     Failed(String),
 }
 
+/// Formats a byte count for display (e.g. `1.4 MB`).
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value < KIB {
+        format!("{bytes} B")
+    } else if value < KIB * KIB {
+        format!("{:.1} KB", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        format!("{:.1} MB", value / (KIB * KIB))
+    } else {
+        format!("{:.2} GB", value / (KIB * KIB * KIB))
+    }
+}
+
+/// One line in the activity log.
+#[derive(Debug, Clone)]
+struct LogEntry {
+    level: ui::LogLevel,
+    message: String,
+}
+
+impl LogEntry {
+    fn info(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Info,
+            message: message.into(),
+        }
+    }
+    fn success(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Success,
+            message: message.into(),
+        }
+    }
+    fn warn(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Warn,
+            message: message.into(),
+        }
+    }
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Error,
+            message: message.into(),
+        }
+    }
+}
+
 /// Panel view model.
 pub struct RootView {
     appearance: gpui::WindowAppearance,
     settings: Settings,
     service: Service,
     status: Status,
-    log: Vec<String>,
+    log: Vec<LogEntry>,
     login: LoginView,
     login_events: Arc<Mutex<Vec<(usize, LoginEvent)>>>,
     login_generation: usize,
@@ -68,15 +117,15 @@ impl RootView {
         let settings = Settings::load();
         let mut service = Service::new();
         let mut log = Vec::new();
-        log.push("面板已就绪，点击开关启动互传接收".to_owned());
+        log.push(LogEntry::info("面板已就绪，点击开关启动互传接收"));
         if settings.autostart_service {
             match service.start(
                 &settings.device_name,
                 Settings::inbox_dir(),
                 settings.clipboard,
             ) {
-                Ok(()) => log.push("正在启动互传接收服务…".to_owned()),
-                Err(error) => log.push(format!("启动失败：{error}")),
+                Ok(()) => log.push(LogEntry::info("正在启动互传接收服务…")),
+                Err(error) => log.push(LogEntry::error(format!("启动失败：{error}"))),
             }
         }
         let view = Self {
@@ -137,19 +186,26 @@ impl RootView {
             match event {
                 ServiceEvent::Started { port } => {
                     self.status = Status::Running(port);
-                    self.log.push(format!("服务已启动，UDP 端口 {port}"));
+                    self.log
+                        .push(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
                 }
                 ServiceEvent::Stopped => {
                     self.status = Status::Stopped;
-                    self.log.push("服务已停止".to_owned());
+                    self.log.push(LogEntry::warn("服务已停止"));
                 }
                 ServiceEvent::FileReceived { name, bytes } => {
-                    self.log.push(format!("已接收 {name}（{bytes} 字节）"));
+                    self.log.push(LogEntry::success(format!(
+                        "已接收 {name}（{}）",
+                        format_bytes(bytes)
+                    )));
+                    // Windows notification so a transfer is visible even when
+                    // the panel is hidden in the tray.
+                    crate::tray::notify("已接收文件", &format!("{name} · {}", format_bytes(bytes)));
                 }
                 ServiceEvent::PeerConnected { did } => {
-                    self.log.push(format!("设备已连接：{did}"));
+                    self.log.push(LogEntry::info(format!("设备已连接：{did}")));
                 }
-                ServiceEvent::Log(line) => self.log.push(line),
+                ServiceEvent::Log(line) => self.log.push(LogEntry::info(line)),
             }
         }
         let events = self
@@ -167,19 +223,21 @@ impl RootView {
                     self.login = LoginView::Waiting { matrix, tips };
                 }
                 LoginEvent::Enrolling => {
-                    self.log.push("正在签发小米证书（Cert2/Cert3）…".to_owned());
+                    self.log
+                        .push(LogEntry::info("正在签发小米证书（Cert2/Cert3）…"));
                 }
                 LoginEvent::Done { user, did } => {
                     self.login_in_flight = false;
                     self.login = LoginView::Done(user.clone());
                     self.account = true;
-                    self.log.push(format!("登录成功：{user}，设备号 {did}"));
+                    self.log
+                        .push(LogEntry::success(format!("登录成功：{user}，设备号 {did}")));
                     self.restart_service();
                 }
                 LoginEvent::Failed(error) => {
                     self.login = LoginView::Failed(error.clone());
                     self.login_in_flight = false;
-                    self.log.push(format!("登录失败：{error}"));
+                    self.log.push(LogEntry::error(format!("登录失败：{error}")));
                 }
             }
         }
@@ -213,15 +271,15 @@ impl RootView {
         if self.service.is_running() {
             self.service.stop();
             self.status = Status::Stopped;
-            self.log.push("正在停止服务…".to_owned());
+            self.log.push(LogEntry::info("正在停止服务…"));
         } else {
             match self.service.start(
                 &self.settings.device_name,
                 Settings::inbox_dir(),
                 self.settings.clipboard,
             ) {
-                Ok(()) => self.log.push("正在启动互传接收服务…".to_owned()),
-                Err(error) => self.log.push(format!("启动失败：{error}")),
+                Ok(()) => self.log.push(LogEntry::info("正在启动互传接收服务…")),
+                Err(error) => self.log.push(LogEntry::error(format!("启动失败：{error}"))),
             }
         }
     }
@@ -230,14 +288,14 @@ impl RootView {
     fn toggle_clipboard(&mut self) {
         self.settings.clipboard = !self.settings.clipboard;
         self.settings.save();
-        self.log.push(format!(
+        self.log.push(LogEntry::info(format!(
             "跨设备剪贴板已{}",
             if self.settings.clipboard {
                 "开启"
             } else {
                 "关闭"
             }
-        ));
+        )));
         self.restart_service();
     }
 
@@ -251,7 +309,8 @@ impl RootView {
             Settings::inbox_dir(),
             self.settings.clipboard,
         ) {
-            self.log.push(format!("服务重启失败：{error}"));
+            self.log
+                .push(LogEntry::error(format!("服务重启失败：{error}")));
         }
     }
 
@@ -413,18 +472,13 @@ impl RootView {
 
     /// Renders the log card.
     fn render_log_card(&self, p: &ui::Palette) -> gpui::AnyElement {
-        let log_lines: Vec<_> = self
+        let rows: Vec<_> = self
             .log
             .iter()
             .rev()
             .take(9)
             .rev()
-            .map(|line| {
-                div()
-                    .text_xs()
-                    .text_color(rgb(p.log_text))
-                    .child(line.clone())
-            })
+            .map(|entry| ui::log_row(entry.level, &entry.message, p))
             .collect();
         div()
             .flex_1()
@@ -437,8 +491,8 @@ impl RootView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .children(log_lines)
+            .gap(px(5.))
+            .children(rows)
             .into_any_element()
     }
 
