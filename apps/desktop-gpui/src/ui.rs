@@ -34,6 +34,22 @@ pub struct Palette {
     pub knob: u32,
     /// Log line text.
     pub log_text: u32,
+    /// Info level pill background.
+    pub log_info_bg: u32,
+    /// Info level pill text.
+    pub log_info_fg: u32,
+    /// Success level pill background.
+    pub log_success_bg: u32,
+    /// Success level pill text.
+    pub log_success_fg: u32,
+    /// Warn level pill background.
+    pub log_warn_bg: u32,
+    /// Warn level pill text.
+    pub log_warn_fg: u32,
+    /// Error level pill background.
+    pub log_error_bg: u32,
+    /// Error level pill text.
+    pub log_error_fg: u32,
     /// Caption close hover background (red).
     pub caption_close_hover: u32,
     /// Caption close glyph colour while hovering (white).
@@ -57,6 +73,14 @@ const DARK: Palette = Palette {
     accent_text: 0xffffff,
     knob: 0xf5f5f7,
     log_text: 0xbcbcc4,
+    log_info_bg: 0x2a3542,
+    log_info_fg: 0x8ab4f8,
+    log_success_bg: 0x1d3b2a,
+    log_success_fg: 0x6ee7a0,
+    log_warn_bg: 0x3d3520,
+    log_warn_fg: 0xf5c451,
+    log_error_bg: 0x4a2222,
+    log_error_fg: 0xff8a80,
     caption_close_hover: 0xc42b1c,
     caption_close_glyph_hover: 0xffffff,
     qr_card: 0xffffff,
@@ -76,6 +100,14 @@ const LIGHT: Palette = Palette {
     accent_text: 0xffffff,
     knob: 0xffffff,
     log_text: 0x4a4a4a,
+    log_info_bg: 0xe6effd,
+    log_info_fg: 0x0b57d0,
+    log_success_bg: 0xe6f4ea,
+    log_success_fg: 0x0f6b3c,
+    log_warn_bg: 0xfdf3d9,
+    log_warn_fg: 0x8a6100,
+    log_error_bg: 0xfde8e8,
+    log_error_fg: 0xb3261e,
     caption_close_hover: 0xc42b1c,
     caption_close_glyph_hover: 0xffffff,
     qr_card: 0xffffff,
@@ -163,9 +195,101 @@ pub fn titlebar(
                     p.bg
                 }))
                 .text_color(rgb(glyph))
-                .text_sm()
                 .on_hover(on_close_hover)
-                .child("✕"),
+                .child(div().w(px(14.)).h(px(14.)).child(close_glyph(glyph))),
+        )
+        .into_any_element()
+}
+
+/// The close glyph: a square, centred ✕ rendered with the UI font.
+///
+/// Win11 draws a crisp thin cross; the system font's ✕ at this size is the
+/// closest match without a vector path API, and it stays centred at any DPI.
+fn close_glyph(colour: u32) -> gpui::AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(colour))
+        .text_size(px(10.))
+        .child("✕")
+        .into_any_element()
+}
+
+/// Colour of a log line's level tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Routine progress.
+    Info,
+    /// A transfer or login completed.
+    Success,
+    /// Something the user should notice.
+    Warn,
+    /// A failure.
+    Error,
+}
+
+impl LogLevel {
+    /// Short tag rendered before the message.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Info => "信息",
+            Self::Success => "完成",
+            Self::Warn => "注意",
+            Self::Error => "错误",
+        }
+    }
+
+    /// Pill background for this level.
+    fn pill_bg(self, p: &Palette) -> u32 {
+        match self {
+            Self::Info => p.log_info_bg,
+            Self::Success => p.log_success_bg,
+            Self::Warn => p.log_warn_bg,
+            Self::Error => p.log_error_bg,
+        }
+    }
+
+    /// Pill text colour for this level.
+    fn pill_fg(self, p: &Palette) -> u32 {
+        match self {
+            Self::Info => p.log_info_fg,
+            Self::Success => p.log_success_fg,
+            Self::Warn => p.log_warn_fg,
+            Self::Error => p.log_error_fg,
+        }
+    }
+}
+
+/// One log row: a small coloured level pill followed by the message.
+pub fn log_row(level: LogLevel, message: &str, p: &Palette) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(3.))
+                .bg(rgb(level.pill_bg(p)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(level.pill_fg(p)))
+                        .child(level.label()),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_xs()
+                .text_color(rgb(p.log_text))
+                .child(message.to_owned()),
         )
         .into_any_element()
 }
