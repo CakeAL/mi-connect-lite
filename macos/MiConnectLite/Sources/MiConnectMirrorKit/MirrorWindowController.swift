@@ -153,10 +153,10 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard mousePoint == nil, trackpadTransform == nil, directTouches.isEmpty,
-              !trackpadNavigation.isTracking else { return }
+        guard mousePoint == nil, directTouches.isEmpty else { return }
         let location = convert(event.locationInWindow, from: nil)
         if event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
+            guard trackpadTransform == nil, !capturesDockSwipe, !trackpadNavigation.isTracking else { return }
             handleTrackpadScroll(event, location: location)
             return
         }
