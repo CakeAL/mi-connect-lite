@@ -191,6 +191,20 @@ int32_t mc_mirror_send_mouse(McMirrorHandle *handle, int32_t action, int32_t x, 
  */
 int32_t mc_mirror_send_touch(McMirrorHandle *handle, int32_t action, int32_t x, int32_t y);
 
+typedef struct McMirrorTouchPoint {
+    int32_t x;
+    int32_t y;
+    int32_t pointer_id;
+} McMirrorTouchPoint;
+
+/**
+ * Sends an Android touch action and its complete pointer list (1–32 points).
+ * For pointer down/up, the changed pointer index occupies bits 8 and above.
+ * Returns 0 on success or -1 if invalid or disconnected.
+ */
+int32_t mc_mirror_send_touch_frame(
+    McMirrorHandle *handle, uint32_t action, const McMirrorTouchPoint *points, size_t count);
+
 /**
  * Sends a navigation command (`command_type`: 0=Home, 1=Back, 2=Menu).
  * Returns 0 on success or -1 on invalid handle/command.

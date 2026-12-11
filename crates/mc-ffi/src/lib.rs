@@ -920,6 +920,7 @@ pub fn next_trace_id() -> u64 {
 
 #[allow(unsafe_code)]
 mod capi {
+    use mc_mirror::wire::{FingerCoord, ProtoFinger};
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::sync::atomic::Ordering;
 
@@ -1427,6 +1428,41 @@ mod capi {
         if handle
             .controller
             .send_input(MirrorInputCommand::Touch { action, x, y })
+        {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Sends all active pointers for one Android touch event.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    /// `points` must be null or point to `count` initialized, aligned coordinates
+    /// readable for the duration of this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_touch_frame(
+        handle: *mut McMirrorHandle,
+        action: u32,
+        points: *const FingerCoord,
+        count: usize,
+    ) -> i32 {
+        // SAFETY: the caller provides a live handle or null.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        if points.is_null() || !(1..=ProtoFinger::MAX_POINTERS).contains(&count) {
+            return -1;
+        }
+        // SAFETY: count is bounded above and the caller guarantees a readable buffer.
+        let coords = unsafe { std::slice::from_raw_parts(points, count) };
+        let Some(frame) = ProtoFinger::from_pointers(action, coords) else {
+            return -1;
+        };
+        if handle
+            .controller
+            .send_input(MirrorInputCommand::TouchFrame(frame))
         {
             0
         } else {

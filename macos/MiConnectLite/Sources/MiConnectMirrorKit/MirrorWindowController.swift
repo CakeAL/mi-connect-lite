@@ -316,6 +316,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     let displayLayer = AVSampleBufferDisplayLayer()
     var phoneSize = CGSize(width: 1080, height: 2400)
     var onTouch: ((MirrorTouchAction, Int32, Int32) -> Void)?
+    var onTouchFrame: ((UInt32, [MirrorTouchPoint]) -> Void)?
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
     var onCommand: ((MirrorCommandType, Bool) -> Void)?
     var onKey: ((Int32, Int32, Bool, String?) -> Void)?
@@ -325,6 +326,11 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
     private var selectedRangeStorage = NSRange(location: 0, length: 0)
     private var lastClickPointInView: NSPoint?
+    private var mousePoint: MirrorTouchPoint?
+    private var trackpadPoint: NSPoint?
+    private var lastTrackpadTouch: MirrorTouchPoint?
+    private var wheelRemainder = NSPoint.zero
+    private var directTouches: [(touch: NSTouch, point: MirrorTouchPoint)] = []
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -332,6 +338,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        allowedTouchTypes = [.direct]
         wantsLayer = true
         layerContentsPlacement = .scaleProportionallyToFit
         layerContentsRedrawPolicy = .never
@@ -372,46 +379,58 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         syncDisplayLayerFrame(bounds)
     }
 
-    private func mapPointToPhone(_ event: NSEvent) -> (Int32, Int32)? {
+    private var videoRect: NSRect {
         guard phoneSize.width > 0, phoneSize.height > 0, bounds.width > 0, bounds.height > 0 else {
-            return nil
+            return .zero
         }
-        let pt = convert(event.locationInWindow, from: nil)
         let videoAspect = phoneSize.width / phoneSize.height
         let viewAspect = bounds.width / bounds.height
-        let contentRect: CGRect
         if viewAspect > videoAspect {
             let h = bounds.height
             let w = h * videoAspect
-            contentRect = CGRect(x: (bounds.width - w) * 0.5, y: 0, width: w, height: h)
+            return NSRect(x: bounds.midX - w / 2, y: bounds.minY, width: w, height: h)
         } else {
             let w = bounds.width
             let h = w / videoAspect
-            contentRect = CGRect(x: 0, y: (bounds.height - h) * 0.5, width: w, height: h)
+            return NSRect(x: bounds.minX, y: bounds.midY - h / 2, width: w, height: h)
         }
+    }
+
+    private func phonePoint(_ pt: NSPoint, id: Int32 = 0) -> MirrorTouchPoint? {
+        let contentRect = videoRect
+        guard !contentRect.isEmpty else { return nil }
         let normX = min(max((pt.x - contentRect.minX) / contentRect.width, 0), 1)
         // AppKit Y=0 is bottom; Android Y=0 is top.
         let normY = min(max(1.0 - (pt.y - contentRect.minY) / contentRect.height, 0), 1)
-        let px = Int32((normX * phoneSize.width).rounded())
-        let py = Int32((normY * phoneSize.height).rounded())
-        return (px, py)
+        return MirrorTouchPoint(
+            id: id,
+            x: Int32(min((normX * phoneSize.width).rounded(), phoneSize.width - 1)),
+            y: Int32(min((normY * phoneSize.height).rounded(), phoneSize.height - 1))
+        )
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard directTouches.isEmpty, mousePoint == nil else { return }
+        finishTrackpadTouch(.cancel)
         window?.makeFirstResponder(self)
-        lastClickPointInView = convert(event.locationInWindow, from: nil)
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        onTouch?(.down, x, y)
+        let location = convert(event.locationInWindow, from: nil)
+        guard let point = phonePoint(location) else { return }
+        lastClickPointInView = location
+        mousePoint = point
+        onTouch?(.down, point.x, point.y)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        onTouch?(.move, x, y)
+        guard mousePoint != nil, let point = phonePoint(convert(event.locationInWindow, from: nil)) else { return }
+        mousePoint = point
+        onTouch?(.move, point.x, point.y)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        onTouch?(.up, x, y)
+        guard let previous = mousePoint else { return }
+        let point = phonePoint(convert(event.locationInWindow, from: nil)) ?? previous
+        mousePoint = nil
+        onTouch?(.up, point.x, point.y)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -423,11 +442,145 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        let dy = Int32(event.scrollingDeltaY.rounded())
-        guard dy != 0 else { return }
-        let action: MirrorMouseAction = dy > 0 ? .wheelForward : .wheelBackward
-        onMouse?(action, x, y, dy)
+        guard mousePoint == nil, directTouches.isEmpty else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        if event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
+            handleTrackpadScroll(event, location: location)
+            return
+        }
+        guard let point = phonePoint(location) else { return }
+        wheelRemainder.x += event.scrollingDeltaX
+        wheelRemainder.y += event.scrollingDeltaY
+        let dx = Int32(wheelRemainder.x.rounded(.towardZero))
+        let dy = Int32(wheelRemainder.y.rounded(.towardZero))
+        wheelRemainder.x -= CGFloat(dx)
+        wheelRemainder.y -= CGFloat(dy)
+        if dx != 0 {
+            onMouse?(dx > 0 ? .wheelLeft : .wheelRight, point.x, point.y, dx)
+        }
+        if dy != 0 {
+            onMouse?(dy > 0 ? .wheelForward : .wheelBackward, point.x, point.y, dy)
+        }
+    }
+
+    private func handleTrackpadScroll(_ event: NSEvent, location: NSPoint) {
+        guard event.momentumPhase.isEmpty, !event.phase.contains(.mayBegin) else { return }
+        if event.phase.contains(.cancelled) {
+            finishTrackpadTouch(.cancel)
+            return
+        }
+        if event.phase.contains(.began) {
+            finishTrackpadTouch(.cancel)
+        }
+        let direction: CGFloat = event.isDirectionInvertedFromDevice ? -1 : 1
+        let dx = -event.scrollingDeltaX * direction
+        let dy = event.scrollingDeltaY * direction
+        if dx != 0 || dy != 0 {
+            let rect = videoRect
+            var position = trackpadPoint ?? location
+            if lastTrackpadTouch == nil, rect.contains(position), let point = phonePoint(position) {
+                lastTrackpadTouch = point
+                onTouch?(.down, point.x, point.y)
+            }
+            if let previous = lastTrackpadTouch {
+                position.x = min(max(position.x + dx, rect.minX), rect.maxX)
+                position.y = min(max(position.y + dy, rect.minY), rect.maxY)
+                trackpadPoint = position
+                if let point = phonePoint(position), point.x != previous.x || point.y != previous.y {
+                    lastTrackpadTouch = point
+                    onTouch?(.move, point.x, point.y)
+                }
+            }
+        }
+        if event.phase.contains(.ended) {
+            finishTrackpadTouch(.up)
+        }
+    }
+
+    private func finishTrackpadTouch(_ action: MirrorTouchAction) {
+        if let point = lastTrackpadTouch {
+            onTouch?(action, point.x, point.y)
+        }
+        lastTrackpadTouch = nil
+        trackpadPoint = nil
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        updateDirectTouchLocations(event)
+        for touch in event.touches(matching: .began, in: self) where touch.type == .direct {
+            let location = touch.location(in: self)
+            guard videoRect.contains(location), directTouchIndex(touch) == nil,
+                  let id = (0..<32).first(where: { candidate in
+                      !directTouches.contains(where: { $0.point.id == candidate })
+                  }),
+                  let point = phonePoint(location, id: id)
+            else { continue }
+
+            if directTouches.isEmpty {
+                cancelPointerInput()
+                window?.makeFirstResponder(self)
+                lastClickPointInView = location
+            }
+            let index = UInt32(directTouches.count)
+            directTouches.append((touch, point))
+            sendDirectTouchAction(index == 0 ? 0 : 5 | (index << 8))
+        }
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        guard !directTouches.isEmpty, updateDirectTouchLocations(event) else { return }
+        sendDirectTouchAction(2)
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        updateDirectTouchLocations(event)
+        for touch in event.touches(matching: .ended, in: self) where touch.type == .direct {
+            guard let index = directTouchIndex(touch) else { continue }
+            sendDirectTouchAction(directTouches.count == 1 ? 1 : 6 | (UInt32(index) << 8))
+            directTouches.remove(at: index)
+        }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        guard !directTouches.isEmpty else { return }
+        updateDirectTouchLocations(event)
+        sendDirectTouchAction(3)
+        directTouches.removeAll()
+    }
+
+    private func directTouchIndex(_ touch: NSTouch) -> Int? {
+        directTouches.firstIndex { $0.touch.identity.isEqual(touch.identity) }
+    }
+
+    @discardableResult
+    private func updateDirectTouchLocations(_ event: NSEvent) -> Bool {
+        var moved = false
+        for touch in event.touches(matching: .any, in: self) where touch.type == .direct {
+            guard let index = directTouchIndex(touch),
+                  let point = phonePoint(touch.location(in: self), id: directTouches[index].point.id)
+            else { continue }
+            let previous = directTouches[index].point
+            moved = moved || previous.x != point.x || previous.y != point.y
+            directTouches[index].point = point
+        }
+        return moved
+    }
+
+    private func sendDirectTouchAction(_ action: UInt32) {
+        onTouchFrame?(action, directTouches.map(\.point))
+    }
+
+    func cancelPointerInput() {
+        if let point = mousePoint {
+            onTouch?(.cancel, point.x, point.y)
+            mousePoint = nil
+        }
+        finishTrackpadTouch(.cancel)
+        if !directTouches.isEmpty {
+            sendDirectTouchAction(3)
+            directTouches.removeAll()
+        }
+        wheelRemainder = .zero
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -815,6 +968,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             canvasView.onTouch = { [weak newSession] action, x, y in
                 newSession?.sendTouch(action: action, x: x, y: y)
             }
+            canvasView.onTouchFrame = { [weak newSession] action, points in
+                newSession?.sendTouchFrame(action: action, points: points)
+            }
             canvasView.onMouse = { [weak newSession] action, x, y, delta in
                 newSession?.sendMouse(action: action, x: x, y: y, scrollDelta: delta)
             }
@@ -836,7 +992,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         trustLocked = false
         trustAuthenticating = false
         refreshTrustDockButton()
+        canvasView.cancelPointerInput()
         canvasView.onTouch = nil
+        canvasView.onTouchFrame = nil
         canvasView.onMouse = nil
         canvasView.onCommand = nil
         canvasView.onKey = nil
@@ -941,9 +1099,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             )
         case let .stopped(reason):
             isStreaming = false
+            canvasView.cancelPointerInput()
             statusAutoHideWorkItem?.cancel()
             updateStatus(reason == "stopped" ? "投屏已断开" : "连接结束: \(reason)", hidden: false, symbol: "xmark.circle")
         }
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        canvasView.cancelPointerInput()
     }
 
     private func handleTrustAuthRequest(
