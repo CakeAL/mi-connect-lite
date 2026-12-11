@@ -553,6 +553,35 @@ public enum MirrorWindowLayout {
     }
 }
 
+@MainActor
+private final class MirrorWindowDragView: NSView {
+    private var dragStart: (cursor: NSPoint, origin: NSPoint)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        dragStart = (window.convertPoint(toScreen: event.locationInWindow), window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, let dragStart else { return }
+        let cursor = window.convertPoint(toScreen: event.locationInWindow)
+        window.setFrameOrigin(NSPoint(
+            x: dragStart.origin.x + cursor.x - dragStart.cursor.x,
+            y: dragStart.origin.y + cursor.y - dragStart.cursor.y
+        ))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+    }
+}
+
 /// Phone mirror window powered by Rust `mc_mirror` + VideoToolbox, hosted inside
 /// the on-demand `MiConnectMirror` helper executable so closing releases 100% of resources.
 @MainActor
@@ -601,7 +630,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         window.title = "妙享桌面 · \(peerLabel)"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
+        // Move via the title bar view so AppKit's edge-tiling drag never starts.
+        window.isMovable = false
         window.isOpaque = true
         window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
@@ -1050,7 +1080,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         let contentHost = NSView()
         contentHost.wantsLayer = true
 
-        let topBar = NSView()
+        let topBar = MirrorWindowDragView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.stringValue = "妙享桌面 · \(peerLabel)"
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
