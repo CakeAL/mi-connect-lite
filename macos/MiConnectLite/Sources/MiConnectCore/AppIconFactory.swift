@@ -6,7 +6,29 @@ public enum AppIconFactory {
     /// rounded squircle frame with opposing bidirectional transfer arrows.
     public static func menuBarTemplateImage(running: Bool, transferring: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: false) { _ in
+        let scale = 2
+        let pixelWidth = Int(size.width) * scale
+        let pixelHeight = Int(size.height) * scale
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelWidth,
+            pixelsHigh: pixelHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return NSImage(size: size)
+        }
+        rep.size = size
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
             let alpha: CGFloat = running ? 1.0 : 0.42
             let strokeColor = NSColor.black.withAlphaComponent(alpha)
             strokeColor.setStroke()
@@ -47,8 +69,11 @@ public enum AppIconFactory {
                 let dotRect = NSRect(x: 13.3, y: 13.3, width: 4.0, height: 4.0)
                 NSBezierPath(ovalIn: dotRect).fill()
             }
-            return true
         }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
         image.isTemplate = true
         return image
     }
