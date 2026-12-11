@@ -5,7 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="MiConnectLite"
 BUNDLE_ID="com.cakeal.miconnectlite"
 APP_VERSION="0.1.0"
-OUT_DIR="${ROOT_DIR}/target/macos"
+BUILD_CONFIGURATION="release"
+OUT_DIR=""
 SDK_PATH=""
 
 raw_host_arch="$(uname -m)"
@@ -60,6 +61,10 @@ while [[ $# -gt 0 ]]; do
             OUT_DIR="$2"
             shift 2
             ;;
+        --debug)
+            BUILD_CONFIGURATION="debug"
+            shift
+            ;;
         --sdk)
             if [[ $# -lt 2 ]]; then
                 echo "error: --sdk requires a path to a macOS SDK" >&2
@@ -69,7 +74,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--arch arm64|x86_64] [--sdk <path>] [--version 0.1.0] [--out-dir <dir>]"
+            echo "Usage: $0 [--debug] [--arch arm64|x86_64] [--sdk <path>] [--version 0.1.0] [--out-dir <dir>]"
             exit 0
             ;;
         *)
@@ -100,6 +105,17 @@ if [[ "${SDK_VER%%.*}" != "${SDK_MAJOR}" ]]; then
 fi
 export SDKROOT="${SDK_PATH}"
 
+DISPLAY_NAME="${APP_NAME}"
+if [[ "${BUILD_CONFIGURATION}" == "debug" ]]; then
+    CARGO_PROFILE="dev"
+    OUT_DIR="${OUT_DIR:-${ROOT_DIR}/target/macos/debug}"
+    BUNDLE_ID="${BUNDLE_ID}.debug"
+    DISPLAY_NAME="${APP_NAME} Debug"
+else
+    CARGO_PROFILE="release"
+    OUT_DIR="${OUT_DIR:-${ROOT_DIR}/target/macos}"
+fi
+
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 STALE_BUNDLE="${ROOT_DIR}/target/macos/MiConnectBar.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -112,18 +128,18 @@ export MACOSX_DEPLOYMENT_TARGET="14.0"
 cp "${ROOT_DIR}/crates/mc-ffi/include/mc_ffi.h" \
    "${ROOT_DIR}/macos/MiConnectLite/Sources/CMiConnectFFI/include/mc_ffi.h"
 
-echo "==> Building Rust static library (mc-ffi release, ${RUST_TARGET})..."
-cargo build --release --locked --target "${RUST_TARGET}" -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
+echo "==> Building Rust static library (mc-ffi ${BUILD_CONFIGURATION}, ${RUST_TARGET})..."
+cargo build --profile "${CARGO_PROFILE}" --locked --target "${RUST_TARGET}" -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
 
-RUST_LIB_DIR="${ROOT_DIR}/target/${RUST_TARGET}/release"
+RUST_LIB_DIR="${ROOT_DIR}/target/${RUST_TARGET}/${BUILD_CONFIGURATION}"
 if [[ ! -f "${RUST_LIB_DIR}/libmc_ffi.a" ]]; then
     echo "error: built static library not found at ${RUST_LIB_DIR}/libmc_ffi.a" >&2
     exit 1
 fi
 
-echo "==> Building Swift menu bar app (${APP_NAME} release, arch=${TARGET_ARCH})..."
+echo "==> Building Swift menu bar app (${APP_NAME} ${BUILD_CONFIGURATION}, arch=${TARGET_ARCH})..."
 # Swift Build in Xcode 27 records the deployment target as the linked SDK.
-SWIFT_BUILD=(swift build --build-system native -c release --arch "${TARGET_ARCH}" --sdk "${SDK_PATH}" --package-path "${ROOT_DIR}/macos/MiConnectLite")
+SWIFT_BUILD=(swift build --build-system native -c "${BUILD_CONFIGURATION}" --arch "${TARGET_ARCH}" --sdk "${SDK_PATH}" --package-path "${ROOT_DIR}/macos/MiConnectLite")
 export MC_FFI_LIB_DIR="${RUST_LIB_DIR}"
 "${SWIFT_BUILD[@]}"
 
@@ -140,18 +156,25 @@ if [[ ! -x "${MIRROR_BIN}" ]]; then
 fi
 
 echo "==> Assembling ${APP_BUNDLE} (version=${APP_VERSION}, bundle_id=${BUNDLE_ID})..."
-rm -rf "${APP_BUNDLE}" "${STALE_BUNDLE}"
+rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
 cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
-strip -x "${MACOS_DIR}/${APP_NAME}" || true
-strip -x "${MACOS_DIR}/MiConnectMirror" || true
+if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then
+    rm -rf "${STALE_BUNDLE}"
+    strip -x "${MACOS_DIR}/${APP_NAME}" || true
+    strip -x "${MACOS_DIR}/MiConnectMirror" || true
+fi
 
-echo "==> Generating AppIcon.icns..."
+echo "==> Compiling application icon assets..."
 ICON_WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${ICON_WORK_DIR}"' EXIT
-swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICON_WORK_DIR}/AppIcon.iconset"
-iconutil -c icns "${ICON_WORK_DIR}/AppIcon.iconset" -o "${RESOURCES_DIR}/AppIcon.icns"
+swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICON_WORK_DIR}/AppIcons.xcassets"
+xcrun actool --compile "${RESOURCES_DIR}" --platform macosx \
+    --minimum-deployment-target "${MACOSX_DEPLOYMENT_TARGET}" --app-icon AppIcon \
+    --output-partial-info-plist "${ICON_WORK_DIR}/IconInfo.plist" "${ICON_WORK_DIR}/AppIcons.xcassets"
+ICON_FILE="$(plutil -extract CFBundleIconFile raw -o - "${ICON_WORK_DIR}/IconInfo.plist")"
+ICON_NAME="$(plutil -extract CFBundleIconName raw -o - "${ICON_WORK_DIR}/IconInfo.plist")"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -163,7 +186,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon.icns</string>
+    <string>${ICON_FILE}</string>
+    <key>CFBundleIconName</key>
+    <string>${ICON_NAME}</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -171,7 +196,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundleName</key>
     <string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>${APP_NAME}</string>
+    <string>${DISPLAY_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
