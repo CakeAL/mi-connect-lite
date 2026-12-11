@@ -1,315 +1,7 @@
 import AppKit
 import AVFoundation
-import CoreMedia
-import CoreVideo
 import Foundation
 import MiConnectCore
-
-public struct ParsedAccessUnit: Sendable, Equatable {
-    public let vpsList: [Data]
-    public let spsList: [Data]
-    public let ppsList: [Data]
-    public let samplePayload: Data
-    public let containsMediaSlice: Bool
-}
-
-public enum MirrorVideoParser {
-    /// Splits an Annex-B byte stream (`00 00 01` / `00 00 00 01`) into individual NAL units.
-    public static func splitAnnexBNALUs(_ data: Data) -> [Data] {
-        var ranges: [(start: Int, naluStart: Int)] = []
-        let count = data.count
-        guard count >= 4 else { return [] }
-
-        data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var i = 0
-            while i + 3 <= count {
-                if i + 4 <= count,
-                   bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 0, bytes[i + 3] == 1
-                {
-                    ranges.append((i, i + 4))
-                    i += 4
-                } else if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
-                    ranges.append((i, i + 3))
-                    i += 3
-                } else {
-                    i += 1
-                }
-            }
-        }
-
-        var nalus: [Data] = []
-        nalus.reserveCapacity(ranges.count)
-        for idx in 0..<ranges.count {
-            let start = ranges[idx].naluStart
-            let end = (idx + 1 < ranges.count) ? ranges[idx + 1].start : count
-            if start < end {
-                nalus.append(data.subdata(in: start..<end))
-            }
-        }
-        return nalus
-    }
-
-    /// Separates H.264/HEVC parameter sets (VPS/SPS/PPS) from frame slices and builds a
-    /// 4-byte big-endian length-prefixed AVCC/HVCC sample payload for VideoToolbox.
-    public static func parseAccessUnit(_ annexB: Data, codec: MirrorCodec) -> ParsedAccessUnit {
-        let nalus = splitAnnexBNALUs(annexB)
-        var vpsList: [Data] = []
-        var spsList: [Data] = []
-        var ppsList: [Data] = []
-        var payload = Data()
-
-        for nalu in nalus {
-            guard let b0 = nalu.first else { continue }
-            switch codec {
-            case .h264:
-                let naluType = b0 & 0x1F
-                if naluType == 7 {
-                    spsList.append(nalu)
-                    continue
-                }
-                if naluType == 8 {
-                    ppsList.append(nalu)
-                    continue
-                }
-                if naluType == 9 { // AUD
-                    continue
-                }
-            case .hevc:
-                let naluType = (b0 >> 1) & 0x3F
-                if naluType == 32 {
-                    vpsList.append(nalu)
-                    continue
-                }
-                if naluType == 33 {
-                    spsList.append(nalu)
-                    continue
-                }
-                if naluType == 34 {
-                    ppsList.append(nalu)
-                    continue
-                }
-                if naluType == 35 { // AUD
-                    continue
-                }
-            }
-
-            var lengthBE = UInt32(nalu.count).bigEndian
-            withUnsafeBytes(of: &lengthBE) { payload.append(contentsOf: $0) }
-            payload.append(nalu)
-        }
-
-        return ParsedAccessUnit(
-            vpsList: vpsList,
-            spsList: spsList,
-            ppsList: ppsList,
-            samplePayload: payload,
-            containsMediaSlice: !payload.isEmpty
-        )
-    }
-}
-
-@MainActor
-private final class MirrorVideoRenderer {
-    private let displayLayer: AVSampleBufferDisplayLayer
-    private var formatDescription: CMVideoFormatDescription?
-    private var activeCodec: MirrorCodec?
-    private var cachedVps: [Data] = []
-    private var cachedSps: [Data] = []
-    private var cachedPps: [Data] = []
-    private var fallbackFrameIndex: Int64 = 0
-
-    init(displayLayer: AVSampleBufferDisplayLayer) {
-        self.displayLayer = displayLayer
-    }
-
-    func enqueue(annexB: Data, codec: MirrorCodec, pts90kHz: UInt64?) {
-        let parsed = MirrorVideoParser.parseAccessUnit(annexB, codec: codec)
-        if activeCodec != codec {
-            activeCodec = codec
-            formatDescription = nil
-            cachedVps = []
-            cachedSps = []
-            cachedPps = []
-        }
-
-        var paramsChanged = false
-        if !parsed.vpsList.isEmpty && parsed.vpsList != cachedVps {
-            cachedVps = parsed.vpsList
-            paramsChanged = true
-        }
-        if !parsed.spsList.isEmpty && parsed.spsList != cachedSps {
-            cachedSps = parsed.spsList
-            paramsChanged = true
-        }
-        if !parsed.ppsList.isEmpty && parsed.ppsList != cachedPps {
-            cachedPps = parsed.ppsList
-            paramsChanged = true
-        }
-
-        if paramsChanged || formatDescription == nil {
-            formatDescription = makeFormatDescription(codec: codec)
-        }
-
-        guard parsed.containsMediaSlice, let formatDescription else { return }
-        guard let sampleBuffer = makeSampleBuffer(
-            payload: parsed.samplePayload,
-            formatDescription: formatDescription,
-            pts90kHz: pts90kHz
-        ) else {
-            return
-        }
-
-        let renderer = displayLayer.sampleBufferRenderer
-        if renderer.status == .failed {
-            renderer.flush(removingDisplayedImage: false)
-        }
-        renderer.enqueue(sampleBuffer)
-    }
-
-    func reset() {
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
-        formatDescription = nil
-        cachedVps = []
-        cachedSps = []
-        cachedPps = []
-        fallbackFrameIndex = 0
-    }
-
-    private func makeFormatDescription(codec: MirrorCodec) -> CMVideoFormatDescription? {
-        switch codec {
-        case .h264:
-            guard !cachedSps.isEmpty, !cachedPps.isEmpty else { return nil }
-            let paramSets = cachedSps + cachedPps
-            return createFormatDescription(paramSets: paramSets) { count, ptrs, sizes, out in
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault,
-                    parameterSetCount: count,
-                    parameterSetPointers: ptrs,
-                    parameterSetSizes: sizes,
-                    nalUnitHeaderLength: 4,
-                    formatDescriptionOut: out
-                )
-            }
-        case .hevc:
-            guard !cachedVps.isEmpty, !cachedSps.isEmpty, !cachedPps.isEmpty else { return nil }
-            let paramSets = cachedVps + cachedSps + cachedPps
-            return createFormatDescription(paramSets: paramSets) { count, ptrs, sizes, out in
-                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    allocator: kCFAllocatorDefault,
-                    parameterSetCount: count,
-                    parameterSetPointers: ptrs,
-                    parameterSetSizes: sizes,
-                    nalUnitHeaderLength: 4,
-                    extensions: nil,
-                    formatDescriptionOut: out
-                )
-            }
-        }
-    }
-
-    private func createFormatDescription(
-        paramSets: [Data],
-        creator: (Int, UnsafePointer<UnsafePointer<UInt8>>, UnsafePointer<Int>, UnsafeMutablePointer<CMVideoFormatDescription?>) -> OSStatus
-    ) -> CMVideoFormatDescription? {
-        let sizes = paramSets.map(\.count)
-        var outDesc: CMVideoFormatDescription?
-        var pointers: [UnsafePointer<UInt8>] = []
-        pointers.reserveCapacity(paramSets.count)
-
-        func recurse(_ index: Int) -> OSStatus {
-            if index == paramSets.count {
-                return sizes.withUnsafeBufferPointer { sizesBuf in
-                    pointers.withUnsafeBufferPointer { ptrsBuf in
-                        guard let basePtr = ptrsBuf.baseAddress, let sizePtr = sizesBuf.baseAddress else {
-                            return -1
-                        }
-                        return creator(paramSets.count, basePtr, sizePtr, &outDesc)
-                    }
-                }
-            }
-            return paramSets[index].withUnsafeBytes { raw in
-                guard let typed = raw.bindMemory(to: UInt8.self).baseAddress else {
-                    return -1
-                }
-                pointers.append(typed)
-                return recurse(index + 1)
-            }
-        }
-
-        let status = recurse(0)
-        return status == noErr ? outDesc : nil
-    }
-
-    private func makeSampleBuffer(
-        payload: Data,
-        formatDescription: CMVideoFormatDescription,
-        pts90kHz: UInt64?
-    ) -> CMSampleBuffer? {
-        let count = payload.count
-        var blockBuffer: CMBlockBuffer?
-        let createStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: count,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: count,
-            flags: 0,
-            blockBufferOut: &blockBuffer
-        )
-        guard createStatus == noErr, let blockBuffer else { return nil }
-
-        let replaceStatus = payload.withUnsafeBytes { raw in
-            guard let ptr = raw.baseAddress else { return OSStatus(-1) }
-            return CMBlockBufferReplaceDataBytes(
-                with: ptr,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: count
-            )
-        }
-        guard replaceStatus == noErr else { return nil }
-
-        let pts: CMTime
-        if let pts90kHz {
-            pts = CMTime(value: Int64(pts90kHz & 0x7FFF_FFFF_FFFF_FFFF), timescale: 90_000)
-        } else {
-            fallbackFrameIndex += 1
-            pts = CMTime(value: fallbackFrameIndex, timescale: 60)
-        }
-        var timing = CMSampleTimingInfo(
-            duration: .invalid,
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
-        var sampleSize = count
-        var sampleBuffer: CMSampleBuffer?
-        let sampleStatus = CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault,
-            dataBuffer: blockBuffer,
-            formatDescription: formatDescription,
-            sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1,
-            sampleSizeArray: &sampleSize,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard sampleStatus == noErr, let sampleBuffer else { return nil }
-
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-        return sampleBuffer
-    }
-}
 
 @MainActor
 private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient {
@@ -800,6 +492,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let trustButton = NSButton()
     private let pinButton = NSButton()
     private var session: ManagedMirrorSession?
+    private var streamID: UUID?
     private var isPinned = false
     private var isClosing = false
     private var isStoppingSession = false
@@ -948,18 +641,26 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     public func start(options: MirrorStartOptions) {
         stopSession()
         updateStatus("正在连接控制通道…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
+        let streamID = UUID()
+        self.streamID = streamID
+        renderer.begin(streamID: streamID)
 
         do {
             let newSession = try ManagedMirrorSession(
                 options: options,
-                onVideo: { [weak self] data, codec, pts, _ in
-                    Task { @MainActor [weak self] in
-                        self?.renderer.enqueue(annexB: data, codec: codec, pts90kHz: pts)
-                    }
+                onVideo: { [renderer] data, codec, pts, isKeyframe in
+                    renderer.enqueue(
+                        annexB: data,
+                        codec: codec,
+                        pts90kHz: pts,
+                        isKeyframe: isKeyframe,
+                        streamID: streamID
+                    )
                 },
                 onState: { [weak self] state in
                     Task { @MainActor [weak self] in
-                        self?.handleState(state)
+                        guard let self, self.streamID == streamID else { return }
+                        self.handleState(state)
                     }
                 }
             )
@@ -981,6 +682,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 newSession?.sendKey(code: code, meta: meta, down: down, text: text)
             }
         } catch {
+            self.streamID = nil
+            renderer.reset()
             updateStatus("连接失败: \(error.localizedDescription)", hidden: false, symbol: "exclamationmark.triangle")
         }
     }
@@ -988,6 +691,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     public func stopSession(completion: (@MainActor @Sendable () -> Void)? = nil) {
         let active = session
         session = nil
+        streamID = nil
         isStreaming = false
         trustLocked = false
         trustAuthenticating = false

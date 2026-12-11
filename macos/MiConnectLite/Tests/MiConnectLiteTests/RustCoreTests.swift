@@ -186,6 +186,15 @@ func mirrorParserSplitsAnnexBHevcAndSeparatesVpsSpsPps() {
 }
 
 @Test
+func mirrorParserHandlesSlicedDataAndSkipsMetadataOnlyFrames() {
+    let storage = Data([0xFF, 0x00, 0x00, 0x01, 0x06, 0x82, 0xFF])
+    let sliced = storage[1..<6]
+    #expect(MirrorVideoParser.splitAnnexBNALUs(sliced) == [Data([0x06, 0x82])])
+    let parsed = MirrorVideoParser.parseAccessUnit(sliced, codec: .h264)
+    #expect(!parsed.containsMediaSlice)
+}
+
+@Test
 func mirrorStateEventDecodesAllVariants() throws {
     let decoder = JSONDecoder()
     #expect(try decoder.decode(MirrorStateEvent.self, from: Data(#"{"kind":"connecting"}"#.utf8)) == .connecting)
