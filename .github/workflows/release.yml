@@ -25,14 +25,25 @@ jobs:
         include:
           - arch: arm64
             runner: xcode-27
+            macos_major: 27
             rust_target: aarch64-apple-darwin
           - arch: x86_64
             runner: macos-26-intel
+            macos_major: 26
             rust_target: x86_64-apple-darwin
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify macOS and SDK versions
+        run: |
+          host_version="$(sw_vers -productVersion)"
+          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS ${host_version}, SDK ${sdk_version}, $(uname -m)"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "${host_version%%.*}" = "${{ matrix.macos_major }}"
+          test "${sdk_version%%.*}" = "${{ matrix.macos_major }}"
 
       - name: Resolve version
         id: meta

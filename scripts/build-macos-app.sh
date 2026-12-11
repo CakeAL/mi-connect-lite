@@ -72,9 +72,19 @@ done
 
 if [[ "${TARGET_ARCH}" == "arm64" ]]; then
     RUST_TARGET="aarch64-apple-darwin"
+    MIN_SDK_MAJOR=27
 else
     RUST_TARGET="x86_64-apple-darwin"
+    MIN_SDK_MAJOR=26
 fi
+
+SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+SDK_NAME="macosx${SDK_VER}"
+if (( ${SDK_VER%%.*} < MIN_SDK_MAJOR )); then
+    echo "error: ${TARGET_ARCH} requires macOS SDK ${MIN_SDK_MAJOR} or later (found ${SDK_VER})" >&2
+    exit 1
+fi
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 STALE_BUNDLE="${ROOT_DIR}/target/macos/MiConnectBar.app"
@@ -98,9 +108,12 @@ if [[ ! -f "${RUST_LIB_DIR}/libmc_ffi.a" ]]; then
 fi
 
 echo "==> Building Swift menu bar app (${APP_NAME} release, arch=${TARGET_ARCH})..."
-MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite"
+# Swift Build in Xcode 27 records the deployment target as the linked SDK.
+SWIFT_BUILD=(swift build --build-system native -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite")
+export MC_FFI_LIB_DIR="${RUST_LIB_DIR}"
+"${SWIFT_BUILD[@]}"
 
-BIN_DIR="$(MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite" --show-bin-path)"
+BIN_DIR="$("${SWIFT_BUILD[@]}" --show-bin-path)"
 SWIFT_BIN="${BIN_DIR}/${APP_NAME}"
 MIRROR_BIN="${BIN_DIR}/MiConnectMirror"
 if [[ ! -x "${SWIFT_BIN}" ]]; then
@@ -119,16 +132,6 @@ cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
 cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
 strip -x "${MACOS_DIR}/${APP_NAME}" || true
 strip -x "${MACOS_DIR}/MiConnectMirror" || true
-
-SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || true)"
-SDK_NAME="$(xcrun --show-sdk-name 2>/dev/null || true)"
-if command -v vtool >/dev/null 2>&1 && [[ -n "${SDK_VER}" ]]; then
-    echo "==> Stamping LC_BUILD_VERSION sdk=${SDK_VER} (minos=14.0) for native Liquid Glass chrome..."
-    vtool -set-build-version macos 14.0 "${SDK_VER}" -replace \
-        -output "${MACOS_DIR}/${APP_NAME}" "${MACOS_DIR}/${APP_NAME}"
-    vtool -set-build-version macos 14.0 "${SDK_VER}" -replace \
-        -output "${MACOS_DIR}/MiConnectMirror" "${MACOS_DIR}/MiConnectMirror"
-fi
 
 ICONSET_DIR="${OUT_DIR}/AppIcon.iconset"
 rm -rf "${ICONSET_DIR}"
@@ -163,9 +166,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>DTPlatformVersion</key>
-    <string>${SDK_VER:-14.0}</string>
+    <string>${SDK_VER}</string>
     <key>DTSDKName</key>
-    <string>${SDK_NAME:-macosx}</string>
+    <string>${SDK_NAME}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -187,11 +190,15 @@ PLIST
 echo "==> Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
 
-BUILT_ARCHS="$(lipo -archs "${MACOS_DIR}/${APP_NAME}")"
-if [[ "${BUILT_ARCHS}" != "${TARGET_ARCH}" ]]; then
-    echo "error: expected architecture ${TARGET_ARCH}, got ${BUILT_ARCHS}" >&2
-    exit 1
-fi
+for executable in "${APP_NAME}" MiConnectMirror; do
+    binary="${MACOS_DIR}/${executable}"
+    built_arch="$(lipo -archs "${binary}")"
+    linked_sdk="$(xcrun vtool -show-build "${binary}" | awk '$1 == "sdk" { print $2; exit }')"
+    if [[ "${built_arch}" != "${TARGET_ARCH}" || "${linked_sdk}" != "${SDK_VER}" ]]; then
+        echo "error: ${executable} built for ${built_arch} with SDK ${linked_sdk}; expected ${TARGET_ARCH} with SDK ${SDK_VER}" >&2
+        exit 1
+    fi
+done
 
-echo "==> Built ${APP_BUNDLE} (${BUILT_ARCHS}, v${APP_VERSION}, ${BUNDLE_ID})"
+echo "==> Built ${APP_BUNDLE} (${TARGET_ARCH}, SDK ${SDK_VER}, v${APP_VERSION}, ${BUNDLE_ID})"
 echo "    Launch with: open \"${APP_BUNDLE}\""
