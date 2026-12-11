@@ -63,6 +63,13 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
         installSignalHandlers()
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(gesturePreferenceDidChange(_:)),
+            name: MirrorGesturePreference.didChange,
+            object: Bundle.main.bundleIdentifier,
+            suspensionBehavior: .deliverImmediately
+        )
 
         let parsed = MirrorLaunchArgs.parse(CommandLine.arguments)
         let windowController = MirrorWindowController(peerLabel: parsed.peerLabel) { [weak self] in
@@ -108,6 +115,10 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        controller?.refreshWindowGestures()
+    }
+
+    @objc private func gesturePreferenceDidChange(_ notification: Notification) {
         controller?.refreshWindowGestures()
     }
 

@@ -196,6 +196,9 @@ public final class AppModel: ObservableObject {
     @Published public var notificationsEnabled: Bool {
         didSet { UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
     }
+    @Published public var mirrorGestureTakeoverEnabled = MirrorGesturePreference.isEnabled {
+        didSet { MirrorGesturePreference.setEnabled(mirrorGestureTakeoverEnabled) }
+    }
     @Published public var pinnedPeerAddress: String? {
         didSet { UserDefaults.standard.set(pinnedPeerAddress, forKey: Keys.pinnedPeerAddress) }
     }
@@ -835,6 +838,20 @@ public final class AppModel: ObservableObject {
 
     public func openURL(_ url: URL) {
         NSWorkspace.shared.open(url)
+    }
+
+    func openMirrorGesturePermissionSettings() {
+        var pane = "Privacy_Accessibility"
+        if !AXIsProcessTrusted() {
+            let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(prompt)
+        } else if !CGPreflightListenEventAccess() {
+            _ = CGRequestListenEventAccess()
+            pane = "Privacy_ListenEvent"
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func openMirror(for peer: DiscoveredPeer? = nil) {
