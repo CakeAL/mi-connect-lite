@@ -28,6 +28,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var trackpadScrollStart = MirrorTrackpadScrollStart()
     private var trackpadNavigation = MirrorTrackpadNavigation()
     private var indirectTouchCount = 0
+    private var capturesDockSwipe = false
     private weak var activeTransformRecognizer: NSGestureRecognizer?
     private var trackpadTransform: MirrorTrackpadTransform?
     private var lastTransformPoints: [MirrorTouchPoint] = []
@@ -237,7 +238,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         if recognizer.state == .began {
             let location = recognizer.location(in: self)
             guard activeTransformRecognizer == nil, onTouchFrame != nil, mousePoint == nil,
-                  !trackpadNavigation.isTracking,
+                  !capturesDockSwipe, !trackpadNavigation.isTracking,
                   directTouches.isEmpty, videoRect.contains(location), let anchor = phonePoint(location)
             else { return }
 
@@ -335,15 +336,13 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             .filter { $0.type == .indirect }
             .map(\.normalizedPosition)
         indirectTouchCount = points.count
+        guard !capturesDockSwipe else { return }
         let command = trackpadNavigation.update(points)
         if trackpadNavigation.isTracking && !wasTracking {
             finishTrackpadTouch(.cancel)
             finishTrackpadTransform(cancelled: true)
         }
-        if let command {
-            onCommand?(command, true)
-            onCommand?(command, false)
-        }
+        if let command { sendNavigation(command) }
     }
 
     private func directTouchIndex(_ touch: NSTouch) -> Int? {
@@ -368,18 +367,39 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         onTouchFrame?(action, directTouches.map(\.point))
     }
 
-    func canCaptureDockSwipe(fingerCount: Int?) -> Bool {
+    func beginDockSwipe(fingerCount: Int?) -> Bool {
         guard onCommand != nil, (fingerCount ?? indirectTouchCount) == 3,
               NSApp.isActive, let window, window.isKeyWindow else {
             return false
         }
         let cursor = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
-        return videoRect.contains(cursor)
+        guard videoRect.contains(cursor) else { return false }
+        capturesDockSwipe = true
+        finishTrackpadTouch(.cancel)
+        finishTrackpadTransform(cancelled: true)
+        return true
+    }
+
+    func sendDockSwipeNavigation(_ command: MirrorCommandType) {
+        guard capturesDockSwipe, !trackpadNavigation.hasTriggered, NSApp.isActive, window?.isKeyWindow == true else {
+            return
+        }
+        sendNavigation(command)
+    }
+
+    func endDockSwipe() {
+        capturesDockSwipe = false
+        trackpadNavigation = MirrorTrackpadNavigation()
+        indirectTouchCount = 0
+    }
+
+    private func sendNavigation(_ command: MirrorCommandType) {
+        onCommand?(command, true)
+        onCommand?(command, false)
     }
 
     func cancelPointerInput() {
-        trackpadNavigation = MirrorTrackpadNavigation()
-        indirectTouchCount = 0
+        endDockSwipe()
         if let point = mousePoint {
             onTouch?(.cancel, point.x, point.y)
             mousePoint = nil
@@ -630,9 +650,11 @@ private final class MirrorWindowDragView: NSView {
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let peerLabel: String
     private let canvasView = MirrorCanvasNSView()
-    private lazy var dockSwipeTap = MirrorDockSwipeTap { [weak self] fingerCount in
-        self?.canvasView.canCaptureDockSwipe(fingerCount: fingerCount) == true
-    }
+    private lazy var dockSwipeTap = MirrorDockSwipeTap(
+        beginCapture: { [weak self] fingerCount in self?.canvasView.beginDockSwipe(fingerCount: fingerCount) == true },
+        onNavigation: { [weak self] command in self?.canvasView.sendDockSwipeNavigation(command) },
+        endCapture: { [weak self] in self?.canvasView.endDockSwipe() }
+    )
     private let renderer: MirrorVideoRenderer
     private let audioPlayer = MirrorAudioPlayer()
     private let titleLabel = NSTextField(labelWithString: "")

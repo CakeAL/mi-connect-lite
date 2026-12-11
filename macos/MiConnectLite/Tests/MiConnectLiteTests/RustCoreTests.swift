@@ -276,6 +276,21 @@ func mirrorTrackpadNavigationSendsOneCommandPerThreeFingerDrag() {
 }
 
 @Test
+func mirrorCapturedNavigationUsesPhysicalDirectionAndFiresOnce() {
+    var up = MirrorCapturedNavigation()
+    #expect(up.update(travel: 0.01, progress: -0.01, ended: false) == nil)
+    #expect(up.update(travel: 0.07, progress: -0.1, ended: false) == .menu)
+    #expect(up.update(travel: 0.4, progress: -0.4, ended: true) == nil)
+
+    var down = MirrorCapturedNavigation()
+    #expect(down.update(travel: -0.02, progress: 0.15, ended: true) == .home)
+
+    var withoutContacts = MirrorCapturedNavigation()
+    #expect(withoutContacts.update(travel: nil, progress: -0.2, ended: false) == nil)
+    #expect(withoutContacts.update(travel: nil, progress: 0, ended: true) == .home)
+}
+
+@Test
 func mirrorStateEventDecodesAllVariants() throws {
     let decoder = JSONDecoder()
     #expect(try decoder.decode(MirrorStateEvent.self, from: Data(#"{"kind":"connecting"}"#.utf8)) == .connecting)

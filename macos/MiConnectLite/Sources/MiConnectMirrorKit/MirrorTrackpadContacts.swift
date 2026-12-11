@@ -4,8 +4,11 @@ import os
 /// Reads the contact count before AppKit delivers the corresponding NSTouch events.
 final class MirrorTrackpadContacts {
     private struct Sample: Sendable {
-        var count: Int
-        var time: TimeInterval
+        var count = 0
+        var time: TimeInterval = 0
+        var startY = 0.0
+        var travelY = 0.0
+        var threeFingerTime: TimeInterval = 0
     }
 
     private typealias Callback = @convention(c) (OpaquePointer, UnsafeRawPointer?, Int, Double, Int) -> Void
@@ -24,16 +27,35 @@ final class MirrorTrackpadContacts {
     private static let receiveFrame: Callback = { device, contacts, count, _, _ in
         guard (0...32).contains(count), count == 0 || contacts != nil else { return }
         var touching = 0
+        var sumY = 0.0
         if let contacts {
-            // MTTouch has a 96-byte stride on both 64-bit architectures; state is at byte 20.
+            // MTTouch has a 96-byte stride, with state at byte 20 and normalized Y at byte 36.
             for index in 0..<count {
-                let state = contacts.load(fromByteOffset: 96 * index + 20, as: UInt32.self)
-                if state == 3 || state == 4 { touching += 1 }
+                let contact = contacts.advanced(by: 96 * index)
+                let state = contact.load(fromByteOffset: 20, as: UInt32.self)
+                if state == 3 || state == 4 {
+                    touching += 1
+                    sumY += Double(contact.load(fromByteOffset: 36, as: Float.self))
+                }
             }
         }
         let key = UInt(bitPattern: device)
-        let sample = Sample(count: touching, time: ProcessInfo.processInfo.systemUptime)
-        samples.withLock { $0[key] = sample }
+        let countInContact = touching
+        let centerY = sumY / 3
+        let time = ProcessInfo.processInfo.systemUptime
+        samples.withLock {
+            var sample = $0[key, default: Sample()]
+            if countInContact == 3, centerY.isFinite, (0...1).contains(centerY) {
+                if sample.count != 3 || time - sample.time >= 0.15 { sample.startY = centerY }
+                sample.travelY = centerY - sample.startY
+                sample.threeFingerTime = time
+            } else if countInContact > 3 {
+                sample.threeFingerTime = 0
+            }
+            sample.count = countInContact
+            sample.time = time
+            $0[key] = sample
+        }
     }
 
     init?() {
@@ -71,10 +93,21 @@ final class MirrorTrackpadContacts {
     }
 
     var fingerCount: Int? {
+        recentSamples.map(\.count).max()
+    }
+
+    var verticalTravel: Double? {
+        let time = ProcessInfo.processInfo.systemUptime
+        // The Dock's ended event may arrive just after the fingers lift.
+        return recentSamples.filter { time - $0.threeFingerTime < 0.15 }
+            .max { $0.threeFingerTime < $1.threeFingerTime }?.travelY
+    }
+
+    private var recentSamples: [Sample] {
         let time = ProcessInfo.processInfo.systemUptime
         let keys = devices.map { UInt(bitPattern: $0) }
         return Self.samples.withLock { samples in
-            keys.compactMap { samples[$0] }.filter { time - $0.time < 0.15 }.map(\.count).max()
+            keys.compactMap { samples[$0] }.filter { time - $0.time < 0.15 }
         }
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import MiConnectCore
 
 /// Filters the private vertical Dock gesture within the focused mirror canvas.
 @MainActor
@@ -9,20 +10,29 @@ final class MirrorDockSwipeTap {
         static let eventTypeField = CGEventField(rawValue: 55)!
         static let hidType = CGEventField(rawValue: 110)!
         static let motion = CGEventField(rawValue: 123)!
+        static let progress = CGEventField(rawValue: 124)!
         static let phase = CGEventField(rawValue: 132)!
         static let phaseAlias = CGEventField(rawValue: 134)!
         static let dockSwipe: Int64 = 23
         static let vertical: Int64 = 2
     }
 
-    private let shouldCapture: @MainActor (Int?) -> Bool
+    private let beginCapture: @MainActor (Int?) -> Bool
+    private let onNavigation: @MainActor (MirrorCommandType) -> Void
+    private let endCapture: @MainActor () -> Void
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
-    private var captured = false
+    private var navigation: MirrorCapturedNavigation?
     private var contacts: MirrorTrackpadContacts?
 
-    init(shouldCapture: @escaping @MainActor (Int?) -> Bool) {
-        self.shouldCapture = shouldCapture
+    init(
+        beginCapture: @escaping @MainActor (Int?) -> Bool,
+        onNavigation: @escaping @MainActor (MirrorCommandType) -> Void,
+        endCapture: @escaping @MainActor () -> Void
+    ) {
+        self.beginCapture = beginCapture
+        self.onNavigation = onNavigation
+        self.endCapture = endCapture
     }
 
     var isEnabled: Bool {
@@ -44,19 +54,23 @@ final class MirrorDockSwipeTap {
                 let isDisabled = type == .tapDisabledByTimeout || type == .tapDisabledByUserInput
                 let eventType = event.getIntegerValueField(DockSwipe.eventTypeField)
                 let hidType = event.getIntegerValueField(DockSwipe.hidType)
-                let isVertical = event.getIntegerValueField(DockSwipe.motion) == DockSwipe.vertical
+                let motion = event.getIntegerValueField(DockSwipe.motion)
+                let isVertical = motion == DockSwipe.vertical
                 let isHardware = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
-                let isVerticalSwipe = (type.rawValue == DockSwipe.eventType || eventType == DockSwipe.eventType)
-                    && isHardware && hidType == DockSwipe.dockSwipe && isVertical
+                let isDockSwipe = (type.rawValue == DockSwipe.eventType || eventType == DockSwipe.eventType)
+                    && isHardware && hidType == DockSwipe.dockSwipe
                 // Pass through the separate digitizer events used by the canvas for NSTouch delivery.
                 let isCompanion = (type.rawValue == DockSwipe.companionType || eventType == DockSwipe.companionType)
                     && isHardware && (hidType == 0 || (hidType == DockSwipe.dockSwipe && isVertical))
-                guard isDisabled || isVerticalSwipe || isCompanion else { return Unmanaged.passUnretained(event) }
                 let primaryPhase = event.getIntegerValueField(DockSwipe.phase)
                 let phase = primaryPhase == 0 ? event.getIntegerValueField(DockSwipe.phaseAlias) : primaryPhase
+                // The final event can clear the axis. It still ends a capture already in progress.
+                let isVerticalSwipe = isDockSwipe && (isVertical || (motion == 0 && (phase == 4 || phase == 8)))
+                guard isDisabled || isVerticalSwipe || isCompanion else { return Unmanaged.passUnretained(event) }
+                let progress = event.getDoubleValueField(DockSwipe.progress)
                 // The tap source is installed on the main run loop.
                 let suppress = MainActor.assumeIsolated {
-                    tap.filter(phase: phase, isDisabled: isDisabled, isCompanion: isCompanion && !isVerticalSwipe)
+                    tap.filter(phase: phase, progress: progress, isDisabled: isDisabled, isCompanion: isCompanion && !isVerticalSwipe)
                 }
                 return suppress ? nil : Unmanaged.passUnretained(event)
             },
@@ -87,27 +101,39 @@ final class MirrorDockSwipeTap {
         if let port { CFMachPortInvalidate(port) }
         source = nil
         port = nil
-        captured = false
+        finishCapture()
     }
 
-    private func filter(phase: Int64, isDisabled: Bool, isCompanion: Bool) -> Bool {
+    private func finishCapture() {
+        guard navigation != nil else { return }
+        navigation = nil
+        endCapture()
+    }
+
+    private func filter(phase: Int64, progress: Double, isDisabled: Bool, isCompanion: Bool) -> Bool {
         if isDisabled {
-            captured = false
+            finishCapture()
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return false
         }
-        if isCompanion { return captured }
+        if isCompanion { return navigation != nil }
         switch phase {
-        case 1: // Began.
-            captured = shouldCapture(contacts?.fingerCount)
-        case 2: // Changed.
-            break
-        case 4, 8: // Ended or cancelled. Suppress the tail of an already captured swipe.
-            defer { captured = false }
-            return captured
+        case 1:
+            finishCapture()
+            guard beginCapture(contacts?.fingerCount) else { return false }
+            navigation = MirrorCapturedNavigation()
+        case 2, 4:
+            guard navigation != nil else { return false }
+            if let command = navigation?.update(travel: contacts?.verticalTravel, progress: progress, ended: phase == 4) {
+                onNavigation(command)
+            }
+            if phase == 4 { finishCapture() }
+        case 8:
+            guard navigation != nil else { return false }
+            finishCapture()
         default:
             return false
         }
-        return captured
+        return true
     }
 }
