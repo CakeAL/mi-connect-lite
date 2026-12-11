@@ -103,6 +103,14 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        controller?.refreshWindowGestures()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        controller?.refreshWindowGestures()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let controller, controller.hasPendingTeardown else {
             return .terminateNow

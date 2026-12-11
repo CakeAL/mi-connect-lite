@@ -368,8 +368,9 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         onTouchFrame?(action, directTouches.map(\.point))
     }
 
-    var canCaptureDockSwipe: Bool {
-        guard onCommand != nil, indirectTouchCount == 3, NSApp.isActive, let window, window.isKeyWindow else {
+    func canCaptureDockSwipe(fingerCount: Int?) -> Bool {
+        guard onCommand != nil, (fingerCount ?? indirectTouchCount) == 3,
+              NSApp.isActive, let window, window.isKeyWindow else {
             return false
         }
         let cursor = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
@@ -629,8 +630,8 @@ private final class MirrorWindowDragView: NSView {
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let peerLabel: String
     private let canvasView = MirrorCanvasNSView()
-    private lazy var dockSwipeTap = MirrorDockSwipeTap { [weak self] in
-        self?.canvasView.canCaptureDockSwipe == true
+    private lazy var dockSwipeTap = MirrorDockSwipeTap { [weak self] fingerCount in
+        self?.canvasView.canCaptureDockSwipe(fingerCount: fingerCount) == true
     }
     private let renderer: MirrorVideoRenderer
     private let audioPlayer = MirrorAudioPlayer()
@@ -641,6 +642,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var statusPill = NSView()
     private let trustButton = MirrorDockButton()
     private let pinButton = MirrorDockButton()
+    private let gesturesButton = MirrorDockButton()
     private var session: ManagedMirrorSession?
     private var streamID: UUID?
     private var isPinned = false
@@ -722,15 +724,52 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func windowDidBecomeKey(_ notification: Notification) {
         focusCanvas()
-        if AXIsProcessTrusted() { dockSwipeTap.start() }
+        refreshWindowGestures()
     }
 
-    @objc private func enableWindowGestures(_ sender: NSMenuItem) {
-        if dockSwipeTap.start() { return }
-        let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        if AXIsProcessTrustedWithOptions(prompt), !CGPreflightListenEventAccess() {
-            CGRequestListenEventAccess()
+    public func refreshWindowGestures() {
+        guard !isClosing else { return }
+        let focused = NSApp.isActive && window?.isKeyWindow == true
+        if focused, AXIsProcessTrusted() || CGPreflightListenEventAccess() {
+            dockSwipeTap.start()
         }
+        dockSwipeTap.setContactTracking(focused)
+        updateGestureButton()
+    }
+
+    @objc private func enableWindowGestures(_ sender: Any?) {
+        if dockSwipeTap.start() {
+            refreshWindowGestures()
+            return
+        }
+        let pane: String
+        if !AXIsProcessTrusted() {
+            let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(prompt)
+            pane = "Privacy_Accessibility"
+        } else if !CGPreflightListenEventAccess() {
+            _ = CGRequestListenEventAccess()
+            pane = "Privacy_ListenEvent"
+        } else {
+            let error = NSAlert()
+            error.messageText = "无法接管三指手势"
+            error.informativeText = "系统没有启用手势拦截。请关闭这个投屏窗口，重新连接后再试。"
+            if let window { error.beginSheetModal(for: window) }
+            return
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func updateGestureButton() {
+        let enabled = dockSwipeTap.isEnabled
+        let label = enabled ? "三指手势接管已开启" : "启用三指手势接管"
+        gesturesButton.image = NSImage(
+            systemSymbolName: enabled ? "hand.raised.fill" : "hand.raised", accessibilityDescription: label
+        )
+        gesturesButton.toolTip = label
+        gesturesButton.setAccessibilityLabel(label)
     }
 
     public func windowWillStartLiveResize(_ notification: Notification) {
@@ -982,6 +1021,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        dockSwipeTap.setContactTracking(false)
         canvasView.cancelPointerInput()
     }
 
@@ -1181,7 +1221,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             self?.window?.close()
         }
 
-        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, trustButton, pinButton, closeBtn])
+        gesturesButton.target = self
+        gesturesButton.action = #selector(enableWindowGestures(_:))
+        updateGestureButton()
+        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, gesturesButton, trustButton, pinButton, closeBtn])
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
         stack.spacing = 6
