@@ -65,6 +65,10 @@ open target/macos/MiConnectLite.app
 可选参数：
 
 ```sh
+# 本地调试
+./scripts/build-macos-app.sh --debug
+open target/macos/debug/MiConnectLite.app
+
 # 指定架构或版本号打包
 ./scripts/build-macos-app.sh --arch arm64 --version 0.1.0
 
@@ -144,7 +148,7 @@ macos/
   MiConnectLite/    macOS 原生菜单栏应用（SwiftUI）与 MiConnectMirror 投屏窗口进程
 scripts/
   build-macos-app.sh       一键编译 Rust 静态库、SwiftUI App 与生成 .app Bundle
-  generate-app-icon.swift  生成 AppIcon.icns 所需的 PNG 图层（最大 512×512）
+  generate-app-icon.swift  生成 macOS 应用图标资产目录（最大 512×512）
 ```
 
 ---
