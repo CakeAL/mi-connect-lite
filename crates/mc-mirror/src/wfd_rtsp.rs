@@ -719,7 +719,8 @@ fn format_get_parameter_reply(body: &str, transport: RtpTransport, udp_port: u16
             "wfd_audio_codecs" => {
                 reply.push_str("wfd_audio_codecs: AAC 00000001 00, LPCM 00000002 00\r\n");
             }
-            "wfd_audio_codecs_v2" => reply.push_str("wfd_audio_codecs_v2: 2 0 0 0 0\r\n"),
+            // The v2 masks are ordered LPCM, AAC, AAC-ELD, MIHC, Opus. AAC mode 1 is 48 kHz stereo.
+            "wfd_audio_codecs_v2" => reply.push_str("wfd_audio_codecs_v2: 0 2 0 0 0\r\n"),
             "wfd_3d_video_formats" => reply.push_str("wfd_3d_video_formats: none\r\n"),
             "wfd_content_protection" => reply.push_str("wfd_content_protection: none\r\n"),
             "wfd_content_SP_protection" => {
@@ -1106,6 +1107,17 @@ mod tests {
                 .contains("wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n")
         );
         assert!(!reply.body.contains("wfd_msg_type"));
+    }
+
+    #[test]
+    fn m3_prefers_aac_for_v2_and_keeps_legacy_audio_modes() {
+        let reply = format_get_parameter_reply(
+            "wfd_audio_codecs\r\nwfd_audio_codecs_v2\r\n",
+            RtpTransport::TcpInterleaved,
+            51000,
+        );
+        assert!(reply.contains("wfd_audio_codecs: AAC 00000001 00, LPCM 00000002 00\r\n"));
+        assert!(reply.contains("wfd_audio_codecs_v2: 0 2 0 0 0\r\n"));
     }
 
     #[test]
