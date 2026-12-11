@@ -164,7 +164,7 @@ impl RootView {
                         // Position and size the window *before* it becomes
                         // visible: showing it first paints one frame at the
                         // creation position and then jumps (a visible flicker).
-                        crate::tray::position_panel_bottom_right();
+                        crate::tray::position_panel_near(crate::tray::take_click_point());
                         crate::tray::show_panel_via_existing();
                         view.reveal_epoch = view.reveal_epoch.wrapping_add(1);
                         changed = true;
@@ -573,36 +573,49 @@ impl RootView {
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                "接收目录：".to_owned()
-                                    + &self.settings.inbox_dir().to_string_lossy(),
-                            ))
+                            .flex_col()
+                            .gap(px(4.))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .items_center()
+                                    .justify_between()
                                     .gap(px(10.))
+                                    .flex_shrink_0()
                                     .child(
-                                        div()
-                                            .id("inbox-pick")
-                                            .text_xs()
-                                            .text_color(rgb(p.link))
-                                            .cursor_pointer()
-                                            .on_click(inbox_pick)
-                                            .child("更改"),
+                                        div().text_xs().text_color(rgb(p.muted)).child("接收目录"),
                                     )
                                     .child(
                                         div()
-                                            .id("inbox")
-                                            .text_xs()
-                                            .text_color(rgb(p.link))
-                                            .cursor_pointer()
-                                            .on_click(inbox_click_card)
-                                            .child("打开"),
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(12.))
+                                            .child(
+                                                div()
+                                                    .id("inbox-pick")
+                                                    .text_xs()
+                                                    .text_color(rgb(p.link))
+                                                    .cursor_pointer()
+                                                    .on_click(inbox_pick)
+                                                    .child("更改目录"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("inbox")
+                                                    .text_xs()
+                                                    .text_color(rgb(p.link))
+                                                    .cursor_pointer()
+                                                    .on_click(inbox_click_card)
+                                                    .child("打开"),
+                                            ),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(self.settings.inbox_dir().to_string_lossy().to_string()),
                             ),
                     ),
             )
