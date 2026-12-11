@@ -122,6 +122,7 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     private var cachedSps: [Data] = []
     private var cachedPps: [Data] = []
     private var fallbackFrameIndex: Int64 = 0
+    private var decoderBusySince: TimeInterval?
 
     @MainActor
     init(displayLayer: AVSampleBufferDisplayLayer) {
@@ -164,14 +165,34 @@ final class MirrorVideoRenderer: @unchecked Sendable {
         }
 
         guard parsed.containsMediaSlice, let formatDescription else { return }
+        var displayFrame = true
         if renderer.status == .failed {
             guard isKeyframe else { return }
             renderer.flush(removingDisplayedImage: false)
+            decoderBusySince = nil
+        } else if renderer.isReadyForMoreMediaData {
+            decoderBusySince = nil
+        } else {
+            let now = ProcessInfo.processInfo.systemUptime
+            let busySince = decoderBusySince ?? now
+            decoderBusySince = busySince
+            if now - busySince >= 0.10 {
+                if isKeyframe {
+                    // Resume from a fresh picture without carrying the old decode queue.
+                    renderer.flush(removingDisplayedImage: false)
+                    decoderBusySince = nil
+                    print("WFD video renderer caught up at a keyframe after sustained backpressure")
+                } else {
+                    // Keep the reference chain while avoiding presentation of stale frames.
+                    displayFrame = false
+                }
+            }
         }
         guard let sampleBuffer = makeSampleBuffer(
             payload: parsed.samplePayload,
             formatDescription: formatDescription,
-            pts90kHz: pts90kHz
+            pts90kHz: pts90kHz,
+            displayFrame: displayFrame
         ) else {
             return
         }
@@ -190,6 +211,7 @@ final class MirrorVideoRenderer: @unchecked Sendable {
             cachedSps = []
             cachedPps = []
             fallbackFrameIndex = 0
+            decoderBusySince = nil
         }
     }
 
@@ -261,7 +283,8 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     private func makeSampleBuffer(
         payload: Data,
         formatDescription: CMVideoFormatDescription,
-        pts90kHz: UInt64?
+        pts90kHz: UInt64?,
+        displayFrame: Bool
     ) -> CMSampleBuffer? {
         let count = payload.count
         var blockBuffer: CMBlockBuffer?
@@ -318,9 +341,12 @@ final class MirrorVideoRenderer: @unchecked Sendable {
 
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            let attachmentKey = displayFrame
+                ? kCMSampleAttachmentKey_DisplayImmediately
+                : kCMSampleAttachmentKey_DoNotDisplay
             CFDictionarySetValue(
                 dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(attachmentKey).toOpaque(),
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
         }
