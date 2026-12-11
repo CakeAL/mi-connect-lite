@@ -20,6 +20,12 @@ use gpui::{
     WindowOptions, point, px, size,
 };
 
+/// `AppUserModelID` the shell registers with Windows.
+///
+/// Windows 11 drops WinRT toasts from processes that have no AUMID, so it is
+/// set once at startup and reused when creating the toast notifier.
+pub const APP_USER_MODEL_ID: &str = "CakeAL.MiConnectLite";
+
 /// Set while a graceful quit is in progress.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
@@ -54,6 +60,15 @@ fn main() {
         tray::hide_panel();
         tray::show_panel_via_existing();
         return;
+    }
+
+    // Windows 11 requires an explicit AUMID before any toast can be shown.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        let _ = SetCurrentProcessExplicitAppUserModelID(&windows::core::HSTRING::from(
+            APP_USER_MODEL_ID,
+        ));
     }
 
     Application::new().run(|cx: &mut App| {

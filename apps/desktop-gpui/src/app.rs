@@ -121,7 +121,7 @@ impl RootView {
         if settings.autostart_service {
             match service.start(
                 &settings.device_name,
-                Settings::inbox_dir(),
+                settings.inbox_dir(),
                 settings.clipboard,
             ) {
                 Ok(()) => log.push(LogEntry::info("正在启动互传接收服务…")),
@@ -275,7 +275,7 @@ impl RootView {
         } else {
             match self.service.start(
                 &self.settings.device_name,
-                Settings::inbox_dir(),
+                self.settings.inbox_dir(),
                 self.settings.clipboard,
             ) {
                 Ok(()) => self.log.push(LogEntry::info("正在启动互传接收服务…")),
@@ -306,7 +306,7 @@ impl RootView {
         }
         if let Err(error) = self.service.start(
             &self.settings.device_name,
-            Settings::inbox_dir(),
+            self.settings.inbox_dir(),
             self.settings.clipboard,
         ) {
             self.log
@@ -314,9 +314,25 @@ impl RootView {
         }
     }
 
+    /// Lets the user choose a different receive directory.
+    fn pick_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = crate::tray::pick_folder("选择文件接收目录") else {
+            return;
+        };
+        let dir = dir.to_string_lossy().into_owned();
+        self.settings.inbox_dir = Some(dir.clone());
+        self.settings.save();
+        self.log
+            .push(LogEntry::success(format!("接收目录已改为 {dir}")));
+        // The receiver publishes into this directory, so restart it.
+        self.restart_service();
+        let _ = window;
+        cx.notify();
+    }
+
     /// Opens the inbox folder in Explorer.
     fn open_inbox(&mut self) {
-        let dir = Settings::inbox_dir();
+        let dir = self.settings.inbox_dir();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
     }
@@ -512,6 +528,9 @@ impl RootView {
             this.open_inbox();
             cx.notify();
         });
+        let inbox_pick = cx.listener(|this, _, window, cx| {
+            this.pick_inbox(window, cx);
+        });
         let inbox_click_footer = cx.listener(|this, _, _window, cx| {
             this.open_inbox();
             cx.notify();
@@ -558,16 +577,32 @@ impl RootView {
                             .items_center()
                             .justify_between()
                             .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                "接收目录：".to_owned() + &Settings::inbox_dir().to_string_lossy(),
+                                "接收目录：".to_owned()
+                                    + &self.settings.inbox_dir().to_string_lossy(),
                             ))
                             .child(
                                 div()
-                                    .id("inbox")
-                                    .text_xs()
-                                    .text_color(rgb(p.link))
-                                    .cursor_pointer()
-                                    .on_click(inbox_click_card)
-                                    .child("打开"),
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .id("inbox-pick")
+                                            .text_xs()
+                                            .text_color(rgb(p.link))
+                                            .cursor_pointer()
+                                            .on_click(inbox_pick)
+                                            .child("更改"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("inbox")
+                                            .text_xs()
+                                            .text_color(rgb(p.link))
+                                            .cursor_pointer()
+                                            .on_click(inbox_click_card)
+                                            .child("打开"),
+                                    ),
                             ),
                     ),
             )

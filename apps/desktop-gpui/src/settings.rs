@@ -14,6 +14,10 @@ pub struct Settings {
     pub clipboard: bool,
     /// Whether the receiver starts with the shell.
     pub autostart_service: bool,
+    /// Directory received files are published to; `None` uses the default
+    /// `%USERPROFILE%\Downloads\MiConnect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_dir: Option<String>,
 }
 
 impl Default for Settings {
@@ -22,6 +26,7 @@ impl Default for Settings {
             device_name: "MiConnectLite-Windows".to_owned(),
             clipboard: true,
             autostart_service: true,
+            inbox_dir: None,
         }
     }
 }
@@ -54,12 +59,20 @@ impl Settings {
         }
     }
 
-    /// Directory received files are published to.
+    /// Default directory received files are published to.
     #[must_use]
-    pub fn inbox_dir() -> PathBuf {
+    pub fn default_inbox_dir() -> PathBuf {
         std::env::var_os("USERPROFILE")
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .join("Downloads")
             .join("MiConnect")
+    }
+
+    /// Effective inbox: the user's choice when set, otherwise the default.
+    #[must_use]
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.inbox_dir
+            .as_ref()
+            .map_or_else(Self::default_inbox_dir, PathBuf::from)
     }
 }
