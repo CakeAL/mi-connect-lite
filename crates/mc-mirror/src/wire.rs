@@ -486,7 +486,7 @@ pub struct ProtoMouse {
     pub x: i32,
     /// Y coordinate in target screen pixels.
     pub y: i32,
-    /// Scroll delta.
+    /// Local scroll delta. Wheel actions encode its magnitude on the wire.
     pub scroll_delta: i32,
     /// Event timestamp in milliseconds.
     pub event_time: u64,
@@ -503,8 +503,16 @@ impl ProtoMouse {
             .varint(4, u64::from(self.state));
         encode_i32(&mut enc, 5, self.x);
         encode_i32(&mut enc, 6, self.y);
-        if self.scroll_delta != 0 {
-            encode_i32(&mut enc, 7, self.scroll_delta);
+        let scroll_delta = match self.action {
+            // The wheel action already carries the direction.
+            MouseAction::WheelForward
+            | MouseAction::WheelBackward
+            | MouseAction::WheelLeft
+            | MouseAction::WheelRight => self.scroll_delta.saturating_abs(),
+            _ => self.scroll_delta,
+        };
+        if scroll_delta != 0 {
+            encode_i32(&mut enc, 7, scroll_delta);
         }
         if self.event_time != 0 {
             enc.varint(8, self.event_time);
@@ -1206,7 +1214,7 @@ mod tests {
     }
 
     #[test]
-    fn proto_mouse_and_finger_encode_signed_and_nested_coords() {
+    fn proto_mouse_encodes_wheel_direction_and_positive_magnitude() {
         let mouse = ProtoMouse {
             session_id: 7,
             screen_id: 0,
@@ -1216,12 +1224,29 @@ mod tests {
             y: 960,
             scroll_delta: -3,
             event_time: 123_456,
+        };
+        for (action, delta, action_code, magnitude) in [
+            (MouseAction::WheelForward, 3, 6, 3),
+            (MouseAction::WheelBackward, -3, 7, 3),
+            (MouseAction::WheelLeft, 2, 8, 2),
+            (MouseAction::WheelRight, -2, 9, 2),
+            (MouseAction::WheelBackward, i32::MIN, 7, i32::MAX),
+        ] {
+            let encoded = ProtoMouse {
+                action,
+                scroll_delta: delta,
+                ..mouse
+            }
+            .encode();
+            let fields = decode_pb_lenient(&encoded).expect("mouse pb");
+            assert_eq!(pb::varint(&fields, 3), Some(action_code));
+            assert_eq!(pb::varint(&fields, 5), Some(540));
+            assert_eq!(varint_i32(&fields, 7), Some(magnitude));
         }
-        .encode();
-        let fields = decode_pb_lenient(&mouse).expect("mouse pb");
-        assert_eq!(pb::varint(&fields, 5), Some(540));
-        assert_eq!(varint_i32(&fields, 7), Some(-3));
+    }
 
+    #[test]
+    fn proto_finger_encodes_nested_coordinates() {
         let finger = ProtoFinger::single(7, 0, TouchAction::Down, 300, 700).encode();
         let f_fields = decode_pb_lenient(&finger).expect("finger pb");
         let coord = pb::bytes(&f_fields, 4).expect("coord bytes");
