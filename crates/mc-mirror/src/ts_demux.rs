@@ -78,7 +78,7 @@ pub struct VideoAccessUnit {
     pub codec: VideoCodec,
     /// Presentation timestamp in 90 kHz clock ticks, when present in the PES header.
     pub pts_90khz: Option<u64>,
-    /// Whether this access unit contains an IDR keyframe or parameter set.
+    /// Whether this access unit contains an independently decodable picture.
     pub is_keyframe: bool,
     /// Annex-B NAL unit byte stream (`00 00 00 01 ...`).
     pub annex_b: Vec<u8>,
@@ -106,23 +106,38 @@ impl TsDemuxer {
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<VideoAccessUnit> {
         self.buffer.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(sync_idx) = self.buffer.iter().position(|&b| b == TS_SYNC_BYTE) {
-            if sync_idx > 0 {
-                self.buffer.drain(..sync_idx);
-            }
-            if self.buffer.len() < TS_PACKET_SIZE {
+        let mut consumed = 0;
+        loop {
+            let Some(sync_offset) = self.buffer[consumed..]
+                .iter()
+                .position(|&b| b == TS_SYNC_BYTE)
+            else {
+                consumed = self.buffer.len();
+                break;
+            };
+            consumed += sync_offset;
+            let remaining = &self.buffer[consumed..];
+            if remaining.len() < TS_PACKET_SIZE {
                 break;
             }
             // Verify next sync byte when a second packet is already buffered.
-            if self.buffer.len() > TS_PACKET_SIZE && self.buffer[TS_PACKET_SIZE] != TS_SYNC_BYTE {
-                self.buffer.drain(..1);
+            if remaining.len() > TS_PACKET_SIZE && remaining[TS_PACKET_SIZE] != TS_SYNC_BYTE {
+                consumed += 1;
                 continue;
             }
-            let packet: Vec<u8> = self.buffer.drain(..TS_PACKET_SIZE).collect();
+            let mut packet = [0_u8; TS_PACKET_SIZE];
+            packet.copy_from_slice(&remaining[..TS_PACKET_SIZE]);
+            consumed += TS_PACKET_SIZE;
             if let Some(au) = self.handle_ts_packet(&packet) {
                 out.push(au);
             }
+            if pes_total_length(&self.pes_buf).is_some_and(|length| self.pes_buf.len() >= length)
+                && let Some(au) = self.flush_pes()
+            {
+                out.push(au);
+            }
         }
+        self.buffer.drain(..consumed);
         out
     }
 
@@ -191,7 +206,10 @@ impl TsDemuxer {
             if pusi {
                 self.pes_buf.clear();
             }
-            self.pes_buf.extend_from_slice(payload);
+            // Ignore continuations when the PES ended earlier or its start was lost.
+            if pusi || !self.pes_buf.is_empty() {
+                self.pes_buf.extend_from_slice(payload);
+            }
             return emitted;
         }
         None
@@ -250,7 +268,13 @@ impl TsDemuxer {
     }
 
     fn flush_pes(&mut self) -> Option<VideoAccessUnit> {
-        let pes = std::mem::take(&mut self.pes_buf);
+        let mut pes = std::mem::take(&mut self.pes_buf);
+        if let Some(length) = pes_total_length(&pes) {
+            if pes.len() < length {
+                return None;
+            }
+            pes.truncate(length);
+        }
         if pes.len() < 9 || pes[0..3] != [0x00, 0x00, 0x01] || !(0xE0..=0xEF).contains(&pes[3]) {
             return None;
         }
@@ -268,7 +292,8 @@ impl TsDemuxer {
         } else {
             None
         };
-        let annex_b = pes[payload_start..].to_vec();
+        pes.drain(..payload_start);
+        let annex_b = pes;
         let codec = self
             .video_codec
             .unwrap_or_else(|| infer_codec_from_annex_b(&annex_b));
@@ -280,6 +305,12 @@ impl TsDemuxer {
             annex_b,
         })
     }
+}
+
+fn pes_total_length(pes: &[u8]) -> Option<usize> {
+    let size = u16::from_be_bytes(pes.get(4..6)?.try_into().ok()?);
+    // Video may declare zero (no length), so its next start remains the boundary.
+    (size != 0).then(|| 6 + usize::from(size))
 }
 
 fn psi_section(payload: &[u8]) -> Option<&[u8]> {
@@ -476,5 +507,22 @@ mod tests {
         let tail = demux.flush().expect("flushed tail frame");
         assert!(!tail.is_keyframe);
         assert_eq!(split_annex_b_nalus(&tail.annex_b).len(), 1);
+    }
+
+    #[test]
+    fn emits_bounded_pes_as_soon_as_the_last_ts_packet_arrives() {
+        let mut demux = TsDemuxer::new();
+        let mut annex_b = vec![0, 0, 0, 1, 0x65];
+        annex_b.resize(250, 0x88);
+        let pes_length = u16::try_from(3 + annex_b.len()).unwrap().to_be_bytes();
+        let mut pes = vec![0, 0, 1, 0xe0, pes_length[0], pes_length[1], 0x80, 0, 0];
+        pes.extend_from_slice(&annex_b);
+        let first = ts_packet(0x0101, true, &pes[..184]);
+        let second = ts_packet(0x0101, false, &pes[184..]);
+        assert_eq!(demux.push_bytes(&first), []);
+        let units = demux.push_bytes(&second);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].annex_b, annex_b);
+        assert!(demux.flush().is_none());
     }
 }

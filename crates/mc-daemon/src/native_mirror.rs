@@ -30,6 +30,7 @@ use crate::native_send::{ChannelClient, negotiate_service_channel};
 use crate::receive_probe::MirrorPrimaryBridge;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Options to start a `PhoneMirror` (`LiveScreen`) session with a phone peer.
 #[derive(Clone)]
@@ -319,6 +320,11 @@ pub fn run_mirror_blocking(
     let trust_query = DuoScreenTrust::status_query(fresh_session_id());
     let _ = send_control(&mut channel, MSG_TRUST, &trust_query.encode());
 
+    let mut input_rx = input_rx;
+    if input_rx.is_some() {
+        channel.socket.set_nonblocking(true)?;
+    }
+
     let mut active_session_id = initial_session_id;
     let mut active_screen_id = 0_u32;
     let mut active_width = options.width;
@@ -332,8 +338,7 @@ pub fn run_mirror_blocking(
     let video_cb = Arc::new(on_video);
     let mut rtsp_stop: Option<Arc<AtomicBool>> = None;
     let mut rtsp_handle: Option<JoinHandle<()>> = None;
-    let (rtsp_ev_tx, rtsp_ev_rx) = mpsc::channel::<Result<(u32, u32, &'static str), String>>();
-    let mut streaming_notified = false;
+    let (rtsp_ev_tx, rtsp_ev_rx) = mpsc::channel::<Result<&'static str, String>>();
     let mut active_codec: Option<&'static str> = None;
 
     while !stop.load(Ordering::Relaxed)
@@ -399,8 +404,7 @@ pub fn run_mirror_blocking(
 
         if let Ok(ev) = rtsp_ev_rx.try_recv() {
             match ev {
-                Ok((_, _, codec)) if !streaming_notified => {
-                    streaming_notified = true;
+                Ok(codec) => {
                     active_codec = Some(codec);
                     on_state(MirrorStateEvent::Streaming {
                         width: active_width,
@@ -408,7 +412,6 @@ pub fn run_mirror_blocking(
                         codec: codec.to_owned(),
                     });
                 }
-                Ok(_) => {}
                 Err(err) => {
                     eprintln!("<- mirror WFD RTSP error: {err}");
                 }
@@ -473,14 +476,12 @@ pub fn run_mirror_blocking(
                             };
                             send_control(&mut channel, MSG_SCREEN_CONFIG_CHANGED, &ack.encode())?;
                         }
-                        if streaming_notified && cfg.port == 0 {
-                            if let Some(codec) = active_codec {
-                                on_state(MirrorStateEvent::Streaming {
-                                    width: active_width,
-                                    height: active_height,
-                                    codec: codec.to_owned(),
-                                });
-                            }
+                        if let Some(codec) = active_codec.filter(|_| cfg.port == 0) {
+                            on_state(MirrorStateEvent::Streaming {
+                                width: active_width,
+                                height: active_height,
+                                codec: codec.to_owned(),
+                            });
                         } else {
                             on_state(MirrorStateEvent::Configured {
                                 session_id: active_session_id,
@@ -516,8 +517,6 @@ pub fn run_mirror_blocking(
                             let child_stop_bg = Arc::clone(&child_stop);
                             let vcb = Arc::clone(&video_cb);
                             let ev_tx = rtsp_ev_tx.clone();
-                            let w = active_width;
-                            let h = active_height;
                             let handle = std::thread::Builder::new()
                                 .name("mcl-wfd-rtsp".to_owned())
                                 .spawn(move || {
@@ -527,14 +526,38 @@ pub fn run_mirror_blocking(
                                         prefer_tcp_interleaved: false,
                                         auth_key: None,
                                     };
+                                    let mut last_codec = None;
+                                    let mut measured_since = Instant::now();
+                                    let mut video_bytes = 0_u64;
+                                    let mut video_frames = 0_u64;
                                     let res = run_wfd_client(&cfg, &child_stop_bg, |ev| match ev {
                                         WfdEvent::Video(au) => {
                                             let codec_name = match au.codec {
                                                 mc_mirror::ts_demux::VideoCodec::H264 => "h264",
                                                 mc_mirror::ts_demux::VideoCodec::Hevc => "hevc",
                                             };
-                                            let _ = ev_tx.send(Ok((w, h, codec_name)));
+                                            if last_codec != Some(codec_name) {
+                                                last_codec = Some(codec_name);
+                                                let _ = ev_tx.send(Ok(codec_name));
+                                                measured_since = Instant::now();
+                                                video_bytes = 0;
+                                                video_frames = 0;
+                                            }
+                                            video_bytes += au.annex_b.len() as u64;
+                                            video_frames += 1;
                                             vcb(au);
+                                            let elapsed_ms = measured_since.elapsed().as_millis();
+                                            if elapsed_ms >= 5_000 {
+                                                let kbit_per_sec = u128::from(video_bytes) * 8 / elapsed_ms;
+                                                let fps_tenths = u128::from(video_frames) * 10_000 / elapsed_ms;
+                                                eprintln!(
+                                                    "<- WFD video rx {codec_name}: {kbit_per_sec} kbit/s, {}.{} fps",
+                                                    fps_tenths / 10, fps_tenths % 10
+                                                );
+                                                measured_since = Instant::now();
+                                                video_bytes = 0;
+                                                video_frames = 0;
+                                            }
                                         }
                                         WfdEvent::Playing {
                                             transport,
@@ -615,7 +638,18 @@ pub fn run_mirror_blocking(
         }
 
         if let Some(rx) = input_rx {
-            while let Ok(cmd) = rx.try_recv() {
+            // Wait on local input instead of a socket read so a click or drag wakes
+            // the worker as soon as it is queued. Continue polling peer traffic on timeout.
+            let first = match rx.recv_timeout(INTERACTIVE_POLL_INTERVAL) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    input_rx = None;
+                    channel.socket.set_nonblocking(false)?;
+                    None
+                }
+            };
+            for cmd in first.into_iter().chain(rx.try_iter().take(63)) {
                 match cmd {
                     MirrorInputCommand::SubmitTrustResponse {
                         request_id,
