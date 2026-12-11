@@ -660,16 +660,33 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
     }
 }
 
+public struct MirrorAudioPacket: Sendable {
+    public enum Codec: UInt8, Sendable {
+        case aacLC = 0
+        case pcmS16LE = 1
+    }
+
+    public let data: Data
+    public let codec: Codec
+    public let sampleRate: UInt32
+    public let channels: UInt8
+    public let frameCount: UInt32
+    public let pts90kHz: UInt64?
+}
+
 public final class ManagedMirrorSession: @unchecked Sendable {
     private final class CallbackBox: @unchecked Sendable {
         let onVideo: @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void
+        let onAudio: @Sendable (MirrorAudioPacket) -> Void
         let onState: @Sendable (MirrorStateEvent) -> Void
 
         init(
             onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
+            onAudio: @escaping @Sendable (MirrorAudioPacket) -> Void,
             onState: @escaping @Sendable (MirrorStateEvent) -> Void
         ) {
             self.onVideo = onVideo
+            self.onAudio = onAudio
             self.onState = onState
         }
     }
@@ -681,6 +698,7 @@ public final class ManagedMirrorSession: @unchecked Sendable {
     public init(
         options: MirrorStartOptions,
         onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
+        onAudio: @escaping @Sendable (MirrorAudioPacket) -> Void = { _ in },
         onState: @escaping @Sendable (MirrorStateEvent) -> Void
     ) throws {
         let data = try JSONEncoder().encode(options)
@@ -688,7 +706,7 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             throw RustCoreError.invalidUtf8
         }
 
-        let box = CallbackBox(onVideo: onVideo, onState: onState)
+        let box = CallbackBox(onVideo: onVideo, onAudio: onAudio, onState: onState)
         let boxPtr = Unmanaged.passRetained(box).toOpaque()
         var errPtr: UnsafeMutablePointer<CChar>?
 
@@ -698,6 +716,21 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             let bytes = Data(bytes: dataPtr, count: Int(len))
             let codec = MirrorCodec(rawValue: codecRaw) ?? .h264
             box.onVideo(bytes, codec, hasPts ? pts : nil, isKeyframe)
+        }
+
+        let audioCallback: McMirrorAudioCallback = { data, length, codec, sampleRate, channels, frames, pts, hasPts, userData in
+            guard let data, length > 0, let userData, let codec = MirrorAudioPacket.Codec(rawValue: codec) else {
+                return
+            }
+            let box = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
+            box.onAudio(MirrorAudioPacket(
+                data: Data(bytes: data, count: Int(length)),
+                codec: codec,
+                sampleRate: sampleRate,
+                channels: channels,
+                frameCount: frames,
+                pts90kHz: hasPts ? pts : nil
+            ))
         }
 
         let stateCallback: McMirrorStateCallback = { stateJsonPtr, userData in
@@ -711,7 +744,7 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         }
 
         let created = json.withCString { cStr in
-            mc_mirror_start(cStr, videoCallback, stateCallback, boxPtr, &errPtr)
+            mc_mirror_start_with_audio(cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
         }
         if let errMsg = RustCore.decodeErrorEnvelope(errPtr) {
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()

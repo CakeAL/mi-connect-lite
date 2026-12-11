@@ -951,6 +951,21 @@ mod capi {
     pub type McMirrorStateCallback =
         Option<unsafe extern "C" fn(state_json: *const c_char, user_data: *mut c_void)>;
 
+    /// Callback receiving raw AAC-LC (`codec = 0`) or S16LE PCM (`codec = 1`).
+    pub type McMirrorAudioCallback = Option<
+        unsafe extern "C" fn(
+            data: *const u8,
+            len: usize,
+            codec: u8,
+            sample_rate: u32,
+            channels: u8,
+            frame_count: u32,
+            pts_90khz: u64,
+            has_pts: bool,
+            user_data: *mut c_void,
+        ),
+    >;
+
     #[derive(Clone, Copy)]
     struct SendUserData(usize);
 
@@ -1314,6 +1329,32 @@ mod capi {
         user_data: *mut c_void,
         out_error_json: *mut *mut c_char,
     ) -> *mut McMirrorHandle {
+        // SAFETY: this entry point has the same pointer contract as the audio-enabled version.
+        unsafe {
+            mc_mirror_start_with_audio(
+                options_json,
+                video_cb,
+                None,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    /// Starts a mirror session with an optional host playback callback.
+    ///
+    /// # Safety
+    /// The pointers and callback context must satisfy the contract of [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_start_with_audio(
+        options_json: *const c_char,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
         let raw = if options_json.is_null() {
             Ok("{}")
         } else {
@@ -1328,7 +1369,7 @@ mod capi {
                     unsafe { *out_error_json = std::ptr::null_mut() };
                 }
                 let ud = SendUserData::from_ptr(user_data);
-                let controller = MirrorController::start(
+                let controller = MirrorController::start_with_audio(
                     options,
                     move |au| {
                         if let Some(cb) = video_cb {
@@ -1349,6 +1390,24 @@ mod capi {
                                     pts,
                                     has_pts,
                                     au.is_keyframe,
+                                    ud.as_ptr(),
+                                );
+                            }
+                        }
+                    },
+                    move |au| {
+                        if let Some(cb) = audio_cb {
+                            // SAFETY: the packet and context both live for the synchronous callback.
+                            unsafe {
+                                cb(
+                                    au.data.as_ptr(),
+                                    au.data.len(),
+                                    au.codec as u8,
+                                    au.sample_rate,
+                                    au.channels,
+                                    au.frame_count,
+                                    au.pts_90khz.unwrap_or_default(),
+                                    au.pts_90khz.is_some(),
                                     ud.as_ptr(),
                                 );
                             }
