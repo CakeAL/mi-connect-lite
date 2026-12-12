@@ -166,6 +166,8 @@ pub struct TsDemuxer {
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
     video_codec: Option<VideoCodec>,
+    video_continuity: Option<u8>,
+    video_gap: bool,
     pes_buf: Vec<u8>,
     audio: Option<AudioTrack>,
 }
@@ -241,6 +243,10 @@ impl TsDemuxer {
         self.push_media_bytes(parse_rtp_packet(packet).map_or(packet, |rtp| rtp.payload))
     }
 
+    pub(crate) fn take_video_gap(&mut self) -> bool {
+        std::mem::take(&mut self.video_gap)
+    }
+
     /// Flushes any trailing buffered PES frame (for example, at stream EOF).
     #[must_use]
     pub fn flush(&mut self) -> Option<VideoAccessUnit> {
@@ -299,6 +305,17 @@ impl TsDemuxer {
         }
 
         if Some(pid) == self.video_pid {
+            let counter = pkt[3] & 0x0f;
+            if let Some(previous) = self.video_continuity.replace(counter) {
+                if counter == previous {
+                    return None;
+                }
+                if counter != (previous + 1) & 0x0f {
+                    // Unbounded video PES has no length check to reject a missing fragment.
+                    self.pes_buf.clear();
+                    self.video_gap = true;
+                }
+            }
             let emitted = if pusi && !self.pes_buf.is_empty() {
                 self.flush_pes()
             } else {
@@ -611,7 +628,8 @@ mod tests {
             0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x41,
             0x9a,
         ];
-        let vid2 = ts_packet(0x0101, true, &pes2);
+        let mut vid2 = ts_packet(0x0101, true, &pes2);
+        vid2[3] |= 1;
 
         let mut stream = Vec::new();
         stream.extend_from_slice(&pat);
@@ -635,6 +653,30 @@ mod tests {
     }
 
     #[test]
+    fn video_gap_discards_partial_pes_and_resumes_at_next_start() {
+        let mut demux = TsDemuxer::new();
+        let mut start = ts_packet(
+            0x101,
+            true,
+            &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x65],
+        );
+        start[3] |= 15;
+        let mut fragment = ts_packet(0x101, false, &[0x88; 184]);
+        assert_eq!(demux.push_bytes(&start), []);
+        assert_eq!(demux.push_bytes(&fragment), []);
+        assert_eq!(demux.push_bytes(&fragment), []);
+        assert_eq!(demux.pes_buf.len(), 368);
+        assert!(!demux.take_video_gap());
+        fragment[3] |= 2;
+        assert_eq!(demux.push_bytes(&fragment), []);
+        assert!(demux.take_video_gap());
+        assert!(!demux.take_video_gap());
+        start[3] = 0x13;
+        assert_eq!(demux.push_bytes(&start), []);
+        assert!(demux.flush().unwrap().is_keyframe);
+    }
+
+    #[test]
     fn emits_bounded_pes_as_soon_as_the_last_ts_packet_arrives() {
         let mut demux = TsDemuxer::new();
         let mut annex_b = vec![0, 0, 0, 1, 0x65];
@@ -643,7 +685,8 @@ mod tests {
         let mut pes = vec![0, 0, 1, 0xe0, pes_length[0], pes_length[1], 0x80, 0, 0];
         pes.extend_from_slice(&annex_b);
         let first = ts_packet(0x0101, true, &pes[..184]);
-        let second = ts_packet(0x0101, false, &pes[184..]);
+        let mut second = ts_packet(0x0101, false, &pes[184..]);
+        second[3] |= 1;
         assert_eq!(demux.push_bytes(&first), []);
         let units = demux.push_bytes(&second);
         assert_eq!(units.len(), 1);

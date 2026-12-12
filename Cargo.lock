@@ -796,6 +796,7 @@ version = "0.1.0"
 dependencies = [
  "mc-proto",
  "rustix",
+ "socket2",
  "thiserror",
 ]
 

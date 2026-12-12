@@ -242,6 +242,8 @@ pub fn run_wfd_client_with_refresh(
     let udp_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
     #[cfg(unix)]
     udp_sock.set_nonblocking(true)?;
+    // Absorb keyframe bursts while the previous frame is handed to the decoder.
+    let _ = socket2::SockRef::from(&udp_sock).set_recv_buffer_size(1024 * 1024);
     #[cfg(not(unix))]
     udp_sock.set_read_timeout(Some(Duration::from_millis(5)))?;
     let udp_port = udp_sock.local_addr()?.port();
@@ -256,6 +258,7 @@ pub fn run_wfd_client_with_refresh(
 
     let mut reader = RtspReader::new();
     let mut demux = TsDemuxer::new();
+    let mut last_gap_request: Option<Instant> = None;
     let mut next_cseq = 1_u32;
     let mut session_id: Option<String> = None;
     let mut server_rtp_port: Option<u16> = None;
@@ -282,11 +285,19 @@ pub fn run_wfd_client_with_refresh(
         if !playing && started.elapsed() > config.connect_timeout + Duration::from_secs(15) {
             return Err(WfdError::Timeout);
         }
-        if playing
-            && let Some(sess) = session_id.as_deref()
-            && refresh.swap(false, Ordering::Relaxed)
-        {
-            let _ = send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess);
+        if playing && let Some(sess) = session_id.as_deref() {
+            let manual = refresh.swap(false, Ordering::Relaxed);
+            let lost_video = last_gap_request
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+                && demux.take_video_gap();
+            if lost_video {
+                last_gap_request = Some(Instant::now());
+                eprintln!("<- WFD video continuity gap, requesting IDR");
+            }
+            if manual || lost_video {
+                let _ =
+                    send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess);
+            }
         }
 
         if !m2_sent && Instant::now() >= m2_fallback_at {
@@ -1029,7 +1040,7 @@ mod tests {
             v1[4..4 + pes1.len()].copy_from_slice(pes1);
             let mut v2 = [0xff_u8; 188];
             let pes2 = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x41\x9a";
-            v2[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x10]);
+            v2[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x11]);
             v2[4..4 + pes2.len()].copy_from_slice(pes2);
 
             ts.extend_from_slice(&pat);
