@@ -5,6 +5,10 @@
 //! rendered by GPUI with no WebView, no XAML and no child process. A Win32
 //! tray icon keeps the shell resident; closing the panel hides it.
 
+// Release builds run windowed (no console window pops up next to the panel);
+// debug keeps the console so eprintln! diagnostics stay visible.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod login;
 mod service;

@@ -391,38 +391,18 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
 
 /// Opens the native folder picker and returns the chosen directory.
 ///
-/// Uses `SHBrowseForFolderW` so the shell shows the familiar Windows tree
-/// dialog; returns `None` when the user cancels.
+/// Backed by `rfd` (native IFileDialog on Windows). MUST be called from a
+/// background thread — the dialog is modal and would freeze the gpui main
+/// loop if raised there.
 #[must_use]
 pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
-    use windows::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
-    let mut display = [0_u16; 260];
-    let mut title_buf: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut info = BROWSEINFOW {
-        pszDisplayName: windows::core::PWSTR(display.as_mut_ptr()),
-        lpszTitle: windows::core::PCWSTR(title_buf.as_mut_ptr()),
-        ulFlags: 0x0040, // BIF_NEWDIALOGSTYLE: resizable, has a "New folder" button
-        ..Default::default()
-    };
+    // rfd drives IFileDialog under the hood; give this thread a COM
+    // apartment first (the thread exits right after, so no uninit needed).
     unsafe {
-        info.hwndOwner = GetForegroundWindow();
-        let id = SHBrowseForFolderW(&info);
-        if id.is_null() {
-            return None;
-        }
-        let mut path = [0_u16; 260];
-        let ok = SHGetPathFromIDListW(id, &mut path);
-        windows::Win32::System::Com::CoTaskMemFree(Some(id.cast()));
-        if !ok.as_bool() {
-            return None;
-        }
-        let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        Some(std::path::PathBuf::from(String::from_utf16_lossy(
-            &path[..end],
-        )))
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
 /// Right-click menu at the cursor.
