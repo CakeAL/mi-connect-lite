@@ -3,6 +3,7 @@
 //! UI pieces come from `crate::ui`; this module holds the state, the
 //! in-process service handle and the login flow wiring.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,6 +93,11 @@ impl LogEntry {
     }
 }
 
+/// Result of the background folder picker, consumed by the poll loop.
+static PICK_RESULT: Mutex<Option<String>> = Mutex::new(None);
+/// Whether a fresh picker result is waiting for the main loop.
+static PICK_DONE: AtomicBool = AtomicBool::new(false);
+
 /// Panel view model.
 pub struct RootView {
     appearance: gpui::WindowAppearance,
@@ -105,6 +111,8 @@ pub struct RootView {
     login_in_flight: bool,
     /// Masked account display name once signed in; `None` when signed out.
     account_name: Option<String>,
+    /// Whether the inline account panel (avatar + sign out) is expanded.
+    account_panel_open: bool,
     /// Set while the pointer is over the close button (drives the white glyph).
     close_hovered: bool,
     /// Bumped every time the panel is revealed, so the fade-in replays.
@@ -142,6 +150,7 @@ impl RootView {
             login_generation: 0,
             login_in_flight: false,
             account_name: login::masked_account_name(),
+            account_panel_open: false,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -182,6 +191,17 @@ impl RootView {
     /// Folds pending worker events into the view; returns whether it changed.
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        if PICK_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let dir = PICK_RESULT.lock().ok().and_then(|guard| guard.clone());
+            if let Some(dir) = dir {
+                self.settings.inbox_dir = Some(dir.clone());
+                self.settings.save();
+                self.log
+                    .push(LogEntry::success(format!("接收目录已改为 {dir}")));
+                self.restart_service();
+                changed = true;
+            }
+        }
         for event in self.service.drain() {
             changed = true;
             match event {
@@ -231,6 +251,7 @@ impl RootView {
                     self.login_in_flight = false;
                     self.login = LoginView::Done;
                     self.account_name = Some(user.clone());
+                    self.account_panel_open = false;
                     self.log
                         .push(LogEntry::success(format!("登录成功：{user}，设备号 {did}")));
                     self.restart_service();
@@ -315,36 +336,13 @@ impl RootView {
         }
     }
 
-    /// Asks the user to choose a different receive directory.
-    ///
-    /// The native dialog is modal, so it is raised on a background thread;
-    /// the chosen path lands in [`PICK_RESULT`] and the poll loop applies it
-    /// (settings persist + receiver restart) on the gpui main loop.
-    fn pick_inbox(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Some(dir) = crate::tray::pick_folder("选择文件接收目录") else {
-                return;
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.settings.inbox_dir = Some(dir.to_string_lossy().into_owned());
-                view.settings.save();
-                view.log.push(LogEntry::success(format!(
-                    "接收目录已改为 {}",
-                    view.settings.inbox_dir().to_string_lossy()
-                )));
-                view.restart_service();
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// Signs out: drops the Passport credentials and the device certificate
     /// bundle, then restarts the receiver in anonymous (no-account) mode.
     fn sign_out(&mut self) {
         let _ = std::fs::remove_file(mc_identity::account::StoredAccount::default_path());
         let _ = std::fs::remove_file(mc_identity::cloud_cert::IdentityCertBundle::default_path());
         self.account_name = None;
+        self.account_panel_open = false;
         self.restart_service();
         self.log
             .push(LogEntry::info("已退出小米账号，回到无账号广播"));
@@ -521,12 +519,24 @@ impl RootView {
             this.begin_login();
             cx.notify();
         });
+        let manage_click = cx.listener(|this, _, _window, cx| {
+            this.account_panel_open = !this.account_panel_open;
+            cx.notify();
+        });
         let inbox_click_card = cx.listener(|this, _, _window, cx| {
             this.open_inbox();
             cx.notify();
         });
-        let inbox_pick = cx.listener(|this, _, _window, cx| {
-            this.pick_inbox(cx);
+        let inbox_pick = cx.listener(|_this, _, _window, _cx| {
+            // The native dialog is modal; raise it on a background thread
+            // and hand the result to the poll loop, so the gpui render loop
+            // never freezes behind a dialog.
+            std::thread::spawn(|| {
+                if let Some(dir) = crate::tray::pick_folder("选择文件接收目录") {
+                    *PICK_RESULT.lock().unwrap() = Some(dir.to_string_lossy().into_owned());
+                    PICK_DONE.store(true, Ordering::SeqCst);
+                }
+            });
         });
         let inbox_click_footer = cx.listener(|this, _, _window, cx| {
             this.open_inbox();
@@ -536,6 +546,8 @@ impl RootView {
             this.sign_out();
             cx.notify();
         });
+
+        let signed_in = self.account_name.is_some();
 
         div()
             .size_full()
@@ -621,17 +633,35 @@ impl RootView {
                     ),
             )
             .child(self.render_log_card(p))
+            .children(if signed_in && self.account_panel_open {
+                vec![ui::account_footer(
+                    self.account_name.as_deref(),
+                    p,
+                    sign_out_click,
+                )]
+            } else {
+                Vec::new()
+            })
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .gap(px(8.))
-                    .child(ui::button(
-                        "login",
-                        "扫码登录小米账号",
-                        &ui::primary_button_style(p),
-                        login_click,
-                    ))
+                    .child(if signed_in {
+                        ui::button(
+                            "manage-account",
+                            "管理账户",
+                            &ui::secondary_button_style(p),
+                            manage_click,
+                        )
+                    } else {
+                        ui::button(
+                            "login",
+                            "扫码登录小米账号",
+                            &ui::primary_button_style(p),
+                            login_click,
+                        )
+                    })
                     .child(ui::button(
                         "inbox-btn",
                         "打开接收目录",
@@ -639,20 +669,14 @@ impl RootView {
                         inbox_click_footer,
                     )),
             )
-            .child(ui::account_footer(
-                self.account_name.as_deref(),
-                p,
-                sign_out_click,
-            ))
             .into_any_element()
     }
 }
+
 impl Render for RootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(self.appearance);
-        // Track the pointer over the whole window, titlebar included: the close
-        // button paints its white glyph from this position, and gpui hover
-        // refinements do not cascade colour into child text runs.
+
         // Keep the panel at its design size: Aero Snap (dragging the titlebar
         // to a screen edge) can leave the window stretched, and Win32-side
         // SetWindowPos does not always make gpui re-lay out the content.
@@ -667,30 +691,14 @@ impl Render for RootView {
             return self.render_login(p, &matrix, &tips, cx);
         }
 
-        let epoch = self.reveal_epoch;
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(p.bg))
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_titlebar(p, cx))
-                    .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
-                    .child(self.render_panel(p, cx))
-                    .with_animation(
-                        ("panel-reveal", epoch),
-                        Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
-                        |el, delta| {
-                            // Fade and rise slightly; the outer div keeps the
-                            // window background opaque throughout.
-                            el.opacity(delta).mb(px(-6.0 * (1.0 - delta)))
-                        },
-                    ),
-            )
+            .child(self.render_titlebar(p, cx))
+            .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
+            .child(self.render_panel(p, cx))
             .into_any_element()
     }
 }
