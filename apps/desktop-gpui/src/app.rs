@@ -132,6 +132,7 @@ impl RootView {
                 &settings.device_name,
                 settings.inbox_dir(),
                 settings.clipboard,
+                settings.listen_port,
             ) {
                 Ok(()) => log.push(LogEntry::info("正在启动互传接收服务…")),
                 Err(error) => log.push(LogEntry::error(format!("启动失败：{error}"))),
@@ -199,7 +200,10 @@ impl RootView {
                     self.settings.save();
                     self.log
                         .push(LogEntry::success(format!("接收目录已改为 {dir}")));
-                    self.restart_service();
+                    // Deliberately NOT restarting the receiver: the phone
+                    // keeps dialling the port it discovered, so a restart drops
+                    // its next share. The inbox path is only read when a file
+                    // lands, so persisting it is enough.
                     changed = true;
                 }
                 Some(None) => {
@@ -306,6 +310,7 @@ impl RootView {
                 &self.settings.device_name,
                 self.settings.inbox_dir(),
                 self.settings.clipboard,
+                self.settings.listen_port,
             ) {
                 Ok(()) => self.log.push(LogEntry::info("正在启动互传接收服务…")),
                 Err(error) => self.log.push(LogEntry::error(format!("启动失败：{error}"))),
@@ -337,6 +342,7 @@ impl RootView {
             &self.settings.device_name,
             self.settings.inbox_dir(),
             self.settings.clipboard,
+            self.settings.listen_port,
         ) {
             self.log
                 .push(LogEntry::error(format!("服务重启失败：{error}")));
