@@ -111,8 +111,8 @@ pub struct RootView {
     login_in_flight: bool,
     /// Masked account display name once signed in; `None` when signed out.
     account_name: Option<String>,
-    /// Whether the inline account panel (avatar + sign out) is expanded.
-    account_panel_open: bool,
+    /// Whether the full-page account management screen is showing.
+    show_account: bool,
     /// Set while the pointer is over the close button (drives the white glyph).
     close_hovered: bool,
     /// Bumped every time the panel is revealed, so the fade-in replays.
@@ -150,7 +150,7 @@ impl RootView {
             login_generation: 0,
             login_in_flight: false,
             account_name: login::masked_account_name(),
-            account_panel_open: false,
+            show_account: false,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -251,7 +251,7 @@ impl RootView {
                     self.login_in_flight = false;
                     self.login = LoginView::Done;
                     self.account_name = Some(user.clone());
-                    self.account_panel_open = false;
+                    self.show_account = false;
                     self.log
                         .push(LogEntry::success(format!("登录成功：{user}，设备号 {did}")));
                     self.restart_service();
@@ -342,7 +342,7 @@ impl RootView {
         let _ = std::fs::remove_file(mc_identity::account::StoredAccount::default_path());
         let _ = std::fs::remove_file(mc_identity::cloud_cert::IdentityCertBundle::default_path());
         self.account_name = None;
-        self.account_panel_open = false;
+        self.show_account = false;
         self.restart_service();
         self.log
             .push(LogEntry::info("已退出小米账号，回到无账号广播"));
@@ -369,6 +369,124 @@ impl RootView {
             }
         });
         ui::titlebar(&status, running, p, self.close_hovered, on_close_hover)
+    }
+
+    /// Full-page account management screen (reached via the 管理账户 button).
+    ///
+    /// Mirrors the QR page's layout so the two read as the same shell: shared
+    /// titlebar, a centred card, and a footer button that returns to the panel.
+    fn render_account(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let back = cx.listener(|this, _, _window, cx| {
+            this.show_account = false;
+            cx.notify();
+        });
+        let sign_out = cx.listener(|this, _, _window, cx| {
+            this.sign_out();
+            cx.notify();
+        });
+
+        let name = self
+            .account_name
+            .clone()
+            .unwrap_or_else(|| "未知账号".to_owned());
+        let initial = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map_or_else(|| "?".to_owned(), |c| c.to_string());
+        let inbox = self.settings.inbox_dir().to_string_lossy().to_string();
+
+        div()
+            .size_full()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
+            .flex()
+            .flex_col()
+            .child(self.render_titlebar(p, cx))
+            .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(14.))
+                    .pt(px(26.))
+                    .px(px(18.))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .h(px(64.))
+                            .rounded_full()
+                            .bg(rgb(p.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(p.accent_text))
+                            .text_size(px(26.))
+                            .child(initial),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(div().text_size(px(15.)).child(name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child("小米账号 · 已登录"),
+                            ),
+                    )
+                    .child(div().h(px(2.)))
+                    .child(self.account_info_row("接收目录", &inbox, p))
+                    .child(self.account_info_row("登录状态", "凭据与证书已在本地保存", p)),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .pb(px(14.))
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(ui::button(
+                        "sign-out",
+                        "退出登录",
+                        &ui::primary_button_style(p),
+                        sign_out,
+                    ))
+                    .child(ui::button(
+                        "account-back",
+                        "返回",
+                        &ui::secondary_button_style(p),
+                        back,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// One label/value row on the account page.
+    fn account_info_row(&self, label: &str, value: &str, p: &ui::Palette) -> gpui::AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(p.surface))
+            .border_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(label.to_owned()),
+            )
+            .child(div().text_xs().child(value.to_owned()))
+            .into_any_element()
     }
 
     /// Renders the QR waiting screen.
@@ -520,7 +638,7 @@ impl RootView {
             cx.notify();
         });
         let manage_click = cx.listener(|this, _, _window, cx| {
-            this.account_panel_open = !this.account_panel_open;
+            this.show_account = true;
             cx.notify();
         });
         let inbox_click_card = cx.listener(|this, _, _window, cx| {
@@ -540,10 +658,6 @@ impl RootView {
         });
         let inbox_click_footer = cx.listener(|this, _, _window, cx| {
             this.open_inbox();
-            cx.notify();
-        });
-        let sign_out_click = cx.listener(|this, _, _window, cx| {
-            this.sign_out();
             cx.notify();
         });
 
@@ -633,15 +747,6 @@ impl RootView {
                     ),
             )
             .child(self.render_log_card(p))
-            .children(if signed_in && self.account_panel_open {
-                vec![ui::account_footer(
-                    self.account_name.as_deref(),
-                    p,
-                    sign_out_click,
-                )]
-            } else {
-                Vec::new()
-            })
             .child(
                 div()
                     .flex()
@@ -683,6 +788,10 @@ impl Render for RootView {
         let design = gpui::size(px(ui::PANEL_W), px(ui::PANEL_H));
         if _window.bounds().size != design {
             _window.resize(design);
+        }
+
+        if self.show_account {
+            return self.render_account(p, cx);
         }
 
         if let LoginView::Waiting { matrix, tips } = &self.login {
