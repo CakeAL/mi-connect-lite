@@ -12,6 +12,57 @@
 
 use mc_proto::pb::{self, DecodedField, Encoder, Field, PbError, decode_varint};
 
+/// Same-account service supplying the phone's recent tasks.
+pub const SERVICE_RECENT_APPS: &str = "com.xiaomi.mirror:RecentApps";
+/// Query and response envelope for `duo.screen.ProtoRecentApps`.
+pub const MSG_RECENT_APPS: u8 = 72;
+
+/// Application metadata returned by the phone, in recent-task order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecentApp {
+    /// User-visible application label.
+    pub name: String,
+    /// Android package identifier.
+    pub package: String,
+    /// Optional encoded application image.
+    pub icon: Vec<u8>,
+}
+
+/// Pair the parallel Data (label) and File (package, icon) arrays by index.
+pub fn recent_apps(body: &[u8]) -> Result<Vec<RecentApp>, PbError> {
+    let root = decode_pb_lenient(body)?;
+    let Some(payload) = pb::bytes(&root, 1) else {
+        return Ok(Vec::new());
+    };
+    let clip = decode_pb_lenient(payload)?;
+    let entries = |number| {
+        clip.iter().filter_map(move |field| match &field.value {
+            Field::Bytes(bytes) if field.number == number => Some(bytes.as_slice()),
+            _ => None,
+        })
+    };
+    let mut apps: Vec<RecentApp> = Vec::new();
+    for (file, data) in entries(2).zip(entries(3)) {
+        let fields = decode_pb_lenient(file)?;
+        let Some(package) = pb::text(&fields, 2) else {
+            continue;
+        };
+        if package.is_empty() || apps.iter().any(|app| app.package == package) {
+            continue;
+        }
+        let name = pb::text(&decode_pb_lenient(data)?, 2)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| package.clone());
+        let icon = pb::bytes(&fields, 4).unwrap_or_default().to_vec();
+        apps.push(RecentApp {
+            name,
+            package,
+            icon,
+        });
+    }
+    Ok(apps)
+}
+
 /// Lyra service name for Xiaomi `PhoneMirror` / `LiveScreen`.
 pub const SERVICE_MIRROR_CAST: &str = "com.xiaomi.mirror:cast";
 
@@ -231,6 +282,29 @@ impl RequestAppScreen {
             screen_from: 0,
             activity_mode: 0,
             screen_density_pad: 0,
+        }
+    }
+
+    /// Open a parallel app display or resize the phone-assigned display.
+    #[must_use]
+    pub fn application(package: &str, screen: Option<u32>, width: u32, height: u32) -> Self {
+        Self {
+            window_type: WindowType::ParallelScreen,
+            orientation: if width >= height {
+                Orientation::Horizontal
+            } else {
+                Orientation::Vertical
+            },
+            request_type: if screen.is_some() {
+                RequestType::Resize
+            } else {
+                RequestType::Open
+            },
+            package_name: package.to_owned(),
+            screen_id: screen.unwrap_or_default(),
+            screen_from: if screen.is_some() { 0 } else { 19 },
+            screen_density: 0,
+            ..Self::main_screen(width, height)
         }
     }
 
@@ -1368,5 +1442,37 @@ mod tests {
         assert_eq!(auth_st.support_version, 2);
         assert_eq!(auth_st.enable_status, 1);
         assert_eq!(auth_st.bind_status, 1);
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::{Encoder, RequestAppScreen, pb, recent_apps};
+
+    #[test]
+    fn pairs_recent_apps_in_phone_order() {
+        let mut clip = Encoder::new();
+        for (pkg, label) in [("com.test.b", "测试"), ("com.test.a", "Notes")] {
+            clip.bytes(2, Encoder::new().text(2, pkg).bytes(4, b"icon").as_slice());
+            clip.bytes(3, Encoder::new().text(2, label).as_slice());
+        }
+        let mut outer = Encoder::new();
+        outer.bytes(1, clip.as_slice()).varint(2, 2);
+        let apps = recent_apps(outer.as_slice()).unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "测试");
+        assert_eq!(apps[0].package, "com.test.b");
+        assert_eq!(apps[1].package, "com.test.a");
+        assert_eq!(apps[0].icon, b"icon");
+    }
+
+    #[test]
+    fn application_resize_addresses_child_and_changes_orientation() {
+        let data = RequestAppScreen::application("com.test.app", Some(7), 1920, 1080).encode();
+        let fields = pb::decode(&data).unwrap();
+        assert_eq!(pb::varint(&fields, 2), Some(0));
+        assert_eq!(pb::varint(&fields, 3), Some(1));
+        assert_eq!(pb::varint(&fields, 7), Some(7));
+        assert_eq!(pb::text(&fields, 4).unwrap(), "com.test.app");
     }
 }
