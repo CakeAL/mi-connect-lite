@@ -392,7 +392,7 @@ fn print_help() {
         "    native-clipboard [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]"
     );
     println!("                run independent native bidirectional clipboard sync with a peer");
-    println!("    camera-probe --to <did|name|ip:port> [--hardware <id> --lens front|back]");
+    println!("    camera-probe --to <did|name|ip:port> [--lens front|back] [--hardware <id>]");
     println!("                query camera versions or briefly test an associated lens");
     println!("    native-mirror [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]");
     println!("                run independent native PhoneMirror (LiveScreen) probe with a peer");
@@ -2243,7 +2243,7 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             flag_value(args, "--hardware").as_deref(),
             flag_value(args, "--lens").as_deref(),
         )?;
-        println!("camera versions: {result}");
+        println!("camera capabilities: {result}");
         return Ok(());
     }
     let stop = mc_daemon::install_signal_flag().map_err(std::io::Error::other)?;
