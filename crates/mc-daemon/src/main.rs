@@ -184,7 +184,7 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        "native-mirror" => {
+        "native-mirror" | "camera-probe" => {
             if let Err(error) = native_mirror_command(args) {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
@@ -392,6 +392,8 @@ fn print_help() {
         "    native-clipboard [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]"
     );
     println!("                run independent native bidirectional clipboard sync with a peer");
+    println!("    camera-probe --to <did|name|ip:port> [--hardware <id> --lens front|back]");
+    println!("                query camera versions or briefly test an associated lens");
     println!("    native-mirror [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]");
     println!("                run independent native PhoneMirror (LiveScreen) probe with a peer");
     println!("                run bidirectional native clipboard sync with a Lyra peer");
@@ -2226,7 +2228,24 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         .map(|raw| raw.parse::<u64>())
         .transpose()?
         .map(Duration::from_secs);
+    let camera = args.first().is_some_and(|s| s == "camera-probe");
+    if camera && target.is_none() {
+        return Err("camera-probe requires --to".into());
+    }
     let peer = resolve_native_peer(identity, target.as_deref(), Duration::from_secs(5))?;
+    if camera {
+        let bundle = identity_bundle.as_ref().ok_or("需要同账号登录")?;
+        let result = mc_daemon::native_camera::probe(
+            identity,
+            &name,
+            peer,
+            bundle,
+            flag_value(args, "--hardware").as_deref(),
+            flag_value(args, "--lens").as_deref(),
+        )?;
+        println!("camera versions: {result}");
+        return Ok(());
+    }
     let stop = mc_daemon::install_signal_flag().map_err(std::io::Error::other)?;
     println!("Connecting native mirror to {peer} (Ctrl-C to stop)...");
     native_mirror::run_mirror_blocking(
