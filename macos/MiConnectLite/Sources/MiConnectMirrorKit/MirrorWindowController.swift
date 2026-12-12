@@ -1503,6 +1503,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func performDeviceAction(_ action: MirrorAction) {
         if action == .desktop {
+            if !hasOpenedDesktop {
+                hasOpenedDesktop = true
+                volumeSlider.integerValue = MirrorVolumePreference.percent()
+                changeVolume(volumeSlider)
+            }
             applicationOnly = false
             selectedApp = nil
             pendingAction = nil
@@ -1619,6 +1624,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         child.start(display: .application(parent: session, package: package))
     }
 
+    private var hasOpenedDesktop = false
+    private lazy var volumeSlider = NSSlider(
+        value: 0, minValue: 0, maxValue: 100, target: self, action: #selector(changeVolume)
+    )
     private lazy var volumeButton = makeNavButton(
         symbol: "speaker.slash.fill", tooltip: "本机投屏音量（静音）"
     ) { [weak self] in self?.showVolume() }
@@ -1628,7 +1637,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private func showVolume() {
         if volumePopover.isShown { volumePopover.performClose(nil); return }
         if volumePopover.contentViewController == nil {
-            let slider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: self, action: #selector(changeVolume))
+            let slider = volumeSlider
             slider.setAccessibilityLabel("本机投屏音量")
             slider.isContinuous = true
             slider.frame = NSRect(x: 12, y: 10, width: 152, height: 24)

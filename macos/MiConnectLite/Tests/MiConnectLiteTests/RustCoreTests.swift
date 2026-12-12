@@ -538,6 +538,18 @@ func nativeEventAndMirrorStateDecodeTrustPayloads() throws {
 }
 
 @Test
+func desktopVolumeStartsMutedAndReadsSavedPercent() throws {
+    let suite = "test.mirrorVolume.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    #expect(MirrorVolumePreference.percent(in: defaults) == 0)
+    for (stored, expected) in [(37.0, 37), (-5.0, 0), (120.0, 100)] {
+        defaults.set(stored, forKey: MirrorVolumePreference.key)
+        #expect(MirrorVolumePreference.percent(in: defaults) == expected)
+    }
+}
+
+@Test
 func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
     let screen = NSRect(x: 0, y: 0, width: 1512, height: 944)
     let portrait = CGSize(width: 1200, height: 2668)
