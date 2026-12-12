@@ -378,8 +378,7 @@ fn process_command<P: Pasteboard>(
         ServiceCommand::ConnectMesh(peer) => {
             let Some(bundle) = options.identity_bundle.as_ref() else {
                 if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::FileReceiveFailed {
-                        stream_id: 0,
+                    cb(crate::NativeEvent::ClipboardFailed {
                         error: "同账号剪贴板同步需要先完成小米账号登录与证书签发".to_owned(),
                     });
                 }
@@ -433,8 +432,7 @@ fn process_command<P: Pasteboard>(
                 }
                 Err(error) => {
                     if let Some(cb) = on_event {
-                        cb(crate::NativeEvent::FileReceiveFailed {
-                            stream_id: 0,
+                        cb(crate::NativeEvent::ClipboardFailed {
                             error: format!("发起 00150323 剪贴板握手失败: {error}"),
                         });
                     }
@@ -1787,8 +1785,7 @@ impl Link {
                 .eq_ignore_ascii_case(&bundle.uid_hash_hex)
             {
                 if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::FileReceiveFailed {
-                        stream_id: 0,
+                    cb(crate::NativeEvent::ClipboardFailed {
                         error: "对端账号哈希与本地登录凭据不一致，无法建立同账号剪贴板通道"
                             .to_owned(),
                     });
@@ -1844,8 +1841,7 @@ impl Link {
                     Err(error) => {
                         eprintln!("<- outbound mesh 00150323 error: {error}");
                         if let Some(cb) = on_event {
-                            cb(crate::NativeEvent::FileReceiveFailed {
-                                stream_id: 0,
+                            cb(crate::NativeEvent::ClipboardFailed {
                                 error: error.to_string(),
                             });
                         }
@@ -2299,13 +2295,22 @@ impl Link {
                 }
                 Err(error) => {
                     eprintln!("<- channel socket: {error}");
+                    let channel = self.channel_sockets.remove(idx);
                     if let Some(cb) = on_event {
-                        cb(crate::NativeEvent::FileReceiveFailed {
-                            stream_id: 0,
-                            error: error.to_string(),
-                        });
+                        let error = error.to_string();
+                        match channel.service_kind {
+                            ServiceKind::FileTransfer => {
+                                cb(crate::NativeEvent::FileReceiveFailed {
+                                    stream_id: 0,
+                                    error,
+                                });
+                            }
+                            ServiceKind::Clipboard | ServiceKind::Mesh => {
+                                cb(crate::NativeEvent::ClipboardFailed { error });
+                            }
+                            ServiceKind::TrustService => {}
+                        }
                     }
-                    self.channel_sockets.remove(idx);
                 }
             }
         }

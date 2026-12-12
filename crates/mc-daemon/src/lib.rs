@@ -53,6 +53,11 @@ pub enum NativeEvent {
         /// Peer short device ID.
         peer_did: String,
     },
+    /// Clipboard negotiation or its service channel failed.
+    ClipboardFailed {
+        /// Human-readable failure description for the clipboard caller.
+        error: String,
+    },
     /// A file sent by a peer completed verification and was published to disk.
     FileReceived {
         /// Express stream identifier.
