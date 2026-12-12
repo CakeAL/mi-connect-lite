@@ -391,17 +391,13 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
 
 /// Opens the native folder picker and returns the chosen directory.
 ///
-/// Backed by `rfd` (native IFileDialog on Windows). MUST be called from a
-/// background thread — the dialog is modal and would freeze the gpui main
-/// loop if raised there.
+/// Backed by `rfd` (native IFileDialog on Windows). The dialog is modal, so
+/// call this off the gpui main thread; rfd brings up its own STA apartment on
+/// the calling thread — do NOT pre-initialise COM as MTA here, or its
+/// `CoInitializeEx(APARTMENTTHREADED)` fails with RPC_E_CHANGED_MODE and the
+/// picker silently returns None.
 #[must_use]
 pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
-    // rfd drives IFileDialog under the hood; give this thread a COM
-    // apartment first (the thread exits right after, so no uninit needed).
-    unsafe {
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
