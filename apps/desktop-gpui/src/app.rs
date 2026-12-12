@@ -314,20 +314,29 @@ impl RootView {
         }
     }
 
-    /// Lets the user choose a different receive directory.
-    fn pick_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dir) = crate::tray::pick_folder("选择文件接收目录") else {
-            return;
-        };
-        let dir = dir.to_string_lossy().into_owned();
-        self.settings.inbox_dir = Some(dir.clone());
-        self.settings.save();
-        self.log
-            .push(LogEntry::success(format!("接收目录已改为 {dir}")));
-        // The receiver publishes into this directory, so restart it.
-        self.restart_service();
-        let _ = window;
-        cx.notify();
+    /// Asks the user to choose a different receive directory.
+    ///
+    /// The native dialog is modal, so it is raised on a background thread;
+    /// the chosen path lands in [`PICK_RESULT`] and the poll loop applies it
+    /// (settings persist + receiver restart) on the gpui main loop.
+    fn pick_inbox(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let Some(dir) = crate::tray::pick_folder("选择文件接收目录") else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.settings.inbox_dir = Some(dir.to_string_lossy().into_owned());
+                view.settings.save();
+                view.log.push(LogEntry::success(format!(
+                    "接收目录已改为 {}",
+                    view.settings.inbox_dir()
+                        .to_string_lossy()
+                )));
+                view.restart_service();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Opens the inbox folder in Explorer.
@@ -528,8 +537,8 @@ impl RootView {
             this.open_inbox();
             cx.notify();
         });
-        let inbox_pick = cx.listener(|this, _, window, cx| {
-            this.pick_inbox(window, cx);
+        let inbox_pick = cx.listener(|this, _, _window, cx| {
+            this.pick_inbox(cx);
         });
         let inbox_click_footer = cx.listener(|this, _, _window, cx| {
             this.open_inbox();

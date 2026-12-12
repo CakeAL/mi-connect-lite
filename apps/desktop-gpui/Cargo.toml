@@ -13,6 +13,7 @@ winresource = "0.1"
 
 [dependencies]
 gpui = "0.2"
+rfd = "0.15"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [
