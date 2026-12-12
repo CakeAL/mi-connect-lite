@@ -6,7 +6,8 @@
 
 use gpui::{
     Animation, AnimationExt, App, ClickEvent, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, WindowAppearance, div, ease_out_quint, px, rgb,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowAppearance, div,
+    ease_out_quint, px, rgb,
 };
 
 /// One colour scheme for every surface the panel paints.
@@ -54,6 +55,20 @@ pub struct Palette {
     pub qr_card: u32,
     /// Hyperlink-ish action text.
     pub link: u32,
+    /// Segmented control track.
+    pub seg_track: u32,
+    /// Selected segment pill.
+    pub seg_selected: u32,
+    /// Dashed drop-zone border.
+    pub dashed: u32,
+    /// Success status dot ("online").
+    pub success: u32,
+    /// Destructive action (stop / sign out) fill.
+    pub danger: u32,
+    /// App icon tile gradient start (orange).
+    pub tile_a: u32,
+    /// App icon tile gradient end (red).
+    pub tile_b: u32,
 }
 
 /// Windows 11 Fluent dark palette.
@@ -79,6 +94,13 @@ const DARK: Palette = Palette {
     log_error_fg: 0xff8a80,
     qr_card: 0xffffff,
     link: 0x6cb2ff,
+    seg_track: 0x2d2d32,
+    seg_selected: 0x3a3a40,
+    dashed: 0x6a6a72,
+    success: 0x6ccb5f,
+    danger: 0xc42b1c,
+    tile_a: 0xff8a3d,
+    tile_b: 0xe8402a,
 };
 
 /// Windows 11 Fluent light palette.
@@ -104,6 +126,13 @@ const LIGHT: Palette = Palette {
     log_error_fg: 0xb3261e,
     qr_card: 0xffffff,
     link: 0x0067c0,
+    seg_track: 0xe9e9e9,
+    seg_selected: 0xffffff,
+    dashed: 0x8a8a8a,
+    success: 0x107c10,
+    danger: 0xc42b1c,
+    tile_a: 0xff8a3d,
+    tile_b: 0xe8402a,
 };
 
 /// Picks the palette for the current window appearance.
@@ -120,9 +149,9 @@ pub const TITLEBAR_H: f32 = 32.0;
 /// Caption button width in DIPs.
 pub const CAPTION_W: f32 = 46.0;
 /// Panel design width in DIPs (used for titlebar hit tests).
-pub const PANEL_W: f32 = 380.0;
+pub const PANEL_W: f32 = 420.0;
 /// Panel design height in DIPs.
-pub const PANEL_H: f32 = 560.0;
+pub const PANEL_H: f32 = 680.0;
 
 /// The shared titlebar strip: drag zone + close window control.
 ///
@@ -449,6 +478,449 @@ pub fn button(
     }
     b.into_any_element()
 }
+/// Brand tile: the orange/red rounded square with the share glyph.
+fn brand_tile(size: f32, p: &Palette) -> gpui::AnyElement {
+    let s = px(size);
+    div()
+        .w(s)
+        .h(s)
+        .flex_shrink_0()
+        .rounded(px(size * 0.26))
+        .bg(rgb(p.tile_b))
+        .border_2()
+        .border_color(rgb(p.tile_a))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(0xffffff))
+        .text_size(px(size * 0.5))
+        .child("⇄")
+        .into_any_element()
+}
+
+/// One line of the status header.
+struct HeaderLine {
+    /// Main text.
+    title: String,
+    /// True when the receiver is up (paints the green dot and 在线).
+    online: bool,
+    /// Secondary detail: DID · 端口 · 账号.
+    detail: String,
+    /// Stop/Start button label and fill.
+    action: (&'static str, u32),
+}
+
+/// Header card: brand, name + status, and the start/stop pill.
+///
+/// The macOS app puts the service identity at the very top of every tab; this
+/// is the same block in Fluent clothing.
+pub fn status_header(
+    title: &str,
+    online: bool,
+    detail: &str,
+    action: (&'static str, u32),
+    p: &Palette,
+    on_action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let line = HeaderLine {
+        title: title.to_owned(),
+        online,
+        detail: detail.to_owned(),
+        action,
+    };
+    let (action_label, action_bg) = line.action;
+    let stop_bg = action_bg;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.))
+        .child(brand_tile(40., p))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(line.title),
+                        )
+                        .child(if line.online {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(p.success)))
+                                .child(div().text_xs().text_color(rgb(p.success)).child("在线"))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("未运行")
+                                .into_any_element()
+                        }),
+                )
+                .child(div().text_xs().text_color(rgb(p.muted)).child(line.detail)),
+        )
+        .child(
+            div()
+                .id("header-action")
+                .px(px(11.))
+                .py(px(5.))
+                .rounded(px(5.))
+                .bg(rgb(stop_bg))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(stop_bg)).opacity(0.88))
+                .on_click(on_action)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .child(action_label),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Win11 NavigationView-style segmented control.
+///
+/// `on_select` gets the clicked index plus the window and app handles, so the
+/// caller can hand a `cx.listener` straight in and map the index onto its own
+/// tab enum. The callback is shared across every segment, so it must not be
+/// `Copy`.
+pub fn segmented(
+    selected: u8,
+    p: &Palette,
+    on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let on_select = std::rc::Rc::new(on_select);
+    const LABELS: [&str; 4] = ["互传", "剪贴板", "账号", "设置"];
+    let items: Vec<_> = LABELS
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let Ok(index) = u8::try_from(index) else {
+                return div().into_any_element();
+            };
+            let is_selected = index == selected;
+            let bg = if is_selected {
+                p.seg_selected
+            } else {
+                p.seg_track
+            };
+            let fg = if is_selected { p.text } else { p.muted };
+            let hover_bg = if is_selected {
+                p.seg_selected
+            } else {
+                p.surface_hover
+            };
+            let mut item = div()
+                .id(SharedString::from(format!("seg-{index}")))
+                .flex_1()
+                .py(px(6.))
+                .rounded(px(5.))
+                .bg(rgb(bg))
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(hover_bg)))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(fg))
+                        .child((*label).to_owned()),
+                );
+            let on_select = std::rc::Rc::clone(&on_select);
+            item = item.on_click(move |_, window, cx| on_select(index, window, cx));
+            item.into_any_element()
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(7.))
+        .bg(rgb(p.seg_track))
+        .children(items)
+        .into_any_element()
+}
+
+/// Section title with an optional trailing action link.
+pub fn section_header(
+    title: &str,
+    action: Option<(&'static str, SectionAction)>,
+    p: &Palette,
+) -> gpui::AnyElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title.to_owned()),
+        );
+    if let Some((label, handler)) = action {
+        row = row.child(
+            div()
+                .id("section-action")
+                .text_xs()
+                .text_color(rgb(p.link))
+                .cursor_pointer()
+                .on_click(handler)
+                .child(label),
+        );
+    }
+    row.into_any_element()
+}
+
+/// Boxed click handler so section headers can be built without turbofish.
+pub type SectionAction = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// One nearby-device card.
+///
+/// Only devices the receiver has actually talked to are listed, so this is
+/// never a mock: an empty list means no phone has connected yet.
+pub fn peer_card(did: &str, addr: &str, same_account: bool, p: &Palette) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .w_full()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .bg(rgb(p.surface))
+        .border_1()
+        .border_color(rgb(p.border))
+        .child(
+            // Phone glyph placeholder: a slim rounded rectangle.
+            div()
+                .w(px(14.))
+                .h(px(22.))
+                .flex_shrink_0()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(p.muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_sm().child(did.to_owned()))
+                        .child(if same_account {
+                            div()
+                                .px(px(4.))
+                                .py(px(0.5))
+                                .rounded(px(3.))
+                                .bg(rgb(p.log_success_bg))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.log_success_fg))
+                                        .child("同账号"),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(addr.to_owned()),
+                ),
+        )
+        .child(div().text_xs().text_color(rgb(p.success)).child("✓"))
+        .into_any_element()
+}
+
+/// A dashed drop zone for sending files.
+///
+/// The Windows shell does not implement drag-to-send yet, so the copy says so
+/// honestly rather than promising a gesture it cannot honour.
+pub fn drop_zone(p: &Palette) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .h(px(84.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(p.dashed))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .child(div().text_size(px(20.)).text_color(rgb(p.muted)).child("⇧"))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child("电脑向手机发送文件暂未支持"),
+        )
+        .into_any_element()
+}
+
+/// One row of the transfer history.
+pub fn transfer_row(
+    direction_inbound: bool,
+    name: &str,
+    size: &str,
+    p: &Palette,
+) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .py(px(5.))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .w(px(14.))
+                .flex()
+                .justify_center()
+                .child(if direction_inbound { "↓" } else { "↑" }),
+        )
+        .child(div().flex_1().text_sm().child(name.to_owned()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(size.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// Win11 settings-page checkbox row (square box + label + optional hint).
+pub fn check_row(
+    id: &'static str,
+    label: &str,
+    checked: bool,
+    p: &Palette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let (fill, mark) = if checked {
+        (p.accent, 0xffffff)
+    } else {
+        (0x00000000, 0x00000000)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(9.))
+        .py(px(4.))
+        .cursor_pointer()
+        .on_click(on_toggle)
+        .child(
+            div()
+                .w(px(16.))
+                .h(px(16.))
+                .flex_shrink_0()
+                .rounded(px(3.))
+                .bg(rgb(fill))
+                .border_1()
+                .border_color(rgb(if checked { p.accent } else { p.muted }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(mark))
+                        .child(if checked { "✓" } else { "" }),
+                ),
+        )
+        .child(div().text_sm().child(label.to_owned()))
+        .into_any_element()
+}
+
+/// Bottom status bar: log toggle, version and the quit button.
+pub fn status_bar(
+    version: &str,
+    log_open: bool,
+    p: &Palette,
+    on_log: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_quit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .h(px(30.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .px(px(12.))
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .child(
+            div()
+                .id("status-log")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .px(px(7.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(p.surface_hover)))
+                .on_click(on_log)
+                .child(div().text_xs().text_color(rgb(p.muted)).child("▤"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if log_open { p.text } else { p.muted }))
+                        .child("日志"),
+                ),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(version.to_owned()),
+        )
+        .child(
+            div()
+                .id("status-quit")
+                .ml(px(10.))
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(p.surface_hover)))
+                .on_click(on_quit)
+                .child(div().text_xs().text_color(rgb(p.muted)).child("⏻")),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

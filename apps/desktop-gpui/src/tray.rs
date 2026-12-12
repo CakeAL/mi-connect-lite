@@ -316,8 +316,8 @@ pub fn panel_origin_dips() -> Option<(f32, f32)> {
         }
         let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let width = 380.0 * scale;
-        let height = 560.0 * scale;
+        let width = crate::ui::PANEL_W * scale;
+        let height = crate::ui::PANEL_H * scale;
         let x = (area.right as f32 - width - 12.0) / scale;
         let y = (area.bottom as f32 - height - 12.0) / scale;
         Some((x, y))
@@ -349,8 +349,8 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
         }
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let width = (380.0 * scale) as i32;
-        let height = (560.0 * scale) as i32;
+        let width = (crate::ui::PANEL_W * scale) as i32;
+        let height = (crate::ui::PANEL_H * scale) as i32;
 
         // Anchor: above the click point, centred on it; fall back to the
         // bottom-right corner when there is no click to anchor to.
