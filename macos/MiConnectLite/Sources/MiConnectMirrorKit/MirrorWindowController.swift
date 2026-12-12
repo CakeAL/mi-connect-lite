@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Foundation
 import MiConnectCore
+import SwiftUI
 
 @MainActor
 private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient {
@@ -575,6 +576,15 @@ public enum MirrorWindowLayout {
         topBarHeight + bottomDockAreaHeight
     }
 
+    /// Keep the requested display within the phone's video budget and align both axes.
+    static func applicationViewport(_ size: CGSize) -> (UInt32, UInt32) {
+        let scale = min(2, 3048 / max(1, size.width, size.height))
+        func pixels(_ value: CGFloat) -> UInt32 {
+            UInt32(max(360, (value * scale / 2).rounded() * 2))
+        }
+        return (pixels(size.width), pixels(size.height))
+    }
+
     public static func fittedContentSize(
         forPhoneSize phoneSize: CGSize,
         currentContentHeight: CGFloat? = nil,
@@ -651,6 +661,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let peerLabel: String
     private let appTitle: String?
     private var pendingAction: MirrorAction?
+    private var mainOptions: MirrorStartOptions?
+    private var applicationOnly = false {
+        didSet {
+            guard oldValue != applicationOnly else { return }
+            if applicationOnly {
+                stopPreview()
+                window?.orderOut(nil)
+                audioPlayer.reset()
+            } else if let streamID {
+                audioPlayer.begin(streamID: streamID)
+            }
+        }
+    }
+    private var picker: NSWindow?
+    private var connectionPanel: NSPanel?
+    private let connectionLabel = NSTextField(labelWithString: "正在连接手机…")
+    private var userSized = false
+    private var requestedLandscape = false
     private var appWindow: MirrorWindowController?
     private let appsButton = MirrorDockButton()
     private var previewWindow: NSWindow?
@@ -719,7 +747,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         window.isOpaque = true
         window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 240, height: 420 + MirrorWindowLayout.chromeVerticalHeight)
+        window.minSize = NSSize(width: 240, height: (appTitle == nil ? 420 : 200) + MirrorWindowLayout.chromeVerticalHeight)
         window.center()
 
         super.init(window: window)
@@ -744,6 +772,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func bringToFront() {
         guard let window, !isClosing else { return }
+        if applicationOnly {
+            appWindow?.bringToFront()
+            picker?.makeKeyAndOrderFront(nil)
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         if !isPinned {
             window.level = .floating
@@ -760,6 +793,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
         focusCanvas()
         refreshWindowGestures()
     }
@@ -783,10 +817,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func windowDidEndLiveResize(_ notification: Notification) {
         liveResizePreferWidth = nil
+        guard let window, notification.object as? NSWindow === window,
+              appTitle != nil, isStreaming else { return }
+        userSized = true
+        window.contentView?.layoutSubtreeIfNeeded()
+        let (width, height) = MirrorWindowLayout.applicationViewport(canvasView.bounds.size)
+        session?.resizeApplication(width: width, height: height)
     }
 
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        if sender === previewWindow { return frameSize }
+        if sender !== window || appTitle != nil { return frameSize }
         let proposedContent = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
         let currentFrame = sender.frame
         let preferWidth: Bool
@@ -812,7 +852,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func fitWindowToPhoneSize(_ size: CGSize, animated: Bool) {
-        guard size.width > 0, size.height > 0, size != lastFittedPhoneSize else { return }
+        guard !userSized, size.width > 0, size.height > 0, size != lastFittedPhoneSize else { return }
         guard let window, !window.inLiveResize else { return }
         lastFittedPhoneSize = size
 
@@ -844,6 +884,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func start(options: MirrorStartOptions) {
+        mainOptions = options
         start(display: .main(options))
     }
 
@@ -853,7 +894,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         let streamID = UUID()
         self.streamID = streamID
         renderer.begin(streamID: streamID)
-        audioPlayer.begin(streamID: streamID)
+        if !applicationOnly { audioPlayer.begin(streamID: streamID) }
 
         do {
             let newSession = try ManagedMirrorSession(
@@ -898,11 +939,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             self.streamID = nil
             renderer.reset()
             audioPlayer.reset()
+            if applicationOnly { showConnectionFailure(error.localizedDescription) }
             updateStatus("连接失败: \(error.localizedDescription)", hidden: false, symbol: "exclamationmark.triangle")
         }
     }
 
     public func stopSession(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        dismissConnectionPanel()
+        picker?.close()
         appWindow?.close()
         let active = session
         session = nil
@@ -934,6 +978,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func windowWillClose(_ notification: Notification) {
+        if let connectionPanel, notification.object as? NSWindow === connectionPanel {
+            self.connectionPanel = nil
+            close()
+            return
+        }
+        if let picker, notification.object as? NSWindow === picker {
+            self.picker = nil
+            if applicationOnly && appWindow == nil { close() }
+            return
+        }
         if let previewWindow, notification.object as? NSWindow === previewWindow {
             renderer.attachPreview(nil)
             self.previewWindow = nil
@@ -991,10 +1045,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 statusAutoHideWorkItem?.cancel()
                 updateStatus("\(codec.uppercased()) · \(width)×\(height)", hidden: true)
             }
-            if let action = pendingAction {
-                pendingAction = nil
-                performDeviceAction(action)
+            if appTitle != nil && !userSized && !requestedLandscape && width < height {
+                requestedLandscape = true
+                session?.resizeApplication(width: height, height: width)
             }
+            runPendingAction()
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
             let wasLocked = trustLocked
             let wasAuthenticating = trustAuthenticating
@@ -1031,6 +1086,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             } else if isStreaming {
                 updateStatus("", hidden: true)
             }
+            runPendingAction()
         case let .trustAuthRequest(requestId, operation, _, payloadHex):
             handleTrustAuthRequest(
                 requestId: requestId,
@@ -1038,6 +1094,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 payloadHex: payloadHex
             )
         case let .stopped(reason):
+            if applicationOnly && !isClosing { showConnectionFailure(reason) }
             isStreaming = false
             audioPlayer.reset()
             canvasView.cancelPointerInput()
@@ -1167,6 +1224,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         actionTitle: String? = nil,
         symbol: String? = nil
     ) {
+        if !hidden && !text.isEmpty { connectionLabel.stringValue = text }
         statusLabel.stringValue = text
         if let symbol {
             statusIconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
@@ -1384,15 +1442,77 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         session?.sendTrustAction(bind: !trustBound, unlockUI: true)
     }
 
+    private func showConnectionPanelIfNeeded() {
+        guard applicationOnly, pendingAction != nil, !isClosing, connectionPanel == nil else { return }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 92),
+                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.title = peerLabel
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.startAnimation(nil)
+        connectionLabel.maximumNumberOfLines = 2
+        connectionLabel.lineBreakMode = .byWordWrapping
+        let stack = NSStackView(views: [spinner, connectionLabel])
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        panel.contentView = stack
+        panel.center()
+        connectionPanel = panel
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func dismissConnectionPanel() {
+        connectionPanel?.delegate = nil
+        connectionPanel?.close()
+        connectionPanel = nil
+    }
+
+    private func showConnectionFailure(_ reason: String) {
+        dismissConnectionPanel()
+        let alert = NSAlert()
+        alert.messageText = "无法连接到手机应用"
+        alert.informativeText = reason
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        close()
+    }
+
+    private func runPendingAction() {
+        guard isStreaming, !trustLocked, !trustAuthenticating, let action = pendingAction else { return }
+        pendingAction = nil
+        performDeviceAction(action)
+    }
+
     public func performDeviceAction(_ action: MirrorAction) {
-        bringToFront()
-        guard isStreaming else {
-            pendingAction = action
+        if action == .desktop {
+            applicationOnly = false
+            pendingAction = nil
+            dismissConnectionPanel()
+            bringToFront()
             return
         }
-        guard action != .desktop else { return }
+        if let picker {
+            picker.makeKeyAndOrderFront(nil)
+            return
+        }
+        if action == .handoff || action == .application || window?.isVisible != true {
+            applicationOnly = true
+        }
+        guard isStreaming, !trustLocked, !trustAuthenticating else {
+            pendingAction = action
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.showConnectionPanelIfNeeded()
+            }
+            return
+        }
+        dismissConnectionPanel()
         if let appWindow {
             appWindow.bringToFront()
+            if action == .handoff && appWindow.appTitle == "应用接力" { return }
+            if action == .camera && appWindow.appTitle == "手机相机" { return }
             if let window = appWindow.window, window.attachedSheet == nil {
                 let alert = NSAlert()
                 alert.messageText = "已有独立窗口"
@@ -1417,7 +1537,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 menu.addItem(withTitle: "显示独立窗口", action: #selector(showChild), keyEquivalent: "").target = self
             } else {
                 menu.addItem(withTitle: "接力手机当前应用", action: #selector(continueTask), keyEquivalent: "").target = self
-                menu.addItem(withTitle: "按包名打开独立窗口…", action: #selector(choosePackage), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "最近使用的手机应用…", action: #selector(choosePackage), keyEquivalent: "").target = self
                 menu.addItem(withTitle: "打开手机相机（前后镜头）", action: #selector(openCamera), keyEquivalent: "").target = self
             }
             menu.addItem(.separator())
@@ -1487,40 +1607,41 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     @objc private func continueTask() {
+        applicationOnly = true
         openApplication(package: "", title: "应用接力")
     }
 
     @objc private func choosePackage() {
-        guard let window else { return }
-        let alert = NSAlert()
-        alert.messageText = "打开独立应用窗口"
-        alert.informativeText = "输入手机上已安装应用的 Android 包名。每次可打开一个独立窗口。"
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 270, height: 24))
-        field.placeholderString = "例如 com.tencent.mm"
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        alert.addButton(withTitle: "打开")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard name.wholeMatch(of: /[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+/) != nil else {
-                self?.updateStatus("无效的 Android 包名", hidden: false, symbol: "exclamationmark.triangle")
-                return
-            }
-            self?.openApplication(package: name, title: name)
+        guard let options = mainOptions else { return }
+        if let picker { picker.makeKeyAndOrderFront(nil); return }
+        let view = RecentAppsView(options: options) { [weak self] package, name in
+            guard let self, self.isStreaming else { return }
+            self.openApplication(package: package, title: name)
+            self.picker?.close()
         }
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: view))
+        panel.title = "独立窗口 · \(peerLabel)"
+        panel.styleMask = [.titled, .closable]
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        panel.center()
+        picker = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func openApplication(package: String, title: String) {
         guard isStreaming, let session, appWindow == nil else { return }
         let child = MirrorWindowController(peerLabel: peerLabel, appTitle: title) { [weak self] in
             self?.appWindow = nil
+            if self?.applicationOnly == true { self?.close() }
         }
         appWindow = child
-        if let frame = window?.frame {
+        if !applicationOnly, let frame = window?.frame {
             child.window?.setFrameTopLeftPoint(NSPoint(x: frame.maxX + 12, y: frame.maxY))
         }
+        child.fitWindowToPhoneSize(CGSize(width: 3, height: 2), animated: false)
+        if applicationOnly { child.window?.center() }
         child.showWindow(nil)
         child.bringToFront()
         child.start(display: .application(parent: session, package: package))
