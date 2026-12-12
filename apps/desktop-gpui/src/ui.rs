@@ -180,6 +180,7 @@ pub fn titlebar(
                 .flex()
                 .items_center()
                 .justify_center()
+                .cursor_pointer()
                 .on_hover(on_close_hover)
                 .child(close_glyph(glyph)),
         )
