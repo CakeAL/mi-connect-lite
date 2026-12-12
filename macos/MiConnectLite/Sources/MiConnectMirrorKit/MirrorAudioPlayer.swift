@@ -111,6 +111,16 @@ final class MirrorAudioPlayer: @unchecked Sendable {
     private var submissions = 0
     private var streamID: UUID?
     private var output: Output?
+    private var volume: Float = 0
+
+    func setVolume(_ value: Float) {
+        queue.async {
+            self.volume = min(1, max(0, value))
+            self.output?.player.volume = self.volume
+            if self.volume == 0 { self.stopOutput() }
+        }
+    }
+
     private var warned = false
 
     func begin(streamID: UUID) {
@@ -129,7 +139,7 @@ final class MirrorAudioPlayer: @unchecked Sendable {
         }) else { return }
         queue.async {
             defer { self.intake.withLock { self.submissions -= 1 } }
-            guard self.streamID == streamID else { return }
+            guard self.volume > 0, self.streamID == streamID else { return }
             self.play(packet)
         }
     }
@@ -151,6 +161,7 @@ final class MirrorAudioPlayer: @unchecked Sendable {
         if output?.matches(packet) != true {
             stopOutput()
             output = Output(packet: packet)
+            output?.player.volume = volume
         }
         guard let output, let buffer = output.decode(packet) else { return }
         if !output.engine.isRunning {

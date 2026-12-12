@@ -100,17 +100,12 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        windowController.performDeviceAction(initialAction)
-
-        let trustCap = TrustKeyStore.default.currentCapability()
         windowController.start(
             options: MirrorStartOptions(
                 target: parsed.target,
                 deviceName: parsed.deviceName,
-                useAccount: parsed.useAccount,
-                trustRsaPubPKCS1Hex: trustCap.publicKeyPKCS1Hex,
-                touchIdAvailable: trustCap.touchIdAvailable
-            )
+                useAccount: parsed.useAccount
+            ), initialAction: initialAction
         )
     }
 
