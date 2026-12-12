@@ -695,15 +695,23 @@ public final class ManagedMirrorSession: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var retainedBox: UnsafeMutableRawPointer?
 
+    public enum Display {
+        case main(MirrorStartOptions)
+        case application(parent: ManagedMirrorSession, package: String)
+    }
+
     public init(
-        options: MirrorStartOptions,
+        display: Display,
         onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
         onAudio: @escaping @Sendable (MirrorAudioPacket) -> Void = { _ in },
         onState: @escaping @Sendable (MirrorStateEvent) -> Void
     ) throws {
-        let data = try JSONEncoder().encode(options)
-        guard let json = String(data: data, encoding: .utf8) else {
-            throw RustCoreError.invalidUtf8
+        let argument: String
+        switch display {
+        case .main(let options):
+            argument = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
+        case .application(_, let package):
+            argument = package
         }
 
         let box = CallbackBox(onVideo: onVideo, onAudio: onAudio, onState: onState)
@@ -743,8 +751,15 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             box.onState(event)
         }
 
-        let created = json.withCString { cStr in
-            mc_mirror_start_with_audio(cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
+        let created = argument.withCString { cStr -> OpaquePointer? in
+            switch display {
+            case .main:
+                return mc_mirror_start_with_audio(cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
+            case .application(let parent, _):
+                return parent.lock.withLock {
+                    mc_mirror_open_window(parent.handle, cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
+                }
+            }
         }
         if let errMsg = RustCore.decodeErrorEnvelope(errPtr) {
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()

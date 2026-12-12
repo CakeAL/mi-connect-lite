@@ -1366,68 +1366,137 @@ mod capi {
             // SAFETY: caller passes valid NUL-terminated string.
             unsafe { read_c_str(options_json, "options_json") }
         };
-        let res = raw.and_then(parse_mirror_options);
-        match res {
-            Ok(options) => {
+        // SAFETY: forward the callback lifetime and error pointer contract.
+        unsafe {
+            start_display(
+                raw.and_then(parse_mirror_options)
+                    .map(Box::new)
+                    .map(Display::Main),
+                video_cb,
+                audio_cb,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    enum Display<'a> {
+        Main(Box<super::MirrorOptions>),
+        Window(&'a MirrorController, String),
+    }
+
+    /// Opens a separate application display on an existing authenticated connection.
+    ///
+    /// # Safety
+    /// Parent must be live during this call. Package must be a C string, empty for
+    /// current task. Callbacks follow the same lifetime rules as [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_open_window(
+        parent: *const McMirrorHandle,
+        package: *const c_char,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
+        // SAFETY: parent and package are borrowed only during this call.
+        let request = unsafe { parent.as_ref() }
+            .ok_or_else(|| "主投屏已断开".to_owned())
+            .and_then(|handle| {
+                let name = unsafe { read_c_str(package, "package") }?;
+                Ok(Display::Window(&handle.controller, name.to_owned()))
+            });
+        // SAFETY: forward the callback lifetime and error pointer contract.
+        unsafe {
+            start_display(
+                request,
+                video_cb,
+                audio_cb,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    unsafe fn start_display(
+        request: Result<Display<'_>, String>,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
+        let result = request.and_then(|display| {
+            let ud = SendUserData::from_ptr(user_data);
+            let video = move |au: mc_mirror::ts_demux::VideoAccessUnit| {
+                if let Some(cb) = video_cb {
+                    let codec_byte = match au.codec {
+                        mc_mirror::ts_demux::VideoCodec::H264 => 0_u8,
+                        mc_mirror::ts_demux::VideoCodec::Hevc => 1_u8,
+                    };
+                    let (pts, has_pts) = match au.pts_90khz {
+                        Some(p) => (p, true),
+                        None => (0, false),
+                    };
+                    // SAFETY: `ud` outlives `mc_mirror_stop` and `au.annex_b` is live during call.
+                    unsafe {
+                        cb(
+                            au.annex_b.as_ptr(),
+                            au.annex_b.len(),
+                            codec_byte,
+                            pts,
+                            has_pts,
+                            au.is_keyframe,
+                            ud.as_ptr(),
+                        );
+                    }
+                }
+            };
+            let audio = move |au: mc_mirror::audio::AudioAccessUnit| {
+                if let Some(cb) = audio_cb {
+                    // SAFETY: the packet and context both live for the synchronous callback.
+                    unsafe {
+                        cb(
+                            au.data.as_ptr(),
+                            au.data.len(),
+                            au.codec as u8,
+                            au.sample_rate,
+                            au.channels,
+                            au.frame_count,
+                            au.pts_90khz.unwrap_or_default(),
+                            au.pts_90khz.is_some(),
+                            ud.as_ptr(),
+                        );
+                    }
+                }
+            };
+            let state = move |state: mc_daemon::native_mirror::MirrorStateEvent| {
+                if let Some(cb) = state_cb
+                    && let Ok(json_str) = serde_json::to_string(&state)
+                    && let Ok(cstr) = CString::new(json_str)
+                {
+                    // SAFETY: `ud` outlives `mc_mirror_stop` and `cstr` is NUL-terminated.
+                    unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
+                }
+            };
+
+            match display {
+                Display::Main(options) => Ok(MirrorController::start_with_audio(
+                    *options, video, audio, state,
+                )),
+                Display::Window(parent, package) => {
+                    parent.open_window(package, video, audio, state)
+                }
+            }
+        });
+        match result {
+            Ok(controller) => {
                 if !out_error_json.is_null() {
-                    // SAFETY: `out_error_json` is a valid writable pointer.
                     unsafe { *out_error_json = std::ptr::null_mut() };
                 }
-                let ud = SendUserData::from_ptr(user_data);
-                let controller = MirrorController::start_with_audio(
-                    options,
-                    move |au| {
-                        if let Some(cb) = video_cb {
-                            let codec_byte = match au.codec {
-                                mc_mirror::ts_demux::VideoCodec::H264 => 0_u8,
-                                mc_mirror::ts_demux::VideoCodec::Hevc => 1_u8,
-                            };
-                            let (pts, has_pts) = match au.pts_90khz {
-                                Some(p) => (p, true),
-                                None => (0, false),
-                            };
-                            // SAFETY: `ud` outlives `mc_mirror_stop` and `au.annex_b` is live during call.
-                            unsafe {
-                                cb(
-                                    au.annex_b.as_ptr(),
-                                    au.annex_b.len(),
-                                    codec_byte,
-                                    pts,
-                                    has_pts,
-                                    au.is_keyframe,
-                                    ud.as_ptr(),
-                                );
-                            }
-                        }
-                    },
-                    move |au| {
-                        if let Some(cb) = audio_cb {
-                            // SAFETY: the packet and context both live for the synchronous callback.
-                            unsafe {
-                                cb(
-                                    au.data.as_ptr(),
-                                    au.data.len(),
-                                    au.codec as u8,
-                                    au.sample_rate,
-                                    au.channels,
-                                    au.frame_count,
-                                    au.pts_90khz.unwrap_or_default(),
-                                    au.pts_90khz.is_some(),
-                                    ud.as_ptr(),
-                                );
-                            }
-                        }
-                    },
-                    move |state| {
-                        if let Some(cb) = state_cb
-                            && let Ok(json_str) = serde_json::to_string(&state)
-                            && let Ok(cstr) = CString::new(json_str)
-                        {
-                            // SAFETY: `ud` outlives `mc_mirror_stop` and `cstr` is NUL-terminated.
-                            unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
-                        }
-                    },
-                );
                 Box::into_raw(Box::new(McMirrorHandle { controller }))
             }
             Err(err) => {
