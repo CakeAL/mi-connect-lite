@@ -349,6 +349,11 @@ public enum RustCore {
         }
     }
 
+    static func cameraLenses(_ options: MirrorStartOptions) throws -> [PhoneLens] {
+        let json = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
+        return try json.withCString { try decodeResult(mc_camera_capabilities($0), as: [PhoneLens].self) }
+    }
+
     public static func recentPhoneApps(_ options: MirrorStartOptions) throws -> [RecentPhoneApp] {
         let json = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
         return try json.withCString { try decodeResult(mc_mirror_recent_apps($0), as: [RecentPhoneApp].self) }
@@ -504,6 +509,21 @@ public final class ManagedNativeService: @unchecked Sendable {
         }
         if let taken {
             mc_service_stop(taken)
+        }
+    }
+}
+
+struct PhoneLens: Decodable, Sendable {
+    let cameraId: Int
+    let facing: String
+    let sizes: [String]
+    let maxFps: Int?
+
+    var title: String {
+        switch facing {
+        case "front": "前置镜头"
+        case "back": "后置镜头"
+        default: "镜头 \(cameraId)"
         }
     }
 }

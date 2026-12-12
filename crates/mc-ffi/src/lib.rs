@@ -1367,6 +1367,21 @@ mod capi {
                 .send_input(MirrorInputCommand::ResizeApplication { width, height })
     }
 
+    /// Lists native camera lenses without starting a video session.
+    ///
+    /// # Safety
+    /// The options pointer must reference a valid UTF-8 C string for this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_capabilities(options_json: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let options =
+                parse_mirror_options(unsafe { read_c_str(options_json, "options_json") }?)?;
+            mc_daemon::native_camera::capabilities(&options)
+                .map(serde_json::Value::Array)
+                .map_err(|e| e.to_string())
+        }))
+    }
+
     /// Reads recent applications from a trusted phone.
     ///
     /// # Safety
