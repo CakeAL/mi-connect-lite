@@ -89,7 +89,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         syncDisplayLayerFrame(bounds)
     }
 
-    private var videoRect: NSRect {
+    var videoRect: NSRect {
         guard phoneSize.width > 0, phoneSize.height > 0, bounds.width > 0, bounds.height > 0 else {
             return .zero
         }
@@ -652,6 +652,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let appTitle: String?
     private var appWindow: MirrorWindowController?
     private let appsButton = MirrorDockButton()
+    private var previewWindow: NSWindow?
+    private var selection: PreviewSelection?
     private let canvasView = MirrorCanvasNSView()
     private lazy var dockSwipeTap = MirrorDockSwipeTap(
         beginCapture: { [weak self] fingerCount in self?.canvasView.beginDockSwipe(fingerCount: fingerCount) == true },
@@ -673,7 +675,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var isClosing = false
     private var isStoppingSession = false
     private var isStreaming = false {
-        didSet { appsButton.isEnabled = isStreaming }
+        didSet {
+            appsButton.isEnabled = isStreaming
+            if !isStreaming { stopPreview() }
+            if appTitle != nil {
+                canvasView.isHidden = !isStreaming
+                if isStreaming, window?.isKeyWindow == true { focusCanvas() }
+            }
+        }
     }
     private var trustLocked = false
     private var trustBound = false
@@ -776,6 +785,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        if sender === previewWindow { return frameSize }
         let proposedContent = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
         let currentFrame = sender.frame
         let preferWidth: Bool
@@ -838,7 +848,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     private func start(display: ManagedMirrorSession.Display) {
         stopSession()
-        updateStatus("正在连接控制通道…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
+        updateStatus(appTitle == nil ? "正在连接控制通道…" : "正在等待手机创建应用窗口…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
         let streamID = UUID()
         self.streamID = streamID
         renderer.begin(streamID: streamID)
@@ -923,6 +933,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func windowWillClose(_ notification: Notification) {
+        if let previewWindow, notification.object as? NSWindow === previewWindow {
+            renderer.attachPreview(nil)
+            self.previewWindow = nil
+            return
+        }
         guard !isClosing else { return }
         isClosing = true
         dockSwipeTap.stop()
@@ -956,6 +971,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             isStreaming = false
             if width > 0 && height > 0 {
                 let sz = CGSize(width: CGFloat(width), height: CGFloat(height))
+                if canvasView.phoneSize != sz { stopPreview() }
                 canvasView.phoneSize = sz
                 fitWindowToPhoneSize(sz, animated: true)
             }
@@ -964,6 +980,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             isStreaming = true
             if width > 0 && height > 0 {
                 let sz = CGSize(width: CGFloat(width), height: CGFloat(height))
+                if canvasView.phoneSize != sz { stopPreview() }
                 canvasView.phoneSize = sz
                 fitWindowToPhoneSize(sz, animated: true)
             }
@@ -976,6 +993,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
             let wasLocked = trustLocked
             let wasAuthenticating = trustAuthenticating
+            if locked {
+                stopPreview()
+                appWindow?.stopPreview()
+            }
             trustLocked = locked
             trustBound = bound
             trustEnableStatus = enableStatus
@@ -1214,14 +1235,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             self?.window?.close()
         }
 
-        appsButton.image = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "应用窗口")
-        appsButton.toolTip = "独立应用窗口与应用接力"
+        appsButton.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "应用窗口与相机预览")
+        appsButton.toolTip = appTitle == nil ? "独立应用窗口、应用接力与相机预览" : "框选相机预览区"
         appsButton.target = self
         appsButton.action = #selector(showApplications)
         appsButton.isEnabled = false
         let controls = appTitle == nil
             ? [backBtn, homeBtn, menuBtn, appsButton, trustButton, pinButton, closeBtn]
-            : [backBtn, pinButton, closeBtn]
+            : [backBtn, appsButton, pinButton, closeBtn]
         let stack = NSStackView(views: controls)
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
@@ -1359,14 +1380,79 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     @objc private func showApplications() {
-        if let appWindow {
-            appWindow.bringToFront()
-            return
-        }
         let menu = NSMenu()
-        menu.addItem(withTitle: "接力手机当前应用", action: #selector(continueTask), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "按包名打开独立窗口…", action: #selector(choosePackage), keyEquivalent: "").target = self
+        if appTitle == nil {
+            if appWindow != nil {
+                menu.addItem(withTitle: "显示独立窗口", action: #selector(showChild), keyEquivalent: "").target = self
+            } else {
+                menu.addItem(withTitle: "接力手机当前应用", action: #selector(continueTask), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "按包名打开独立窗口…", action: #selector(choosePackage), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "打开手机相机（前后镜头）", action: #selector(openCamera), keyEquivalent: "").target = self
+            }
+            menu.addItem(.separator())
+        }
+        let title = previewWindow == nil ? "框选相机预览区（OBS）…" : "停止相机预览"
+        menu.addItem(withTitle: title, action: #selector(togglePreview), keyEquivalent: "").target = self
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: appsButton.bounds.maxY), in: appsButton)
+    }
+
+    @objc private func showChild() { appWindow?.bringToFront() }
+
+    @objc private func openCamera() {
+        openApplication(package: "com.android.camera", title: "手机相机")
+    }
+
+    @objc private func togglePreview() {
+        guard previewWindow == nil, selection == nil else { stopPreview(); return }
+        guard let window, isStreaming, !trustLocked else { return }
+        let alert = NSAlert()
+        alert.messageText = "选择相机取景区域"
+        alert.informativeText = "先在手机相机中切换前后镜头。预览将持续显示框内的屏幕内容，包括通知和其他应用。切换应用前请双击预览窗口关闭。"
+        alert.addButton(withTitle: "开始框选")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn, self.isStreaming, !self.trustLocked else { return }
+            self.canvasView.cancelPointerInput()
+            let overlay = PreviewSelection(frame: self.canvasView.bounds)
+            overlay.autoresizingMask = [.width, .height]
+            overlay.selected = { [weak self] rect in
+                guard let self else { return }
+                self.stopPreview()
+                guard let rect, let crop = PreviewCrop(selection: rect, video: self.canvasView.videoRect) else { return }
+                self.showPreview(crop)
+            }
+            self.selection = overlay
+            self.canvasView.addSubview(overlay)
+            self.window?.makeFirstResponder(overlay)
+        }
+    }
+
+    private func showPreview(_ crop: PreviewCrop) {
+        let view = CameraPreview(crop: crop)
+        let source = canvasView.phoneSize
+        let size = CGSize(width: crop.region.width * source.width, height: crop.region.height * source.height)
+        let scale = min(640 / size.width, 480 / size.height)
+        let frame = NSRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale)
+        let output = NSWindow(contentRect: frame, styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
+        output.isReleasedWhenClosed = false
+        output.title = "MiConnectLite · 相机预览"
+        output.backgroundColor = .black
+        output.contentView = view
+        output.contentAspectRatio = size
+        output.delegate = self
+        output.center()
+        previewWindow = output
+        renderer.attachPreview(view.display)
+        output.orderFront(nil)
+    }
+
+    private func stopPreview() {
+        if let selection {
+            selection.removeFromSuperview()
+            self.selection = nil
+            focusCanvas()
+        }
+        previewWindow?.close()
     }
 
     @objc private func continueTask() {

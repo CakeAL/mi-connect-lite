@@ -561,3 +561,11 @@ func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
     let lRatioDiff = abs((landscapeFitted.width / lCanvasH) - (landscape.width / landscape.height))
     #expect(lRatioDiff < 0.004)
 }
+
+@Test
+func previewCropClipsLetterboxingAndPreservesOrigin() throws {
+    let video = CGRect(x: 50, y: 0, width: 200, height: 400)
+    let crop = try #require(PreviewCrop(selection: CGRect(x: 150, y: 150, width: -125, height: -100), video: video))
+    #expect(crop.layerFrame(in: CGSize(width: 300, height: 300)) == CGRect(x: 0, y: -150, width: 600, height: 1200))
+    #expect(PreviewCrop(selection: CGRect(x: 0, y: 10, width: 30, height: 100), video: video) == nil)
+}

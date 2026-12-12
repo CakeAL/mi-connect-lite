@@ -115,7 +115,19 @@ public enum MirrorVideoParser {
 final class MirrorVideoRenderer: @unchecked Sendable {
     private let lock = NSLock()
     private let renderer: AVSampleBufferVideoRenderer
+    private var preview: AVSampleBufferVideoRenderer?
+    private var previewNeedsKeyframe = true
     private var streamID: UUID?
+
+    @MainActor
+    func attachPreview(_ layer: AVSampleBufferDisplayLayer?) {
+        let output = layer?.sampleBufferRenderer
+        lock.withLock {
+            preview?.flush(removingDisplayedImage: true)
+            preview = output
+            previewNeedsKeyframe = true
+        }
+    }
     private var formatDescription: CMVideoFormatDescription?
     private var activeCodec: MirrorCodec?
     private var cachedVps: [Data] = []
@@ -202,6 +214,18 @@ final class MirrorVideoRenderer: @unchecked Sendable {
         }
 
         renderer.enqueue(sampleBuffer)
+        // Never block the interactive display on an occluded capture window.
+        if let preview {
+            if preview.status == .failed || !preview.isReadyForMoreMediaData {
+                previewNeedsKeyframe = true
+            }
+            if previewNeedsKeyframe {
+                guard isKeyframe else { return }
+                preview.flush(removingDisplayedImage: false)
+                previewNeedsKeyframe = false
+            }
+            preview.enqueue(sampleBuffer)
+        }
     }
 
     func reset() {
