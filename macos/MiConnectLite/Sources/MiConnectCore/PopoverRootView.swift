@@ -12,6 +12,7 @@ public enum RootTab: String, CaseIterable, Identifiable {
 
 public struct PopoverRootView: View {
     @ObservedObject var appModel: AppModel
+    @AppStorage(MirrorVolumePreference.key) private var desktopVolume = 0.0
     @State private var selectedTab: RootTab = .transfer
     @State private var isInlineDropTargeted = false
 
@@ -749,6 +750,17 @@ public struct PopoverRootView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("妙享桌面")
                         .fontWeight(.semibold)
+                    HStack(spacing: 8) {
+                        Slider(value: $desktopVolume, in: 0...100, step: 1) {
+                            Text("默认音量")
+                        }
+                        .accessibilityValue("\(Int(desktopVolume))%")
+                        Text(desktopVolume == 0 ? "静音" : "\(Int(desktopVolume))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                    .help("仅用于新打开的妙享桌面，不改变手机音量")
                     Toggle("接管三指手势", isOn: $appModel.mirrorGestureTakeoverEnabled)
                     if appModel.mirrorGestureTakeoverEnabled {
                         Button("系统手势授权…") {
