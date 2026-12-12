@@ -38,9 +38,9 @@ enum LoginView {
         tips: String,
     },
     /// Signed in.
-    Done(String),
+    Done,
     /// Could not sign in.
-    Failed(String),
+    Failed,
 }
 
 /// Formats a byte count for display (e.g. `1.4 MB`).
@@ -103,7 +103,8 @@ pub struct RootView {
     login_events: Arc<Mutex<Vec<(usize, LoginEvent)>>>,
     login_generation: usize,
     login_in_flight: bool,
-    account: bool,
+    /// Masked account display name once signed in; `None` when signed out.
+    account_name: Option<String>,
     /// Set while the pointer is over the close button (drives the white glyph).
     close_hovered: bool,
     /// Bumped every time the panel is revealed, so the fade-in replays.
@@ -140,7 +141,7 @@ impl RootView {
             login_events: Arc::new(Mutex::new(Vec::new())),
             login_generation: 0,
             login_in_flight: false,
-            account: login::account_present(),
+            account_name: login::masked_account_name(),
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -228,14 +229,14 @@ impl RootView {
                 }
                 LoginEvent::Done { user, did } => {
                     self.login_in_flight = false;
-                    self.login = LoginView::Done(user.clone());
-                    self.account = true;
+                    self.login = LoginView::Done;
+                    self.account_name = Some(user.clone());
                     self.log
                         .push(LogEntry::success(format!("登录成功：{user}，设备号 {did}")));
                     self.restart_service();
                 }
                 LoginEvent::Failed(error) => {
-                    self.login = LoginView::Failed(error.clone());
+                    self.login = LoginView::Failed;
                     self.login_in_flight = false;
                     self.log.push(LogEntry::error(format!("登录失败：{error}")));
                 }
@@ -329,14 +330,24 @@ impl RootView {
                 view.settings.save();
                 view.log.push(LogEntry::success(format!(
                     "接收目录已改为 {}",
-                    view.settings.inbox_dir()
-                        .to_string_lossy()
+                    view.settings.inbox_dir().to_string_lossy()
                 )));
                 view.restart_service();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Signs out: drops the Passport credentials and the device certificate
+    /// bundle, then restarts the receiver in anonymous (no-account) mode.
+    fn sign_out(&mut self) {
+        let _ = std::fs::remove_file(mc_identity::account::StoredAccount::default_path());
+        let _ = std::fs::remove_file(mc_identity::cloud_cert::IdentityCertBundle::default_path());
+        self.account_name = None;
+        self.restart_service();
+        self.log
+            .push(LogEntry::info("已退出小米账号，回到无账号广播"));
     }
 
     /// Opens the inbox folder in Explorer.
@@ -437,24 +448,7 @@ impl RootView {
                             "手机点「确认登录」",
                         ],
                         p,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child("等待手机确认…")
-                            .with_animation(
-                                ("qr-waiting", self.login_generation),
-                                Animation::new(Duration::from_millis(1400))
-                                    .repeat()
-                                    .with_easing(gpui::ease_in_out),
-                                |el, delta| {
-                                    // Triangle wave: fade out and back in.
-                                    let pulse = 1.0 - (2.0 * delta - 1.0).abs();
-                                    el.opacity(0.35 + 0.65 * pulse)
-                                },
-                            ),
-                    ),
+                    )),
             )
             .child(
                 div()
@@ -523,12 +517,6 @@ impl RootView {
 
     /// Main panel layout.
     fn render_panel(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let login_note = match &self.login {
-            LoginView::Done(user) => format!("已登录 {user}"),
-            LoginView::Failed(error) => format!("登录失败：{error}"),
-            _ if self.account => "已登录小米账号".to_owned(),
-            _ => "未登录（仅支持陌生设备确认接收）".to_owned(),
-        };
         let login_click = cx.listener(|this, _, _window, cx| {
             this.begin_login();
             cx.notify();
@@ -542,6 +530,10 @@ impl RootView {
         });
         let inbox_click_footer = cx.listener(|this, _, _window, cx| {
             this.open_inbox();
+            cx.notify();
+        });
+        let sign_out_click = cx.listener(|this, _, _window, cx| {
+            this.sign_out();
             cx.notify();
         });
 
@@ -647,7 +639,11 @@ impl RootView {
                         inbox_click_footer,
                     )),
             )
-            .child(div().text_xs().text_color(rgb(p.muted)).child(login_note))
+            .child(ui::account_footer(
+                self.account_name.as_deref(),
+                p,
+                sign_out_click,
+            ))
             .into_any_element()
     }
 }
