@@ -179,10 +179,14 @@ fn mask(value: &str) -> String {
     format!("{head}****{tail}")
 }
 
-/// Whether an account is already stored locally.
+/// Masked display name of the stored account (`None` when signed out).
+///
+/// Mirrors `mask()` so the panel and the log agree on the rendered name.
 #[must_use]
-pub fn account_present() -> bool {
-    mc_identity::account::StoredAccount::default_path().exists()
+pub fn masked_account_name() -> Option<String> {
+    let path = mc_identity::account::StoredAccount::default_path();
+    let account = mc_identity::account::StoredAccount::load(&path).ok()?;
+    Some(mask(&account.user_id))
 }
 #[cfg(test)]
 mod network_tests {
