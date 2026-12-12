@@ -84,6 +84,7 @@ struct ServiceState {
     clipboard_active: bool,
     clipboard_peer_addr: Option<String>,
     last_error: Option<String>,
+    clipboard_error: Option<String>,
 }
 
 impl ServiceState {
@@ -521,9 +522,13 @@ fn push_event(
             NativeEvent::FileReceived { .. } => {
                 guard.received_count = guard.received_count.saturating_add(1);
             }
-            NativeEvent::FileReceiveFailed { stream_id, error } => {
+            NativeEvent::FileReceiveFailed { error, .. } => {
                 guard.last_error = Some(error.clone());
-                if *stream_id == 0 && !guard.mesh_synced {
+            }
+            NativeEvent::ClipboardFailed { error } => {
+                // Return the error to the caller without triggering the global service banner.
+                if !guard.mesh_synced {
+                    guard.clipboard_error = Some(error.clone());
                     guard.clipboard_active = false;
                     guard.clipboard_peer_addr = None;
                 }
@@ -595,6 +600,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
         clipboard_active: false,
         clipboard_peer_addr: None,
         last_error: None,
+        clipboard_error: None,
     }));
     let events = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
     let event_seq = Arc::new(AtomicU64::new(0));
@@ -739,7 +745,7 @@ fn service_connect_clipboard_value(
     if let Ok(mut state_guard) = handle.state.lock() {
         state_guard.clipboard_active = true;
         state_guard.clipboard_peer_addr = Some(peer.to_string());
-        state_guard.last_error = None;
+        state_guard.clipboard_error = None;
         state_guard.mesh_synced = false;
     }
     handle.event_seq.fetch_add(1, Ordering::Release);
@@ -751,16 +757,15 @@ fn service_connect_clipboard_value(
         if let Ok(guard) = handle.state.lock() {
             if !guard.running || !guard.clipboard_active {
                 let err = guard
-                    .last_error
-                    .clone()
+                    .clipboard_error
+                    .as_ref()
+                    .or(guard.last_error.as_ref().filter(|_| !guard.running))
+                    .cloned()
                     .unwrap_or_else(|| "clipboard connection failed".to_owned());
                 return Err(err);
             }
             if guard.mesh_synced {
                 break;
-            }
-            if let Some(err) = &guard.last_error {
-                return Err(err.clone());
             }
         }
         thread::sleep(Duration::from_millis(25));
@@ -1797,6 +1802,18 @@ mod tests {
         unsafe { mc_string_free(push_ptr) };
         let push_val: Value = serde_json::from_str(&push_json).unwrap();
         assert_eq!(push_val["ok"], true);
+
+        // A rejected clipboard handshake must not create a failed file transfer.
+        let service = unsafe { &*handle };
+        let error = service_connect_clipboard_value(service, "127.0.0.1:12345").unwrap_err();
+        assert!(error.contains("剪贴板"));
+        let status = service_status_value(service).unwrap();
+        assert_eq!(status["clipboard_active"], false);
+        assert!(status["last_error"].is_null());
+        let events = service_poll_events_value(service).unwrap();
+        let events = events.as_array().unwrap();
+        assert!(events.iter().any(|e| e["kind"] == "clipboard_failed"));
+        assert!(!events.iter().any(|e| e["kind"] == "file_receive_failed"));
 
         let t0 = Instant::now();
         unsafe { mc_service_stop(handle) };
