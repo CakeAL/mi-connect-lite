@@ -14,6 +14,7 @@ public struct PopoverRootView: View {
     @ObservedObject var appModel: AppModel
     @AppStorage(MirrorVolumePreference.key) private var desktopVolume = 0.0
     @State private var selectedTab: RootTab = .transfer
+    @State private var cameraDevice: String?
     @State private var isInlineDropTargeted = false
 
     public init(appModel: AppModel) {
@@ -261,6 +262,13 @@ public struct PopoverRootView: View {
                             }
                             if peer.sameAccount {
                                 deviceActions(for: peer)
+                                if cameraDevice == peer.did {
+                                    CameraCapabilitiesView(options: MirrorStartOptions(
+                                        target: peer.socketAddress, deviceName: appModel.deviceName,
+                                        useAccount: appModel.useAccount
+                                    ))
+                                    .id(peer.socketAddress)
+                                }
                             }
                         }
                         .padding(8)
@@ -286,6 +294,18 @@ public struct PopoverRootView: View {
                 .miGlassControlButton(prominent: active)
                 .controlSize(.small)
             }
+            let expanded = cameraDevice == peer.did
+            Button {
+                cameraDevice = expanded ? nil : peer.did
+            } label: {
+                Text("手机相机")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+            }
+            .miGlassControlButton(prominent: expanded)
+            .controlSize(.small)
+            .help("查看原生镜头参数，不开启摄像头")
         }
     }
 
