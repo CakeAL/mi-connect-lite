@@ -431,6 +431,7 @@ fn run_mirror_with_audio(
                 "-> mirror retrying OpenMirrorScreen after clearing stale session (attempt {reopen_attempts})"
             );
             if reopen_attempts >= 2 {
+                set_keyboard_connected(&mut channel, active_screen_id, false);
                 let close_action = ProtoScreenAction {
                     session_id: active_session_id,
                     screen_id: active_screen_id,
@@ -487,8 +488,8 @@ fn run_mirror_with_audio(
                             child.as_mut().filter(|w| w.accepts(&cfg, active_screen_id))
                         {
                             eprintln!(
-                                "<- mirror application screen={} config={} port={}",
-                                cfg.screen_id, cfg.configuration, cfg.port
+                                "<- mirror application screen={} config={} port={} size={}x{}",
+                                cfg.screen_id, cfg.configuration, cfg.port, cfg.width, cfg.height
                             );
                             window.configure(&mut channel, cfg, options)?;
                             continue;
@@ -562,6 +563,7 @@ fn run_mirror_with_audio(
                             });
                         }
                         if cfg.port > 0 && cfg.port != active_mirror_port {
+                            set_keyboard_connected(&mut channel, active_screen_id, true);
                             active_mirror_port = cfg.port;
                             if (!trust_tracker.status_received
                                 || trust_tracker.enable_status == 0
@@ -762,6 +764,7 @@ fn run_mirror_with_audio(
 
     // Signal CloseScreen + WFD TEARDOWN + Kind-17 LOGI_CONN_DISCONNECT so the phone tears down
     // both the mirror control stream and Wi-Fi Display server before the next connection.
+    set_keyboard_connected(&mut channel, active_screen_id, false);
     let close_action = ProtoScreenAction {
         session_id: fresh_session_id(),
         screen_id: active_screen_id,
@@ -827,6 +830,14 @@ fn send_control(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = wire::encode_envelope(msg_type, protobuf);
     channel.send_express(&env)
+}
+
+fn set_keyboard_connected(channel: &mut ChannelClient, screen: u32, connected: bool) {
+    let _ = send_control(
+        channel,
+        MSG_VALUE_CHANGED,
+        &ProtoValueChanged::input_device(screen, connected),
+    );
 }
 
 fn dispatch_input(

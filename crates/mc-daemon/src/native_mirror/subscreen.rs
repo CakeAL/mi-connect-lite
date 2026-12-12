@@ -11,6 +11,8 @@ use mc_mirror::wire::{MSG_REQUEST_APP_SCREEN, RequestAppScreen};
 pub(super) struct Subscreen {
     session: u64,
     screen: Option<u32>,
+    retry_at: Option<Instant>,
+    landscape: Option<bool>,
     package: String,
     stop: Arc<AtomicBool>,
     input: mpsc::Receiver<MirrorInputCommand>,
@@ -53,6 +55,7 @@ impl Subscreen {
         if let Some(child) = slot {
             if child.stop.load(Ordering::Relaxed) {
                 if let Some(id) = child.screen {
+                    super::set_keyboard_connected(channel, id, false);
                     let close = ProtoScreenAction {
                         session_id: child.session,
                         screen_id: id,
@@ -65,30 +68,65 @@ impl Subscreen {
             } else if let Some(id) = child.screen {
                 for cmd in child.input.try_iter().take(64) {
                     if let MirrorInputCommand::ResizeApplication { width, height } = cmd {
-                        let request =
-                            RequestAppScreen::application(&child.package, Some(id), width, height);
-                        send_control(channel, MSG_REQUEST_APP_SCREEN, &request.encode())?;
+                        let (kind, data) = child.resize_request(id, width, height);
+                        eprintln!(
+                            "-> mirror application resize screen={id} {width}x{height} type={kind}"
+                        );
+                        send_control(channel, kind, &data)?;
                     } else {
                         dispatch_input(channel, child.session, id, &cmd)?;
                     }
                 }
+            } else if child.retry_at.is_some_and(|time| Instant::now() >= time) {
+                child.retry_at = None;
+                child.request_display(channel, options)?;
             }
         }
         if slot.is_none()
-            && let Ok(child) = requests.try_recv()
+            && let Ok(mut child) = requests.try_recv()
             && !child.stop.load(Ordering::Relaxed)
         {
-            let (kind, body) = open_request(
-                child.session,
-                &child.package,
-                options.height.max(options.width),
-                options.height.min(options.width),
-            );
-            send_control(channel, kind, &body)?;
-            eprintln!("-> mirror application request type={kind}");
+            child.request_display(channel, options)?;
+            child.retry_at = Some(Instant::now() + Duration::from_secs(3));
             *slot = Some(child);
         }
         Ok(())
+    }
+
+    fn resize_request(&self, id: u32, width: u32, height: u32) -> (u8, Vec<u8>) {
+        // Change Android window mode on rotation. Otherwise update only the display
+        // canvas, leaving density and the running task alone.
+        if self.landscape != Some(width > height) {
+            return (
+                MSG_REQUEST_APP_SCREEN,
+                RequestAppScreen::application(&self.package, Some(id), width, height).encode(),
+            );
+        }
+        let request = ProtoScreenAction {
+            session_id: self.session,
+            screen_id: id,
+            action: ScreenActionKind::Resize as u32,
+            width,
+            height,
+            is_support_display_adjust: true,
+            ..Default::default()
+        };
+        (MSG_SCREEN_ACTION, request.encode())
+    }
+
+    fn request_display(
+        &self,
+        channel: &mut ChannelClient,
+        options: &MirrorOptions,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (kind, body) = open_request(
+            self.session,
+            &self.package,
+            options.height.max(options.width),
+            options.height.min(options.width),
+        );
+        eprintln!("-> mirror application request type={kind}");
+        send_control(channel, kind, &body)
     }
 
     pub(super) fn accepts(&self, cfg: &ProtoScreenConfigurationChanged, main_id: u32) -> bool {
@@ -140,10 +178,18 @@ impl Subscreen {
             };
             send_control(channel, MSG_SCREEN_CONFIG_CHANGED, &ack.encode())?;
         }
+        if cfg.width > 0 && cfg.height > 0 {
+            self.landscape = Some(cfg.width > cfg.height);
+        }
         if !cfg.app_id.is_empty() {
             self.package.clone_from(&cfg.app_id);
         }
         if cfg.screen_id != 0 {
+            if self.screen != Some(cfg.screen_id)
+                && cfg.configuration != ScreenConfiguration::OnHide as u32
+            {
+                super::set_keyboard_connected(channel, cfg.screen_id, true);
+            }
             self.screen = Some(cfg.screen_id);
         }
         if cfg.configuration == ScreenConfiguration::OnHide as u32 {
@@ -175,6 +221,8 @@ impl MirrorController {
         let child = Subscreen {
             session,
             screen: None,
+            retry_at: None,
+            landscape: None,
             package,
             stop: stop.clone(),
             input,
@@ -350,11 +398,24 @@ mod tests {
         let mut child = Subscreen {
             session: 42,
             screen: Some(9),
+            retry_at: None,
+            landscape: None,
             package: String::new(),
             stop: Arc::default(),
             input: mpsc::channel().1,
             config: mpsc::channel().0,
         };
+        child.landscape = Some(true);
+        let (kind, bytes) = child.resize_request(9, 1680, 1040);
+        assert_eq!(kind, MSG_SCREEN_ACTION);
+        let resize = ProtoScreenAction::decode(&bytes).unwrap();
+        assert_eq!(
+            (resize.screen_id, resize.width, resize.height),
+            (9, 1680, 1040)
+        );
+        assert_eq!(resize.action, ScreenActionKind::Resize as u32);
+        assert_eq!(resize.density, 0);
+        assert_eq!(child.resize_request(9, 800, 1200).0, MSG_REQUEST_APP_SCREEN);
         for (session_id, screen_id, expected) in [
             (42, 0, true),
             (42, 9, true),

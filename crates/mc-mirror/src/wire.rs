@@ -289,7 +289,11 @@ impl RequestAppScreen {
     #[must_use]
     pub fn application(package: &str, screen: Option<u32>, width: u32, height: u32) -> Self {
         Self {
-            window_type: WindowType::ParallelScreen,
+            window_type: if width > height {
+                WindowType::ParallelScreen
+            } else {
+                WindowType::PhoneFullScreen
+            },
             orientation: if width >= height {
                 Orientation::Horizontal
             } else {
@@ -882,6 +886,8 @@ pub mod value_changed_type {
     pub const REQUEST_WAKE_UP: u32 = 9;
     /// Request remote device lock (`REQUEST_LOCK = 15`).
     pub const REQUEST_LOCK: u32 = 15;
+    /// External input device connected to this display.
+    pub const HAS_INPUT_DEVICE: u32 = 17;
 }
 
 /// `duo.screen.ProtoValueChanged` (wire message type [`MSG_VALUE_CHANGED`]).
@@ -904,6 +910,16 @@ pub struct ProtoValueChanged {
 }
 
 impl ProtoValueChanged {
+    /// Advertise a hardware keyboard for this display only.
+    #[must_use]
+    pub fn input_device(screen_id: u32, connected: bool) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        enc.varint(1, u64::from(value_changed_type::HAS_INPUT_DEVICE))
+            .varint(2, u64::from(screen_id))
+            .varint(6, u64::from(connected));
+        enc.into_vec()
+    }
+
     /// Decodes from protobuf bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
         let fields = decode_pb_lenient(bytes)?;
@@ -1447,7 +1463,7 @@ mod tests {
 
 #[cfg(test)]
 mod app_tests {
-    use super::{Encoder, RequestAppScreen, pb, recent_apps};
+    use super::{Encoder, ProtoValueChanged, RequestAppScreen, pb, recent_apps};
 
     #[test]
     fn pairs_recent_apps_in_phone_order() {
@@ -1464,6 +1480,17 @@ mod app_tests {
         assert_eq!(apps[0].package, "com.test.b");
         assert_eq!(apps[1].package, "com.test.a");
         assert_eq!(apps[0].icon, b"icon");
+    }
+
+    #[test]
+    fn keyboard_presence_is_scoped_to_display() {
+        for connected in [true, false] {
+            let data = ProtoValueChanged::input_device(7, connected);
+            let value = ProtoValueChanged::decode(&data).unwrap();
+            assert_eq!(value.value_type, 17);
+            assert_eq!(value.screen_id, 7);
+            assert_eq!(value.v_bool, connected);
+        }
     }
 
     #[test]
