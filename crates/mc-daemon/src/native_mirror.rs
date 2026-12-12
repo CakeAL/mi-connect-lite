@@ -478,6 +478,10 @@ fn run_mirror_with_audio(
                         if let Some(window) =
                             child.as_mut().filter(|w| w.accepts(&cfg, active_screen_id))
                         {
+                            eprintln!(
+                                "<- mirror application screen={} config={} port={}",
+                                cfg.screen_id, cfg.configuration, cfg.port
+                            );
                             window.configure(&mut channel, cfg, options)?;
                             continue;
                         }
@@ -485,7 +489,6 @@ fn run_mirror_with_audio(
                         if active_mirror_port != 0
                             && cfg.screen_id != 0
                             && cfg.screen_id != active_screen_id
-                            && cfg.session_id != active_session_id
                         {
                             continue;
                         }

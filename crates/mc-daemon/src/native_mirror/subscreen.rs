@@ -68,19 +68,27 @@ impl Subscreen {
         {
             let action = open_action(child.session, &child.package, options.width, options.height);
             send_control(channel, MSG_SCREEN_ACTION, &action.encode())?;
+            eprintln!("-> mirror application request action={}", action.action);
             *slot = Some(child);
         }
         Ok(())
     }
 
     pub(super) fn accepts(&self, cfg: &ProtoScreenConfigurationChanged, main_id: u32) -> bool {
-        if cfg.screen_id != 0 && cfg.screen_id == main_id {
+        if cfg.screen_id == main_id {
             return false;
         }
-        if cfg.session_id == self.session {
-            return true;
+        if cfg.screen_id == 0 {
+            return cfg.session_id == self.session;
         }
-        cfg.screen_id != 0 && self.screen == Some(cfg.screen_id) && cfg.session_id == 0
+        if let Some(bound) = self.screen {
+            return cfg.screen_id == bound;
+        }
+        // Xiaomi 16 sends a new session (or none) for the sole pending display.
+        // Bind only on creation, never on a late focus or hide notification.
+        cfg.session_id == self.session
+            || (cfg.configuration == ScreenConfiguration::OnCreate as u32
+                && u16::try_from(cfg.port).is_ok_and(|port| port != 0))
     }
 
     pub(super) fn configure(
@@ -89,6 +97,9 @@ impl Subscreen {
         cfg: ProtoScreenConfigurationChanged,
         options: &MirrorOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if cfg.configuration == ScreenConfiguration::OnCreate as u32 && cfg.session_id != 0 {
+            self.session = cfg.session_id;
+        }
         if cfg.configuration == ScreenConfiguration::PrepareCheck as u32 {
             let prep = ProtoScreenAction {
                 session_id: self.session,
@@ -156,6 +167,7 @@ impl MirrorController {
             .name("mcl-app-window".into())
             .spawn(move || {
                 let result = stream(peer, &rx, &flag, video, audio, &state);
+                eprintln!("<- mirror application ended: {result:?}");
                 flag.store(true, Ordering::Relaxed);
                 state(MirrorStateEvent::Stopped {
                     reason: result.err().unwrap_or_else(|| "stopped".into()),
@@ -224,6 +236,10 @@ fn stream(
             let current = (cfg.width, cfg.height, au.codec);
             if last != Some(current) {
                 last = Some(current);
+                eprintln!(
+                    "<- mirror application video {}x{} {:?}",
+                    cfg.width, cfg.height, au.codec
+                );
                 let codec = match au.codec {
                     mc_mirror::ts_demux::VideoCodec::H264 => "h264",
                     mc_mirror::ts_demux::VideoCodec::Hevc => "hevc",
@@ -254,7 +270,7 @@ mod tests {
             assert_eq!(decoded.app_id, pkg);
             assert_eq!(decoded.session_id, 42);
         }
-        let child = Subscreen {
+        let mut child = Subscreen {
             session: 42,
             screen: Some(9),
             package: String::new(),
@@ -282,5 +298,20 @@ mod tests {
                 expected
             );
         }
+        child.screen = None;
+        let mut cfg = ProtoScreenConfigurationChanged {
+            session_id: 0,
+            screen_id: 1,
+            port: 7237,
+            ..Default::default()
+        };
+        assert!(child.accepts(&cfg, 0));
+        cfg.session_id = 77;
+        assert!(child.accepts(&cfg, 0));
+        cfg.configuration = ScreenConfiguration::OnHide as u32;
+        assert!(!child.accepts(&cfg, 0));
+        cfg.screen_id = 0;
+        cfg.session_id = 42;
+        assert!(!child.accepts(&cfg, 0));
     }
 }
