@@ -94,7 +94,7 @@ impl LogEntry {
 }
 
 /// Result of the background folder picker, consumed by the poll loop.
-static PICK_RESULT: Mutex<Option<String>> = Mutex::new(None);
+static PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
 /// Whether a fresh picker result is waiting for the main loop.
 static PICK_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -192,14 +192,21 @@ impl RootView {
     fn poll(&mut self) -> bool {
         let mut changed = false;
         if PICK_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let dir = PICK_RESULT.lock().ok().and_then(|guard| guard.clone());
-            if let Some(dir) = dir {
-                self.settings.inbox_dir = Some(dir.clone());
-                self.settings.save();
-                self.log
-                    .push(LogEntry::success(format!("接收目录已改为 {dir}")));
-                self.restart_service();
-                changed = true;
+            let picked = PICK_RESULT.lock().ok().and_then(|mut guard| guard.take());
+            match picked {
+                Some(Some(dir)) => {
+                    self.settings.inbox_dir = Some(dir.clone());
+                    self.settings.save();
+                    self.log
+                        .push(LogEntry::success(format!("接收目录已改为 {dir}")));
+                    self.restart_service();
+                    changed = true;
+                }
+                Some(None) => {
+                    self.log.push(LogEntry::warn("已取消选择接收目录"));
+                    changed = true;
+                }
+                None => {}
             }
         }
         for event in self.service.drain() {
@@ -650,10 +657,15 @@ impl RootView {
             // and hand the result to the poll loop, so the gpui render loop
             // never freezes behind a dialog.
             std::thread::spawn(|| {
-                if let Some(dir) = crate::tray::pick_folder("选择文件接收目录") {
-                    *PICK_RESULT.lock().unwrap() = Some(dir.to_string_lossy().into_owned());
-                    PICK_DONE.store(true, Ordering::SeqCst);
+                // pick_folder returns None both when the user cancels and when
+                // the dialog cannot be raised; either way hand a result back so
+                // the UI never looks dead.
+                let picked = crate::tray::pick_folder("选择文件接收目录")
+                    .map(|dir| dir.to_string_lossy().into_owned());
+                if let Ok(mut slot) = PICK_RESULT.lock() {
+                    *slot = Some(picked);
                 }
+                PICK_DONE.store(true, Ordering::SeqCst);
             });
         });
         let inbox_click_footer = cx.listener(|this, _, _window, cx| {
