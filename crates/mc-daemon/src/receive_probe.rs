@@ -2691,13 +2691,17 @@ fn response_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
             device_type: u64::from(mc_proto::discovery::TYPE_COMPUTER),
             name: name.to_owned(),
             app_version: super::VERSION.to_owned(),
+            // Field 15 identifies the hardware family to the phone. Leaving it
+            // empty lets the peer fall back to guessing from the advertised
+            // name, which is how a Windows host ended up shown as a MacBook.
+            hardware: mc_proto::hello::platform_hardware().to_owned(),
+            sdk_version: mc_proto::hello::platform_sdk_version().to_owned(),
             extras: vec![
                 (9, Field::Varint(262_274)),
                 (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
                 (12, Field::Bytes(vec![0x08, 0x01])),
                 (13, Field::Varint(256)),
             ],
-            ..DeviceInfo::default()
         },
         advert: Vec::new(),
         extras: vec![

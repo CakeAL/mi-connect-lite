@@ -18,6 +18,13 @@ pub struct Settings {
     /// `%USERPROFILE%\Downloads\MiConnect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_dir: Option<String>,
+    /// UDP port the receiver binds.
+    ///
+    /// Fixed rather than ephemeral: the phone remembers the port it discovered
+    /// and keeps dialling it, so a restart that moved to a new port broke
+    /// sharing until the phone forgot the device. 0 means "pick one".
+    #[serde(default = "default_listen_port")]
+    pub listen_port: u16,
 }
 
 impl Default for Settings {
@@ -27,6 +34,7 @@ impl Default for Settings {
             clipboard: true,
             autostart_service: true,
             inbox_dir: None,
+            listen_port: default_listen_port(),
         }
     }
 }
@@ -75,4 +83,13 @@ impl Settings {
             .as_ref()
             .map_or_else(Self::default_inbox_dir, PathBuf::from)
     }
+}
+
+/// Port the receiver binds unless the user overrides it.
+///
+/// Matches the range Xiaomi's own client uses so the value looks plausible to
+/// the peer; the exact number does not matter as long as it is stable.
+#[must_use]
+pub const fn default_listen_port() -> u16 {
+    60562
 }

@@ -68,7 +68,13 @@ impl Service {
     }
 
     /// Starts the receiver on a worker thread.
-    pub fn start(&mut self, name: &str, inbox: PathBuf, clipboard: bool) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        name: &str,
+        inbox: PathBuf,
+        clipboard: bool,
+        port: u16,
+    ) -> Result<(), String> {
         if self.running {
             return Ok(());
         }
@@ -96,7 +102,7 @@ impl Service {
                     identity,
                     name: &advertised,
                     phone: None,
-                    port: 0,
+                    port,
                     duration: None,
                     offer_mode: OfferMode::ReceiveFiles,
                     inbox_dir,
