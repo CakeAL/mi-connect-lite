@@ -875,7 +875,7 @@ public final class AppModel: ObservableObject {
         }
         let proc = Process()
         proc.executableURL = helperURL
-        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions"]
+        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions", String(action.rawValue)]
         if !useAccount { args.append("--no-account") }
         proc.arguments = args
         let pipe = Pipe()
@@ -887,7 +887,6 @@ public final class AppModel: ObservableObject {
             }
         }
         mirrors[key] = proc
-        send(action, to: proc)
         Task { [weak self] in
             if let service = self?.service,
                self?.serviceStatus?.meshSynced == true || self?.serviceStatus?.clipboardActive == true {

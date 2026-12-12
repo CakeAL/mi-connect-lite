@@ -569,3 +569,13 @@ func previewCropClipsLetterboxingAndPreservesOrigin() throws {
     #expect(crop.layerFrame(in: CGSize(width: 300, height: 300)) == CGRect(x: 0, y: -150, width: 600, height: 1200))
     #expect(PreviewCrop(selection: CGRect(x: 0, y: 10, width: 30, height: 100), video: video) == nil)
 }
+
+@Test
+func applicationViewportTracksBothWindowAxes() {
+    let wide = MirrorWindowLayout.applicationViewport(CGSize(width: 840, height: 520))
+    #expect(wide.0 == 1680 && wide.1 == 1040)
+    let tall = MirrorWindowLayout.applicationViewport(CGSize(width: 420, height: 720))
+    #expect(tall.0 == 840 && tall.1 == 1440)
+    let large = MirrorWindowLayout.applicationViewport(CGSize(width: 3048, height: 2032))
+    #expect(large.0 == 3048 && large.1 == 2032)
+}

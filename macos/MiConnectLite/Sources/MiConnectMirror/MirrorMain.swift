@@ -81,7 +81,12 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         self.controller = windowController
-        if CommandLine.arguments.contains("--actions") {
+        var initialAction = MirrorAction.desktop
+        if let index = CommandLine.arguments.firstIndex(of: "--actions"),
+           CommandLine.arguments.indices.contains(index + 1),
+           let raw = UInt8(CommandLine.arguments[index + 1]),
+           let action = MirrorAction(rawValue: raw) {
+            initialAction = action
             FileHandle.standardInput.readabilityHandler = { [weak self] handle in
                 let bytes = handle.availableData
                 if bytes.isEmpty {
@@ -95,8 +100,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        windowController.showWindow(nil)
-        windowController.bringToFront()
+        windowController.performDeviceAction(initialAction)
 
         let trustCap = TrustKeyStore.default.currentCapability()
         windowController.start(
