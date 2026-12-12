@@ -650,6 +650,7 @@ private final class MirrorWindowDragView: NSView {
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let peerLabel: String
     private let appTitle: String?
+    private var pendingAction: MirrorAction?
     private var appWindow: MirrorWindowController?
     private let appsButton = MirrorDockButton()
     private var previewWindow: NSWindow?
@@ -989,6 +990,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             } else {
                 statusAutoHideWorkItem?.cancel()
                 updateStatus("\(codec.uppercased()) · \(width)×\(height)", hidden: true)
+            }
+            if let action = pendingAction {
+                pendingAction = nil
+                performDeviceAction(action)
             }
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
             let wasLocked = trustLocked
@@ -1377,6 +1382,32 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     @objc private func triggerTrustAction() {
         session?.sendTrustAction(bind: !trustBound, unlockUI: true)
+    }
+
+    public func performDeviceAction(_ action: MirrorAction) {
+        bringToFront()
+        guard isStreaming else {
+            pendingAction = action
+            return
+        }
+        guard action != .desktop else { return }
+        if let appWindow {
+            appWindow.bringToFront()
+            if let window = appWindow.window, window.attachedSheet == nil {
+                let alert = NSAlert()
+                alert.messageText = "已有独立窗口"
+                alert.informativeText = "每台手机同时支持一个独立窗口。请先关闭现有窗口再打开其他应用。"
+                alert.beginSheetModal(for: window)
+            }
+            return
+        }
+        guard window?.attachedSheet == nil else { return }
+        switch action {
+        case .desktop: break
+        case .application: choosePackage()
+        case .handoff: continueTask()
+        case .camera: openCamera()
+        }
     }
 
     @objc private func showApplications() {

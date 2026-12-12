@@ -37,6 +37,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupDragMonitor()
         observeStatusIconChanges()
         appModel.bootstrap()
+        #if DEBUG
+        if CommandLine.arguments.contains("--show-panel") {
+            DispatchQueue.main.async { self.togglePopover() }
+        }
+        #endif
     }
 
     private func redirectLogsIfBundled() {

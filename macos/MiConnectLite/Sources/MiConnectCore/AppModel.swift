@@ -221,7 +221,12 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var startsAtLogin = false
     @Published public private(set) var loginItemNeedsApproval = false
     @Published public private(set) var loginItemError: String?
-    @Published public private(set) var isMirrorOpen = false
+    @Published private var mirrors: [String: Process] = [:]
+    public var isMirrorOpen: Bool { !mirrors.isEmpty }
+
+    func hasMirror(for peer: DiscoveredPeer) -> Bool {
+        mirrors[peer.did] != nil
+    }
     @Published public private(set) var touchIdAvailable = false
     @Published public private(set) var hasLocalTrustKey = false
     @Published public var bannerMessage: String?
@@ -236,8 +241,6 @@ public final class AppModel: ObservableObject {
 
     private var service: ManagedNativeService?
     private let bleScanner = BlePeerScanner()
-    private var mirrorProcess: Process?
-    private var isLaunchingMirror = false
     private var pollTask: Task<Void, Never>?
     private lazy var nextUpdateCheck: Date = {
         let lastCheck = UserDefaults.standard.object(forKey: Keys.lastUpdateCheck) as? Date
@@ -854,92 +857,72 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func openMirror(for peer: DiscoveredPeer? = nil) {
-        if let existing = mirrorProcess, existing.isRunning {
-            NSRunningApplication(processIdentifier: existing.processIdentifier)?.activate()
+    public func openMirror(for peer: DiscoveredPeer? = nil, action: MirrorAction = .desktop) {
+        let device = peer ?? selectedPeer
+        let target = device?.socketAddress ?? manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            showBanner("请先发现或填写小米手机地址后再开启妙享桌面", isError: true)
             return
         }
-        guard !isLaunchingMirror else { return }
-
-        let target: String?
-        let label: String
-        if let peer {
-            target = peer.socketAddress
-            label = peer.name
-        } else if let selected = selectedPeer {
-            target = selected.socketAddress
-            label = selected.name
-        } else {
-            let manual = manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !manual.isEmpty else {
-                showBanner("请先发现或填写小米手机地址后再开启妙享桌面", isError: true)
-                return
-            }
-            target = manual
-            label = manual
+        let key = device?.did ?? target
+        if let existing = mirrors[key] {
+            send(action, to: existing)
+            return
         }
-
         guard let helperURL = resolveMirrorHelperURL() else {
             showBanner("未找到 MiConnectMirror 投屏组件", isError: true)
             return
         }
-
-        isLaunchingMirror = true
-        isMirrorOpen = true
-        if let activeService = service,
-           serviceStatus?.meshSynced == true || serviceStatus?.clipboardActive == true
-        {
-            Task { [weak self] in
+        let proc = Process()
+        proc.executableURL = helperURL
+        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions"]
+        if !useAccount { args.append("--no-account") }
+        proc.arguments = args
+        let pipe = Pipe()
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        proc.standardInput = pipe
+        proc.terminationHandler = { [weak self] finished in
+            Task { @MainActor [weak self] in
+                self?.removeMirror(finished, key: key)
+            }
+        }
+        mirrors[key] = proc
+        send(action, to: proc)
+        Task { [weak self] in
+            if let service = self?.service,
+               self?.serviceStatus?.meshSynced == true || self?.serviceStatus?.clipboardActive == true {
                 await Task.detached {
-                    _ = try? activeService.disconnectClipboard()
+                    _ = try? service.disconnectClipboard()
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
-                await MainActor.run {
-                    self?.launchMirrorHelper(helperURL: helperURL, target: target, label: label)
-                }
             }
-        } else {
-            launchMirrorHelper(helperURL: helperURL, target: target, label: label)
+            guard let self, self.mirrors[key] === proc else { return }
+            do {
+                try proc.run()
+                if self.service != nil {
+                    self.startPollingLoop()
+                    self.refreshStatusNow()
+                }
+            } catch {
+                self.removeMirror(proc, key: key)
+                self.showBanner("启动妙享桌面失败: \(error.localizedDescription)", isError: true)
+            }
         }
     }
 
-    private func launchMirrorHelper(helperURL: URL, target: String?, label: String) {
-        isLaunchingMirror = false
-        let proc = Process()
-        proc.executableURL = helperURL
-        var args = ["--name", deviceName, "--label", label]
-        if let target {
-            args.append(contentsOf: ["--target", target])
-        }
-        if !useAccount {
-            args.append("--no-account")
-        }
-        proc.arguments = args
-        proc.terminationHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.mirrorProcess = nil
-                self.isMirrorOpen = false
-                self.nextClipboardRetryAt = Date().addingTimeInterval(1.0)
-                if self.service != nil {
-                    self.startPollingLoop()
-                    self.maybeAutoConnectClipboard()
-                }
-            }
-        }
-
+    private func send(_ action: MirrorAction, to process: Process) {
+        guard let pipe = process.standardInput as? Pipe else { return }
         do {
-            try proc.run()
-            mirrorProcess = proc
-            isMirrorOpen = true
-            if service != nil {
-                startPollingLoop()
-                refreshStatusNow()
-            }
+            try pipe.fileHandleForWriting.write(contentsOf: Data([action.rawValue]))
         } catch {
-            isMirrorOpen = false
-            showBanner("启动妙享桌面失败: \(error.localizedDescription)", isError: true)
+            showBanner("投屏已断开，请重新打开", isError: true)
         }
+    }
+
+    private func removeMirror(_ process: Process, key: String) {
+        guard mirrors[key] === process else { return }
+        mirrors[key] = nil
+        if !isMirrorOpen { resumeClipboardAfterMirror() }
     }
 
     public func syncTrustCapability() {
@@ -966,12 +949,12 @@ public final class AppModel: ObservableObject {
     }
 
     public func closeMirror() {
-        isLaunchingMirror = false
-        if let existing = mirrorProcess, existing.isRunning {
-            existing.terminate()
-        }
-        mirrorProcess = nil
-        isMirrorOpen = false
+        for process in mirrors.values where process.isRunning { process.terminate() }
+        mirrors.removeAll()
+        resumeClipboardAfterMirror()
+    }
+
+    private func resumeClipboardAfterMirror() {
         nextClipboardRetryAt = Date().addingTimeInterval(1.0)
         if service != nil {
             startPollingLoop()

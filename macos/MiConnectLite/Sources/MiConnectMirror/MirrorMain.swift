@@ -81,6 +81,20 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         self.controller = windowController
+        if CommandLine.arguments.contains("--actions") {
+            FileHandle.standardInput.readabilityHandler = { [weak self] handle in
+                let bytes = handle.availableData
+                if bytes.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                Task { @MainActor in
+                    for action in bytes.compactMap(MirrorAction.init(rawValue:)) {
+                        self?.controller?.performDeviceAction(action)
+                    }
+                }
+            }
+        }
         windowController.showWindow(nil)
         windowController.bringToFront()
 
