@@ -226,7 +226,7 @@ public struct PopoverRootView: View {
                 VStack(spacing: 6) {
                     ForEach(appModel.peers) { peer in
                         let isSelected = appModel.selectedPeer?.id == peer.id
-                        HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 7) {
                             HStack(spacing: 8) {
                                 Image(systemName: "iphone")
                                     .font(.system(size: 15))
@@ -249,31 +249,41 @@ public struct PopoverRootView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                }
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 appModel.selectPeer(peer)
                             }
                             if peer.sameAccount {
-                                Button {
-                                    appModel.selectPeer(peer)
-                                    appModel.openMirror(for: peer)
-                                } label: {
-                                    Label(appModel.isMirrorOpen ? "查看投屏" : "妙享桌面", systemImage: "iphone.and.arrow.forward")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                .miGlassControlButton(prominent: appModel.isMirrorOpen)
-                                .controlSize(.mini)
-                            }
-                            if isSelected {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.accentColor)
+                                deviceActions(for: peer)
                             }
                         }
                         .padding(8)
                         .miSurfaceRow(cornerRadius: 10, highlighted: isSelected)
                     }
                 }
+            }
+        }
+    }
+
+    private func deviceActions(for peer: DiscoveredPeer) -> some View {
+        HStack(spacing: 5) {
+            ForEach(MirrorAction.allCases, id: \.rawValue) { action in
+                let active = action == .desktop && appModel.hasMirror(for: peer)
+                Button {
+                    appModel.openMirror(for: peer, action: action)
+                } label: {
+                    Text(active ? "查看投屏" : action.title)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                }
+                .miGlassControlButton(prominent: active)
+                .controlSize(.small)
             }
         }
     }
