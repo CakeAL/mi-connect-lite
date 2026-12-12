@@ -1347,6 +1347,41 @@ mod capi {
         }
     }
 
+    /// Requests a new viewport on an application display.
+    ///
+    /// # Safety
+    /// Handle must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_resize_window(
+        handle: *const McMirrorHandle,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        width > 0
+            && height > 0
+            && handle
+                .controller
+                .send_input(MirrorInputCommand::ResizeApplication { width, height })
+    }
+
+    /// Reads recent applications from a trusted phone.
+    ///
+    /// # Safety
+    /// The options pointer must reference a valid UTF-8 C string for this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_recent_apps(options_json: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let options =
+                parse_mirror_options(unsafe { read_c_str(options_json, "options_json") }?)?;
+            let apps =
+                mc_daemon::native_mirror::query_recent(&options).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(apps))
+        }))
+    }
+
     /// Starts a mirror session with an optional host playback callback.
     ///
     /// # Safety

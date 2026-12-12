@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subscreen::Subscreen;
+pub use subscreen::{PhoneApp, query_recent};
 
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::audio::AudioAccessUnit;
@@ -124,6 +125,13 @@ pub enum MirrorStateEvent {
 /// Input event forwarded from Mac mirror window to the phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorInputCommand {
+    /// Resize the application display to a new pixel viewport.
+    ResizeApplication {
+        /// Requested width.
+        width: u32,
+        /// Requested height.
+        height: u32,
+    },
     /// Mouse click / move / wheel event.
     Mouse {
         /// Mouse action code matching [`MouseAction`].
@@ -893,7 +901,8 @@ fn dispatch_input(
             let msg = DuoScreenTrust::auth_request(fresh_session_id(), *unlock_ui);
             send_control(channel, MSG_TRUST, &msg.encode())
         }
-        MirrorInputCommand::SubmitTrustResponse { .. }
+        MirrorInputCommand::ResizeApplication { .. }
+        | MirrorInputCommand::SubmitTrustResponse { .. }
         | MirrorInputCommand::UpdateTrustCapability { .. } => Ok(()),
     }
 }

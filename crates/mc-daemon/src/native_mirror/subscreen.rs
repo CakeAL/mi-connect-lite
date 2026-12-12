@@ -6,6 +6,7 @@ use super::{
     ScreenActionKind, ScreenConfiguration, SocketAddr, VideoAccessUnit, WfdConfig, WfdEvent,
     dispatch_input, fresh_session_id, mpsc, run_wfd_client_with_refresh, send_control,
 };
+use mc_mirror::wire::{MSG_REQUEST_APP_SCREEN, RequestAppScreen};
 
 pub(super) struct Subscreen {
     session: u64,
@@ -22,19 +23,24 @@ impl Drop for Subscreen {
     }
 }
 
-fn open_action(session: u64, package: &str, width: u32, height: u32) -> ProtoScreenAction {
-    ProtoScreenAction {
-        session_id: session,
-        action: if package.is_empty() {
-            ScreenActionKind::SwitchTaskToNewScreen
-        } else {
-            ScreenActionKind::OpenOutboundApp
-        } as u32,
-        app_id: package.to_owned(),
-        width,
-        height,
-        ..Default::default()
+fn open_request(session: u64, package: &str, width: u32, height: u32) -> (u8, Vec<u8>) {
+    if !package.is_empty() {
+        return (
+            MSG_REQUEST_APP_SCREEN,
+            RequestAppScreen::application(package, None, width, height).encode(),
+        );
     }
+    (
+        MSG_SCREEN_ACTION,
+        ProtoScreenAction {
+            session_id: session,
+            action: ScreenActionKind::SwitchTaskToNewScreen as u32,
+            width,
+            height,
+            ..Default::default()
+        }
+        .encode(),
+    )
 }
 
 impl Subscreen {
@@ -58,7 +64,13 @@ impl Subscreen {
                 *slot = None;
             } else if let Some(id) = child.screen {
                 for cmd in child.input.try_iter().take(64) {
-                    dispatch_input(channel, child.session, id, &cmd)?;
+                    if let MirrorInputCommand::ResizeApplication { width, height } = cmd {
+                        let request =
+                            RequestAppScreen::application(&child.package, Some(id), width, height);
+                        send_control(channel, MSG_REQUEST_APP_SCREEN, &request.encode())?;
+                    } else {
+                        dispatch_input(channel, child.session, id, &cmd)?;
+                    }
                 }
             }
         }
@@ -66,9 +78,14 @@ impl Subscreen {
             && let Ok(child) = requests.try_recv()
             && !child.stop.load(Ordering::Relaxed)
         {
-            let action = open_action(child.session, &child.package, options.width, options.height);
-            send_control(channel, MSG_SCREEN_ACTION, &action.encode())?;
-            eprintln!("-> mirror application request action={}", action.action);
+            let (kind, body) = open_request(
+                child.session,
+                &child.package,
+                options.height.max(options.width),
+                options.height.min(options.width),
+            );
+            send_control(channel, kind, &body)?;
+            eprintln!("-> mirror application request type={kind}");
             *slot = Some(child);
         }
         Ok(())
@@ -122,6 +139,9 @@ impl Subscreen {
                 ..Default::default()
             };
             send_control(channel, MSG_SCREEN_CONFIG_CHANGED, &ack.encode())?;
+        }
+        if !cfg.app_id.is_empty() {
+            self.package.clone_from(&cfg.app_id);
         }
         if cfg.screen_id != 0 {
             self.screen = Some(cfg.screen_id);
@@ -258,18 +278,75 @@ fn stream(
     .map_err(|e| e.to_string())
 }
 
+/// Serializable application metadata for the native picker.
+#[derive(serde::Serialize)]
+pub struct PhoneApp {
+    name: String,
+    package: String,
+    icon: String,
+}
+
+/// Queries a phone's recent applications without sending an open-screen action.
+pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn std::error::Error>> {
+    use mc_mirror::wire::{MSG_RECENT_APPS, SERVICE_RECENT_APPS, decode_envelope, recent_apps};
+    use mc_proto::channel::ChannelPayload;
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(6);
+    let bundle = options.identity_bundle.as_ref().ok_or("需要同账号认证")?;
+    let (mut primary, mut channel, _, tx) = super::negotiate_service_channel(
+        options.identity,
+        &options.name,
+        options.peer,
+        SERVICE_RECENT_APPS,
+        Some(bundle),
+        start,
+        deadline,
+    )?;
+    let result = (|| {
+        std::thread::sleep(Duration::from_millis(80));
+        send_control(&mut channel, MSG_RECENT_APPS, &[0x10, 1])?;
+        while Instant::now() < deadline {
+            let _ = primary.tick()?;
+            for raw in channel.poll_raw()? {
+                let Some(
+                    ChannelPayload::Bytes(data) | ChannelPayload::Message { payload: data, .. },
+                ) = channel.decode_channel_payload(&raw)?
+                else {
+                    continue;
+                };
+                if let Ok((MSG_RECENT_APPS, body)) = decode_envelope(&data) {
+                    use base64::{Engine as _, engine::general_purpose::STANDARD};
+                    return Ok(recent_apps(body)?
+                        .into_iter()
+                        .map(|app| PhoneApp {
+                            name: app.name,
+                            package: app.package,
+                            icon: STANDARD.encode(app.icon),
+                        })
+                        .collect());
+                }
+            }
+        }
+        Err("读取手机最近应用超时".into())
+    })();
+    let _ = primary.send(&mc_proto::announce::build_disconnect(tx));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn window_actions_and_routing() {
-        for (pkg, action) in [("", 1), ("com.android.camera", 3)] {
-            let msg = open_action(42, pkg, 1080, 2400);
-            let decoded = ProtoScreenAction::decode(&msg.encode()).unwrap();
-            assert_eq!(decoded.action, action);
-            assert_eq!(decoded.app_id, pkg);
-            assert_eq!(decoded.session_id, 42);
-        }
+        let (kind, data) = open_request(42, "", 1920, 1080);
+        assert_eq!(kind, MSG_SCREEN_ACTION);
+        let decoded = ProtoScreenAction::decode(&data).unwrap();
+        assert_eq!(decoded.action, 1);
+        assert_eq!(decoded.session_id, 42);
+        assert_eq!(
+            open_request(42, "com.example.app", 1920, 1080).0,
+            MSG_REQUEST_APP_SCREEN
+        );
         let mut child = Subscreen {
             session: 42,
             screen: Some(9),

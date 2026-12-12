@@ -205,6 +205,12 @@ McMirrorHandle *mc_mirror_start_with_audio(
     void *user_data,
     char **out_error_json);
 
+/** Resize the phone viewport associated with an application window. */
+bool mc_mirror_resize_window(const McMirrorHandle *handle, uint32_t width, uint32_t height);
+
+/** Read recent apps using the same target options as mc_mirror_start. */
+char *mc_mirror_recent_apps(const char *options_json);
+
 /** Open an app display. Empty package moves the foreground task. Stop the new handle separately. */
 McMirrorHandle *mc_mirror_open_window(
     const McMirrorHandle *parent, const char *package,

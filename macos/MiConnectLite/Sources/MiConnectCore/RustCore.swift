@@ -349,6 +349,11 @@ public enum RustCore {
         }
     }
 
+    public static func recentPhoneApps(_ options: MirrorStartOptions) throws -> [RecentPhoneApp] {
+        let json = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
+        return try json.withCString { try decodeResult(mc_mirror_recent_apps($0), as: [RecentPhoneApp].self) }
+    }
+
     fileprivate static func decodeResult<T: Decodable>(
         _ ptr: UnsafeMutablePointer<CChar>?,
         as type: T.Type
@@ -501,6 +506,12 @@ public final class ManagedNativeService: @unchecked Sendable {
             mc_service_stop(taken)
         }
     }
+}
+
+public struct RecentPhoneApp: Decodable, Sendable {
+    public let icon: Data
+    public let name: String
+    public let package: String
 }
 
 public struct MirrorStartOptions: Encodable, Sendable {
@@ -796,6 +807,13 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             _ = coords.withUnsafeBufferPointer {
                 mc_mirror_send_touch_frame(handle, action, $0.baseAddress, $0.count)
             }
+        }
+    }
+
+    public func resizeApplication(width: UInt32, height: UInt32) {
+        lock.withLock {
+            guard let handle else { return }
+            _ = mc_mirror_resize_window(handle, width, height)
         }
     }
 
