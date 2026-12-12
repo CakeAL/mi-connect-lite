@@ -205,6 +205,12 @@ McMirrorHandle *mc_mirror_start_with_audio(
     void *user_data,
     char **out_error_json);
 
+/** Open an app display. Empty package moves the foreground task. Stop the new handle separately. */
+McMirrorHandle *mc_mirror_open_window(
+    const McMirrorHandle *parent, const char *package,
+    McMirrorVideoCallback video_cb, McMirrorAudioCallback audio_cb,
+    McMirrorStateCallback state_cb, void *user_data, char **out_error_json);
+
 /**
  * Sends a mouse event (`action`: 0=LeftDown, 1=LeftUp, 2=RightDown, 3=RightUp, 4=DoubleClick, 5=Move, 6..9=Wheel).
  * Returns 0 on success or -1 on invalid handle/action.

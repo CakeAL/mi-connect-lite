@@ -649,6 +649,9 @@ private final class MirrorWindowDragView: NSView {
 @MainActor
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let peerLabel: String
+    private let appTitle: String?
+    private var appWindow: MirrorWindowController?
+    private let appsButton = MirrorDockButton()
     private let canvasView = MirrorCanvasNSView()
     private lazy var dockSwipeTap = MirrorDockSwipeTap(
         beginCapture: { [weak self] fingerCount in self?.canvasView.beginDockSwipe(fingerCount: fingerCount) == true },
@@ -669,7 +672,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var isPinned = false
     private var isClosing = false
     private var isStoppingSession = false
-    private var isStreaming = false
+    private var isStreaming = false {
+        didSet { appsButton.isEnabled = isStreaming }
+    }
     private var trustLocked = false
     private var trustBound = false
     private var trustEnableStatus: UInt32 = 0
@@ -679,8 +684,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var statusAutoHideWorkItem: DispatchWorkItem?
     private let onClose: () -> Void
 
-    public init(peerLabel: String, onClose: @escaping () -> Void) {
+    public init(peerLabel: String, appTitle: String? = nil, onClose: @escaping () -> Void) {
         self.peerLabel = peerLabel
+        self.appTitle = appTitle
         self.renderer = MirrorVideoRenderer(displayLayer: canvasView.displayLayer)
         self.onClose = onClose
 
@@ -695,7 +701,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             backing: .buffered,
             defer: false
         )
-        window.title = "妙享桌面 · \(peerLabel)"
+        window.title = "\(appTitle ?? "妙享桌面") · \(peerLabel)"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         // Move via the title bar view so AppKit's edge-tiling drag never starts.
@@ -827,6 +833,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func start(options: MirrorStartOptions) {
+        start(display: .main(options))
+    }
+
+    private func start(display: ManagedMirrorSession.Display) {
         stopSession()
         updateStatus("正在连接控制通道…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
         let streamID = UUID()
@@ -836,7 +846,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
         do {
             let newSession = try ManagedMirrorSession(
-                options: options,
+                display: display,
                 onVideo: { [renderer] data, codec, pts, isKeyframe in
                     renderer.enqueue(
                         annexB: data,
@@ -882,6 +892,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func stopSession(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        appWindow?.close()
         let active = session
         session = nil
         streamID = nil
@@ -1177,7 +1188,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
         let topBar = MirrorWindowDragView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.stringValue = "妙享桌面 · \(peerLabel)"
+        titleLabel.stringValue = window.title
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLabel.textColor = .secondaryLabelColor
         titleLabel.alignment = .center
@@ -1203,7 +1214,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             self?.window?.close()
         }
 
-        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, trustButton, pinButton, closeBtn])
+        appsButton.image = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "应用窗口")
+        appsButton.toolTip = "独立应用窗口与应用接力"
+        appsButton.target = self
+        appsButton.action = #selector(showApplications)
+        appsButton.isEnabled = false
+        let controls = appTitle == nil
+            ? [backBtn, homeBtn, menuBtn, appsButton, trustButton, pinButton, closeBtn]
+            : [backBtn, pinButton, closeBtn]
+        let stack = NSStackView(views: controls)
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
         stack.spacing = 6
@@ -1337,6 +1356,57 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     @objc private func triggerTrustAction() {
         session?.sendTrustAction(bind: !trustBound, unlockUI: true)
+    }
+
+    @objc private func showApplications() {
+        if let appWindow {
+            appWindow.bringToFront()
+            return
+        }
+        let menu = NSMenu()
+        menu.addItem(withTitle: "接力手机当前应用", action: #selector(continueTask), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "按包名打开独立窗口…", action: #selector(choosePackage), keyEquivalent: "").target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: appsButton.bounds.maxY), in: appsButton)
+    }
+
+    @objc private func continueTask() {
+        openApplication(package: "", title: "应用接力")
+    }
+
+    @objc private func choosePackage() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "打开独立应用窗口"
+        alert.informativeText = "输入手机上已安装应用的 Android 包名。每次可打开一个独立窗口。"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 270, height: 24))
+        field.placeholderString = "例如 com.tencent.mm"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "打开")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard name.wholeMatch(of: /[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+/) != nil else {
+                self?.updateStatus("无效的 Android 包名", hidden: false, symbol: "exclamationmark.triangle")
+                return
+            }
+            self?.openApplication(package: name, title: name)
+        }
+    }
+
+    private func openApplication(package: String, title: String) {
+        guard isStreaming, let session, appWindow == nil else { return }
+        let child = MirrorWindowController(peerLabel: peerLabel, appTitle: title) { [weak self] in
+            self?.appWindow = nil
+        }
+        appWindow = child
+        if let frame = window?.frame {
+            child.window?.setFrameTopLeftPoint(NSPoint(x: frame.maxX + 12, y: frame.maxY))
+        }
+        child.showWindow(nil)
+        child.bringToFront()
+        child.start(display: .application(parent: session, package: package))
     }
 
     private func configurePinButton() {
