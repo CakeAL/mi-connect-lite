@@ -8,14 +8,62 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgb,
+    Animation, AnimationExt, Context, IntoElement, ParentElement, Render, Styled, Timer, Window,
+    div, ease_out_quint, px, rgb,
 };
 
 use crate::login::{self, LoginEvent, QrMatrix};
 use crate::service::{Service, ServiceEvent};
 use crate::settings::Settings;
 use crate::ui;
+
+/// Which tab of the main window is showing.
+///
+/// Mirrors the macOS app's four sections so the two shells present the same
+/// information architecture; only the visual language differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// Discovery, sending and the transfer history.
+    Share,
+    /// Cross-device clipboard.
+    Clipboard,
+    /// Xiaomi account management.
+    Account,
+    /// Advertised name, inbox directory and behaviour switches.
+    Settings,
+}
+
+/// Direction of a completed transfer.
+///
+/// Only inbound exists until the shell can send to the phone; the variant is
+/// kept so the history rows stay forward-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    /// The phone sent this to us.
+    Inbound,
+    /// We sent this to the phone (not yet produced by the Windows shell).
+    #[allow(dead_code)]
+    Outbound,
+}
+
+/// One row of the transfer history.
+#[derive(Debug, Clone)]
+struct Transfer {
+    direction: Direction,
+    name: String,
+    size: String,
+}
+
+/// A peer currently linked to the receiver.
+#[derive(Debug, Clone)]
+struct Peer {
+    /// Short device id.
+    did: String,
+    /// Socket address the link came from.
+    addr: String,
+    /// Whether the peer shares the signed-in Xiaomi account.
+    same_account: bool,
+}
 
 /// Receiver state as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +145,6 @@ impl LogEntry {
 static PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
 /// Whether a fresh picker result is waiting for the main loop.
 static PICK_DONE: AtomicBool = AtomicBool::new(false);
-
 /// Panel view model.
 pub struct RootView {
     appearance: gpui::WindowAppearance,
@@ -111,8 +158,18 @@ pub struct RootView {
     login_in_flight: bool,
     /// Masked account display name once signed in; `None` when signed out.
     account_name: Option<String>,
-    /// Whether the full-page account management screen is showing.
-    show_account: bool,
+    /// Which tab is showing.
+    tab: Tab,
+    /// Transfers completed since the panel opened, newest first.
+    transfers: Vec<Transfer>,
+    /// Peers seen since the receiver started.
+    peers: Vec<Peer>,
+    /// DID the receiver is advertising, when running.
+    did: String,
+    /// Account hash the receiver advertises with, when signed in.
+    account_hash: String,
+    /// Whether the log drawer at the bottom is expanded.
+    log_open: bool,
     /// Set while the pointer is over the close button (drives the white glyph).
     close_hovered: bool,
     /// Bumped every time the panel is revealed, so the fade-in replays.
@@ -151,7 +208,12 @@ impl RootView {
             login_generation: 0,
             login_in_flight: false,
             account_name: login::masked_account_name(),
-            show_account: false,
+            tab: Tab::Share,
+            transfers: Vec::new(),
+            peers: Vec::new(),
+            did: String::new(),
+            account_hash: String::new(),
+            log_open: false,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -216,26 +278,64 @@ impl RootView {
         for event in self.service.drain() {
             changed = true;
             match event {
-                ServiceEvent::Started { port } => {
+                ServiceEvent::Started {
+                    port,
+                    did,
+                    account_hash,
+                } => {
                     self.status = Status::Running(port);
+                    self.did = did;
+                    self.account_hash = account_hash;
                     self.log
                         .push(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
                 }
                 ServiceEvent::Stopped => {
                     self.status = Status::Stopped;
+                    self.peers.clear();
+                    self.did.clear();
+                    self.account_hash.clear();
                     self.log.push(LogEntry::warn("服务已停止"));
                 }
                 ServiceEvent::FileReceived { name, bytes } => {
-                    self.log.push(LogEntry::success(format!(
-                        "已接收 {name}（{}）",
-                        format_bytes(bytes)
-                    )));
+                    let size = format_bytes(bytes);
+                    self.transfers.insert(
+                        0,
+                        Transfer {
+                            direction: Direction::Inbound,
+                            name: name.clone(),
+                            size: size.clone(),
+                        },
+                    );
+                    self.transfers.truncate(50);
+                    self.log
+                        .push(LogEntry::success(format!("已接收 {name}（{size}）")));
                     // Windows notification so a transfer is visible even when
                     // the panel is hidden in the tray.
                     crate::tray::notify("已接收文件", &format!("{name} · {}", format_bytes(bytes)));
                 }
-                ServiceEvent::PeerConnected { did } => {
-                    self.log.push(LogEntry::info(format!("设备已连接：{did}")));
+                ServiceEvent::PeerConnected {
+                    did,
+                    addr,
+                    same_account,
+                } => {
+                    // One entry per device, most recent first.
+                    self.peers.retain(|peer| peer.did != did);
+                    self.peers.insert(
+                        0,
+                        Peer {
+                            did: did.clone(),
+                            addr,
+                            same_account,
+                        },
+                    );
+                    self.log.push(LogEntry::info(format!(
+                        "设备已连接：{did}{}",
+                        if same_account { "（同账号）" } else { "" }
+                    )));
+                }
+                ServiceEvent::PeerDisconnected { did } => {
+                    self.peers.retain(|peer| peer.did != did);
+                    self.log.push(LogEntry::info(format!("设备已断开：{did}")));
                 }
                 ServiceEvent::Log(line) => self.log.push(LogEntry::info(line)),
             }
@@ -262,7 +362,7 @@ impl RootView {
                     self.login_in_flight = false;
                     self.login = LoginView::Done;
                     self.account_name = Some(user.clone());
-                    self.show_account = false;
+
                     self.log
                         .push(LogEntry::success(format!("登录成功：{user}，设备号 {did}")));
                     self.restart_service();
@@ -355,7 +455,7 @@ impl RootView {
         let _ = std::fs::remove_file(mc_identity::account::StoredAccount::default_path());
         let _ = std::fs::remove_file(mc_identity::cloud_cert::IdentityCertBundle::default_path());
         self.account_name = None;
-        self.show_account = false;
+
         self.restart_service();
         self.log
             .push(LogEntry::info("已退出小米账号，回到无账号广播"));
@@ -384,122 +484,27 @@ impl RootView {
         ui::titlebar(&status, running, p, self.close_hovered, on_close_hover)
     }
 
-    /// Full-page account management screen (reached via the 管理账户 button).
-    ///
-    /// Mirrors the QR page's layout so the two read as the same shell: shared
-    /// titlebar, a centred card, and a footer button that returns to the panel.
-    fn render_account(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let back = cx.listener(|this, _, _window, cx| {
-            this.show_account = false;
+    /// A settings-style row with a switch on the right.
+    fn switch_row(
+        &self,
+        id: &'static str,
+        title: &str,
+        subtitle: &str,
+        on: bool,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let svc = id == "svc-row";
+        let on_toggle = cx.listener(move |this, _, _window, cx| {
+            if svc {
+                this.toggle_service();
+            } else {
+                this.toggle_clipboard();
+            }
             cx.notify();
         });
-        let sign_out = cx.listener(|this, _, _window, cx| {
-            this.sign_out();
-            cx.notify();
-        });
-
-        let name = self
-            .account_name
-            .clone()
-            .unwrap_or_else(|| "未知账号".to_owned());
-        let initial = name
-            .chars()
-            .find(|c| c.is_alphanumeric())
-            .map_or_else(|| "?".to_owned(), |c| c.to_string());
-        let inbox = self.settings.inbox_dir().to_string_lossy().to_string();
-
-        div()
-            .size_full()
-            .bg(rgb(p.bg))
-            .text_color(rgb(p.text))
-            .flex()
-            .flex_col()
-            .child(self.render_titlebar(p, cx))
-            .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(14.))
-                    .pt(px(26.))
-                    .px(px(18.))
-                    .child(
-                        div()
-                            .w(px(64.))
-                            .h(px(64.))
-                            .rounded_full()
-                            .bg(rgb(p.accent))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(p.accent_text))
-                            .text_size(px(26.))
-                            .child(initial),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(div().text_size(px(15.)).child(name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child("小米账号 · 已登录"),
-                            ),
-                    )
-                    .child(div().h(px(2.)))
-                    .child(self.account_info_row("接收目录", &inbox, p))
-                    .child(self.account_info_row("登录状态", "凭据与证书已在本地保存", p)),
-            )
-            .child(
-                div()
-                    .px(px(14.))
-                    .pb(px(14.))
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.))
-                    .child(ui::button(
-                        "sign-out",
-                        "退出登录",
-                        &ui::primary_button_style(p),
-                        sign_out,
-                    ))
-                    .child(ui::button(
-                        "account-back",
-                        "返回",
-                        &ui::secondary_button_style(p),
-                        back,
-                    )),
-            )
-            .into_any_element()
-    }
-
-    /// One label/value row on the account page.
-    fn account_info_row(&self, label: &str, value: &str, p: &ui::Palette) -> gpui::AnyElement {
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(3.))
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(6.))
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.border))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(p.muted))
-                    .child(label.to_owned()),
-            )
-            .child(div().text_xs().child(value.to_owned()))
-            .into_any_element()
+        let _ = on;
+        ui::switch_row(id, title, subtitle, on, p, on_toggle)
     }
 
     /// Renders the QR waiting screen.
@@ -595,77 +600,227 @@ impl RootView {
             .into_any_element()
     }
 
-    /// A settings-style row with a switch on the right.
-    fn switch_row(
-        &self,
-        id: &'static str,
-        title: &str,
-        subtitle: &str,
-        on: bool,
-        p: &ui::Palette,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let svc = id == "svc-row";
-        let on_toggle = cx.listener(move |this, _, _window, cx| {
-            if svc {
-                this.toggle_service();
-            } else {
-                this.toggle_clipboard();
+    /// The header card shared by every tab: brand, status, DID and start/stop.
+    fn render_header(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let running = self.status != Status::Stopped;
+        let detail = match self.status {
+            Status::Running(port) => {
+                let account = if self.account_hash.is_empty() || self.account_hash == "0000" {
+                    "未登录".to_owned()
+                } else {
+                    format!("账号 {}", self.account_hash.to_uppercase())
+                };
+                let did = if self.did.is_empty() {
+                    "—".to_owned()
+                } else {
+                    self.did.clone()
+                };
+                format!("DID {did} · 端口 {port} · {account}")
             }
+            Status::Stopped => "接收服务未运行".to_owned(),
+        };
+        let action: (&'static str, u32) = if running {
+            ("停止", p.danger)
+        } else {
+            ("启动", p.success)
+        };
+        let on_action = cx.listener(|this, _, _window, cx| {
+            this.toggle_service();
             cx.notify();
         });
-        let _ = on;
-        ui::switch_row(id, title, subtitle, on, p, on_toggle)
+        ui::status_header(
+            &self.settings.device_name,
+            running,
+            &detail,
+            action,
+            p,
+            on_action,
+        )
     }
 
-    /// Renders the log card.
-    fn render_log_card(&self, p: &ui::Palette) -> gpui::AnyElement {
-        let rows: Vec<_> = self
-            .log
-            .iter()
-            .rev()
-            .take(9)
-            .rev()
-            .map(|entry| ui::log_row(entry.level, &entry.message, p))
-            .collect();
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .rounded(px(8.))
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.border))
-            .p(px(10.))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .children(rows)
-            .into_any_element()
-    }
-
-    /// Main panel layout.
-    fn render_panel(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let login_click = cx.listener(|this, _, _window, cx| {
-            this.begin_login();
-            cx.notify();
-        });
-        let manage_click = cx.listener(|this, _, _window, cx| {
-            this.show_account = true;
-            cx.notify();
-        });
-        let inbox_click_card = cx.listener(|this, _, _window, cx| {
+    /// Tab: 互传 — nearby devices, sending, transfer history.
+    fn render_share(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let open_inbox = cx.listener(|this, _, _window, cx| {
             this.open_inbox();
             cx.notify();
         });
-        let inbox_pick = cx.listener(|_this, _, _window, _cx| {
-            // The native dialog is modal; raise it on a background thread
-            // and hand the result to the poll loop, so the gpui render loop
-            // never freezes behind a dialog.
+        let refresh = cx.listener(|this, _, _window, cx| {
+            this.log
+                .push(LogEntry::info("设备列表由接收服务实时维护，无需手动刷新"));
+            cx.notify();
+        });
+
+        let peer_list = if self.peers.is_empty() {
+            div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child("尚未发现小米设备：请在手机上打开「小米互传」，并确保与本机在同一局域网")
+                .into_any_element()
+        } else {
+            let cards: Vec<_> = self
+                .peers
+                .iter()
+                .map(|peer| ui::peer_card(&peer.did, &peer.addr, peer.same_account, p))
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(cards)
+                .into_any_element()
+        };
+
+        let transfer_list = if self.transfers.is_empty() {
+            div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child("本次启动暂无收发记录")
+                .into_any_element()
+        } else {
+            let rows: Vec<_> = self
+                .transfers
+                .iter()
+                .map(|t| ui::transfer_row(t.direction == Direction::Inbound, &t.name, &t.size, p))
+                .collect();
+            div().flex().flex_col().children(rows).into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(14.))
+            .child(ui::section_header(
+                "附近小米设备",
+                Some(("刷新", Box::new(refresh))),
+                p,
+            ))
+            .child(peer_list)
+            .child(ui::section_header("发送文件", None, p))
+            .child(ui::drop_zone(p))
+            .child(ui::section_header(
+                "传输记录",
+                Some(("打开接收目录", Box::new(open_inbox))),
+                p,
+            ))
+            .child(transfer_list)
+            .into_any_element()
+    }
+
+    /// Tab: 剪贴板 — the cross-device clipboard switch and its explanation.
+    fn render_clipboard(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(14.))
+            .child(ui::section_header("跨设备剪贴板", None, p))
+            .child(self.switch_row(
+                "clip-row",
+                "与同账号设备双向同步剪贴板",
+                "复制的内容会同步到已登录同一小米账号的手机，手机复制的内容也会回到本机",
+                self.settings.clipboard,
+                p,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("密码管理器与标记为敏感的内容不会被同步。"),
+            )
+            .child(div().flex_1())
+            .into_any_element()
+    }
+
+    /// Tab: 账号 — signed in: identity + sign out; signed out: start login.
+    fn render_account(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let sign_out = cx.listener(|this, _, _window, cx| {
+            this.sign_out();
+            cx.notify();
+        });
+        let login = cx.listener(|this, _, _window, cx| {
+            this.begin_login();
+            cx.notify();
+        });
+        match &self.account_name {
+            Some(name) => {
+                let initial = name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map_or_else(|| "?".to_owned(), |c| c.to_string());
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .p(px(14.))
+                    .child(ui::section_header("小米账号", None, p))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .h(px(64.))
+                            .rounded_full()
+                            .bg(rgb(p.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(p.accent_text))
+                            .text_size(px(26.))
+                            .child(initial),
+                    )
+                    .child(div().text_size(px(15.)).child(name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child("已登录 · 凭据与设备证书保存在本机"),
+                    )
+                    .child(div().flex_1())
+                    .child(div().flex().flex_row().child(ui::button(
+                        "sign-out",
+                        "退出登录",
+                        &ui::primary_button_style(p),
+                        sign_out,
+                    )))
+                    .into_any_element()
+            }
+            None => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .p(px(14.))
+                .child(ui::section_header("小米账号", None, p))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.text))
+                        .child("未登录小米账号"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("登录后可与同账号手机免确认互传，并同步跨设备剪贴板。"),
+                )
+                .child(div().flex_1())
+                .child(div().flex().flex_row().child(ui::button(
+                    "login",
+                    "扫码登录",
+                    &ui::primary_button_style(p),
+                    login,
+                )))
+                .into_any_element(),
+        }
+    }
+
+    /// Tab: 设置 — advertised name, inbox directory, behaviour switches.
+    fn render_settings(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let pick_inbox = cx.listener(|_this, _, _window, _cx| {
             std::thread::spawn(|| {
-                // pick_folder returns None both when the user cancels and when
-                // the dialog cannot be raised; either way hand a result back so
-                // the UI never looks dead.
                 let picked = crate::tray::pick_folder("选择文件接收目录")
                     .map(|dir| dir.to_string_lossy().into_owned());
                 if let Ok(mut slot) = PICK_RESULT.lock() {
@@ -674,124 +829,112 @@ impl RootView {
                 PICK_DONE.store(true, Ordering::SeqCst);
             });
         });
-        let inbox_click_footer = cx.listener(|this, _, _window, cx| {
+        let open_inbox = cx.listener(|this, _, _window, cx| {
             this.open_inbox();
             cx.notify();
         });
-
-        let signed_in = self.account_name.is_some();
+        let toggle_autostart = cx.listener(|this, _, _window, cx| {
+            this.settings.autostart_service = !this.settings.autostart_service;
+            this.settings.save();
+            cx.notify();
+        });
 
         div()
-            .size_full()
             .flex_1()
             .flex()
             .flex_col()
+            .gap(px(6.))
             .p(px(14.))
-            .gap(px(12.))
             .child(
                 div()
-                    .rounded(px(8.))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("本机广播名称"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
                     .bg(rgb(p.surface))
                     .border_1()
                     .border_color(rgb(p.border))
-                    .p(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(self.switch_row(
-                        "svc-row",
-                        "互传接收服务",
-                        "手机通过小米互传发送文件到本机",
-                        self.service.is_running(),
-                        p,
-                        cx,
-                    ))
-                    .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
-                    .child(self.switch_row(
-                        "clip-row",
-                        "跨设备剪贴板",
-                        "与同账号设备双向同步剪贴板",
-                        self.settings.clipboard,
-                        p,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.))
-                                    .flex_shrink_0()
-                                    .child(
-                                        div().text_xs().text_color(rgb(p.muted)).child("接收目录"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(12.))
-                                            .child(
-                                                div()
-                                                    .id("inbox-pick")
-                                                    .text_xs()
-                                                    .text_color(rgb(p.link))
-                                                    .cursor_pointer()
-                                                    .on_click(inbox_pick)
-                                                    .child("更改目录"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("inbox")
-                                                    .text_xs()
-                                                    .text_color(rgb(p.link))
-                                                    .cursor_pointer()
-                                                    .on_click(inbox_click_card)
-                                                    .child("打开"),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child(self.settings.inbox_dir().to_string_lossy().to_string()),
-                            ),
-                    ),
+                    .child(div().text_sm().child(self.settings.device_name.clone())),
             )
-            .child(self.render_log_card(p))
+            .child(div().h(px(4.)))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("接收目录"),
+            )
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(8.))
-                    .child(if signed_in {
-                        ui::button(
-                            "manage-account",
-                            "管理账户",
-                            &ui::secondary_button_style(p),
-                            manage_click,
-                        )
-                    } else {
-                        ui::button(
-                            "login",
-                            "扫码登录小米账号",
-                            &ui::primary_button_style(p),
-                            login_click,
-                        )
-                    })
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(5.))
+                            .bg(rgb(p.surface))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(self.settings.inbox_dir().to_string_lossy().to_string()),
+                            ),
+                    )
                     .child(ui::button(
-                        "inbox-btn",
-                        "打开接收目录",
+                        "inbox-pick",
+                        "更改…",
                         &ui::secondary_button_style(p),
-                        inbox_click_footer,
+                        pick_inbox,
                     )),
             )
+            .child(div().h(px(6.)))
+            .child(ui::check_row(
+                "autostart",
+                "登录时自动启动接收服务",
+                self.settings.autostart_service,
+                p,
+                toggle_autostart,
+            ))
+            .child(div().flex_1())
+            .child(div().flex().flex_row().child(ui::button(
+                "inbox-open",
+                "打开接收目录",
+                &ui::secondary_button_style(p),
+                open_inbox,
+            )))
+            .into_any_element()
+    }
+
+    /// The collapsible log drawer above the status bar.
+    fn render_log_drawer(&self, p: &ui::Palette) -> gpui::AnyElement {
+        let rows: Vec<_> = self
+            .log
+            .iter()
+            .rev()
+            .take(12)
+            .map(|entry| ui::log_row(entry.level, &entry.message, p))
+            .collect();
+        div()
+            .max_h(px(190.))
+            .flex_shrink_0()
+            .px(px(12.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(rows)
             .into_any_element()
     }
 }
@@ -808,24 +951,78 @@ impl Render for RootView {
             _window.resize(design);
         }
 
-        if self.show_account {
-            return self.render_account(p, cx);
-        }
-
         if let LoginView::Waiting { matrix, tips } = &self.login {
             let matrix = matrix.clone();
             let tips = tips.clone();
             return self.render_login(p, &matrix, &tips, cx);
         }
 
+        let selected = match self.tab {
+            Tab::Share => 0u8,
+            Tab::Clipboard => 1,
+            Tab::Account => 2,
+            Tab::Settings => 3,
+        };
+        let on_select = cx.listener(|this, index: &u8, _window, cx| {
+            this.tab = match index {
+                1 => Tab::Clipboard,
+                2 => Tab::Account,
+                3 => Tab::Settings,
+                _ => Tab::Share,
+            };
+            cx.notify();
+        });
+        let toggle_log = cx.listener(|this, _, _window, cx| {
+            this.log_open = !this.log_open;
+            cx.notify();
+        });
+        let quit = cx.listener(|this, _, _window, cx| {
+            // Same path as the tray menu's 退出: raise the flag and let the
+            // close interceptor wind the receiver down gracefully.
+            this.log.push(LogEntry::info("正在退出…"));
+            crate::tray::QUIT_REQUESTED.store(true, Ordering::SeqCst);
+            cx.notify();
+        });
+
+        let content = match self.tab {
+            Tab::Share => self.render_share(p, cx),
+            Tab::Clipboard => self.render_clipboard(p, cx),
+            Tab::Account => self.render_account(p, cx),
+            Tab::Settings => self.render_settings(p, cx),
+        };
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
             .child(self.render_titlebar(p, cx))
             .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
-            .child(self.render_panel(p, cx))
+            .child(
+                div()
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .child(self.render_header(p, cx)),
+            )
+            .child(div().px(px(14.)).pt(px(12.)).child(ui::segmented(
+                selected,
+                p,
+                move |index, window, cx| on_select(&index, window, cx),
+            )))
+            .child(content)
+            .children(if self.log_open {
+                vec![self.render_log_drawer(p)]
+            } else {
+                Vec::new()
+            })
+            .child(ui::status_bar(
+                env!("CARGO_PKG_VERSION"),
+                self.log_open,
+                p,
+                toggle_log,
+                quit,
+            ))
             .into_any_element()
     }
 }

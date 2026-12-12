@@ -22,6 +22,10 @@ pub enum ServiceEvent {
     Started {
         /// Bound UDP port.
         port: u16,
+        /// Device id being advertised.
+        did: String,
+        /// Account hash being advertised, empty when signed out.
+        account_hash: String,
     },
     /// The receiver loop returned.
     Stopped,
@@ -34,6 +38,15 @@ pub enum ServiceEvent {
     },
     /// A peer opened the primary link.
     PeerConnected {
+        /// Peer short device id.
+        did: String,
+        /// Peer socket address (`ip:port`).
+        addr: String,
+        /// Whether the peer shares the signed-in Xiaomi account.
+        same_account: bool,
+    },
+    /// A peer's primary link closed.
+    PeerDisconnected {
         /// Peer short device id.
         did: String,
     },
@@ -180,9 +193,28 @@ impl Default for Service {
 /// Maps a daemon event onto something the panel can show.
 fn map_event(event: NativeEvent) -> ServiceEvent {
     match event {
-        NativeEvent::ServerStarted { port, .. } => ServiceEvent::Started { port },
-        NativeEvent::PeerConnected { peer_did, .. } => {
-            ServiceEvent::PeerConnected { did: peer_did }
+        NativeEvent::ServerStarted {
+            port,
+            did,
+            account_hash,
+            ..
+        } => ServiceEvent::Started {
+            port,
+            did,
+            account_hash,
+        },
+        NativeEvent::PeerConnected {
+            peer_did,
+            peer_addr,
+            same_account,
+            ..
+        } => ServiceEvent::PeerConnected {
+            did: peer_did,
+            addr: peer_addr,
+            same_account,
+        },
+        NativeEvent::PeerDisconnected { peer_did } => {
+            ServiceEvent::PeerDisconnected { did: peer_did }
         }
         NativeEvent::FileReceived {
             filename, bytes, ..
