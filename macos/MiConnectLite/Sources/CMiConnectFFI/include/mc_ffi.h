@@ -250,6 +250,15 @@ bool mc_camera_switch_lens(const McCameraHandle *handle, uint32_t camera_id);
 /** Enables or disables the loopback HTTP MPEG-TS stream (`127.0.0.1`) for OBS Media Source. */
 bool mc_camera_set_local_stream(const McCameraHandle *handle, bool enabled);
 
+/** Sets the camera framing mode: `"auto"`, `"portrait"`, or `"landscape"`. */
+bool mc_camera_set_orientation_mode(const McCameraHandle *handle, const char *mode);
+
+/** Advances manual clockwise rotation by 90 degrees (`0 -> 90 -> 180 -> 270 -> 0`). */
+bool mc_camera_rotate_clockwise(const McCameraHandle *handle);
+
+/** Resets manual camera rotation back to 0 degrees. */
+bool mc_camera_reset_rotation(const McCameraHandle *handle);
+
 /** Stops the native camera stream, releases phone camera hardware, and frees the handle. */
 void mc_camera_stop(McCameraHandle *handle);
 

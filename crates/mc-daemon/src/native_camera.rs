@@ -2,6 +2,7 @@
 //! independent of the screen mirror.
 use crate::native_send::{ChannelClient, PrimaryClient, negotiate_service_channel};
 use crate::receive_probe::MirrorPrimaryBridge;
+use mc_core::camera::{CameraLayoutState, CameraOrientationMode, CameraPresentation};
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
 use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client};
@@ -406,9 +407,25 @@ impl Camera {
         Ok(())
     }
 
+    fn ack_incoming_rpc_request(&mut self, msg: &Value) {
+        if msg.get("method").is_some()
+            && let Some(req_id) = msg.get("id").filter(|v| !v.is_null())
+        {
+            let ack = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": Value::Null,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&ack) {
+                let _ = self.channel.send_express(&bytes);
+            }
+        }
+    }
+
     fn drain_notifications(&mut self) -> Vec<Value> {
         while let Some(data) = self.inbox.pop_front() {
             if let Ok(msg) = serde_json::from_slice::<Value>(&data) {
+                self.ack_incoming_rpc_request(&msg);
                 self.notifications.push_back(msg);
             }
         }
@@ -493,6 +510,7 @@ impl Camera {
                     check_camera_result(method, result)?;
                     return Ok(result.clone());
                 }
+                self.ack_incoming_rpc_request(&reply);
                 self.notifications.push_back(reply);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -868,6 +886,12 @@ pub enum CameraSessionCommand {
     SwitchLens(u32),
     /// Enable or disable the local loopback HTTP MPEG-TS bridge (`127.0.0.1`) for OBS Media Source.
     SetLocalStream(bool),
+    /// Change framing orientation mode (`auto`, `portrait`, or `landscape`).
+    SetOrientationMode(CameraOrientationMode),
+    /// Advance manual clockwise rotation by 90 degrees (`0 → 90 → 180 → 270 → 0`).
+    RotateClockwise,
+    /// Reset manual extra rotation back to 0 degrees.
+    ResetRotation,
     /// Stop streaming, close the lens, and release camera hardware.
     Stop,
 }
@@ -896,10 +920,12 @@ pub enum CameraStreamEvent {
         /// Loopback URL (`http://127.0.0.1:<port>/camera.ts`) when active, or `None` when disabled.
         url: Option<String>,
     },
-    /// Phone reported a device orientation callback in degrees.
+    /// Camera orientation or framing presentation changed.
     OrientationChanged {
-        /// Device orientation degrees reported by `cameraCommand`.
+        /// Latest device orientation degrees reported by `cameraCommand` (`0`/`90`/`180`/`270`).
         degrees: i64,
+        /// Computed cross-platform presentation geometry and framing flags.
+        presentation: CameraPresentation,
     },
     /// Streaming stopped cleanly (locally or by phone user).
     Stopped {
@@ -911,6 +937,15 @@ pub enum CameraStreamEvent {
         /// Human-readable error message.
         message: String,
     },
+}
+
+impl CameraStreamEvent {
+    fn from_presentation(presentation: CameraPresentation) -> Self {
+        Self::OrientationChanged {
+            degrees: i64::from(presentation.device_orientation.unwrap_or(0)),
+            presentation,
+        }
+    }
 }
 
 /// Runs a live same-account native phone camera streaming session until `stop`
@@ -993,6 +1028,12 @@ where
             active_spec.camera_id,
         )?;
         let endpoint = cam.configure(&active_spec, peer.ip(), &mut hw)?;
+        let mut layout = CameraLayoutState::new(endpoint.width, endpoint.height);
+        for msg in cam.drain_notifications() {
+            if let Some(CameraCallback::Orientation(degrees)) = parse_camera_callback(&msg) {
+                let _ = layout.set_device_orientation(degrees);
+            }
+        }
         let cb = Arc::clone(&video_cb);
         active_wfd = Some(ActiveWfd::spawn(
             endpoint,
@@ -1010,6 +1051,8 @@ where
             height: endpoint.height,
             lenses: lenses_json.clone(),
         });
+        let mut last_presentation = layout.presentation();
+        on_event(CameraStreamEvent::from_presentation(last_presentation));
 
         while !stop.load(Ordering::Acquire) {
             hw.pump()?;
@@ -1019,7 +1062,12 @@ where
             for msg in cam.drain_notifications() {
                 match parse_camera_callback(&msg) {
                     Some(CameraCallback::Orientation(degrees)) => {
-                        on_event(CameraStreamEvent::OrientationChanged { degrees });
+                        if let Some(next) = layout.set_device_orientation(degrees)
+                            && next != last_presentation
+                        {
+                            last_presentation = next;
+                            on_event(CameraStreamEvent::from_presentation(next));
+                        }
                     }
                     Some(CameraCallback::Disconnected(reason)) => {
                         stop_reason = reason;
@@ -1039,6 +1087,7 @@ where
             let mut switch_target = None;
             let mut local_stream_toggle = None;
             let mut stop_requested = false;
+            let mut layout_changed = false;
             while let Ok(cmd) = commands.try_recv() {
                 match cmd {
                     CameraSessionCommand::Stop => stop_requested = true,
@@ -1046,10 +1095,31 @@ where
                     CameraSessionCommand::SetLocalStream(enable) => {
                         local_stream_toggle = Some(enable);
                     }
+                    CameraSessionCommand::SetOrientationMode(mode) => {
+                        let next = layout.set_mode(mode);
+                        if next != last_presentation {
+                            last_presentation = next;
+                            layout_changed = true;
+                        }
+                    }
+                    CameraSessionCommand::RotateClockwise => {
+                        last_presentation = layout.rotate_clockwise();
+                        layout_changed = true;
+                    }
+                    CameraSessionCommand::ResetRotation => {
+                        let next = layout.reset_rotation();
+                        if next != last_presentation {
+                            last_presentation = next;
+                            layout_changed = true;
+                        }
+                    }
                 }
             }
             if stop_requested {
                 break;
+            }
+            if layout_changed {
+                on_event(CameraStreamEvent::from_presentation(last_presentation));
             }
             if let Some(enable) = local_stream_toggle
                 && let Ok(mut guard) = ts_sink.lock()
@@ -1088,6 +1158,13 @@ where
                 cam.close()?;
                 cam.open(&hw_id, next_spec.camera_id, &mut hw)?;
                 let next_endpoint = cam.configure(&next_spec, peer.ip(), &mut hw)?;
+                let _ = layout.set_stream_size(next_endpoint.width, next_endpoint.height);
+                for msg in cam.drain_notifications() {
+                    if let Some(CameraCallback::Orientation(degrees)) = parse_camera_callback(&msg)
+                    {
+                        let _ = layout.set_device_orientation(degrees);
+                    }
+                }
                 let cb = Arc::clone(&video_cb);
                 active_wfd = Some(ActiveWfd::spawn(
                     next_endpoint,
@@ -1106,6 +1183,11 @@ where
                     height: next_endpoint.height,
                     lenses: lenses_json.clone(),
                 });
+                let next_presentation = layout.presentation();
+                if next_presentation != last_presentation {
+                    last_presentation = next_presentation;
+                    on_event(CameraStreamEvent::from_presentation(next_presentation));
+                }
             }
 
             std::thread::sleep(Duration::from_millis(10));
@@ -1238,6 +1320,7 @@ pub fn probe(
             while Instant::now() < deadline {
                 hw.pump()?;
                 cam.pump()?;
+                let _ = cam.drain_notifications();
                 if let Ok(codec) = frame_rx.try_recv() {
                     got_codec = Some(codec);
                     break;
