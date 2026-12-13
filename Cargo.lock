@@ -690,14 +690,14 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mc-ble"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mc-channel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "thiserror",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "mc-clipboard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "sha2",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "mc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-ble",
  "serde",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "mc-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "mc-ble",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "mc-discovery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hickory-proto",
  "if-addrs",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "mc-express"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "ring",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "mc-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-ble",
  "mc-core",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "mc-identity"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "mc-mirror"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "rustix",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "mc-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "thiserror",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "mc-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "thiserror",

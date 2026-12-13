@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="MiConnectLite"
 BUNDLE_ID="com.cakeal.miconnectlite"
-APP_VERSION="0.1.0"
+APP_VERSION="0.2.0"
 BUILD_CONFIGURATION="release"
 OUT_DIR=""
 SDK_PATH=""
@@ -74,7 +74,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--debug] [--arch arm64|x86_64] [--sdk <path>] [--version 0.1.0] [--out-dir <dir>]"
+            echo "Usage: $0 [--debug] [--arch arm64|x86_64] [--sdk <path>] [--version 0.2.0] [--out-dir <dir>]"
             exit 0
             ;;
         *)
