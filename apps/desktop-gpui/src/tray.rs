@@ -401,6 +401,15 @@ pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
+/// Opens the native multi-file picker and returns the chosen files.
+///
+/// Empty when the user cancels. Same threading rule as [`pick_folder`]:
+/// call it off the gpui main thread.
+#[must_use]
+pub fn pick_files(title: &str) -> Option<Vec<std::path::PathBuf>> {
+    rfd::FileDialog::new().set_title(title).pick_files()
+}
+
 /// Right-click menu at the cursor.
 unsafe fn show_menu(tray_hwnd: HWND) {
     unsafe {

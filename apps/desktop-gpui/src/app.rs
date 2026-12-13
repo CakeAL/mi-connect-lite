@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, Context, IntoElement, ParentElement, Render, Styled, Timer, Window,
-    div, ease_out_quint, px, rgb,
+    Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgb,
 };
 
 use crate::login::{self, LoginEvent, QrMatrix};
@@ -54,16 +54,8 @@ struct Transfer {
     size: String,
 }
 
-/// A peer currently linked to the receiver.
-#[derive(Debug, Clone)]
-struct Peer {
-    /// Short device id.
-    did: String,
-    /// Socket address the link came from.
-    addr: String,
-    /// Whether the peer shares the signed-in Xiaomi account.
-    same_account: bool,
-}
+/// A nearby phone the user can send to.
+type Peer = crate::service::Discovered;
 
 /// Receiver state as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +137,10 @@ impl LogEntry {
 static PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
 /// Whether a fresh picker result is waiting for the main loop.
 static PICK_DONE: AtomicBool = AtomicBool::new(false);
+/// Result of the background file picker (empty when cancelled).
+static FILES_RESULT: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
+/// Whether a fresh file-picker result is waiting for the main loop.
+static FILES_DONE: AtomicBool = AtomicBool::new(false);
 /// Panel view model.
 pub struct RootView {
     appearance: gpui::WindowAppearance,
@@ -168,6 +164,12 @@ pub struct RootView {
     did: String,
     /// Account hash the receiver advertises with, when signed in.
     account_hash: String,
+    /// Files picked for the next send, empty until the user chooses some.
+    picked: Vec<std::path::PathBuf>,
+    /// Human-readable label of the outgoing files, for the history row.
+    pending_send_name: String,
+    /// While an mDNS discovery round is running.
+    discovering: bool,
     /// Whether the log drawer at the bottom is expanded.
     log_open: bool,
     /// Set while the pointer is over the close button (drives the white glyph).
@@ -213,6 +215,9 @@ impl RootView {
             peers: Vec::new(),
             did: String::new(),
             account_hash: String::new(),
+            picked: Vec::new(),
+            pending_send_name: String::new(),
+            discovering: false,
             log_open: false,
         };
 
@@ -275,6 +280,19 @@ impl RootView {
                 None => {}
             }
         }
+        if FILES_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let picked = FILES_RESULT.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(picked) = picked
+                && !picked.is_empty()
+            {
+                self.picked = picked;
+                self.log.push(LogEntry::info(format!(
+                    "已选择 {} 个文件，点击附近设备发送",
+                    self.picked.len()
+                )));
+                changed = true;
+            }
+        }
         for event in self.service.drain() {
             changed = true;
             match event {
@@ -286,12 +304,18 @@ impl RootView {
                     self.status = Status::Running(port);
                     self.did = did;
                     self.account_hash = account_hash;
+                    // The identity is registered by now, so the device list
+                    // can fill itself in without waiting for a click.
+                    if self.service.discover() {
+                        self.discovering = true;
+                    }
                     self.log
                         .push(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
                 }
                 ServiceEvent::Stopped => {
                     self.status = Status::Stopped;
                     self.peers.clear();
+                    self.discovering = false;
                     self.did.clear();
                     self.account_hash.clear();
                     self.log.push(LogEntry::warn("服务已停止"));
@@ -314,28 +338,50 @@ impl RootView {
                     crate::tray::notify("已接收文件", &format!("{name} · {}", format_bytes(bytes)));
                 }
                 ServiceEvent::PeerConnected {
-                    did,
-                    addr,
-                    same_account,
+                    did, same_account, ..
                 } => {
-                    // One entry per device, most recent first.
-                    self.peers.retain(|peer| peer.did != did);
-                    self.peers.insert(
-                        0,
-                        Peer {
-                            did: did.clone(),
-                            addr,
-                            same_account,
-                        },
-                    );
+                    // Passive link events only annotate the log; the device
+                    // list itself comes from active mDNS discovery, which
+                    // knows the model name and the address to send to.
                     self.log.push(LogEntry::info(format!(
                         "设备已连接：{did}{}",
                         if same_account { "（同账号）" } else { "" }
                     )));
                 }
                 ServiceEvent::PeerDisconnected { did } => {
-                    self.peers.retain(|peer| peer.did != did);
                     self.log.push(LogEntry::info(format!("设备已断开：{did}")));
+                }
+                ServiceEvent::PeersDiscovered { peers } => {
+                    let count = peers.len();
+                    self.peers = peers;
+                    self.discovering = false;
+                    self.log
+                        .push(LogEntry::info(format!("发现 {count} 台附近设备")));
+                }
+                ServiceEvent::SendFinished { files, bytes, peer } => {
+                    let size = format_bytes(bytes);
+                    let label = if files == 1 {
+                        self.pending_send_name.clone()
+                    } else {
+                        format!("{files} 个文件")
+                    };
+                    self.transfers.insert(
+                        0,
+                        Transfer {
+                            direction: Direction::Outbound,
+                            name: format!("{label} → {peer}"),
+                            size: size.clone(),
+                        },
+                    );
+                    self.transfers.truncate(50);
+                    self.pending_send_name.clear();
+                    self.log.push(LogEntry::success(format!(
+                        "已发送 {label} 到 {peer}（{size}）"
+                    )));
+                }
+                ServiceEvent::SendFailed(error) => {
+                    self.pending_send_name.clear();
+                    self.log.push(LogEntry::error(error));
                 }
                 ServiceEvent::Log(line) => self.log.push(LogEntry::info(line)),
             }
@@ -645,22 +691,56 @@ impl RootView {
             cx.notify();
         });
         let refresh = cx.listener(|this, _, _window, cx| {
-            this.log
-                .push(LogEntry::info("设备列表由接收服务实时维护，无需手动刷新"));
+            // One discovery round per click; `discovering` clears when the
+            // result arrives so the list can show a busy state.
+            if this.discovering || !this.service.discover() {
+                return;
+            }
+            this.discovering = true;
+            cx.notify();
+        });
+        let pick_files = cx.listener(|this, _, _window, cx| {
+            this.pick_files();
+            cx.notify();
+        });
+        let clear_picked = cx.listener(|this, _, _window, cx| {
+            this.picked.clear();
             cx.notify();
         });
 
+        let has_files = !self.picked.is_empty();
+        let busy = self.service.is_busy();
+
         let peer_list = if self.peers.is_empty() {
             div()
+                .py(px(10.))
                 .text_xs()
                 .text_color(rgb(p.muted))
-                .child("尚未发现小米设备：请在手机上打开「小米互传」，并确保与本机在同一局域网")
+                .child(if self.discovering {
+                    "正在查找附近的小米设备…"
+                } else {
+                    "尚未发现小米设备：请在手机上打开「小米互传」，然后点右上角「刷新」"
+                })
                 .into_any_element()
         } else {
             let cards: Vec<_> = self
                 .peers
                 .iter()
-                .map(|peer| ui::peer_card(&peer.did, &peer.addr, peer.same_account, p))
+                .map(|peer| {
+                    let target = peer.clone();
+                    let send = cx.listener(move |this, _, _window, cx| {
+                        this.send_to(target.clone(), cx);
+                    });
+                    ui::peer_card(
+                        &peer.did,
+                        &peer.name,
+                        &format!("{}:{}", peer.ip, peer.port),
+                        peer.same_account,
+                        has_files && !busy,
+                        p,
+                        send,
+                    )
+                })
                 .collect();
             div()
                 .flex()
@@ -672,6 +752,7 @@ impl RootView {
 
         let transfer_list = if self.transfers.is_empty() {
             div()
+                .py(px(6.))
                 .text_xs()
                 .text_color(rgb(p.muted))
                 .child("本次启动暂无收发记录")
@@ -685,27 +766,106 @@ impl RootView {
             div().flex().flex_col().children(rows).into_any_element()
         };
 
+        let picked: Vec<String> = self
+            .picked
+            .iter()
+            .map(|path| {
+                path.file_name().map_or_else(
+                    || path.to_string_lossy().to_string(),
+                    |n| n.to_string_lossy().to_string(),
+                )
+            })
+            .collect();
+
         div()
+            .id("share-scroll")
             .flex_1()
             .flex()
             .flex_col()
             .gap(px(12.))
             .p(px(14.))
+            .overflow_y_scroll()
             .child(ui::section_header(
                 "附近小米设备",
-                Some(("刷新", Box::new(refresh))),
+                Some(if self.discovering {
+                    ("查找中…", Box::new(refresh) as ui::SectionAction)
+                } else {
+                    ("刷新", Box::new(refresh) as ui::SectionAction)
+                }),
                 p,
             ))
             .child(peer_list)
             .child(ui::section_header("发送文件", None, p))
-            .child(ui::drop_zone(p))
+            .child(ui::send_box(&picked, busy, p))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(ui::accent_button(
+                        "pick-files",
+                        "▤",
+                        "选择文件…",
+                        !busy,
+                        p,
+                        pick_files,
+                    ))
+                    .children(if has_files {
+                        vec![ui::hyperlink(
+                            SharedString::from("clear-picked"),
+                            "清除",
+                            p,
+                            clear_picked,
+                        )]
+                    } else {
+                        Vec::new()
+                    }),
+            )
             .child(ui::section_header(
                 "传输记录",
-                Some(("打开接收目录", Box::new(open_inbox))),
+                Some(("打开接收目录", Box::new(open_inbox) as ui::SectionAction)),
                 p,
             ))
             .child(transfer_list)
             .into_any_element()
+    }
+
+    /// Opens the native multi-file picker; the result lands in `picked` via
+    /// the poll loop.
+    fn pick_files(&mut self) {
+        std::thread::spawn(|| {
+            let picked = crate::tray::pick_files("选择要发送的文件").unwrap_or_default();
+            if let Ok(mut slot) = FILES_RESULT.lock() {
+                *slot = Some(picked);
+            }
+            FILES_DONE.store(true, Ordering::SeqCst);
+        });
+    }
+
+    /// Sends the picked files to `peer`.
+    ///
+    /// The picked list is handed to the worker and cleared here so the send
+    /// box empties immediately; a failure is reported through the log.
+    fn send_to(&mut self, peer: Peer, cx: &mut Context<Self>) {
+        if self.picked.is_empty() {
+            self.log.push(LogEntry::warn("请先选择要发送的文件"));
+            cx.notify();
+            return;
+        }
+        let files = std::mem::take(&mut self.picked);
+        self.pending_send_name = files
+            .first()
+            .and_then(|path| path.file_name())
+            .map_or_else(|| "文件".to_owned(), |n| n.to_string_lossy().to_string());
+        if !self.service.send(&peer, files) {
+            self.log
+                .push(LogEntry::warn("已有任务正在进行，请稍候再试"));
+        } else {
+            self.log
+                .push(LogEntry::info(format!("正在发送到 {}…", peer.name)));
+        }
+        cx.notify();
     }
 
     /// Tab: 剪贴板 — the cross-device clipboard switch and its explanation.

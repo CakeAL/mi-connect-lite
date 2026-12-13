@@ -55,10 +55,6 @@ pub struct Palette {
     pub qr_card: u32,
     /// Hyperlink-ish action text.
     pub link: u32,
-    /// Segmented control track.
-    pub seg_track: u32,
-    /// Selected segment pill.
-    pub seg_selected: u32,
     /// Dashed drop-zone border.
     pub dashed: u32,
     /// Success status dot ("online").
@@ -74,16 +70,17 @@ pub struct Palette {
 /// Windows 11 Fluent dark palette.
 const DARK: Palette = Palette {
     bg: 0x202020,
-    surface: 0x2b2b30,
-    surface_hover: 0x333338,
-    border: 0x38383d,
-    text: 0xf1f1f3,
-    muted: 0x9d9da6,
-    accent: 0x2f6feb,
-    accent_hover: 0x3d7df2,
-    accent_text: 0xffffff,
-    knob: 0xf5f5f7,
-    log_text: 0xbcbcc4,
+    surface: 0x272727,
+    surface_hover: 0x2d2d2d,
+    border: 0x2d2d2d,
+    text: 0xffffff,
+    muted: 0x9d9d9d,
+    // Win11 dark uses a light accent with dark text on it.
+    accent: 0x60cdff,
+    accent_hover: 0x5abfef,
+    accent_text: 0x000000,
+    knob: 0xffffff,
+    log_text: 0xcfcfcf,
     log_info_bg: 0x2a3542,
     log_info_fg: 0x8ab4f8,
     log_success_bg: 0x1d3b2a,
@@ -94,9 +91,7 @@ const DARK: Palette = Palette {
     log_error_fg: 0xff8a80,
     qr_card: 0xffffff,
     link: 0x6cb2ff,
-    seg_track: 0x2d2d32,
-    seg_selected: 0x3a3a40,
-    dashed: 0x6a6a72,
+    dashed: 0x8a8a8a,
     success: 0x6ccb5f,
     danger: 0xc42b1c,
     tile_a: 0xff8a3d,
@@ -107,15 +102,15 @@ const DARK: Palette = Palette {
 const LIGHT: Palette = Palette {
     bg: 0xf3f3f3,
     surface: 0xffffff,
-    surface_hover: 0xf7f7f7,
-    border: 0xe0e0e0,
+    surface_hover: 0xf9f9f9,
+    border: 0xe5e5e5,
     text: 0x1a1a1a,
     muted: 0x5d5d5d,
-    accent: 0x0067c0,
-    accent_hover: 0x1a75c9,
+    accent: 0x005fb8,
+    accent_hover: 0x1a6fc4,
     accent_text: 0xffffff,
     knob: 0xffffff,
-    log_text: 0x4a4a4a,
+    log_text: 0x1a1a1a,
     log_info_bg: 0xe6effd,
     log_info_fg: 0x0b57d0,
     log_success_bg: 0xe6f4ea,
@@ -126,8 +121,6 @@ const LIGHT: Palette = Palette {
     log_error_fg: 0xb3261e,
     qr_card: 0xffffff,
     link: 0x0067c0,
-    seg_track: 0xe9e9e9,
-    seg_selected: 0xffffff,
     dashed: 0x8a8a8a,
     success: 0x107c10,
     danger: 0xc42b1c,
@@ -453,7 +446,8 @@ pub fn secondary_button_style(p: &Palette) -> ButtonStyle {
     }
 }
 
-/// An action button.
+/// An action button in the standard Fluent shape: 4px radius, 32px tall,
+/// subtle hover and a hairline border on the secondary style.
 pub fn button(
     id: &'static str,
     text: &str,
@@ -464,10 +458,12 @@ pub fn button(
     let mut b = div()
         .id(id)
         .flex_1()
-        .py(px(7.))
-        .rounded(px(6.))
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(4.))
         .bg(rgb(bg))
         .flex()
+        .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(bg_hover)))
@@ -576,12 +572,12 @@ pub fn status_header(
         .child(
             div()
                 .id("header-action")
-                .px(px(11.))
+                .px(px(12.))
                 .py(px(5.))
-                .rounded(px(5.))
+                .rounded(px(14.))
                 .bg(rgb(stop_bg))
                 .cursor_pointer()
-                .hover(move |s| s.bg(rgb(stop_bg)).opacity(0.88))
+                .hover(move |s| s.bg(rgb(stop_bg)).opacity(0.86))
                 .on_click(on_action)
                 .child(
                     div()
@@ -593,19 +589,17 @@ pub fn status_header(
         .into_any_element()
 }
 
-/// Win11 NavigationView-style segmented control.
+/// Win11 Pivot / NavigationView-style tab strip.
 ///
-/// `on_select` gets the clicked index plus the window and app handles, so the
-/// caller can hand a `cx.listener` straight in and map the index onto its own
-/// tab enum. The callback is shared across every segment, so it must not be
-/// `Copy`.
+/// Transparent track, muted labels, and a short accent underline under the
+/// selected tab — the Win11 signature, rather than a filled pill.
 pub fn segmented(
     selected: u8,
     p: &Palette,
     on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let on_select = std::rc::Rc::new(on_select);
     const LABELS: [&str; 4] = ["互传", "剪贴板", "账号", "设置"];
+    let on_select = std::rc::Rc::new(on_select);
     let items: Vec<_> = LABELS
         .iter()
         .enumerate()
@@ -614,45 +608,40 @@ pub fn segmented(
                 return div().into_any_element();
             };
             let is_selected = index == selected;
-            let bg = if is_selected {
-                p.seg_selected
-            } else {
-                p.seg_track
-            };
             let fg = if is_selected { p.text } else { p.muted };
-            let hover_bg = if is_selected {
-                p.seg_selected
-            } else {
-                p.surface_hover
-            };
-            let mut item = div()
+            let on_select = std::rc::Rc::clone(&on_select);
+            div()
                 .id(SharedString::from(format!("seg-{index}")))
                 .flex_1()
-                .py(px(6.))
-                .rounded(px(5.))
-                .bg(rgb(bg))
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgb(hover_bg)))
+                .hover(|style| style.bg(rgb(p.surface_hover)))
+                .on_click(move |_, window, cx| on_select(index, window, cx))
                 .child(
                     div()
+                        .py(px(6.))
                         .text_sm()
                         .text_color(rgb(fg))
                         .child((*label).to_owned()),
-                );
-            let on_select = std::rc::Rc::clone(&on_select);
-            item = item.on_click(move |_, window, cx| on_select(index, window, cx));
-            item.into_any_element()
+                )
+                .child(
+                    // 16px-wide, 3px-tall accent pill: the Pivot indicator.
+                    div()
+                        .w(if is_selected { px(16.) } else { px(0.) })
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(rgb(if is_selected { p.accent } else { p.bg })),
+                )
+                .into_any_element()
         })
         .collect();
     div()
         .flex()
         .flex_row()
-        .gap(px(2.))
-        .p(px(3.))
-        .rounded(px(7.))
-        .bg(rgb(p.seg_track))
+        .border_b_1()
+        .border_color(rgb(p.border))
         .children(items)
         .into_any_element()
 }
@@ -691,17 +680,69 @@ pub fn section_header(
 /// Boxed click handler so section headers can be built without turbofish.
 pub type SectionAction = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// One nearby-device card.
-///
-/// Only devices the receiver has actually talked to are listed, so this is
-/// never a mock: an empty list means no phone has connected yet.
-pub fn peer_card(did: &str, addr: &str, same_account: bool, p: &Palette) -> gpui::AnyElement {
+/// A text link that acts as a section action (Fluent HyperlinkButton).
+pub fn hyperlink(
+    id: SharedString,
+    label: &str,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
     div()
+        .id(id)
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(4.))
+        .text_xs()
+        .text_color(rgb(p.accent))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(p.surface_hover)))
+        .on_click(on_click)
+        .child(label.to_owned())
+        .into_any_element()
+}
+
+/// One nearby-device card, clickable to send the picked files to it.
+///
+/// Fluent card: subtle fill, hairline border, a phone glyph, the advertised
+/// model name as the title, and the address as secondary text. Dimmed until
+/// files are picked, so it never looks clickable while it would do nothing.
+pub fn peer_card(
+    did: &str,
+    name: &str,
+    addr: &str,
+    same_account: bool,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let mut title = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .child(div().text_sm().child(name.to_owned()));
+    if same_account {
+        title = title.child(
+            div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(3.))
+                .bg(rgb(p.log_success_bg))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.log_success_fg))
+                        .child("同账号"),
+                ),
+        );
+    }
+    let mut card = div()
+        .id(SharedString::from(format!("peer-{did}")))
+        .w_full()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .w_full()
         .px(px(10.))
         .py(px(8.))
         .rounded(px(6.))
@@ -709,14 +750,19 @@ pub fn peer_card(did: &str, addr: &str, same_account: bool, p: &Palette) -> gpui
         .border_1()
         .border_color(rgb(p.border))
         .child(
-            // Phone glyph placeholder: a slim rounded rectangle.
+            // Phone glyph: outlined handset with a speaker slit.
             div()
-                .w(px(14.))
-                .h(px(22.))
+                .w(px(15.))
+                .h(px(24.))
                 .flex_shrink_0()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(rgb(p.muted)),
+                .rounded(px(3.5))
+                .border_2()
+                .border_color(rgb(p.accent))
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb(px(2.))
+                .child(div().w(px(4.)).h(px(1.5)).rounded_full().bg(rgb(p.accent))),
         )
         .child(
             div()
@@ -724,64 +770,114 @@ pub fn peer_card(did: &str, addr: &str, same_account: bool, p: &Palette) -> gpui
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().text_sm().child(did.to_owned()))
-                        .child(if same_account {
-                            div()
-                                .px(px(4.))
-                                .py(px(0.5))
-                                .rounded(px(3.))
-                                .bg(rgb(p.log_success_bg))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(p.log_success_fg))
-                                        .child("同账号"),
-                                )
-                                .into_any_element()
-                        } else {
-                            div().into_any_element()
-                        }),
-                )
+                .child(title)
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(p.muted))
-                        .child(addr.to_owned()),
+                        .child(format!("{did} · {addr}")),
                 ),
         )
-        .child(div().text_xs().text_color(rgb(p.success)).child("✓"))
-        .into_any_element()
-}
-
-/// A dashed drop zone for sending files.
-///
-/// The Windows shell does not implement drag-to-send yet, so the copy says so
-/// honestly rather than promising a gesture it cannot honour.
-pub fn drop_zone(p: &Palette) -> gpui::AnyElement {
-    div()
-        .w_full()
-        .h(px(84.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(p.dashed))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .child(div().text_size(px(20.)).text_color(rgb(p.muted)).child("⇧"))
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(p.muted))
-                .child("电脑向手机发送文件暂未支持"),
+                .text_color(rgb(if enabled { p.accent } else { p.muted }))
+                .child("发送 ⇢"),
+        );
+    card = if enabled {
+        card.cursor_pointer()
+            .hover(|style| style.bg(rgb(p.surface_hover)).border_color(rgb(p.accent)))
+    } else {
+        card.opacity(0.55)
+    };
+    card.on_click(on_click).into_any_element()
+}
+
+/// Fluent accent button with a leading glyph, not stretched to full width.
+pub fn accent_button(
+    id: &'static str,
+    glyph: &str,
+    text: &str,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(4.))
+        .bg(rgb(p.accent))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(if enabled { p.accent_hover } else { p.accent })))
+        .opacity(if enabled { 1.0 } else { 0.5 })
+        .on_click(on_click)
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(p.accent_text))
+                .child(glyph.to_owned()),
         )
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(p.accent_text))
+                .child(text.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// The send box: lists picked files, or explains how to pick some.
+///
+/// Windows cannot receive a file drag from Explorer in this GPUI version
+/// (no OLE drop target), so this is a click-to-pick box rather than a
+/// drop zone that would silently ignore drops.
+pub fn send_box(picked: &[String], busy: bool, p: &Palette) -> gpui::AnyElement {
+    let body = if picked.is_empty() {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .child(div().text_size(px(18.)).text_color(rgb(p.muted)).child("⇧"))
+            .child(div().text_xs().text_color(rgb(p.muted)).child(if busy {
+                "正在发送…"
+            } else {
+                "点击下方「选择文件」，然后点上方设备发送"
+            }))
+    } else {
+        let rows: Vec<_> = picked
+            .iter()
+            .map(|name| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_xs().text_color(rgb(p.accent)).child("▤"))
+                    .child(div().text_sm().child(name.clone()))
+            })
+            .collect();
+        div().w_full().flex().flex_col().gap(px(3.)).children(rows)
+    };
+    div()
+        .w_full()
+        .min_h(px(76.))
+        .py(px(10.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .bg(rgb(p.surface))
+        .border_1()
+        .border_dashed()
+        .border_color(rgb(p.dashed))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(body)
         .into_any_element()
 }
 
