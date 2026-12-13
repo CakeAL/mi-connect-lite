@@ -96,12 +96,6 @@ impl Responder {
         self.did
     }
 
-    /// Replaces the advertised metadata, for example when a service attaches.
-    pub fn set_txt(&mut self, txt: TxtRecord) -> io::Result<()> {
-        self.txt = txt;
-        self.announce()
-    }
-
     /// The records this responder is authoritative for.
     #[must_use]
     pub fn records(&self) -> Vec<hickory_proto::rr::Record> {
@@ -137,14 +131,16 @@ impl Responder {
         self.multicast_records(wire::RECORD_TTL)
     }
 
-    /// Sends TTL-zero records when the advertised listener shuts down.
-    pub fn withdraw(&self) -> io::Result<()> {
-        self.multicast_records(0)?;
-        // On macOS closing immediately after the multicast goodbye can block
-        // close(2) for a second. Let the stack dispatch the final datagrams.
+    /// Sends TTL-zero records and retires the advertised listener.
+    pub fn withdraw(self) -> io::Result<()> {
+        let result = self.multicast_records(0);
+        // macOS can block close(2) for a second after multicast. Only the
+        // socket outlives shutdown, never the responder loop or its callbacks.
         #[cfg(target_os = "macos")]
-        std::thread::sleep(Duration::from_millis(10));
-        Ok(())
+        std::thread::Builder::new()
+            .name("mdns-close".into())
+            .spawn(move || drop(self.socket))?;
+        result
     }
 
     fn multicast_records(&self, ttl: u32) -> io::Result<()> {
