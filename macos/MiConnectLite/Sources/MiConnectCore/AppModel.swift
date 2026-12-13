@@ -225,7 +225,16 @@ public final class AppModel: ObservableObject {
         AppMetadata.currentVersion
     }
 
-    public var isPopoverVisible = false
+    @Published public private(set) var notificationWarning: String?
+    private func refreshNotificationPermission() {
+        phoneNotifications.checkAlerts { [weak self] warning in self?.notificationWarning = warning }
+    }
+
+    public var isPopoverVisible = false {
+        didSet {
+            if isPopoverVisible && notificationSync { refreshNotificationPermission() }
+        }
+    }
     public var onDragAutoPopupChanged: ((Bool) -> Void)?
 
     private var service: ManagedNativeService?
@@ -1247,9 +1256,10 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("接收文件失败: \(error)", isError: true)
-        case let .notificationSyncState(state, _, message):
+        case let .notificationSyncState(state, count, message):
+            if state == "active" { refreshNotificationPermission() }
             notificationStatus = switch state {
-            case "active": "已连接手机通知"
+            case "active": count > 0 ? "手机已确认订阅 \(count) 个最近应用" : "手机未确认任何应用，请打开目标应用后重新开启同步"
             case "subscribing": "正在订阅手机通知…"
             case "disabled", "waiting_mesh": "等待同账号手机连接"
             default: message

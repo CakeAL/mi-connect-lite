@@ -746,7 +746,10 @@ public struct PopoverRootView: View {
                     if appModel.notificationSync {
                         Text(appModel.useAccount ? appModel.notificationStatus : "请启用小米账号并登录")
                             .font(.caption).foregroundStyle(.secondary)
-                        Text("由手机在锁屏或熄屏时推送。点击通知可在独立窗口打开应用。")
+                        if let warning = appModel.notificationWarning {
+                            Text(warning).font(.caption).foregroundStyle(.orange)
+                        }
+                        Text("连接时订阅手机最近使用的应用。手机锁屏或熄屏时推送，点击通知可打开独立窗口。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Toggle("登录时自动启动", isOn: Binding(
