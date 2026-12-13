@@ -599,3 +599,18 @@ func applicationViewportTracksBothWindowAxes() {
     let large = MirrorWindowLayout.applicationViewport(CGSize(width: 3048, height: 2032))
     #expect(large.0 == 3048 && large.1 == 2032)
 }
+
+@Test
+func cameraTestRequiresAnExplicitSameAccountTarget() {
+    for options in [
+        MirrorStartOptions(target: nil, deviceName: "Test"),
+        MirrorStartOptions(target: "127.0.0.1:9", deviceName: "Test", useAccount: false),
+    ] {
+        do {
+            _ = try RustCore.testCameraLens(options, id: 0)
+            Issue.record("Unexpected camera access")
+        } catch {
+            #expect(error.localizedDescription.contains("同账号手机"))
+        }
+    }
+}

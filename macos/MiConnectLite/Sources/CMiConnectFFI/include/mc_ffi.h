@@ -221,6 +221,9 @@ char *mc_mirror_recent_apps(const char *options_json);
 /* Queries same-account camera capabilities without activating a lens. */
 char *mc_camera_capabilities(const char *options_json);
 
+/* Explicitly request one lens, then close it. Returns owned JSON, no image data. */
+char *mc_camera_test_lens(const char *options_json, uint32_t camera_id);
+
 /** Open an app display. Empty package moves the foreground task. Stop the new handle separately. */
 McMirrorHandle *mc_mirror_open_window(
     const McMirrorHandle *parent, const char *package,

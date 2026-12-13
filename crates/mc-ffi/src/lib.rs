@@ -1471,6 +1471,44 @@ mod capi {
         }))
     }
 
+    /// Tests one advertised lens and closes it before returning. No frames are collected.
+    ///
+    /// # Safety
+    /// The options pointer must reference a valid UTF-8 C string for this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_test_lens(
+        options_json: *const c_char,
+        camera_id: u32,
+    ) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let raw = unsafe { read_c_str(options_json, "options_json") }?;
+            let request: super::MirrorStartRequest =
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            if !request.use_account
+                || request
+                    .target
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty())
+            {
+                return Err("请指定同账号手机".into());
+            }
+            let options = parse_mirror_options(raw)?;
+            let bundle = options
+                .identity_bundle
+                .as_ref()
+                .ok_or("请先登录同一小米账号")?;
+            mc_daemon::native_camera::probe(
+                options.identity,
+                &options.name,
+                options.peer,
+                bundle,
+                None,
+                Some(mc_daemon::native_camera::Lens::Id(camera_id)),
+            )
+            .map_err(|e| e.to_string())
+        }))
+    }
+
     /// Reads recent applications from a trusted phone.
     ///
     /// # Safety
