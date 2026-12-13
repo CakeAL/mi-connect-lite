@@ -831,12 +831,13 @@ pub fn accent_button(
         .into_any_element()
 }
 
-/// The send box: lists picked files, or explains how to pick some.
+/// The send box: a native drop target that lists what is staged or being
+/// dragged, or explains how to pick files.
 ///
-/// Windows cannot receive a file drag from Explorer in this GPUI version
-/// (no OLE drop target), so this is a click-to-pick box rather than a
-/// drop zone that would silently ignore drops.
-pub fn send_box(picked: &[String], busy: bool, p: &Palette) -> gpui::AnyElement {
+/// `hover` is true while the pointer is over the box, which during an
+/// Explorer drag means the drop would land here; the box then switches from a
+/// dashed outline to an accent border.
+pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui::AnyElement {
     let body = if picked.is_empty() {
         div()
             .flex()
@@ -847,7 +848,7 @@ pub fn send_box(picked: &[String], busy: bool, p: &Palette) -> gpui::AnyElement 
             .child(div().text_xs().text_color(rgb(p.muted)).child(if busy {
                 "正在发送…"
             } else {
-                "点击下方「选择文件」，然后点上方设备发送"
+                "拖拽文件到这里，或点击下方「选择文件」"
             }))
     } else {
         let rows: Vec<_> = picked
@@ -870,10 +871,10 @@ pub fn send_box(picked: &[String], busy: bool, p: &Palette) -> gpui::AnyElement 
         .py(px(10.))
         .px(px(12.))
         .rounded(px(6.))
-        .bg(rgb(p.surface))
-        .border_1()
-        .border_dashed()
-        .border_color(rgb(p.dashed))
+        // Accent fill + solid border on hover is the Fluent drop affordance.
+        .bg(rgb(if hover { p.log_info_bg } else { p.surface }))
+        .border_2()
+        .border_color(rgb(if hover { p.accent } else { p.dashed }))
         .flex()
         .flex_col()
         .justify_center()
@@ -958,7 +959,52 @@ pub fn check_row(
         .into_any_element()
 }
 
-/// Bottom status bar: log toggle, version and the quit button.
+/// A fixed-size Fluent icon button: a 28x28 hit target with the glyph
+/// centred in a square box.
+///
+/// Text glyphs carry their own font metrics (full-width in CJK fonts,
+/// differing baselines), so sizing the button to its content makes a row of
+/// them sit at different heights and widths. The fixed box plus explicit
+/// centring keeps every icon button in a bar aligned.
+pub fn icon_button(
+    id: SharedString,
+    glyph: &str,
+    active: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .w(px(28.))
+        .h(px(28.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .bg(rgb(if active { p.surface_hover } else { p.bg }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(p.surface_hover)))
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(16.))
+                .h(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(if active { p.text } else { p.muted }))
+                .child(glyph.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// Bottom status bar: log toggle on the left, version and quit on the right.
+///
+/// Every interactive glyph goes through [`icon_button`] so the row's icons
+/// share one box size, one centre line and one optical weight.
 pub fn status_bar(
     version: &str,
     log_open: bool,
@@ -967,53 +1013,42 @@ pub fn status_bar(
     on_quit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     div()
-        .h(px(30.))
+        .h(px(36.))
         .flex()
         .flex_row()
         .items_center()
-        .px(px(12.))
+        .pl(px(6.))
+        .pr(px(6.))
         .border_t_1()
         .border_color(rgb(p.border))
+        .child(icon_button(
+            SharedString::from("status-log"),
+            "▤",
+            log_open,
+            p,
+            on_log,
+        ))
         .child(
             div()
-                .id("status-log")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .px(px(7.))
-                .py(px(3.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(rgb(p.surface_hover)))
-                .on_click(on_log)
-                .child(div().text_xs().text_color(rgb(p.muted)).child("▤"))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(if log_open { p.text } else { p.muted }))
-                        .child("日志"),
-                ),
+                .text_xs()
+                .text_color(rgb(if log_open { p.text } else { p.muted }))
+                .child("日志"),
         )
         .child(div().flex_1())
         .child(
             div()
+                .pr(px(8.))
                 .text_xs()
                 .text_color(rgb(p.muted))
                 .child(version.to_owned()),
         )
-        .child(
-            div()
-                .id("status-quit")
-                .ml(px(10.))
-                .px(px(6.))
-                .py(px(3.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(rgb(p.surface_hover)))
-                .on_click(on_quit)
-                .child(div().text_xs().text_color(rgb(p.muted)).child("⏻")),
-        )
+        .child(icon_button(
+            SharedString::from("status-quit"),
+            "⏻",
+            false,
+            p,
+            on_quit,
+        ))
         .into_any_element()
 }
 

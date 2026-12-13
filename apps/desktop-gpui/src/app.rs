@@ -170,6 +170,11 @@ pub struct RootView {
     pending_send_name: String,
     /// While an mDNS discovery round is running.
     discovering: bool,
+    /// While files from Explorer are being dragged over the send box.
+    drag_hover: bool,
+
+    /// Bumped on every tab switch so the page transition replays.
+    tab_epoch: usize,
     /// Whether the log drawer at the bottom is expanded.
     log_open: bool,
     /// Set while the pointer is over the close button (drives the white glyph).
@@ -218,6 +223,8 @@ impl RootView {
             picked: Vec::new(),
             pending_send_name: String::new(),
             discovering: false,
+            drag_hover: false,
+            tab_epoch: 0,
             log_open: false,
         };
 
@@ -796,7 +803,32 @@ impl RootView {
             ))
             .child(peer_list)
             .child(ui::section_header("发送文件", None, p))
-            .child(ui::send_box(&picked, busy, p))
+            .child(
+                // Native OLE drop target: gpui registers IDropTarget on the
+                // window and forwards Explorer drags here. `drag_hover` lights
+                // the box up with an accent border while a drag is in flight.
+                div()
+                    .id("drop-target")
+                    .w_full()
+                    // Hover doubles as the drag-over signal: while Explorer drags
+                    // across the panel the pointer is over this element, and
+                    // gpui delivers no per-move event for external drags.
+                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                        if this.drag_hover != *hovered {
+                            this.drag_hover = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    // The platform registers an OLE IDropTarget on the window and
+                    // hands the CF_HDROP file list here as ExternalPaths.
+                    .on_drop(
+                        cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                            this.drag_hover = false;
+                            this.handle_drop(paths.paths(), cx);
+                        }),
+                    )
+                    .child(ui::send_box(&picked, busy, self.drag_hover, p)),
+            )
             .child(
                 div()
                     .flex()
@@ -841,6 +873,59 @@ impl RootView {
             }
             FILES_DONE.store(true, Ordering::SeqCst);
         });
+    }
+
+    /// Starts an outbound transfer right away.
+    ///
+    /// Used by drag-and-drop: Explorer hands us paths and a target in one
+    /// gesture, so there is no intermediate "picked" state to show.
+    fn send_files_now(
+        &mut self,
+        peer: Peer,
+        files: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_send_name = files
+            .first()
+            .and_then(|path| path.file_name())
+            .map_or_else(|| "文件".to_owned(), |n| n.to_string_lossy().to_string());
+        if !self.service.send(&peer, files) {
+            self.log
+                .push(LogEntry::warn("已有任务正在进行，请稍候再试"));
+        } else {
+            self.log
+                .push(LogEntry::info(format!("正在发送到 {}…", peer.name)));
+        }
+        cx.notify();
+    }
+
+    /// Files dropped on the send box: stage them, and send straight away when
+    /// exactly one device is known (the unambiguous case). With several
+    /// devices the user picks the target by clicking a card.
+    fn handle_drop(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        self.drag_hover = false;
+        let files: Vec<std::path::PathBuf> = paths
+            .iter()
+            .filter(|path| path.is_file())
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            self.log
+                .push(LogEntry::warn("拖入的不是文件（暂不支持文件夹）"));
+            cx.notify();
+            return;
+        }
+        let count = files.len();
+        if self.peers.len() == 1 {
+            let peer = self.peers[0].clone();
+            self.send_files_now(peer, files, cx);
+        } else {
+            self.picked = files;
+            self.log.push(LogEntry::info(format!(
+                "已拖入 {count} 个文件，点击附近设备发送"
+            )));
+            cx.notify();
+        }
     }
 
     /// Sends the picked files to `peer`.
@@ -1095,6 +1180,11 @@ impl RootView {
             .flex_col()
             .gap(px(4.))
             .children(rows)
+            .with_animation(
+                ("log-drawer", self.reveal_epoch),
+                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
             .into_any_element()
     }
 }
@@ -1144,12 +1234,24 @@ impl Render for RootView {
             cx.notify();
         });
 
-        let content = match self.tab {
-            Tab::Share => self.render_share(p, cx),
-            Tab::Clipboard => self.render_clipboard(p, cx),
-            Tab::Account => self.render_account(p, cx),
-            Tab::Settings => self.render_settings(p, cx),
-        };
+        // A short fade on tab change: Fluent pages cross-fade rather than
+        // snapping. The epoch in the animation id restarts it per switch.
+        let content = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h(px(0.))
+            .child(match self.tab {
+                Tab::Share => self.render_share(p, cx),
+                Tab::Clipboard => self.render_clipboard(p, cx),
+                Tab::Account => self.render_account(p, cx),
+                Tab::Settings => self.render_settings(p, cx),
+            })
+            .with_animation(
+                ("page", self.tab_epoch),
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            );
 
         div()
             .size_full()
