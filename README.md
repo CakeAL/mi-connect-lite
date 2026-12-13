@@ -71,7 +71,7 @@
 
 Xiaomi 16 已实测读取最近应用与接力视频。部分情况下手机没有创建子屏，应用打开与自由布局仍在适配中。
 
-开发分工见[跨平台职责表和迁移清单](docs/cross-platform.md)。
+开发分工见[跨平台职责表和迁移清单](docs/cross-platform.md)，macOS 端完整功能速查见 [macOS 功能清单对照表](docs/macos-features.md)。
 
 ## 自定义手机通知订阅名单（JSON）
 
@@ -113,7 +113,7 @@ open target/macos/MiConnectLite.app
 open target/macos/debug/MiConnectLite.app
 
 # 指定架构或版本号打包
-./scripts/build-macos-app.sh --arch arm64 --version 0.1.0
+./scripts/build-macos-app.sh --arch arm64 --version 0.2.0
 
 # 在 Apple Silicon 上使用已安装的 macOS 26 SDK 交叉构建 Intel 版
 ./scripts/build-macos-app.sh --arch x86_64 --sdk /path/to/MacOSX26.sdk --out-dir target/macos/x86_64

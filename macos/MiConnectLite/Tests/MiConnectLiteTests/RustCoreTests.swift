@@ -154,9 +154,9 @@ func githubReleaseDecodesTagAndUrl() throws {
 }
 
 @Test
-func appMetadataDefaultsToVersion010() {
-    #expect(AppMetadata.fallbackVersion == "0.1.0")
-    #expect(AppMetadata.currentVersion == "0.1.0")
+func appMetadataDefaultsToVersion020() {
+    #expect(AppMetadata.fallbackVersion == "0.2.0")
+    #expect(AppMetadata.currentVersion == "0.2.0")
     #expect(AppMetadata.githubRepoURL.absoluteString == "https://github.com/CakeAL/mi-connect-lite")
 }
 
