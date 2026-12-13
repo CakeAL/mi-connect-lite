@@ -776,16 +776,21 @@ public struct PopoverRootView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("妙享桌面")
                         .fontWeight(.semibold)
-                    HStack(spacing: 8) {
-                        Slider(value: $desktopVolume, in: 0...100, step: 1) {
-                            Text("默认音量")
-                        }
+                    HStack(spacing: 14) {
+                        Text("默认音量")
+                            .fixedSize()
+                        Slider(value: Binding(
+                            get: { desktopVolume },
+                            set: { desktopVolume = $0.rounded() }
+                        ), in: 0...100)
+                        .accessibilityLabel("默认音量")
                         .accessibilityValue("\(Int(desktopVolume))%")
                         Text(desktopVolume == 0 ? "静音" : "\(Int(desktopVolume))%")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
-                            .frame(width: 40, alignment: .trailing)
+                            .frame(width: 36, alignment: .trailing)
                     }
+                    .padding(.vertical, 3)
                     .help("仅用于新打开的妙享桌面，不改变手机音量")
                     Toggle("接管三指手势", isOn: $appModel.mirrorGestureTakeoverEnabled)
                     if appModel.mirrorGestureTakeoverEnabled {
