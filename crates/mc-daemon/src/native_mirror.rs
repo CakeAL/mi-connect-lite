@@ -594,6 +594,7 @@ fn run_mirror_with_audio(
                                         prefer_tcp_interleaved: false,
                                         auth_key: None,
                                         preferred_video_size: None,
+                                        emit_raw_ts: false,
                                     };
                                     let mut last_codec = None;
                                     let mut measured_since = Instant::now();
@@ -640,6 +641,7 @@ fn run_mirror_with_audio(
                                         WfdEvent::EncryptionParams { enc_type } => {
                                             eprintln!("<- WFD encryption params: {enc_type}");
                                         }
+                                        WfdEvent::TransportStream(_) => {}
                                     });
                                     match res {
                                         Ok(()) => eprintln!("<- mirror WFD RTSP exited cleanly"),

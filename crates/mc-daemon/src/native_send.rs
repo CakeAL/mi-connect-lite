@@ -879,17 +879,23 @@ pub(crate) fn sync_camera_peer(
     };
     let end = Instant::now() + Duration::from_secs(2);
     while Instant::now() < end {
-        for msg in primary.tick()? {
-            if msg.kind == Some(KIND_ENCRYPTED) {
-                let (env, _) = Envelope::parse(&msg.bytes)?;
-                let plain = decode_kind41_payload(&key, &env.body)?;
-                if plain.first() == Some(&0) {
-                    let packet = mc_proto::pb::decode(&plain[1..])?;
-                    if matches!(mc_proto::pb::varint(&packet, 1), Some(1 | 2)) {
-                        return Ok(primary);
-                    }
-                }
+        let mut iter = primary.tick()?.into_iter();
+        while let Some(msg) = iter.next() {
+            let is_reply_sync = if msg.kind == Some(KIND_ENCRYPTED) {
+                Envelope::parse(&msg.bytes)
+                    .ok()
+                    .and_then(|(env, _)| decode_kind41_payload(&key, &env.body).ok())
+                    .filter(|plain| plain.first() == Some(&0))
+                    .and_then(|plain| mc_proto::pb::decode(&plain[1..]).ok())
+                    .is_some_and(|packet| matches!(mc_proto::pb::varint(&packet, 1), Some(1 | 2)))
+            } else {
+                false
+            };
+            if is_reply_sync {
+                primary.queued.extend(iter);
+                return Ok(primary);
             }
+            primary.queued.push(msg);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1768,8 +1774,10 @@ impl PrimaryClient {
         mut matcher: impl FnMut(&Message) -> Option<T>,
     ) -> Result<T, Box<dyn std::error::Error>> {
         while Instant::now() < deadline {
-            for msg in self.tick()? {
+            let mut iter = self.tick()?.into_iter();
+            while let Some(msg) = iter.next() {
                 if let Some(found) = matcher(&msg) {
+                    self.queued.extend(iter);
                     return Ok(found);
                 }
                 self.queued.push(msg);
