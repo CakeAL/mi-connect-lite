@@ -12,7 +12,7 @@
 //!    delivery (`transNotificationToNearby`) instead of cloud `MiPush`.
 //! 2. After `00150323` `MeshSynced`, the client publishes a `sub` request on
 //!    topic `"notifi_trans"` (`base = [0x00]`, `extend = JSON`):
-//!    No packages are requested explicitly. The phone decides which apps it forwards.
+//!    The phone adds the requested packages to its existing subscriptions. An empty list adds none.
 //! 3. On first subscription, the phone pops up a native confirmation dialog and
 //!    returns `sub_callback` with `code = -2` (`NO_PERMISSION`). Once the user
 //!    approves, a subsequent `sub` returns `code = 1` (`SUCCESS`).
@@ -182,14 +182,14 @@ struct MessageEntity {
 
 /// Encodes a `sub` request (`className = "noti_trans"`, `methodName = "sub"`).
 #[must_use]
-pub fn encode_subscribe_request() -> Vec<u8> {
-    encode_app_list_request("sub")
+pub fn encode_subscribe_request(packages: &[String]) -> Vec<u8> {
+    encode_app_list_request("sub", packages)
 }
 
 /// Encodes an `un_sub` request (`className = "noti_trans"`, `methodName = "un_sub"`).
 #[must_use]
-pub fn encode_unsubscribe_request() -> Vec<u8> {
-    encode_app_list_request("un_sub")
+pub fn encode_unsubscribe_request(packages: &[String]) -> Vec<u8> {
+    encode_app_list_request("un_sub", packages)
 }
 
 /// Encodes a `query` request (`className = "noti_trans"`, `methodName = "query"`).
@@ -234,11 +234,13 @@ pub fn encode_notification_post(msg: &PhoneNotification) -> Vec<u8> {
     serde_json::to_vec(&entity).unwrap_or_default()
 }
 
-// Empty app_list keeps the wire shape without enumerating apps. It does not
-// guarantee that a particular phone interprets this as a wildcard.
-fn encode_app_list_request(method: &str) -> Vec<u8> {
+fn encode_app_list_request(method: &str, packages: &[String]) -> Vec<u8> {
+    let apps = packages
+        .iter()
+        .map(|name| serde_json::json!({"packageName":name}))
+        .collect();
     let mut data = Map::new();
-    data.insert("app_list".to_owned(), Value::Array(Vec::new()));
+    data.insert("app_list".to_owned(), Value::Array(apps));
     let entity = MessageEntity {
         class_name: CLASS_NOTI_TRANS.to_owned(),
         method_name: method.to_owned(),
@@ -436,10 +438,17 @@ mod tests {
 
     #[test]
     fn subscribe_request_matches_milink_message_entity_schema() {
-        for bytes in [encode_subscribe_request(), encode_unsubscribe_request()] {
+        let apps = ["org.example.chat".to_owned()];
+        for bytes in [
+            encode_subscribe_request(&apps),
+            encode_unsubscribe_request(&apps),
+        ] {
             let parsed: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(parsed["className"], "noti_trans");
-            assert_eq!(parsed["data"]["app_list"], serde_json::json!([]));
+            assert_eq!(
+                parsed["data"]["app_list"],
+                serde_json::json!([{"packageName":"org.example.chat"}])
+            );
         }
     }
 
