@@ -1292,9 +1292,21 @@ impl MeshSession {
 }
 
 /// Builds a `00150323` `module_id = 0` `SyncFrame` (`type = 1`, `field 5 = SyncFrame`)
-/// advertising this Mac as an online same-account computer device.
+/// advertising this Mac as an online same-account device.
 pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
-    let dev = encode_trusted_device_info(local_name, bundle);
+    build_mesh_sync_frame_with_options(local_name, bundle, false)
+}
+
+/// Builds a `00150323` `module_id = 0` `SyncFrame` with optional `NotificationTrans`
+/// support. When `notification_sync` is `true`, advertises `TYPE_PAD` (`2`) and
+/// `com.milink.service:NotificationTrans` so `HyperOS` routes lock-screen
+/// notifications over local LAN `00150323` `notifi_trans` instead of cloud push.
+pub(crate) fn build_mesh_sync_frame_with_options(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+    notification_sync: bool,
+) -> Vec<u8> {
+    let dev = encode_trusted_device_info(local_name, bundle, notification_sync);
     let mut sync = mc_proto::pb::Encoder::new();
     sync.varint(1, 1).bytes(2, &dev);
 
@@ -1308,12 +1320,22 @@ pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundl
 }
 
 /// Builds a `00150323` `module_id = 0` `ReplySyncFrame` (`type = 2`, `field 6 = ReplySyncFrame`)
-/// advertising this Mac as an online same-account computer device in the peer's `lyra-net-sync` `DevRepo`.
+/// advertising this Mac as an online same-account device in the peer's `lyra-net-sync` `DevRepo`.
 pub(crate) fn build_mesh_reply_sync_frame(
     local_name: &str,
     bundle: &IdentityCertBundle,
 ) -> Vec<u8> {
-    let dev = encode_trusted_device_info(local_name, bundle);
+    build_mesh_reply_sync_frame_with_options(local_name, bundle, false)
+}
+
+/// Builds a `00150323` `module_id = 0` `ReplySyncFrame` with optional `NotificationTrans`
+/// support.
+pub(crate) fn build_mesh_reply_sync_frame_with_options(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+    notification_sync: bool,
+) -> Vec<u8> {
+    let dev = encode_trusted_device_info(local_name, bundle, notification_sync);
     let mut reply_sync = mc_proto::pb::Encoder::new();
     reply_sync.varint(1, 1).varint(2, 1).bytes(3, &dev);
 
@@ -1327,14 +1349,30 @@ pub(crate) fn build_mesh_reply_sync_frame(
 }
 
 fn encode_service_info(app_name: &str, service_name: &str) -> Vec<u8> {
+    encode_service_info_with_data(app_name, service_name, None)
+}
+
+fn encode_service_info_with_data(
+    app_name: &str,
+    service_name: &str,
+    service_data: Option<&[u8]>,
+) -> Vec<u8> {
     let mut svc = mc_proto::pb::Encoder::new();
     // HyperOS `ServiceInfoFrame`: field 1 = service_name, field 2 = app_name,
-    // registered in DevRepo under key `app_name:service_name`.
-    svc.text(1, service_name).text(2, app_name).varint(4, 1);
+    // field 3 = service_data, field 4 = state (1 = online).
+    svc.text(1, service_name).text(2, app_name);
+    if let Some(data) = service_data {
+        svc.bytes(3, data);
+    }
+    svc.varint(4, 1);
     svc.into_vec()
 }
 
-fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
+fn encode_trusted_device_info(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+    notification_sync: bool,
+) -> Vec<u8> {
     use sha2::{Digest as _, Sha256};
 
     let uid_sha = Sha256::digest(bundle.user_id.as_bytes());
@@ -1345,9 +1383,15 @@ fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> 
     let mut full_did = format!("{:0<64}", bundle.did_short);
     full_did.truncate(64);
 
+    let device_type = if notification_sync {
+        u64::from(mc_proto::discovery::TYPE_PAD)
+    } else {
+        u64::from(TYPE_COMPUTER)
+    };
+
     let mut dev = mc_proto::pb::Encoder::new();
     dev.text(1, local_name)
-        .varint(2, u64::from(TYPE_COMPUTER))
+        .varint(2, device_type)
         .text(3, &full_did)
         .text(4, &uid_hex)
         .varint(10, 1)
@@ -1368,6 +1412,16 @@ fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> 
             14,
             &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),
         );
+    if notification_sync {
+        dev.bytes(
+            14,
+            &encode_service_info_with_data(
+                mc_core::notification::SERVICE_APP_NOTIFICATION_TRANS,
+                mc_core::notification::SERVICE_NAME_NOTIFICATION_TRANS,
+                Some(&mc_core::notification::SERVICE_DATA_NOTIFICATION_TRANS),
+            ),
+        );
+    }
     if let Ok(group_info) = mc_identity::account_pair::build_same_account_trusted_group_info(bundle)
     {
         dev.bytes(15, &group_info);
@@ -2096,6 +2150,8 @@ mod tests {
                 auto_accept: true,
                 clipboard: false,
                 external_clipboard: false,
+                notification_sync: false,
+                notification_packages: Vec::new(),
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -2182,6 +2238,8 @@ mod tests {
                 auto_accept: true,
                 clipboard: true,
                 external_clipboard: false,
+                notification_sync: false,
+                notification_packages: Vec::new(),
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -2326,6 +2384,8 @@ mod tests {
                 auto_accept: true,
                 clipboard: false,
                 external_clipboard: false,
+                notification_sync: false,
+                notification_packages: Vec::new(),
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -2434,6 +2494,8 @@ mod tests {
                 auto_accept: true,
                 clipboard: true,
                 external_clipboard: false,
+                notification_sync: false,
+                notification_packages: Vec::new(),
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -2526,6 +2588,8 @@ mod tests {
                 auto_accept: false,
                 clipboard: false,
                 external_clipboard: false,
+                notification_sync: false,
+                notification_packages: Vec::new(),
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()

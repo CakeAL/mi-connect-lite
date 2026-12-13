@@ -176,6 +176,8 @@ struct ServiceConfigRequest {
     #[serde(default = "default_true")]
     clipboard_enabled: bool,
     #[serde(default)]
+    notification_sync: bool,
+    #[serde(default)]
     external_clipboard: bool,
     #[serde(default = "default_true")]
     use_account: bool,
@@ -593,7 +595,9 @@ fn push_event(
             }
             NativeEvent::ClipboardReceived { .. }
             | NativeEvent::ClipboardSent { .. }
-            | NativeEvent::TrustAuthRequest { .. } => {}
+            | NativeEvent::TrustAuthRequest { .. }
+            | NativeEvent::PhoneNotificationReceived { .. }
+            | NativeEvent::NotificationSyncStateChanged { .. } => {}
         }
     }
     if let Ok(mut queue) = events.lock() {
@@ -686,6 +690,8 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 auto_accept: cfg.auto_accept,
                 clipboard: cfg.clipboard_enabled,
                 external_clipboard: cfg.external_clipboard,
+                notification_sync: cfg.notification_sync && bundle_clone.is_some(),
+                notification_packages: Vec::new(),
                 identity_bundle: bundle_clone,
             };
             let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, &seq_worker, ev);
@@ -1290,6 +1296,28 @@ mod capi {
             service_connect_clipboard_value(handle, raw)
         });
         into_c_char(out)
+    }
+
+    /// Changes notification subscriptions without restarting other services.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_set_notification_sync(
+        handle: *const McServiceHandle,
+        enabled: bool,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(
+                handle,
+                super::ServiceCommand::SetNotificationSync {
+                    enabled,
+                    packages: None,
+                },
+            )
+            .is_ok()
+        })
     }
 
     /// Stops any active outbound clipboard worker thread.
