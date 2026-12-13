@@ -349,6 +349,63 @@ public enum RustCore {
         }
     }
 
+    struct PeerSnapshot: Codable {
+        let peers: [DiscoveredPeer]
+        let lastSeen: [String: Date]
+    }
+
+    struct ProbePlan: Decodable, Sendable {
+        let targets: [String]
+        let hasFallback: Bool
+    }
+
+    private static func peerRequest<Input: Encodable, Output: Decodable>(_ request: Input) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString { try decodeResult(mc_peer_request($0), as: Output.self) }
+    }
+
+    static func rememberedPeers(
+        existing: [DiscoveredPeer], fresh: [DiscoveredPeer], limit: Int?
+    ) throws -> [DiscoveredPeer] {
+        struct Request: Encodable {
+            let operation = "remembered"
+            let existing: [DiscoveredPeer]
+            let fresh: [DiscoveredPeer]
+            let limit: Int?
+        }
+        return try peerRequest(Request(existing: existing, fresh: fresh, limit: limit))
+    }
+
+    static func refreshPeers(
+        snapshot: PeerSnapshot, discovered: [DiscoveredPeer], now: Date, ttl: TimeInterval?
+    ) throws -> PeerSnapshot {
+        struct Request: Encodable {
+            let operation = "refresh"
+            let snapshot: PeerSnapshot
+            let discovered: [DiscoveredPeer]
+            let now: Date
+            let ttl: TimeInterval?
+        }
+        return try peerRequest(Request(snapshot: snapshot, discovered: discovered, now: now, ttl: ttl))
+    }
+
+    static func probePlan(
+        mdns: [DiscoveredPeer], hints: [BleLyraHint], cached: [DiscoveredPeer],
+        localDid: String?, localHash: String?
+    ) throws -> ProbePlan {
+        struct Request: Encodable {
+            let operation = "plan"
+            let mdns: [DiscoveredPeer]
+            let hints: [BleLyraHint]
+            let cached: [DiscoveredPeer]
+            let local_did: String?
+            let local_hash: String?
+        }
+        return try peerRequest(Request(
+            mdns: mdns, hints: hints, cached: cached, local_did: localDid, local_hash: localHash
+        ))
+    }
+
     static func parseFC66(_ data: Data) -> BleLyraHint? {
         data.withUnsafeBytes { bytes in
             guard let result = mc_ble_parse_fc66(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)

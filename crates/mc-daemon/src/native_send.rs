@@ -85,24 +85,8 @@ pub struct SendReport {
     pub total_bytes: u64,
 }
 
-/// A nearby Lyra device discovered via `_lyra-mdns._udp`, BLE `FC66`, or direct probe.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DiscoveredPeer {
-    /// Peer short device ID.
-    pub did: String,
-    /// Human-readable device model or advertised name.
-    pub name: String,
-    /// Peer IPv4 address.
-    pub ip: String,
-    /// Peer UDP/KCP link port from the mDNS `AppData` advert.
-    pub port: u16,
-    /// Four-hex-character account hash advertised by the peer.
-    pub uid_hash_hex: String,
-    /// Whether `uid_hash_hex` matches the local Xiaomi account hash.
-    pub same_account: bool,
-}
-
-const MAX_CACHED_PEERS: usize = 8;
+pub use mc_core::peers::DiscoveredPeer;
+use mc_core::peers::{remembered, sort_peers};
 
 /// Returns the shared peer cache path (`~/.config/mcl/peers.json`).
 #[must_use]
@@ -110,28 +94,6 @@ pub fn default_peer_cache_path() -> PathBuf {
     crate::config::Config::default_path()
         .parent()
         .map_or_else(|| PathBuf::from("peers.json"), |dir| dir.join("peers.json"))
-}
-
-fn normalize_cached_peers(peers: Vec<DiscoveredPeer>) -> Vec<DiscoveredPeer> {
-    let mut seen_dids = Vec::new();
-    let mut normalized = Vec::new();
-    for peer in peers {
-        if peer.did.trim().is_empty() || peer.ip.trim().is_empty() || peer.port == 0 {
-            continue;
-        }
-        if seen_dids
-            .iter()
-            .any(|seen: &String| seen.eq_ignore_ascii_case(&peer.did))
-        {
-            continue;
-        }
-        seen_dids.push(peer.did.clone());
-        normalized.push(peer);
-        if normalized.len() >= MAX_CACHED_PEERS {
-            break;
-        }
-    }
-    normalized
 }
 
 /// Loads cached peers from `path`, returning an empty list if missing or invalid.
@@ -143,14 +105,12 @@ pub fn load_cached_peers(path: &Path) -> Vec<DiscoveredPeer> {
     let Ok(peers) = serde_json::from_slice::<Vec<DiscoveredPeer>>(&bytes) else {
         return Vec::new();
     };
-    normalize_cached_peers(peers)
+    remembered(peers, Vec::new(), None)
 }
 
 /// Merges `fresh` peers ahead of any existing entries at `path` and atomically writes `peers.json`.
 pub fn save_cached_peers(path: &Path, fresh: &[DiscoveredPeer]) -> io::Result<()> {
-    let mut merged = fresh.to_vec();
-    merged.extend(load_cached_peers(path));
-    let normalized = normalize_cached_peers(merged);
+    let normalized = remembered(load_cached_peers(path), fresh.to_vec(), None);
     let payload = serde_json::to_vec_pretty(&normalized).map_err(io::Error::other)?;
     let parent = path
         .parent()
@@ -222,13 +182,7 @@ pub fn discover_peers(
         });
     }
 
-    peers.sort_by(|left, right| {
-        right
-            .same_account
-            .cmp(&left.same_account)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.did.cmp(&right.did))
-    });
+    sort_peers(&mut peers);
     Ok(peers)
 }
 
