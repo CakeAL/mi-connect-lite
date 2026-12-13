@@ -593,6 +593,7 @@ fn run_mirror_with_audio(
                                         connect_timeout: Duration::from_secs(5),
                                         prefer_tcp_interleaved: false,
                                         auth_key: None,
+                                        preferred_video_size: None,
                                     };
                                     let mut last_codec = None;
                                     let mut measured_since = Instant::now();

@@ -70,6 +70,8 @@ enum ServiceKind {
     Clipboard,
     Mesh,
     TrustService,
+    CameraP2p,
+    DistributedHardware,
 }
 
 #[derive(Clone, Copy)]
@@ -906,6 +908,7 @@ struct ChannelSocket {
     received_files: Vec<ReceivedFile>,
     completed_tasks: usize,
     trust_session: Option<TrustChannelSession>,
+    hardware_inbox: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl ChannelSocket {
@@ -1123,6 +1126,13 @@ impl ChannelSocket {
                         trust_state,
                         on_event,
                     )?;
+                } else if self.service_kind == ServiceKind::CameraP2p {
+                    // Phone uses `com.milink.service:cameraP2P` as an auxiliary peer-ready
+                    // channel before starting the WFD RTSP video stream.
+                } else if self.service_kind == ServiceKind::DistributedHardware {
+                    if self.hardware_inbox.len() < 64 {
+                        self.hardware_inbox.push_back(express_bytes);
+                    }
                 } else {
                     self.handle_express_control(peer, now, &express_bytes, on_event)?;
                 }
@@ -1141,6 +1151,12 @@ impl ChannelSocket {
                         trust_state,
                         on_event,
                     )?;
+                } else if self.service_kind == ServiceKind::CameraP2p {
+                    // Auxiliary cameraP2P message; media flows over WFD RTSP.
+                } else if self.service_kind == ServiceKind::DistributedHardware {
+                    if self.hardware_inbox.len() < 64 {
+                        self.hardware_inbox.push_back(payload);
+                    }
                 } else if message_type == CLIP_MESSAGE_TYPE
                     && let Some(bridge) = clipboard
                 {
@@ -2305,7 +2321,9 @@ impl Link {
                             ServiceKind::Clipboard | ServiceKind::Mesh => {
                                 cb(crate::NativeEvent::ClipboardFailed { error });
                             }
-                            ServiceKind::TrustService => {}
+                            ServiceKind::TrustService
+                            | ServiceKind::CameraP2p
+                            | ServiceKind::DistributedHardware => {}
                         }
                     }
                 }
@@ -2433,6 +2451,16 @@ impl MirrorPrimaryBridge {
             self.session
                 .poll_channel_socket(now, &mut self.trust_state, clipboard, Some(on_event));
         Ok(())
+    }
+
+    pub(crate) fn drain_hardware_payloads(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for ch in &mut self.session.channel_sockets {
+            if ch.service_kind == ServiceKind::DistributedHardware {
+                out.extend(ch.hardware_inbox.drain(..));
+            }
+        }
+        out
     }
 
     pub(crate) fn send_disconnect(&mut self, tx: u64) -> Result<(), Box<dyn std::error::Error>> {
@@ -2618,6 +2646,7 @@ fn open_channel_socket(
         received_files: Vec::new(),
         completed_tasks: 0,
         trust_session,
+        hardware_inbox: std::collections::VecDeque::new(),
     };
     Ok((channel, packet))
 }
@@ -2656,6 +2685,12 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
     }
     if raw == mc_mirror::wire::SERVICE_TRUST_SERVICE {
         return Some(ServiceKind::TrustService);
+    }
+    if raw == "com.milink.service:cameraP2P" {
+        return Some(ServiceKind::CameraP2p);
+    }
+    if raw == "com.milink.service:distributedHardware" {
+        return Some(ServiceKind::DistributedHardware);
     }
     if ServiceName::parse(raw).is_some_and(|name| {
         matches!(name.app(), AppId::HyperConnect | AppId::MiShareConnectivity)
