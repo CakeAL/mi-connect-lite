@@ -1979,7 +1979,8 @@ impl Link {
                     &frame.account_pair
                 {
                     let (record_key, peer_did) = initiator.finish(session_proof)?;
-                    self.peer_did.clone_from(&peer_did);
+                    // The certificate subject can carry a 43-character account identifier.
+                    // Keep the Hello short DID for discovery and window routing.
                     println!(
                         "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
                     );
@@ -2059,7 +2060,7 @@ impl Link {
                         peer_seq,
                         mc_seq: 1,
                         key,
-                        account_peer: Some(mc_proto::did::DidLong::parse(&self.peer_did)?.short()),
+                        account_peer: DidShort::parse(&self.peer_did).ok(),
                         synced: true,
                     });
                     if let Some(cb) = on_event {
@@ -2510,9 +2511,7 @@ impl Link {
                         );
                         (
                             OfferStage::Protected {
-                                account_peer: Some(
-                                    mc_proto::did::DidLong::parse(&peer_did)?.short(),
-                                ),
+                                account_peer: DidShort::parse(&self.peer_did).ok(),
                                 transaction,
                                 peer_seq,
                                 service,
@@ -4102,7 +4101,15 @@ mod tests {
         fn test_bundle(user_id: &str, did_text: &str) -> IdentityCertBundle {
             let key = DeviceKey::generate();
             let did = DidLong::parse(did_text).unwrap();
-            let cn = cert3_subject_cn(&did, user_id, 14);
+            let cn = if did_text == "PhnNotif" {
+                use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+                use sha2::{Digest as _, Sha256};
+                let subject = URL_SAFE_NO_PAD.encode([42; 32]);
+                let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{subject}{user_id}")));
+                format!("lyra.{hash}.{subject}.1")
+            } else {
+                cert3_subject_cn(&did, user_id, 14)
+            };
             let der = build_ecdsa_p256_csr_der(&key, &cn).unwrap();
             let cert_pem = der_to_pem(&der, "CERTIFICATE");
             let mut private_key_hex = String::with_capacity(64);
