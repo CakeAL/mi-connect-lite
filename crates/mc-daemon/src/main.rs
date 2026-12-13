@@ -2241,7 +2241,9 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             peer,
             bundle,
             flag_value(args, "--hardware").as_deref(),
-            flag_value(args, "--lens").as_deref(),
+            flag_value(args, "--lens")
+                .as_deref()
+                .map(mc_daemon::native_camera::Lens::Facing),
         )?;
         println!("camera capabilities: {result}");
         return Ok(());
