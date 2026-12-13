@@ -655,4 +655,22 @@ func cameraStreamEventsAndReportsDecodeCleanly() throws {
     """#.utf8)
     let localEvent = try JSONDecoder().decode(CameraStreamEvent.self, from: localStreamJson)
     #expect(localEvent == .localStreamChanged(url: "http://127.0.0.1:51234/camera.ts"))
+
+    let orientationJson = Data(#"""
+    {"kind":"orientation_changed","degrees":0,"presentation":{"portrait":true,"rotationDegrees":0,"aspectWidth":9,"aspectHeight":16,"cropToFill":true,"cropRect":{"x":656,"y":0,"width":608,"height":1080},"deviceOrientation":0,"mode":"auto"}}
+    """#.utf8)
+    let orientationEvent = try JSONDecoder().decode(CameraStreamEvent.self, from: orientationJson)
+    #expect(orientationEvent == .orientationChanged(
+        degrees: 0,
+        presentation: CameraPresentation(
+            portrait: true,
+            rotationDegrees: 0,
+            aspectWidth: 9,
+            aspectHeight: 16,
+            cropToFill: true,
+            cropRect: CameraCropRect(x: 656, y: 0, width: 608, height: 1080),
+            deviceOrientation: 0,
+            mode: .auto
+        )
+    ))
 }

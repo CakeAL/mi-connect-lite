@@ -608,13 +608,83 @@ public struct PhoneLens: Decodable, Sendable, Equatable {
         default: "镜头 \(cameraId)"
         }
     }
+
+    public var shortTitle: String {
+        switch facing {
+        case "front": "前置"
+        case "back": "后置"
+        default: "镜头 \(cameraId)"
+        }
+    }
+}
+
+public enum CameraOrientationMode: String, Decodable, Sendable, Equatable {
+    case auto
+    case portrait
+    case landscape
+}
+
+public struct CameraCropRect: Decodable, Sendable, Equatable {
+    public let x: UInt32
+    public let y: UInt32
+    public let width: UInt32
+    public let height: UInt32
+
+    public init(x: UInt32, y: UInt32, width: UInt32, height: UInt32) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct CameraPresentation: Decodable, Sendable, Equatable {
+    public let portrait: Bool
+    public let rotationDegrees: UInt16
+    public let aspectWidth: UInt32
+    public let aspectHeight: UInt32
+    public let cropToFill: Bool
+    public let cropRect: CameraCropRect?
+    public let deviceOrientation: UInt16?
+    public let mode: CameraOrientationMode
+
+    public init(
+        portrait: Bool,
+        rotationDegrees: UInt16 = 0,
+        aspectWidth: UInt32,
+        aspectHeight: UInt32,
+        cropToFill: Bool = false,
+        cropRect: CameraCropRect? = nil,
+        deviceOrientation: UInt16? = nil,
+        mode: CameraOrientationMode = .auto
+    ) {
+        self.portrait = portrait
+        self.rotationDegrees = rotationDegrees
+        self.aspectWidth = aspectWidth
+        self.aspectHeight = aspectHeight
+        self.cropToFill = cropToFill
+        self.cropRect = cropRect
+        self.deviceOrientation = deviceOrientation
+        self.mode = mode
+    }
+
+    public static let defaultLandscape = CameraPresentation(
+        portrait: false,
+        rotationDegrees: 0,
+        aspectWidth: 16,
+        aspectHeight: 9,
+        cropToFill: false,
+        cropRect: nil,
+        deviceOrientation: nil,
+        mode: .auto
+    )
 }
 
 public enum CameraStreamEvent: Decodable, Sendable, Equatable {
     case connecting
     case streaming(cameraId: UInt32, facing: String, width: UInt32, height: UInt32, lenses: [PhoneLens])
     case localStreamChanged(url: String?)
-    case orientationChanged(degrees: Int64)
+    case orientationChanged(degrees: Int64, presentation: CameraPresentation)
     case stopped(reason: String)
     case error(message: String)
 
@@ -627,6 +697,7 @@ public enum CameraStreamEvent: Decodable, Sendable, Equatable {
         case lenses
         case url
         case degrees
+        case presentation
         case reason
         case message
     }
@@ -648,7 +719,20 @@ public enum CameraStreamEvent: Decodable, Sendable, Equatable {
         case "local_stream_changed":
             self = .localStreamChanged(url: try container.decodeIfPresent(String.self, forKey: .url))
         case "orientation_changed":
-            self = .orientationChanged(degrees: try container.decode(Int64.self, forKey: .degrees))
+            let degrees = try container.decode(Int64.self, forKey: .degrees)
+            let fallbackPortrait = (degrees == 0 || degrees == 180)
+            let presentation = try container.decodeIfPresent(CameraPresentation.self, forKey: .presentation)
+                ?? CameraPresentation(
+                    portrait: fallbackPortrait,
+                    rotationDegrees: 0,
+                    aspectWidth: fallbackPortrait ? 9 : 16,
+                    aspectHeight: fallbackPortrait ? 16 : 9,
+                    cropToFill: fallbackPortrait,
+                    cropRect: nil,
+                    deviceOrientation: UInt16(exactly: ((degrees % 360) + 360) % 360),
+                    mode: .auto
+                )
+            self = .orientationChanged(degrees: degrees, presentation: presentation)
         case "stopped":
             self = .stopped(reason: try container.decode(String.self, forKey: .reason))
         case "error":
@@ -1115,6 +1199,32 @@ public final class ManagedCameraSession: @unchecked Sendable {
         lock.withLock {
             guard let handle else { return false }
             return mc_camera_set_local_stream(handle, enabled)
+        }
+    }
+
+    @discardableResult
+    public func setOrientationMode(_ mode: CameraOrientationMode) -> Bool {
+        lock.withLock {
+            guard let handle else { return false }
+            return mode.rawValue.withCString { cStr in
+                mc_camera_set_orientation_mode(handle, cStr)
+            }
+        }
+    }
+
+    @discardableResult
+    public func rotateClockwise() -> Bool {
+        lock.withLock {
+            guard let handle else { return false }
+            return mc_camera_rotate_clockwise(handle)
+        }
+    }
+
+    @discardableResult
+    public func resetRotation() -> Bool {
+        lock.withLock {
+            guard let handle else { return false }
+            return mc_camera_reset_rotation(handle)
         }
     }
 
