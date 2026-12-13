@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use mc_daemon::NativeEvent;
+use mc_daemon::native_send;
 use mc_daemon::receive_probe::{self, OfferMode, ReceiveOptions};
 use mc_proto::did::DidShort;
 
@@ -40,8 +41,6 @@ pub enum ServiceEvent {
     PeerConnected {
         /// Peer short device id.
         did: String,
-        /// Peer socket address (`ip:port`).
-        addr: String,
         /// Whether the peer shares the signed-in Xiaomi account.
         same_account: bool,
     },
@@ -50,8 +49,39 @@ pub enum ServiceEvent {
         /// Peer short device id.
         did: String,
     },
+    /// A fresh round of mDNS discovery finished.
+    PeersDiscovered {
+        /// Nearby devices, same-account peers first.
+        peers: Vec<Discovered>,
+    },
+    /// A send to a phone finished.
+    SendFinished {
+        /// Files delivered.
+        files: usize,
+        /// Total bytes delivered.
+        bytes: u64,
+        /// Peer it went to, for the history row.
+        peer: String,
+    },
+    /// A send to a phone failed.
+    SendFailed(String),
     /// Free-form log line.
     Log(String),
+}
+
+/// A nearby device as discovery reports it.
+#[derive(Debug, Clone)]
+pub struct Discovered {
+    /// Short device id.
+    pub did: String,
+    /// Advertised model or name (e.g. `Xiaomi 16`).
+    pub name: String,
+    /// Peer IPv4 address.
+    pub ip: String,
+    /// UDP/KCP link port.
+    pub port: u16,
+    /// Whether the peer shares the signed-in Xiaomi account.
+    pub same_account: bool,
 }
 
 /// Owns the receiver worker thread and the event queue it feeds.
@@ -60,6 +90,13 @@ pub struct Service {
     join: Option<JoinHandle<()>>,
     events: Arc<Mutex<Vec<ServiceEvent>>>,
     running: bool,
+    /// The device id and account hash the receiver last advertised with.
+    identity: (Option<DidShort>, String),
+    /// Display name to report to the phone on a send.
+    name: String,
+    /// Set while a discovery round or a send is running, so the UI can
+    /// refuse to stack a second one on top.
+    busy: Arc<AtomicBool>,
 }
 
 impl Service {
@@ -71,6 +108,9 @@ impl Service {
             join: None,
             events: Arc::new(Mutex::new(Vec::new())),
             running: false,
+            identity: (None, String::new()),
+            name: String::new(),
+            busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -105,6 +145,8 @@ impl Service {
         let worker_stop = Arc::clone(&stop);
         let events = Arc::clone(&self.events);
         let advertised = name.to_owned();
+        self.identity = (Some(identity), String::new());
+        self.name = name.to_owned();
 
         let inbox_dir = inbox;
         let join = thread::Builder::new()
@@ -174,6 +216,136 @@ impl Service {
         self.running = false;
     }
 
+    /// Asks the receiver which account hash it is advertising with.
+    ///
+    /// `receive_probe` prints it but does not surface it through events, so
+    /// the shell reads it back from the bundle the same way `start` does.
+    fn account_hash(&self) -> String {
+        mc_identity::cloud_cert::IdentityCertBundle::load(
+            &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
+        )
+        .map(|bundle| bundle.uid_hash_hex)
+        .unwrap_or_else(|_| "0000".to_owned())
+    }
+
+    /// Runs one round of mDNS discovery and reports the result through the
+    /// event queue (`PeersDiscovered`).
+    ///
+    /// Discovery needs the device id, so it is a no-op while the receiver is
+    /// stopped. Refuses to start when another round is already running.
+    pub fn discover(&mut self) -> bool {
+        let Some((Some(identity), _)) = Some(self.identity.clone()) else {
+            return false;
+        };
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let events = Arc::clone(&self.events);
+        let busy = Arc::clone(&self.busy);
+        let account = self.account_hash();
+        let spawned = thread::Builder::new()
+            .name("mcl-discover".to_owned())
+            .spawn(move || {
+                let non_zero =
+                    (!account.is_empty() && account != "0000").then_some(account.as_str());
+                let result = native_send::discover_peers(
+                    identity,
+                    non_zero,
+                    std::time::Duration::from_secs(3),
+                );
+                let peers = result.unwrap_or_else(|error| {
+                    if let Ok(mut queue) = events.lock() {
+                        queue.push(ServiceEvent::Log(format!("发现设备失败：{error}")));
+                    }
+                    Vec::new()
+                });
+                let discovered: Vec<Discovered> = peers
+                    .into_iter()
+                    .map(|peer| Discovered {
+                        did: peer.did,
+                        name: peer.name,
+                        ip: peer.ip,
+                        port: peer.port,
+                        same_account: peer.same_account,
+                    })
+                    .collect();
+                if let Ok(mut queue) = events.lock() {
+                    queue.push(ServiceEvent::PeersDiscovered { peers: discovered });
+                }
+                busy.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Sends files to a discovered phone.
+    ///
+    /// The transfer runs on its own thread and reports `SendFinished` or
+    /// `SendFailed`. Refuses to start while another job holds the busy flag.
+    pub fn send(&mut self, peer: &Discovered, files: Vec<PathBuf>) -> bool {
+        let Some(identity) = self.identity.0 else {
+            return false;
+        };
+        if files.is_empty() {
+            return false;
+        }
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let events = Arc::clone(&self.events);
+        let busy = Arc::clone(&self.busy);
+        let bundle = mc_identity::cloud_cert::IdentityCertBundle::load(
+            &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
+        )
+        .ok();
+        let name = self.name.clone();
+        let peer_name = peer.name.clone();
+        let Ok(addr) = format!("{}:{}", peer.ip, peer.port).parse() else {
+            self.busy.store(false, Ordering::SeqCst);
+            return false;
+        };
+        let spawned = thread::Builder::new()
+            .name("mcl-native-send".to_owned())
+            .spawn(move || {
+                let options = native_send::SendOptions {
+                    identity,
+                    name,
+                    peer: addr,
+                    files,
+                    timeout: std::time::Duration::from_secs(120),
+                    identity_bundle: bundle,
+                };
+                let outcome = native_send::send_files(&options);
+                if let Ok(mut queue) = events.lock() {
+                    match outcome {
+                        Ok(report) => queue.push(ServiceEvent::SendFinished {
+                            files: report.files_sent,
+                            bytes: report.total_bytes,
+                            peer: peer_name,
+                        }),
+                        Err(error) => queue.push(ServiceEvent::SendFailed(format!(
+                            "发送到 {peer_name} 失败：{error}"
+                        ))),
+                    }
+                }
+                busy.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Whether a discovery round or a send is running.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
     /// Takes every queued event.
     #[must_use]
     pub fn drain(&self) -> Vec<ServiceEvent> {
@@ -205,12 +377,10 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         },
         NativeEvent::PeerConnected {
             peer_did,
-            peer_addr,
             same_account,
             ..
         } => ServiceEvent::PeerConnected {
             did: peer_did,
-            addr: peer_addr,
             same_account,
         },
         NativeEvent::PeerDisconnected { peer_did } => {
