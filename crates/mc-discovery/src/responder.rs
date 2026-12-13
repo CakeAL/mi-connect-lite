@@ -139,7 +139,12 @@ impl Responder {
 
     /// Sends TTL-zero records when the advertised listener shuts down.
     pub fn withdraw(&self) -> io::Result<()> {
-        self.multicast_records(0)
+        self.multicast_records(0)?;
+        // On macOS closing immediately after the multicast goodbye can block
+        // close(2) for a second. Let the stack dispatch the final datagrams.
+        #[cfg(target_os = "macos")]
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(())
     }
 
     fn multicast_records(&self, ttl: u32) -> io::Result<()> {
