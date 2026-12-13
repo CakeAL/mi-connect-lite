@@ -725,6 +725,15 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    public func bringToFront() {
+        guard !closing else { return }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     public func close() {
         guard !closing else { return }
         closing = true

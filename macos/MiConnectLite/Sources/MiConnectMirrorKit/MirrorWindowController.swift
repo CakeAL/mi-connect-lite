@@ -770,11 +770,26 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     public func bringToFront() {
         guard let window, !isClosing else { return }
         if applicationOnly {
-            appWindow?.bringToFront()
-            picker?.makeKeyAndOrderFront(nil)
+            if let appWindow {
+                appWindow.bringToFront()
+            }
+            if let picker {
+                if picker.isMiniaturized {
+                    picker.deminiaturize(nil)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                picker.makeKeyAndOrderFront(nil)
+            }
+            if let connectionPanel {
+                NSApp.activate(ignoringOtherApps: true)
+                connectionPanel.makeKeyAndOrderFront(nil)
+            }
             return
         }
         NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         if !isPinned {
             window.level = .floating
         }
