@@ -2038,7 +2038,6 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         clipboard,
         external_clipboard: false,
         notification_sync: false,
-        notification_packages: Vec::new(),
         identity_bundle: None,
     })
 }
@@ -2100,7 +2099,6 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         clipboard,
         external_clipboard: false,
         notification_sync,
-        notification_packages: Vec::new(),
         identity_bundle,
     };
     if let Some(target) = connect_peer {

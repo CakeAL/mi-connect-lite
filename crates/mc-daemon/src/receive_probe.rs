@@ -19,8 +19,7 @@ use mc_clipboard::pasteboard::{MacPasteboard, NoopPasteboard, Pasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_core::notification::{
     InboundNotifTrans, NotificationDeduplicator, NotificationSyncState, TOPIC_NOTIFI_TRANS,
-    decode_inbound as decode_notif_trans, default_subscribed_packages, encode_subscribe_request,
-    encode_unsubscribe_request,
+    decode_inbound as decode_notif_trans, encode_subscribe_request, encode_unsubscribe_request,
 };
 use mc_discovery::responder::Responder;
 use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
@@ -189,9 +188,6 @@ pub struct ReceiveOptions<'a> {
     /// Whether to advertise `com.milink.service:NotificationTrans` and subscribe
     /// to lock-screen phone notifications over `00150323` `notifi_trans`.
     pub notification_sync: bool,
-    /// Optional explicit Android package names to subscribe to (defaults to
-    /// [`mc_core::notification::default_subscribed_packages`] when empty).
-    pub notification_packages: Vec<String>,
     /// Optional Xiaomi-signed certificate bundle enabling `00 41 0e` advertising
     /// and same-account `AccountPairHandshake` (`trust_level = 10`).
     pub identity_bundle: Option<IdentityCertBundle>,
@@ -230,8 +226,6 @@ pub enum ServiceCommand {
     SetNotificationSync {
         /// Whether lock-screen notification sync should be active.
         enabled: bool,
-        /// Optional override for subscribed Android package names.
-        packages: Option<Vec<String>>,
     },
 }
 
@@ -241,7 +235,6 @@ const NOTIFY_MAX_RETRIES: u8 = 15;
 
 struct NotificationRuntimeState {
     enabled: bool,
-    packages: Vec<String>,
     state: NotificationSyncState,
     dedup: NotificationDeduplicator,
     next_subscribe_at: Option<Instant>,
@@ -249,12 +242,7 @@ struct NotificationRuntimeState {
 }
 
 impl NotificationRuntimeState {
-    fn new(enabled: bool, packages: &[String]) -> Self {
-        let resolved = if packages.is_empty() {
-            default_subscribed_packages()
-        } else {
-            packages.to_vec()
-        };
+    fn new(enabled: bool) -> Self {
         let state = if enabled {
             NotificationSyncState::WaitingMesh
         } else {
@@ -262,7 +250,6 @@ impl NotificationRuntimeState {
         };
         Self {
             enabled,
-            packages: resolved,
             state,
             dedup: NotificationDeduplicator::default(),
             next_subscribe_at: None,
@@ -590,16 +577,9 @@ fn process_command<P: Pasteboard>(
                 error_code,
             );
         }
-        ServiceCommand::SetNotificationSync { enabled, packages } => {
-            if let Some(pkgs) = packages {
-                notif_state.packages = if pkgs.is_empty() {
-                    default_subscribed_packages()
-                } else {
-                    pkgs
-                };
-            }
+        ServiceCommand::SetNotificationSync { enabled } => {
             for mesh in links.values_mut().filter_map(|link| link.mesh.as_mut()) {
-                mesh.subscribed_apps.clear();
+                mesh.notifications_denied = false;
             }
             notif_state.enabled = enabled;
             if enabled {
@@ -634,7 +614,7 @@ fn process_command<P: Pasteboard>(
                     notif_state.emit_state("", on_event);
                 }
             } else {
-                let unsub = encode_unsubscribe_request(&notif_state.packages);
+                let unsub = encode_unsubscribe_request();
                 for session in links.values_mut() {
                     if session
                         .mesh
@@ -790,8 +770,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
             .as_ref()
             .map_or_else(String::new, |b| b.user_id.clone()),
     );
-    let mut notif_state =
-        NotificationRuntimeState::new(options.notification_sync, &options.notification_packages);
+    let mut notif_state = NotificationRuntimeState::new(options.notification_sync);
     notif_state.emit_state("", on_event);
     let mut summary = LoopSummary::default();
     let mut buffer = [0; 4096];
@@ -864,7 +843,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                 notif_state.emit_state("", on_event);
                 continue;
             }
-            let sub_payload = encode_subscribe_request(&notif_state.packages);
+            let sub_payload = encode_subscribe_request();
             let mut sent_peer = None;
             for session in links.values_mut() {
                 if session
@@ -877,8 +856,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                 {
                     sent_peer = Some(session.peer_did.clone());
                     println!(
-                        "-> mesh 00150323 sent notifi_trans sub ({} packages) to {}",
-                        notif_state.packages.len(),
+                        "-> mesh 00150323 sent notifi_trans sub to {}",
                         session.peer_did
                     );
                 }
@@ -1090,7 +1068,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
 }
 
 struct MeshChannel {
-    subscribed_apps: Vec<String>,
+    notifications_denied: bool,
     account_peer: Option<DidShort>,
     peer_seq: u8,
     mc_seq: u8,
@@ -2056,7 +2034,7 @@ impl Link {
                         );
                     }
                     self.mesh = Some(MeshChannel {
-                        subscribed_apps: Vec::new(),
+                        notifications_denied: false,
                         peer_seq,
                         mc_seq: 1,
                         key,
@@ -2248,7 +2226,7 @@ impl Link {
                             {
                                 match decode_notif_trans(&item.extend) {
                                     Ok(InboundNotifTrans::Notification(msg)) => {
-                                        if mesh.subscribed_apps.contains(&msg.package_name)
+                                        if !mesh.notifications_denied
                                             && (msg.sender_device_id.is_empty()
                                                 || msg.sender_device_id == account_peer.to_text())
                                             && (msg.target_device_id.is_empty()
@@ -2288,18 +2266,8 @@ impl Link {
                                             "<= notifi_trans sub_callback from {}: code={code} -> {next:?}",
                                             self.peer_did
                                         );
-                                        mesh.subscribed_apps = if matches!(
-                                            next,
-                                            NotificationSyncState::Active { .. }
-                                        ) {
-                                            notif_state.packages.iter().filter(|package| {
-                                                results.is_empty() || results.iter().any(|result| {
-                                                    result.package_name == **package && result.result_code == mc_core::notification::APP_RESULT_SUCCESS
-                                                })
-                                            }).cloned().collect()
-                                        } else {
-                                            Vec::new()
-                                        };
+                                        mesh.notifications_denied =
+                                            !matches!(next, NotificationSyncState::Active { .. });
                                         notif_state.state = next;
                                         match &notif_state.state {
                                             NotificationSyncState::Active { .. }
@@ -2655,7 +2623,7 @@ impl Link {
                     ProtectedFrame::Accepted if service == ServiceKind::Mesh => {
                         println!("<- mesh 00150323 logical channel ready (peer_seq={peer_seq})");
                         self.mesh = Some(MeshChannel {
-                            subscribed_apps: Vec::new(),
+                            notifications_denied: false,
                             peer_seq,
                             mc_seq: 1,
                             key,
@@ -2848,7 +2816,7 @@ impl MirrorPrimaryBridge {
         }
 
         let mut clipboard: Option<&mut ClipboardBridge<NoopPasteboard>> = None;
-        let mut notif_state = NotificationRuntimeState::new(false, &[]);
+        let mut notif_state = NotificationRuntimeState::new(false);
         for message in std::mem::take(&mut self.pending_messages) {
             self.session.last_seen = Instant::now();
             let _ = self.session.handle_message(
@@ -3292,7 +3260,7 @@ mod tests {
                 match mac_sock.recv_from(&mut buf) {
                     Ok((n, _)) => {
                         let incoming = link.endpoint.receive(&buf[..n], *now).unwrap();
-                        let mut notif_state = NotificationRuntimeState::new(false, &[]);
+                        let mut notif_state = NotificationRuntimeState::new(false);
                         for msg in incoming {
                             link.handle_message::<MacPasteboard>(
                                 &mac_sock,
@@ -3649,7 +3617,7 @@ mod tests {
 
         let mut pump = |payload: &[u8], now: &mut u32| -> Vec<Message> {
             *now += 10;
-            let mut notif_state = NotificationRuntimeState::new(false, &[]);
+            let mut notif_state = NotificationRuntimeState::new(false);
             for dgram in phone_ep.send_datagrams(payload, *now).unwrap() {
                 for msg in link.endpoint.receive(&dgram, *now).unwrap() {
                     link.handle_message::<MacPasteboard>(
@@ -3849,7 +3817,6 @@ mod tests {
                 clipboard: true,
                 external_clipboard: true,
                 notification_sync: false,
-                notification_packages: Vec::new(),
                 identity_bundle: Some(mac_bundle),
             };
             let mut bridge =
@@ -4165,7 +4132,6 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: true,
-                notification_packages: vec!["com.tencent.mm".to_owned()],
                 identity_bundle: Some(mac_bundle),
             };
 
@@ -4362,10 +4328,7 @@ mod tests {
         let sub_json: serde_json::Value = serde_json::from_slice(&items[0].extend).unwrap();
         assert_eq!(sub_json["className"], "noti_trans");
         assert_eq!(sub_json["methodName"], "sub");
-        assert_eq!(
-            sub_json["data"]["app_list"][0]["packageName"],
-            "com.tencent.mm"
-        );
+        assert_eq!(sub_json["data"]["app_list"], serde_json::json!([]));
 
         let sub_cb = br#"{"className":"sub_callback","methodName":"sub_callback","data":{"code":1,"result":[{"appInfo":{"packageName":"com.tencent.mm"},"resultCode":1,"reason":""}]}}"#;
         let pending =
@@ -4394,14 +4357,15 @@ mod tests {
         post.title = "wrong sender".into();
         let wrong_sender = encode_notification_post(&post);
         post.sender_device_id = phone_did.to_text();
-        post.package_name = "com.example.unsubscribed".into();
-        let wrong_package = encode_notification_post(&post);
+        post.package_name = "org.example.unlisted".into();
+        post.title = "Other app".into();
+        let other_package = encode_notification_post(&post);
         for (seq, post) in [
             (1, pending.to_vec()),
             (2, before_approval),
             (3, sub_cb.to_vec()),
             (4, wrong_sender),
-            (5, wrong_package),
+            (5, other_package),
             (6, valid.clone()),
             (7, valid),
         ] {
@@ -4437,7 +4401,7 @@ mod tests {
                         content,
                         ..
                     } if package_name == "com.tencent.mm"
-                        && app_name == "微信"
+                        && app_name == "com.tencent.mm"
                         && title == "Alice"
                         && content == "锁屏消息测试"
                 )
@@ -4458,9 +4422,16 @@ mod tests {
         assert!(captured.iter().any(|ev| matches!(ev,
             crate::NativeEvent::NotificationSyncStateChanged {state, ..} if state == "awaiting_phone_permission"
         )));
-        assert_eq!(notif_events.len(), 1, "expected deduplicated notification");
+        assert_eq!(
+            notif_events.len(),
+            2,
+            "expected both apps without duplicates"
+        );
         assert!(
-            matches!(notif_events[0], crate::NativeEvent::PhoneNotificationReceived {peer_did, title, ..} if peer_did == &phone_did.to_text() && title == "Alice")
+            matches!(notif_events[0], crate::NativeEvent::PhoneNotificationReceived {package_name, ..} if package_name == "org.example.unlisted")
+        );
+        assert!(
+            matches!(notif_events[1], crate::NativeEvent::PhoneNotificationReceived {peer_did, title, ..} if peer_did == &phone_did.to_text() && title == "Alice")
         );
         assert!(captured.iter().any(|ev| {
             matches!(

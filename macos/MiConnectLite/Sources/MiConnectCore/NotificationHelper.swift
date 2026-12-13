@@ -40,8 +40,7 @@ final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
         guard Bundle.main.bundleURL.pathExtension == "app",
               let route = try? JSONEncoder().encode(target) else { return }
         let content = UNMutableNotificationContent()
-        content.title = target.name
-        content.subtitle = title
+        content.title = title.isEmpty ? "手机通知" : title
         content.body = body
         content.sound = .default
         content.userInfo = ["phoneApplication": route]
@@ -66,7 +65,8 @@ final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
         defer { completionHandler() }
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
               let data = response.notification.request.content.userInfo["phoneApplication"] as? Data,
-              let target = try? JSONDecoder().decode(PhoneApplication.self, from: data) else { return }
+              let target = try? JSONDecoder().decode(PhoneApplication.self, from: data),
+              !target.package.isEmpty else { return }
         Task { @MainActor [weak self] in self?.open?(target) }
     }
 }

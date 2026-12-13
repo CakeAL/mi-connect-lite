@@ -4,7 +4,7 @@
 //! phone notifications over the same-account `00150323` `MessageCenter` mesh
 //! using dynamic topic `"notifi_trans"` and UTF-8 JSON [`MessageEntity`] frames.
 //!
-//! Wire flow verified against `HyperOS` `com.milink.service` (v18.2.4):
+//! Notification transport and subscription flow:
 //!
 //! 1. Local device advertises `com.milink.service:NotificationTrans` in its
 //!    `00150323` `TrustedDeviceInfo` with `device_type = 2` (`TYPE_PAD`) so the
@@ -12,12 +12,12 @@
 //!    delivery (`transNotificationToNearby`) instead of cloud `MiPush`.
 //! 2. After `00150323` `MeshSynced`, the client publishes a `sub` request on
 //!    topic `"notifi_trans"` (`base = [0x00]`, `extend = JSON`):
-//!    `{"className":"noti_trans","methodName":"sub","data":{"app_list":[{"packageName":"..."}]}}`.
+//!    No packages are requested explicitly. The phone decides which apps it forwards.
 //! 3. On first subscription, the phone pops up a native confirmation dialog and
 //!    returns `sub_callback` with `code = -2` (`NO_PERMISSION`). Once the user
 //!    approves, a subsequent `sub` returns `code = 1` (`SUCCESS`).
 //! 4. Whenever the phone is locked or screen-off (`isKeyguardLocked() || !isInteractive()`),
-//!    notifications from subscribed apps arrive on topic `"notifi_trans"` with
+//!    forwarded notifications arrive on topic `"notifi_trans"` with
 //!    `className = "noti_post"`, `methodName = "trans"`, `data.message = NotificationMessage`.
 
 use std::collections::VecDeque;
@@ -64,96 +64,6 @@ pub const CODE_NO_ENCRYPTION_KEY: i32 = -3;
 pub const APP_RESULT_SUCCESS: i32 = 1;
 /// Per-app subscription result code: app is not installed on the phone.
 pub const APP_RESULT_UNINSTALLED: i32 = -20001;
-
-/// Default Android packages subscribed when no custom list is configured.
-///
-/// The phone's `SubscriptionManager` silently skips uninstalled packages
-/// (`resultCode = -20001`) and subscribes to every installed package in this
-/// list. Users can also toggle individual apps in the phone's native
-/// 「跨设备通知」 settings once the device is subscribed.
-pub const DEFAULT_SUBSCRIBED_PACKAGES: &[&str] = &[
-    // Xiaomi AppPkgId core communication apps
-    "com.android.mms",
-    "com.tencent.mm",
-    "com.tencent.mobileqq",
-    "com.ss.android.lark",
-    "com.alibaba.android.rimet",
-    "com.tencent.wework",
-    // Common messaging, email, social & work apps
-    "org.telegram.messenger",
-    "org.telegram.messenger.web",
-    "com.whatsapp",
-    "com.discord",
-    "com.Slack",
-    "com.xingin.xhs",
-    "com.sina.weibo",
-    "com.ss.android.ugc.aweme",
-    "tv.danmaku.bili",
-    "com.zhihu.android",
-    "com.eg.android.AlipayGphone",
-    "com.taobao.taobao",
-    "com.jingdong.app.mall",
-    "com.sankuai.meituan",
-    "me.ele",
-    "com.android.email",
-    "com.tencent.androidqqmail",
-    "com.netease.mail",
-    "com.google.android.gm",
-    "com.microsoft.office.outlook",
-    "com.twitter.android",
-    "com.instagram.android",
-    "jp.naver.line.android",
-    "com.miui.notes",
-    "com.android.calendar",
-];
-
-/// Returns the default list of Android package names to subscribe to.
-#[must_use]
-pub fn default_subscribed_packages() -> Vec<String> {
-    DEFAULT_SUBSCRIBED_PACKAGES
-        .iter()
-        .map(|pkg| (*pkg).to_owned())
-        .collect()
-}
-
-/// Maps a known Android package name to a concise human-readable app name.
-#[must_use]
-pub fn display_name_for_package(package: &str) -> Option<&'static str> {
-    match package {
-        "com.android.incallui" => Some("电话"),
-        "com.android.mms" => Some("短信"),
-        "com.tencent.mm" => Some("微信"),
-        "com.tencent.mobileqq" => Some("QQ"),
-        "com.ss.android.lark" => Some("飞书"),
-        "com.alibaba.android.rimet" => Some("钉钉"),
-        "com.tencent.wework" => Some("企业微信"),
-        "org.telegram.messenger" | "org.telegram.messenger.web" => Some("Telegram"),
-        "com.whatsapp" => Some("WhatsApp"),
-        "com.discord" => Some("Discord"),
-        "com.Slack" => Some("Slack"),
-        "com.xingin.xhs" => Some("小红书"),
-        "com.sina.weibo" => Some("微博"),
-        "com.ss.android.ugc.aweme" => Some("抖音"),
-        "tv.danmaku.bili" => Some("哔哩哔哩"),
-        "com.zhihu.android" => Some("知乎"),
-        "com.eg.android.AlipayGphone" => Some("支付宝"),
-        "com.taobao.taobao" => Some("淘宝"),
-        "com.jingdong.app.mall" => Some("京东"),
-        "com.sankuai.meituan" => Some("美团"),
-        "me.ele" => Some("饿了么"),
-        "com.android.email" => Some("电子邮件"),
-        "com.tencent.androidqqmail" => Some("QQ邮箱"),
-        "com.netease.mail" => Some("网易邮箱"),
-        "com.google.android.gm" => Some("Gmail"),
-        "com.microsoft.office.outlook" => Some("Outlook"),
-        "com.twitter.android" => Some("X"),
-        "com.instagram.android" => Some("Instagram"),
-        "jp.naver.line.android" => Some("LINE"),
-        "com.miui.notes" => Some("笔记"),
-        "com.android.calendar" => Some("日历"),
-        _ => None,
-    }
-}
 
 /// A synced phone notification delivered over `notifi_trans`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,24 +113,13 @@ impl PhoneNotification {
     /// Returns a human-readable app label for display and window titles.
     #[must_use]
     pub fn app_display_name(&self) -> String {
-        display_name_for_package(&self.package_name).map_or_else(
-            || {
-                self.package_name
-                    .rsplit('.')
-                    .next()
-                    .filter(|seg| !seg.is_empty())
-                    .unwrap_or(&self.package_name)
-                    .to_owned()
-            },
-            str::to_owned,
-        )
+        self.package_name.clone()
     }
 
     /// Whether the notification carries enough user-visible text to present.
     #[must_use]
     pub fn is_displayable(&self) -> bool {
-        !self.package_name.trim().is_empty()
-            && (!self.title.trim().is_empty() || !self.content.trim().is_empty())
+        !self.title.trim().is_empty() || !self.content.trim().is_empty()
     }
 }
 
@@ -283,14 +182,14 @@ struct MessageEntity {
 
 /// Encodes a `sub` request (`className = "noti_trans"`, `methodName = "sub"`).
 #[must_use]
-pub fn encode_subscribe_request(packages: &[String]) -> Vec<u8> {
-    encode_app_list_request("sub", packages)
+pub fn encode_subscribe_request() -> Vec<u8> {
+    encode_app_list_request("sub")
 }
 
 /// Encodes an `un_sub` request (`className = "noti_trans"`, `methodName = "un_sub"`).
 #[must_use]
-pub fn encode_unsubscribe_request(packages: &[String]) -> Vec<u8> {
-    encode_app_list_request("un_sub", packages)
+pub fn encode_unsubscribe_request() -> Vec<u8> {
+    encode_app_list_request("un_sub")
 }
 
 /// Encodes a `query` request (`className = "noti_trans"`, `methodName = "query"`).
@@ -335,14 +234,11 @@ pub fn encode_notification_post(msg: &PhoneNotification) -> Vec<u8> {
     serde_json::to_vec(&entity).unwrap_or_default()
 }
 
-fn encode_app_list_request(method: &str, packages: &[String]) -> Vec<u8> {
-    let app_list: Vec<Value> = packages
-        .iter()
-        .filter(|pkg| !pkg.trim().is_empty())
-        .map(|pkg| serde_json::json!({ "packageName": pkg.trim() }))
-        .collect();
+// Empty app_list keeps the wire shape without enumerating apps. It does not
+// guarantee that a particular phone interprets this as a wildcard.
+fn encode_app_list_request(method: &str) -> Vec<u8> {
     let mut data = Map::new();
-    data.insert("app_list".to_owned(), Value::Array(app_list));
+    data.insert("app_list".to_owned(), Value::Array(Vec::new()));
     let entity = MessageEntity {
         class_name: CLASS_NOTI_TRANS.to_owned(),
         method_name: method.to_owned(),
@@ -540,19 +436,18 @@ mod tests {
 
     #[test]
     fn subscribe_request_matches_milink_message_entity_schema() {
-        let pkgs = vec!["com.tencent.mm".to_owned(), "com.android.mms".to_owned()];
-        let bytes = encode_subscribe_request(&pkgs);
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["className"], "noti_trans");
-        assert_eq!(parsed["methodName"], "sub");
-        assert_eq!(
-            parsed["data"]["app_list"][0]["packageName"],
-            "com.tencent.mm"
-        );
-        assert_eq!(
-            parsed["data"]["app_list"][1]["packageName"],
-            "com.android.mms"
-        );
+        for bytes in [encode_subscribe_request(), encode_unsubscribe_request()] {
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["className"], "noti_trans");
+            assert_eq!(parsed["data"]["app_list"], serde_json::json!([]));
+        }
+    }
+
+    #[test]
+    fn missing_package_still_displays_text() {
+        let InboundNotifTrans::Notification(msg) = decode_inbound(br#"{"className":"noti_post","methodName":"trans","data":{"message":{"content":"hello"}}}"#).unwrap() else {panic!()};
+        assert!(msg.is_displayable());
+        assert_eq!(msg.package_name, "");
     }
 
     #[test]
@@ -582,7 +477,7 @@ mod tests {
         };
         assert_eq!(msg.message_number, 42);
         assert_eq!(msg.package_name, "com.tencent.mm");
-        assert_eq!(msg.app_display_name(), "微信");
+        assert_eq!(msg.app_display_name(), "com.tencent.mm");
         assert_eq!(msg.title, "Alice");
         assert_eq!(msg.content, "Hello from lockscreen");
         assert!(msg.is_displayable());

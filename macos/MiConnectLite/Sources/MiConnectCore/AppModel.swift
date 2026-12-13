@@ -1247,9 +1247,9 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("接收文件失败: \(error)", isError: true)
-        case let .notificationSyncState(state, count, message):
+        case let .notificationSyncState(state, _, message):
             notificationStatus = switch state {
-            case "active": "已订阅 \(count) 个手机应用"
+            case "active": "已连接手机通知"
             case "subscribing": "正在订阅手机通知…"
             case "disabled", "waiting_mesh": "等待同账号手机连接"
             default: message

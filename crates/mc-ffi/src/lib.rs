@@ -691,7 +691,6 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 clipboard: cfg.clipboard_enabled,
                 external_clipboard: cfg.external_clipboard,
                 notification_sync: cfg.notification_sync && bundle_clone.is_some(),
-                notification_packages: Vec::new(),
                 identity_bundle: bundle_clone,
             };
             let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, &seq_worker, ev);
@@ -1311,10 +1310,7 @@ mod capi {
         unsafe { handle.as_ref() }.is_some_and(|handle| {
             super::send_command(
                 handle,
-                super::ServiceCommand::SetNotificationSync {
-                    enabled,
-                    packages: None,
-                },
+                super::ServiceCommand::SetNotificationSync { enabled },
             )
             .is_ok()
         })
