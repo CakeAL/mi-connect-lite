@@ -9,12 +9,14 @@ private struct MirrorLaunchArgs {
     let deviceName: String
     let peerLabel: String
     let useAccount: Bool
+    let cameraId: UInt32?
 
     static func parse(_ args: [String]) -> MirrorLaunchArgs {
         var target: String?
         var deviceName = Host.current().localizedName ?? "MacBook"
         var peerLabel = "小米设备"
         var useAccount = true
+        var cameraId: UInt32?
 
         var idx = 1
         while idx < args.count {
@@ -28,6 +30,9 @@ private struct MirrorLaunchArgs {
             case "--label" where idx + 1 < args.count:
                 peerLabel = args[idx + 1]
                 idx += 2
+            case "--camera" where idx + 1 < args.count:
+                cameraId = UInt32(args[idx + 1])
+                idx += 2
             case "--no-account":
                 useAccount = false
                 idx += 1
@@ -39,7 +44,8 @@ private struct MirrorLaunchArgs {
             target: target,
             deviceName: deviceName,
             peerLabel: peerLabel,
-            useAccount: useAccount
+            useAccount: useAccount,
+            cameraId: cameraId
         )
     }
 }
@@ -48,6 +54,7 @@ private struct MirrorLaunchArgs {
 @MainActor
 final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
     private var controller: MirrorWindowController?
+    private var cameraController: CameraWindowController?
     private var signalSources: [DispatchSourceSignal] = []
     private var awaitingTerminateReply = false
 
@@ -72,7 +79,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         )
 
         let parsed = MirrorLaunchArgs.parse(CommandLine.arguments)
-        let windowController = MirrorWindowController(peerLabel: parsed.peerLabel) { [weak self] in
+        let onSessionClosed: () -> Void = { [weak self] in
             if self?.awaitingTerminateReply == true {
                 self?.awaitingTerminateReply = false
                 NSApp.reply(toApplicationShouldTerminate: true)
@@ -80,6 +87,22 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.terminate(nil)
             }
         }
+        if let cameraId = parsed.cameraId {
+            installMainMenu(quitTitle: "退出手机相机")
+            let camController = CameraWindowController(peerLabel: parsed.peerLabel, onClosed: onSessionClosed)
+            self.cameraController = camController
+            camController.start(
+                options: MirrorStartOptions(
+                    target: parsed.target,
+                    deviceName: parsed.deviceName,
+                    useAccount: parsed.useAccount
+                ),
+                cameraId: cameraId
+            )
+            return
+        }
+
+        let windowController = MirrorWindowController(peerLabel: parsed.peerLabel, onClose: onSessionClosed)
         self.controller = windowController
         var initialAction = MirrorAction.desktop
         if let index = CommandLine.arguments.firstIndex(of: "--actions"),
@@ -109,11 +132,11 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func installMainMenu() {
+    private func installMainMenu(quitTitle: String = "退出妙享桌面") {
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "退出妙享桌面", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: quitTitle, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
         NSApp.mainMenu = mainMenu
@@ -136,6 +159,11 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let cameraController, cameraController.hasPendingTeardown {
+            awaitingTerminateReply = true
+            cameraController.close()
+            return .terminateLater
+        }
         guard let controller, controller.hasPendingTeardown else {
             return .terminateNow
         }
@@ -149,6 +177,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
+                self?.cameraController?.close()
                 self?.controller?.close()
             }
             source.resume()

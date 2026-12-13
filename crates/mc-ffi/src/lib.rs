@@ -1471,7 +1471,42 @@ mod capi {
         }))
     }
 
-    /// Tests one advertised lens and closes it before returning. No frames are collected.
+    /// Opaque FFI handle owning a running native phone camera streaming session.
+    pub struct McCameraHandle {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        commands: std::sync::mpsc::Sender<mc_daemon::native_camera::CameraSessionCommand>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    unsafe fn parse_camera_options(
+        options_json: *const c_char,
+    ) -> Result<
+        (
+            super::MirrorOptions,
+            mc_identity::cloud_cert::IdentityCertBundle,
+        ),
+        String,
+    > {
+        let raw = unsafe { read_c_str(options_json, "options_json") }?;
+        let request: super::MirrorStartRequest =
+            serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        if !request.use_account
+            || request
+                .target
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+        {
+            return Err("请指定同账号手机".into());
+        }
+        let options = parse_mirror_options(raw)?;
+        let bundle = options
+            .identity_bundle
+            .clone()
+            .ok_or_else(|| "请先登录同一小米账号".to_owned())?;
+        Ok((options, bundle))
+    }
+
+    /// Tests one advertised lens, verifies video frame receipt, and closes it before returning.
     ///
     /// # Safety
     /// The options pointer must reference a valid UTF-8 C string for this call.
@@ -1481,32 +1516,157 @@ mod capi {
         camera_id: u32,
     ) -> *mut c_char {
         into_c_char(run_json(|| {
-            let raw = unsafe { read_c_str(options_json, "options_json") }?;
-            let request: super::MirrorStartRequest =
-                serde_json::from_str(raw).map_err(|e| e.to_string())?;
-            if !request.use_account
-                || request
-                    .target
-                    .as_deref()
-                    .is_none_or(|t| t.trim().is_empty())
-            {
-                return Err("请指定同账号手机".into());
-            }
-            let options = parse_mirror_options(raw)?;
-            let bundle = options
-                .identity_bundle
-                .as_ref()
-                .ok_or("请先登录同一小米账号")?;
+            let (options, bundle) = unsafe { parse_camera_options(options_json) }?;
             mc_daemon::native_camera::probe(
                 options.identity,
                 &options.name,
                 options.peer,
-                bundle,
+                &bundle,
                 None,
                 Some(mc_daemon::native_camera::Lens::Id(camera_id)),
             )
             .map_err(|e| e.to_string())
         }))
+    }
+
+    /// Starts a live native phone camera streaming session on `camera_id`.
+    ///
+    /// # Safety
+    /// `options_json` must be a valid NUL-terminated UTF-8 C string, `out_error_json`
+    /// must be null or writable, and `user_data` must outlive [`mc_camera_stop`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_start(
+        options_json: *const c_char,
+        camera_id: u32,
+        video_cb: McMirrorVideoCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McCameraHandle {
+        let (options, bundle) = match unsafe { parse_camera_options(options_json) } {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: caller guarantees `out_error_json` is writable when non-null.
+                    unsafe { *out_error_json = into_c_char(wrap_err(&err)) };
+                }
+                return std::ptr::null_mut();
+            }
+        };
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let (cmd_tx, cmd_rx) =
+            std::sync::mpsc::channel::<mc_daemon::native_camera::CameraSessionCommand>();
+        let ud = SendUserData::from_ptr(user_data);
+
+        let worker = match std::thread::Builder::new()
+            .name("mcl-camera-session".to_owned())
+            .spawn(move || {
+                let video = move |au: mc_mirror::ts_demux::VideoAccessUnit| {
+                    if let Some(cb) = video_cb {
+                        let codec_byte = match au.codec {
+                            mc_mirror::ts_demux::VideoCodec::H264 => 0_u8,
+                            mc_mirror::ts_demux::VideoCodec::Hevc => 1_u8,
+                        };
+                        let (pts, has_pts) = match au.pts_90khz {
+                            Some(p) => (p, true),
+                            None => (0, false),
+                        };
+                        // SAFETY: `ud` outlives `mc_camera_stop` and `au.annex_b` is live during call.
+                        unsafe {
+                            cb(
+                                au.annex_b.as_ptr(),
+                                au.annex_b.len(),
+                                codec_byte,
+                                pts,
+                                has_pts,
+                                au.is_keyframe,
+                                ud.as_ptr(),
+                            );
+                        }
+                    }
+                };
+                let state = move |ev: mc_daemon::native_camera::CameraStreamEvent| {
+                    if let Some(cb) = state_cb
+                        && let Ok(json_str) = serde_json::to_string(&ev)
+                        && let Ok(cstr) = CString::new(json_str)
+                    {
+                        // SAFETY: `ud` outlives `mc_camera_stop` and `cstr` is NUL-terminated.
+                        unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
+                    }
+                };
+                let _ = mc_daemon::native_camera::run_stream(
+                    options.identity,
+                    &options.name,
+                    options.peer,
+                    &bundle,
+                    mc_daemon::native_camera::Lens::Id(camera_id),
+                    &stop_bg,
+                    &cmd_rx,
+                    video,
+                    state,
+                );
+            }) {
+            Ok(worker) => worker,
+            Err(err) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: caller guarantees `out_error_json` is writable when non-null.
+                    unsafe {
+                        *out_error_json =
+                            into_c_char(wrap_err(&format!("无法启动相机线程: {err}")));
+                    }
+                }
+                return std::ptr::null_mut();
+            }
+        };
+
+        Box::into_raw(Box::new(McCameraHandle {
+            stop,
+            commands: cmd_tx,
+            worker: Some(worker),
+        }))
+    }
+
+    /// Switches an active native camera stream to another advertised `camera_id`.
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_switch_lens(
+        handle: *const McCameraHandle,
+        camera_id: u32,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::SwitchLens(
+                camera_id,
+            ))
+            .is_ok()
+    }
+
+    /// Stops the native camera stream, releases phone camera hardware, and frees the handle.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_camera_start`]
+    /// that has not yet been freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_stop(handle: *mut McCameraHandle) {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: `handle` was allocated by `Box::into_raw` in `mc_camera_start`.
+        let mut boxed = unsafe { Box::from_raw(handle) };
+        boxed.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = boxed
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::Stop);
+        if let Some(worker) = boxed.worker.take() {
+            let _ = worker.join();
+        }
     }
 
     /// Reads recent applications from a trusted phone.
@@ -1965,6 +2125,37 @@ mod tests {
         assert_eq!(ok["ok"]["count"], 3);
         let err: Value = serde_json::from_str(&wrap_err("boom")).unwrap();
         assert_eq!(err["error"], "boom");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_camera_start_rejects_missing_target_and_null_handles_are_safe() {
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let bad = CString::new(r#"{"use_account":true}"#).unwrap();
+        let handle = unsafe {
+            mc_camera_start(
+                bad.as_ptr(),
+                1,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &raw mut err_ptr,
+            )
+        };
+        assert!(handle.is_null());
+        assert!(!err_ptr.is_null());
+        let err_json = unsafe { CStr::from_ptr(err_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(err_ptr) };
+        assert!(
+            err_json.contains("请指定同账号手机"),
+            "unexpected: {err_json}"
+        );
+
+        assert!(!unsafe { mc_camera_switch_lens(std::ptr::null(), 0) });
+        unsafe { mc_camera_stop(std::ptr::null_mut()) };
     }
 
     #[test]

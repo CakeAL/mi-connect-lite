@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CameraCapabilitiesView: View {
     let options: MirrorStartOptions
+    let onPreview: (PhoneLens) -> Void
     @State private var lenses: [PhoneLens] = []
     @State private var failure: String?
     @State private var refresh = 0
@@ -29,6 +30,10 @@ struct CameraCapabilitiesView: View {
                         if testing == lens.cameraId {
                             ProgressView().controlSize(.small)
                         } else {
+                            Button("预览") { onPreview(lens) }
+                                .buttonStyle(.link)
+                                .disabled(testing != nil)
+                                .accessibilityLabel("预览" + lens.title)
                             Button("测试") { test(lens) }
                                 .buttonStyle(.link)
                                 .disabled(testing != nil)
@@ -45,7 +50,7 @@ struct CameraCapabilitiesView: View {
                 Text(testStatus).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Text("测试会短暂请求打开镜头，不保存画面。暂不支持视频输出。")
+                Text("支持实时画面预览与切镜头，暂不支持作为系统虚拟摄像头。")
                     .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
                 Spacer()
                 Button("刷新") { refresh += 1 }
@@ -80,7 +85,19 @@ struct CameraCapabilitiesView: View {
                 let result = try await Task.detached { [options] in
                     try RustCore.testCameraLens(options, id: lens.cameraId)
                 }.value
-                testStatus = lens.title + "已打开并关闭。" +
+                let streamNote: String
+                if result.videoFrameReceived == true {
+                    let size = if let w = result.streamWidth, let h = result.streamHeight {
+                        "\(w)×\(h) "
+                    } else {
+                        ""
+                    }
+                    let codec = result.videoCodec?.uppercased() ?? "视频"
+                    streamNote = "已收到 \(size)\(codec) 首帧，"
+                } else {
+                    streamNote = "已打开并关闭，"
+                }
+                testStatus = lens.title + streamNote +
                     (result.releaseConfirmed ? "硬件已释放。" : "手机尚未确认硬件释放。")
             } catch {
                 testStatus = lens.title + "测试失败，" + error.localizedDescription

@@ -612,5 +612,41 @@ func cameraTestRequiresAnExplicitSameAccountTarget() {
         } catch {
             #expect(error.localizedDescription.contains("同账号手机"))
         }
+        do {
+            _ = try ManagedCameraSession(
+                options: options,
+                cameraId: 0,
+                onVideo: { _, _, _, _ in },
+                onState: { _ in }
+            )
+            Issue.record("Unexpected camera stream start")
+        } catch {
+            #expect(error.localizedDescription.contains("同账号手机"))
+        }
     }
+}
+
+@Test
+func cameraStreamEventsAndReportsDecodeCleanly() throws {
+    let reportJson = Data(#"""
+    {"testedCameraId":1,"associationConfirmed":true,"releaseConfirmed":true,"videoFrameReceived":true,"videoCodec":"hevc","streamWidth":1920,"streamHeight":1080}
+    """#.utf8)
+    let report = try JSONDecoder().decode(CameraTestReport.self, from: reportJson)
+    #expect(report.testedCameraId == 1)
+    #expect(report.videoFrameReceived == true)
+    #expect(report.videoCodec == "hevc")
+    #expect(report.streamWidth == 1920)
+    #expect(report.streamHeight == 1080)
+
+    let streamJson = Data(#"""
+    {"kind":"streaming","camera_id":0,"facing":"back","width":1920,"height":1080,"lenses":[{"cameraId":0,"facing":"back","sizes":["1920×1080"],"maxFps":30}]}
+    """#.utf8)
+    let event = try JSONDecoder().decode(CameraStreamEvent.self, from: streamJson)
+    #expect(event == .streaming(
+        cameraId: 0,
+        facing: "back",
+        width: 1920,
+        height: 1080,
+        lenses: [PhoneLens(cameraId: 0, facing: "back", sizes: ["1920×1080"], maxFps: 30)]
+    ))
 }

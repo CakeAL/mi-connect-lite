@@ -263,10 +263,15 @@ public struct PopoverRootView: View {
                             if peer.sameAccount {
                                 deviceActions(for: peer)
                                 if cameraDevice == peer.did {
-                                    CameraCapabilitiesView(options: MirrorStartOptions(
-                                        target: peer.socketAddress, deviceName: appModel.deviceName,
-                                        useAccount: appModel.useAccount
-                                    ))
+                                    CameraCapabilitiesView(
+                                        options: MirrorStartOptions(
+                                            target: peer.socketAddress, deviceName: appModel.deviceName,
+                                            useAccount: appModel.useAccount
+                                        ),
+                                        onPreview: { lens in
+                                            appModel.openCamera(device: peer, cameraId: lens.cameraId)
+                                        }
+                                    )
                                     .id(peer.socketAddress)
                                 }
                             }

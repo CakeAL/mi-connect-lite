@@ -589,19 +589,68 @@ struct CameraTestReport: Decodable, Sendable {
     let testedCameraId: UInt32
     let associationConfirmed: Bool
     let releaseConfirmed: Bool
+    let videoFrameReceived: Bool?
+    let videoCodec: String?
+    let streamWidth: UInt32?
+    let streamHeight: UInt32?
 }
 
-struct PhoneLens: Decodable, Sendable {
-    let cameraId: UInt32
-    let facing: String
-    let sizes: [String]
-    let maxFps: Int?
+public struct PhoneLens: Decodable, Sendable, Equatable {
+    public let cameraId: UInt32
+    public let facing: String
+    public let sizes: [String]
+    public let maxFps: Int?
 
-    var title: String {
+    public var title: String {
         switch facing {
         case "front": "前置镜头"
         case "back": "后置镜头"
         default: "镜头 \(cameraId)"
+        }
+    }
+}
+
+public enum CameraStreamEvent: Decodable, Sendable, Equatable {
+    case connecting
+    case streaming(cameraId: UInt32, facing: String, width: UInt32, height: UInt32, lenses: [PhoneLens])
+    case orientationChanged(degrees: Int64)
+    case stopped(reason: String)
+    case error(message: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case cameraId = "camera_id"
+        case facing
+        case width
+        case height
+        case lenses
+        case degrees
+        case reason
+        case message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        switch kind {
+        case "connecting":
+            self = .connecting
+        case "streaming":
+            self = .streaming(
+                cameraId: try container.decode(UInt32.self, forKey: .cameraId),
+                facing: try container.decode(String.self, forKey: .facing),
+                width: try container.decode(UInt32.self, forKey: .width),
+                height: try container.decode(UInt32.self, forKey: .height),
+                lenses: try container.decodeIfPresent([PhoneLens].self, forKey: .lenses) ?? []
+            )
+        case "orientation_changed":
+            self = .orientationChanged(degrees: try container.decode(Int64.self, forKey: .degrees))
+        case "stopped":
+            self = .stopped(reason: try container.decode(String.self, forKey: .reason))
+        case "error":
+            self = .error(message: try container.decode(String.self, forKey: .message))
+        default:
+            self = .error(message: "未知相机状态：\(kind)")
         }
     }
 }
@@ -975,6 +1024,96 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         }
         if let handlePtr = taken.0 {
             mc_mirror_stop(handlePtr)
+        }
+        if let boxPtr = taken.1 {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+        }
+    }
+}
+
+public final class ManagedCameraSession: @unchecked Sendable {
+    private final class CallbackBox: @unchecked Sendable {
+        let onVideo: @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void
+        let onState: @Sendable (CameraStreamEvent) -> Void
+
+        init(
+            onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
+            onState: @escaping @Sendable (CameraStreamEvent) -> Void
+        ) {
+            self.onVideo = onVideo
+            self.onState = onState
+        }
+    }
+
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+    private var retainedBox: UnsafeMutableRawPointer?
+
+    public init(
+        options: MirrorStartOptions,
+        cameraId: UInt32,
+        onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
+        onState: @escaping @Sendable (CameraStreamEvent) -> Void
+    ) throws {
+        let optionsJson = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
+        let box = CallbackBox(onVideo: onVideo, onState: onState)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+        var errPtr: UnsafeMutablePointer<CChar>?
+
+        let videoCallback: McMirrorVideoCallback = { dataPtr, len, codecRaw, pts, hasPts, isKeyframe, userData in
+            guard let dataPtr, len > 0, let userData else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
+            let bytes = Data(bytes: dataPtr, count: Int(len))
+            let codec = MirrorCodec(rawValue: codecRaw) ?? .hevc
+            box.onVideo(bytes, codec, hasPts ? pts : nil, isKeyframe)
+        }
+
+        let stateCallback: McMirrorStateCallback = { stateJsonPtr, userData in
+            guard let stateJsonPtr, let userData else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
+            let jsonText = String(cString: stateJsonPtr)
+            guard let raw = jsonText.data(using: .utf8),
+                  let event = try? JSONDecoder().decode(CameraStreamEvent.self, from: raw)
+            else { return }
+            box.onState(event)
+        }
+
+        let created = optionsJson.withCString { cStr in
+            mc_camera_start(cStr, cameraId, videoCallback, stateCallback, boxPtr, &errPtr)
+        }
+        if let errMsg = RustCore.decodeErrorEnvelope(errPtr) {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            throw RustCoreError.remote(errMsg)
+        }
+        guard let created else {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            throw RustCoreError.nullPointer
+        }
+        self.handle = created
+        self.retainedBox = boxPtr
+    }
+
+    deinit {
+        stop()
+    }
+
+    @discardableResult
+    public func switchLens(_ cameraId: UInt32) -> Bool {
+        lock.withLock {
+            guard let handle else { return false }
+            return mc_camera_switch_lens(handle, cameraId)
+        }
+    }
+
+    public func stop() {
+        let taken: (OpaquePointer?, UnsafeMutableRawPointer?) = lock.withLock {
+            let pair = (handle, retainedBox)
+            handle = nil
+            retainedBox = nil
+            return pair
+        }
+        if let handlePtr = taken.0 {
+            mc_camera_stop(handlePtr)
         }
         if let boxPtr = taken.1 {
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
