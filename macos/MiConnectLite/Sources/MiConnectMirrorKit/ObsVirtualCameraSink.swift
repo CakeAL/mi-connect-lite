@@ -1,3 +1,4 @@
+import CoreImage
 import CoreMedia
 import CoreMediaIO
 import CoreVideo
@@ -42,8 +43,22 @@ final class ObsVirtualCameraSink: @unchecked Sendable {
     private var cachedSps: [Data] = []
     private var cachedPps: [Data] = []
 
+    private var presentation: CameraPresentation = .defaultLandscape
+    private var mirrored = false
+    private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var outputPool: CVPixelBufferPool?
+    private var poolWidth = 0
+    private var poolHeight = 0
+
     var isRunning: Bool {
         lock.withLock { active }
+    }
+
+    func updatePresentation(_ presentation: CameraPresentation, mirrored: Bool) {
+        lock.withLock {
+            self.presentation = presentation
+            self.mirrored = mirrored
+        }
     }
 
     static func findObsDeviceID() -> CMIODeviceID? {
@@ -193,7 +208,7 @@ final class ObsVirtualCameraSink: @unchecked Sendable {
         }
 
         var flagsOut = VTDecodeInfoFlags()
-        let queueBox = SendableQueueBox(queue: queue)
+        let decodedBox = DecodedImageBox()
         let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: compressedSample,
@@ -201,12 +216,109 @@ final class ObsVirtualCameraSink: @unchecked Sendable {
             infoFlagsOut: &flagsOut
         ) { status, _, imageBuffer, _, _ in
             guard status == noErr, let pixelBuffer = imageBuffer else { return }
-            Self.enqueuePixelBuffer(pixelBuffer, into: queueBox.queue)
+            decodedBox.buffer = pixelBuffer
         }
         if status != noErr {
             // Re-sync cleanly on the next parameter set / keyframe.
             invalidateDecoderLocked()
+            return
         }
+        if let pixelBuffer = decodedBox.buffer {
+            let outputBuffer = transformPixelBufferLocked(pixelBuffer)
+            Self.enqueuePixelBuffer(outputBuffer, into: queue)
+        }
+    }
+
+    private func transformPixelBufferLocked(_ pixelBuffer: CVImageBuffer) -> CVImageBuffer {
+        if presentation.rotationDegrees == 0 && !presentation.cropToFill && !mirrored {
+            return pixelBuffer
+        }
+
+        var image = CIImage(cvPixelBuffer: pixelBuffer)
+        switch presentation.rotationDegrees {
+        case 90:
+            image = image.oriented(.right)
+        case 180:
+            image = image.oriented(.down)
+        case 270:
+            image = image.oriented(.left)
+        default:
+            break
+        }
+        if image.extent.origin != .zero {
+            image = image.transformed(
+                by: CGAffineTransform(
+                    translationX: -image.extent.origin.x,
+                    y: -image.extent.origin.y
+                )
+            )
+        }
+        if presentation.cropToFill, let crop = presentation.cropRect {
+            let imgW = image.extent.width
+            let imgH = image.extent.height
+            let cropW = min(CGFloat(crop.width), imgW)
+            let cropH = min(CGFloat(crop.height), imgH)
+            let cropX = min(CGFloat(crop.x), max(0, imgW - cropW))
+            let cropY = max(0, imgH - CGFloat(crop.y) - cropH)
+            image = image.cropped(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH))
+            if image.extent.origin != .zero {
+                image = image.transformed(
+                    by: CGAffineTransform(
+                        translationX: -image.extent.origin.x,
+                        y: -image.extent.origin.y
+                    )
+                )
+            }
+        }
+        if mirrored {
+            image = image.oriented(.upMirrored)
+            if image.extent.origin != .zero {
+                image = image.transformed(
+                    by: CGAffineTransform(
+                        translationX: -image.extent.origin.x,
+                        y: -image.extent.origin.y
+                    )
+                )
+            }
+        }
+
+        let outW = max(2, Int(image.extent.width.rounded()) & ~1)
+        let outH = max(2, Int(image.extent.height.rounded()) & ~1)
+        guard let outBuffer = acquireOutputBufferLocked(width: outW, height: outH) else {
+            return pixelBuffer
+        }
+        ciContext.render(image, to: outBuffer)
+        return outBuffer
+    }
+
+    private func acquireOutputBufferLocked(width: Int, height: Int) -> CVPixelBuffer? {
+        if outputPool == nil || poolWidth != width || poolHeight != height {
+            outputPool = nil
+            poolWidth = width
+            poolHeight = height
+            let bufferAttrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
+            ]
+            var created: CVPixelBufferPool?
+            let status = CVPixelBufferPoolCreate(
+                kCFAllocatorDefault,
+                nil,
+                bufferAttrs as CFDictionary,
+                &created
+            )
+            if status == kCVReturnSuccess {
+                outputPool = created
+            }
+        }
+        guard let pool = outputPool else { return nil }
+        var outBuffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outBuffer) == kCVReturnSuccess else {
+            return nil
+        }
+        return outBuffer
     }
 
     private func invalidateDecoderLocked() {
@@ -459,6 +571,6 @@ final class ObsVirtualCameraSink: @unchecked Sendable {
     }
 }
 
-private struct SendableQueueBox: @unchecked Sendable {
-    let queue: CMSimpleQueue
+private final class DecodedImageBox: @unchecked Sendable {
+    var buffer: CVImageBuffer?
 }

@@ -11,7 +11,21 @@ private final class CameraCanvasNSView: NSView {
     var mirrored = false {
         didSet {
             guard mirrored != oldValue else { return }
-            applyTransform()
+            syncDisplayLayerFrame(bounds)
+        }
+    }
+
+    var rotationDegrees: Int = 0 {
+        didSet {
+            guard rotationDegrees != oldValue else { return }
+            syncDisplayLayerFrame(bounds)
+        }
+    }
+
+    var cropToFill = false {
+        didSet {
+            guard cropToFill != oldValue else { return }
+            syncDisplayLayerFrame(bounds)
         }
     }
 
@@ -44,17 +58,17 @@ private final class CameraCanvasNSView: NSView {
     private func syncDisplayLayerFrame(_ rect: NSRect) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.frame = rect
-        applyTransform()
-        CATransaction.commit()
-    }
-
-    private func applyTransform() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        let quarterSwapped = (rotationDegrees == 90 || rotationDegrees == 270)
+        displayLayer.bounds = quarterSwapped
+            ? CGRect(x: 0, y: 0, width: rect.height, height: rect.width)
+            : CGRect(origin: .zero, size: rect.size)
+        displayLayer.position = CGPoint(x: rect.midX, y: rect.midY)
+        displayLayer.videoGravity = cropToFill ? .resizeAspectFill : .resizeAspect
+        let radians = -CGFloat(rotationDegrees) * .pi / 180.0
+        let rot = CATransform3DMakeRotation(radians, 0, 0, 1)
         displayLayer.transform = mirrored
-            ? CATransform3DMakeScale(-1, 1, 1)
-            : CATransform3DIdentity
+            ? CATransform3DConcat(rot, CATransform3DMakeScale(-1, 1, 1))
+            : rot
         CATransaction.commit()
     }
 
@@ -73,11 +87,15 @@ private final class CameraCanvasNSView: NSView {
 private final class CameraControlBarView: NSView {
     private let statusLabel = NSTextField(labelWithString: "正在连接手机相机…")
     private let lensStack = NSStackView()
+    private let orientationButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private let obsButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private let mirrorButton: NSButton
     private let pinButton: NSButton
 
     var onSwitchLens: ((UInt32) -> Void)?
+    var onSelectOrientationMode: ((CameraOrientationMode) -> Void)?
+    var onRotateClockwise: (() -> Void)?
+    var onResetRotation: (() -> Void)?
     var onToggleObsDirect: (() -> Void)?
     var onToggleObsLocalStream: (() -> Void)?
     var onCopyLocalStreamURL: (() -> Void)?
@@ -88,6 +106,7 @@ private final class CameraControlBarView: NSView {
     private var activeLensId: UInt32?
     private var lenses: [PhoneLens] = []
     private var switching = false
+    private var presentation: CameraPresentation = .defaultLandscape
     private var obsDirectActive = false
     private var localStreamURL: String?
 
@@ -106,13 +125,13 @@ private final class CameraControlBarView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
-        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.font = .systemFont(ofSize: 11.5)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         lensStack.orientation = .horizontal
-        lensStack.spacing = 6
+        lensStack.spacing = 4
 
         mirrorButton.bezelStyle = .rounded
         mirrorButton.controlSize = .small
@@ -126,6 +145,11 @@ private final class CameraControlBarView: NSView {
         pinButton.target = self
         pinButton.action = #selector(handlePinTap)
 
+        orientationButton.bezelStyle = .rounded
+        orientationButton.controlSize = .small
+        orientationButton.autoenablesItems = false
+        rebuildOrientationMenu()
+
         obsButton.bezelStyle = .rounded
         obsButton.controlSize = .small
         obsButton.autoenablesItems = false
@@ -134,17 +158,26 @@ private final class CameraControlBarView: NSView {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let row = NSStackView(views: [statusLabel, spacer, lensStack, obsButton, mirrorButton, pinButton])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        let controlsRow = NSStackView(
+            views: [lensStack, spacer, orientationButton, obsButton, mirrorButton, pinButton]
+        )
+        controlsRow.orientation = .horizontal
+        controlsRow.alignment = .centerY
+        controlsRow.spacing = 6
+
+        let stack = NSStackView(views: [statusLabel, controlsRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            row.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            statusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            controlsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
     }
 
@@ -179,7 +212,7 @@ private final class CameraControlBarView: NSView {
         }
         guard lenses.count > 1 else { return }
         for lens in lenses {
-            let button = NSButton(title: lens.title, target: self, action: #selector(handleLensTap(_:)))
+            let button = NSButton(title: lens.shortTitle, target: self, action: #selector(handleLensTap(_:)))
             button.tag = Int(lens.cameraId)
             button.bezelStyle = .rounded
             button.controlSize = .small
@@ -201,6 +234,94 @@ private final class CameraControlBarView: NSView {
         onSwitchLens?(targetId)
     }
 
+    func updatePresentation(_ presentation: CameraPresentation) {
+        self.presentation = presentation
+        rebuildOrientationMenu()
+    }
+
+    private func rebuildOrientationMenu() {
+        let menu = NSMenu()
+        let aspectLabel = presentation.portrait ? "竖屏" : "横屏"
+        let modeSuffix = switch presentation.mode {
+        case .auto: "自动"
+        case .portrait, .landscape: "锁定"
+        }
+        let rotSuffix = presentation.rotationDegrees == 0 ? "" : " · \(presentation.rotationDegrees)°"
+        menu.addItem(withTitle: "\(aspectLabel)(\(modeSuffix))\(rotSuffix)", action: nil, keyEquivalent: "")
+
+        let autoItem = NSMenuItem(
+            title: "自动跟随手机（竖/横持）",
+            action: #selector(handleOrientationAutoTap),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoItem.state = presentation.mode == .auto ? .on : .off
+        menu.addItem(autoItem)
+
+        let portraitItem = NSMenuItem(
+            title: "锁定竖屏（9:16）",
+            action: #selector(handleOrientationPortraitTap),
+            keyEquivalent: ""
+        )
+        portraitItem.target = self
+        portraitItem.state = presentation.mode == .portrait ? .on : .off
+        menu.addItem(portraitItem)
+
+        let landscapeItem = NSMenuItem(
+            title: "锁定横屏（16:9）",
+            action: #selector(handleOrientationLandscapeTap),
+            keyEquivalent: ""
+        )
+        landscapeItem.target = self
+        landscapeItem.state = presentation.mode == .landscape ? .on : .off
+        menu.addItem(landscapeItem)
+
+        menu.addItem(.separator())
+
+        let rotateTitle = presentation.rotationDegrees == 0
+            ? "顺时针旋转 90°"
+            : "顺时针旋转 90°（当前 \(presentation.rotationDegrees)°）"
+        let rotateItem = NSMenuItem(
+            title: rotateTitle,
+            action: #selector(handleRotateClockwiseTap),
+            keyEquivalent: ""
+        )
+        rotateItem.target = self
+        menu.addItem(rotateItem)
+
+        if presentation.rotationDegrees != 0 {
+            let resetItem = NSMenuItem(
+                title: "重置旋转（0°）",
+                action: #selector(handleResetRotationTap),
+                keyEquivalent: ""
+            )
+            resetItem.target = self
+            menu.addItem(resetItem)
+        }
+
+        orientationButton.menu = menu
+    }
+
+    @objc private func handleOrientationAutoTap() {
+        onSelectOrientationMode?(.auto)
+    }
+
+    @objc private func handleOrientationPortraitTap() {
+        onSelectOrientationMode?(.portrait)
+    }
+
+    @objc private func handleOrientationLandscapeTap() {
+        onSelectOrientationMode?(.landscape)
+    }
+
+    @objc private func handleRotateClockwiseTap() {
+        onRotateClockwise?()
+    }
+
+    @objc private func handleResetRotationTap() {
+        onResetRotation?()
+    }
+
     func updateObsState(directActive: Bool, localStreamURL: String?) {
         self.obsDirectActive = directActive
         self.localStreamURL = localStreamURL
@@ -217,7 +338,7 @@ private final class CameraControlBarView: NSView {
         } else if localStreamURL != nil {
             title = "OBS · 本地流"
         } else {
-            title = "OBS 虚拟相机"
+            title = "OBS"
         }
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
 
@@ -304,7 +425,7 @@ private final class CameraStreamIDBox: @unchecked Sendable {
 
 @MainActor
 public final class CameraWindowController: NSObject, NSWindowDelegate {
-    private static let controlBarHeight: CGFloat = 38
+    private static let controlBarHeight: CGFloat = 58
 
     private let peerLabel: String
     private let onClosed: () -> Void
@@ -318,6 +439,8 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
     private var session: ManagedCameraSession?
     private var activeLensId: UInt32?
     private var lenses: [PhoneLens] = []
+    private var presentation: CameraPresentation = .defaultLandscape
+    private var appliedPortrait: Bool?
     private var localStreamURL: String?
     private var lastBaseStatus = "正在连接手机相机…"
     private var mirrored = false
@@ -384,6 +507,15 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
             self.renderer.begin(streamID: nextID)
             session.switchLens(targetId)
         }
+        controlBar.onSelectOrientationMode = { [weak self] mode in
+            _ = self?.session?.setOrientationMode(mode)
+        }
+        controlBar.onRotateClockwise = { [weak self] in
+            _ = self?.session?.rotateClockwise()
+        }
+        controlBar.onResetRotation = { [weak self] in
+            _ = self?.session?.resetRotation()
+        }
         controlBar.onToggleObsDirect = { [weak self] in
             self?.toggleObsDirectSink()
         }
@@ -405,6 +537,7 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
             guard let self else { return }
             self.mirrored.toggle()
             self.canvasView.mirrored = self.mirrored
+            self.obsSink.updatePresentation(self.presentation, mirrored: self.mirrored)
             self.controlBar.setMirrored(self.mirrored)
         }
         controlBar.onTogglePin = { [weak self] in
@@ -478,13 +611,73 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
 
     private func refreshStatusSummary() {
         var parts = [lastBaseStatus]
+        let orientationText = presentation.portrait ? "竖屏 9:16" : "横屏 16:9"
+        let modeSuffix = presentation.mode == .auto ? "自动" : "锁定"
+        parts.append("\(orientationText)（\(modeSuffix)）")
+        if presentation.rotationDegrees != 0 {
+            parts.append("旋转 \(presentation.rotationDegrees)°")
+        }
         if obsSink.isRunning {
-            parts.append("OBS 虚拟相机直推中")
+            parts.append("OBS 直推中")
         }
         if let url = localStreamURL {
             parts.append("本地流 \(url)")
         }
         controlBar.setStatus(parts.joined(separator: " · "))
+    }
+
+    private func applyPresentation(_ next: CameraPresentation) {
+        let orientationFlipped = appliedPortrait != next.portrait
+        let animateResize = appliedPortrait != nil && orientationFlipped
+        presentation = next
+        appliedPortrait = next.portrait
+
+        canvasView.rotationDegrees = Int(next.rotationDegrees)
+        canvasView.cropToFill = next.cropToFill
+        obsSink.updatePresentation(next, mirrored: mirrored)
+        controlBar.updatePresentation(next)
+        refreshStatusSummary()
+
+        if orientationFlipped {
+            resizeWindow(portrait: next.portrait, animated: animateResize)
+        }
+    }
+
+    private func resizeWindow(portrait: Bool, animated: Bool) {
+        let visible = window.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let titleBarHeight = max(0, window.frame.height - window.contentLayoutRect.height)
+        let maxCanvasHeight = max(360, visible.height - titleBarHeight - Self.controlBarHeight - 40)
+        let maxCanvasWidth = max(400, visible.width - 60)
+
+        let canvasSize: NSSize
+        if portrait {
+            let targetHeight = min(768, maxCanvasHeight)
+            let targetWidth = max(400, min((targetHeight * 9 / 16).rounded(), maxCanvasWidth))
+            let adjustedHeight = min((targetWidth * 16 / 9).rounded(), maxCanvasHeight)
+            canvasSize = NSSize(width: targetWidth, height: adjustedHeight)
+            window.minSize = NSSize(width: 390, height: 500)
+        } else {
+            let targetWidth = min(960, maxCanvasWidth)
+            let targetHeight = min((targetWidth * 9 / 16).rounded(), maxCanvasHeight)
+            let adjustedWidth = min((targetHeight * 16 / 9).rounded(), maxCanvasWidth)
+            canvasSize = NSSize(width: max(480, adjustedWidth), height: max(270, targetHeight))
+            window.minSize = NSSize(width: 480, height: 270 + Self.controlBarHeight)
+        }
+
+        let targetContent = NSRect(
+            origin: .zero,
+            size: NSSize(width: canvasSize.width, height: canvasSize.height + Self.controlBarHeight)
+        )
+        var targetFrame = window.frameRect(forContentRect: targetContent)
+        let centerX = window.frame.midX
+        let centerY = window.frame.midY
+        targetFrame.origin.x = (centerX - targetFrame.width / 2).rounded()
+        targetFrame.origin.y = (centerY - targetFrame.height / 2).rounded()
+        targetFrame.origin.x = min(max(targetFrame.origin.x, visible.minX), visible.maxX - targetFrame.width)
+        targetFrame.origin.y = min(max(targetFrame.origin.y, visible.minY), visible.maxY - targetFrame.height)
+        window.setFrame(targetFrame, display: true, animate: animated)
     }
 
     private func handleState(_ event: CameraStreamEvent) {
@@ -499,6 +692,7 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
             if lensChanged {
                 mirrored = (facing == "front")
                 canvasView.mirrored = mirrored
+                obsSink.updatePresentation(presentation, mirrored: mirrored)
                 controlBar.setMirrored(mirrored)
             }
             let title = lenses.first(where: { $0.cameraId == cameraId })?.title
@@ -515,8 +709,8 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
             } else {
                 refreshStatusSummary()
             }
-        case .orientationChanged:
-            break
+        case .orientationChanged(_, let presentation):
+            applyPresentation(presentation)
         case .stopped(let reason):
             controlBar.setStatus(reason)
             if !closing {
