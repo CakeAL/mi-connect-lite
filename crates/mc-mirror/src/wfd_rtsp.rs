@@ -39,6 +39,9 @@ pub struct WfdConfig {
     pub prefer_tcp_interleaved: bool,
     /// Optional `MiPlay` authentication string sent if negotiated.
     pub auth_key: Option<String>,
+    /// Optional `(width, height)` cap advertised in `wfd_video_formats` so
+    /// source-side hardware encoders match a pre-configured surface size.
+    pub preferred_video_size: Option<(u32, u32)>,
 }
 
 /// Events surfaced during WFD RTSP streaming.
@@ -379,6 +382,7 @@ pub fn run_wfd_client_with_refresh(
                         &body,
                         active_transport,
                         udp_port,
+                        config.preferred_video_size,
                         &mut presentation_url,
                         &mut on_event,
                     );
@@ -658,6 +662,7 @@ fn handle_server_request(
     body: &str,
     transport: RtpTransport,
     udp_port: u16,
+    preferred_video_size: Option<(u32, u32)>,
     presentation_url: &mut String,
     on_event: &mut impl FnMut(WfdEvent),
 ) -> ServerReply {
@@ -673,7 +678,7 @@ fn handle_server_request(
                     body: String::new(),
                 };
             }
-            let reply = format_get_parameter_reply(body, transport, udp_port);
+            let reply = format_get_parameter_reply(body, transport, udp_port, preferred_video_size);
             ServerReply {
                 extra_headers: vec![("Content-Type", "text/parameters")],
                 body: reply,
@@ -705,7 +710,27 @@ fn handle_server_request(
     }
 }
 
-fn format_get_parameter_reply(body: &str, transport: RtpTransport, udp_port: u16) -> String {
+fn video_formats_line(preferred_video_size: Option<(u32, u32)>) -> &'static str {
+    match preferred_video_size {
+        Some((w, h)) if w <= 640 && h <= 480 => {
+            "wfd_video_formats: 40 0 2 10 00000001 00000000 0000 0 0 0 0 none none\r\n"
+        }
+        Some((w, h)) if w <= 1280 && h <= 720 => {
+            "wfd_video_formats: 40 0 2 10 00000060 00000000 0000 0 0 0 0 none none\r\n"
+        }
+        Some((w, h)) if w <= 1920 && h <= 1080 => {
+            "wfd_video_formats: 40 0 2 10 00000180 00000000 0000 0 0 0 0 none none\r\n"
+        }
+        _ => "wfd_video_formats: 40 0 2 10 1ffff 1fffffff 0fff 0 0 0 0 none none\r\n",
+    }
+}
+
+fn format_get_parameter_reply(
+    body: &str,
+    transport: RtpTransport,
+    udp_port: u16,
+    preferred_video_size: Option<(u32, u32)>,
+) -> String {
     let rtp_line = match transport {
         RtpTransport::TcpInterleaved => {
             "wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n".to_owned()
@@ -717,8 +742,7 @@ fn format_get_parameter_reply(body: &str, transport: RtpTransport, udp_port: u16
     let mut reply = String::new();
     for req_line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
         match req_line {
-            "wfd_video_formats" => reply
-                .push_str("wfd_video_formats: 40 0 2 10 1ffff 1fffffff 0fff 0 0 0 0 none none\r\n"),
+            "wfd_video_formats" => reply.push_str(video_formats_line(preferred_video_size)),
             "wfd_video_enctype" => reply.push_str("wfd_video_enctype: 1 1\r\n"),
             "wfd_video_gamuttype" => reply.push_str("wfd_video_gamuttype: 0 0\r\n"),
             "wfd_slice_codec" => reply.push_str("wfd_slice_codec: none\r\n"),
@@ -1068,6 +1092,7 @@ mod tests {
                 connect_timeout: Duration::from_secs(3),
                 prefer_tcp_interleaved: true,
                 auth_key: None,
+                preferred_video_size: None,
             },
             &stop,
             &AtomicBool::new(true),
@@ -1102,6 +1127,7 @@ mod tests {
             req_body,
             RtpTransport::TcpInterleaved,
             51000,
+            None,
             &mut presentation_url,
             &mut |_| {},
         );
@@ -1126,9 +1152,28 @@ mod tests {
             "wfd_audio_codecs\r\nwfd_audio_codecs_v2\r\n",
             RtpTransport::TcpInterleaved,
             51000,
+            None,
         );
         assert!(reply.contains("wfd_audio_codecs: AAC 00000001 00, LPCM 00000002 00\r\n"));
         assert!(reply.contains("wfd_audio_codecs_v2: 0 2 0 0 0\r\n"));
+    }
+
+    #[test]
+    fn preferred_video_size_caps_wfd_video_formats_line() {
+        let hd = format_get_parameter_reply(
+            "wfd_video_formats\r\n",
+            RtpTransport::TcpInterleaved,
+            51000,
+            Some((1280, 720)),
+        );
+        assert!(hd.contains("00000060 00000000 0000"));
+        let fhd = format_get_parameter_reply(
+            "wfd_video_formats\r\n",
+            RtpTransport::TcpInterleaved,
+            51000,
+            Some((1920, 1080)),
+        );
+        assert!(fhd.contains("00000180 00000000 0000"));
     }
 
     #[test]
@@ -1289,6 +1334,7 @@ mod tests {
                 connect_timeout: Duration::from_secs(3),
                 prefer_tcp_interleaved: true,
                 auth_key: None,
+                preferred_video_size: None,
             },
             &stop,
             |ev| {

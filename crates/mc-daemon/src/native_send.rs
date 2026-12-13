@@ -856,6 +856,46 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
     Ok(())
 }
 
+/// Opens a same-account `00150323` mesh session and waits briefly for the peer's
+/// `ReplySyncFrame` (`type = 2`) so the phone marks this device online before
+/// `distributedHardware` association and `rpcCamera.open`.
+pub(crate) fn sync_camera_peer(
+    identity: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    bundle: &IdentityCertBundle,
+) -> Result<PrimaryClient, Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let (mut primary, mesh) = open_mesh_initiator(
+        identity,
+        name,
+        peer,
+        bundle,
+        start,
+        start + Duration::from_secs(8),
+    )?;
+    let MeshStage::Protected { key, .. } = mesh.stage else {
+        return Err("未获得设备同步会话密钥".into());
+    };
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        for msg in primary.tick()? {
+            if msg.kind == Some(KIND_ENCRYPTED) {
+                let (env, _) = Envelope::parse(&msg.bytes)?;
+                let plain = decode_kind41_payload(&key, &env.body)?;
+                if plain.first() == Some(&0) {
+                    let packet = mc_proto::pb::decode(&plain[1..])?;
+                    if matches!(mc_proto::pb::varint(&packet, 1), Some(1 | 2)) {
+                        return Ok(primary);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(primary)
+}
+
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
 /// initial `SyncFrame` so `MessageCenter` clipboard topics can flow immediately in both directions.
 #[allow(clippy::too_many_lines)]
@@ -1314,6 +1354,10 @@ fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> 
         .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast"))
         .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast-remote"))
         .bytes(14, &encode_service_info("pcmanager", "synergy"))
+        .bytes(
+            14,
+            &encode_service_info("com.milink.service", "distributedHardware"),
+        )
         .bytes(
             14,
             &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),

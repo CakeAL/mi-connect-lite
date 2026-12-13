@@ -291,6 +291,7 @@ fn stream(
         connect_timeout: Duration::from_secs(5),
         prefer_tcp_interleaved: false,
         auth_key: None,
+        preferred_video_size: None,
     };
     let mut last = None;
     run_wfd_client_with_refresh(&wfd, stop, &AtomicBool::new(false), |event| match event {

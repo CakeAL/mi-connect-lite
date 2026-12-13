@@ -1,14 +1,22 @@
-//! Same-account distributed camera control, independent of the screen mirror.
+//! Same-account distributed camera control and live WFD RTSP video streaming,
+//! independent of the screen mirror.
 use crate::native_send::{ChannelClient, PrimaryClient, negotiate_service_channel};
+use crate::receive_probe::MirrorPrimaryBridge;
 use mc_identity::cloud_cert::IdentityCertBundle;
+use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
+use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client};
 use mc_proto::pb::{self, Encoder};
 use mc_proto::{channel::ChannelPayload, did::DidShort};
 use mc_transport::{endpoint::EndpointError, session::SessionError};
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const QUERY: u64 = 3;
@@ -18,6 +26,8 @@ const RELEASE: u64 = 7;
 const SUCCESS: u64 = 4;
 const CAMERA_TYPE: u64 = 2;
 const CATEGORY: &str = "CATEG:com.xiaomi.dist.hardware.service:hardware_service:cmd";
+
+static CAMERA_SESSION_LOCK: Mutex<()> = Mutex::new(());
 
 fn hardware_packet(did: DidShort, action: u64, info: Option<&[u8]>, seq: u32) -> Vec<u8> {
     let mut request = Encoder::new();
@@ -99,10 +109,178 @@ fn hardware_reply(data: &[u8], action: u64, seq: u32) -> Result<Option<HardwareR
     Err("手机未提供相机硬件".into())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LensSpec {
+    camera_id: u32,
+    facing: String,
+    orientation: u32,
+    sizes: Vec<(u32, u32)>,
+    max_fps: Option<u64>,
+}
+
+impl LensSpec {
+    fn preferred_stream_size(&self) -> (u32, u32) {
+        if self.sizes.contains(&(1920, 1080)) {
+            return (1920, 1080);
+        }
+        if self.sizes.contains(&(1280, 720)) {
+            return (1280, 720);
+        }
+        self.sizes
+            .iter()
+            .copied()
+            .filter(|&(w, h)| w <= 1920 && h <= 1080)
+            .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+            .or_else(|| self.sizes.first().copied())
+            .unwrap_or((1920, 1080))
+    }
+
+    fn to_json(&self) -> Value {
+        let sizes: Vec<String> = self.sizes.iter().map(|(w, h)| format!("{w}×{h}")).collect();
+        json!({
+            "cameraId": self.camera_id,
+            "facing": self.facing,
+            "sizes": sizes,
+            "maxFps": self.max_fps,
+        })
+    }
+}
+
+fn parse_lens_specs(info: &[u8]) -> Result<Vec<LensSpec>> {
+    let obj = pb::decode(info)?;
+    let attrs: Value = serde_json::from_slice(pb::bytes(&obj, 6).ok_or("手机未返回相机参数")?)?;
+    let cameras = attrs["attr"].as_array().ok_or("手机未返回镜头列表")?;
+    let mut lenses = Vec::new();
+    for c in cameras {
+        let (Some(id), Some(facing)) = (c["cameraId"].as_u64(), c["facing"].as_str()) else {
+            continue;
+        };
+        let Ok(camera_id) = u32::try_from(id) else {
+            continue;
+        };
+        let default_orientation = if facing == "front" { 270 } else { 90 };
+        let orientation = c["orientation"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(default_orientation);
+        let preview = &c["character"]["preview"];
+        let sizes: Vec<(u32, u32)> = preview["sizes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|size| {
+                let w = u32::try_from(size["width"].as_u64()?).ok()?;
+                let h = u32::try_from(size["height"].as_u64()?).ok()?;
+                (w > 0 && h > 0).then_some((w, h))
+            })
+            .collect();
+        let max_fps = preview["fps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|range| range["upper"].as_u64())
+            .max();
+        lenses.push(LensSpec {
+            camera_id,
+            facing: facing.to_owned(),
+            orientation,
+            sizes,
+            max_fps,
+        });
+    }
+    if lenses.is_empty() {
+        return Err("未发现可用镜头".into());
+    }
+    Ok(lenses)
+}
+
+fn lens_list(info: &[u8]) -> Result<Vec<Value>> {
+    Ok(parse_lens_specs(info)?
+        .into_iter()
+        .map(|spec| spec.to_json())
+        .collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamEndpoint {
+    addr: SocketAddr,
+    width: u32,
+    height: u32,
+}
+
+fn parse_configure_endpoint(
+    config: &Value,
+    fallback_ip: IpAddr,
+    fallback_size: (u32, u32),
+) -> Result<StreamEndpoint> {
+    let port = u16::try_from(
+        config["port"]
+            .as_u64()
+            .filter(|&p| p > 0)
+            .ok_or("手机未返回相机流端口")?,
+    )?;
+    let ip = config["ip"]
+        .as_str()
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .unwrap_or(fallback_ip);
+    let stream = config["outputStreams"].as_array().and_then(|a| a.first());
+    let width = stream
+        .and_then(|s| s["width"].as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(fallback_size.0);
+    let height = stream
+        .and_then(|s| s["height"].as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(fallback_size.1);
+    Ok(StreamEndpoint {
+        addr: SocketAddr::new(ip, port),
+        width,
+        height,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CameraCallback {
+    Orientation(i64),
+    Disconnected(String),
+}
+
+fn parse_camera_callback(msg: &Value) -> Option<CameraCallback> {
+    let method = msg["method"].as_str()?;
+    let event = method.rsplit('.').next().unwrap_or(method);
+    match event {
+        "onCustomCallback" => {
+            let params = msg["params"].as_array()?;
+            if params.first()?.as_str()? == "deviceOrientation" {
+                let degrees = params.get(1)?.as_i64()?;
+                return Some(CameraCallback::Orientation(degrees));
+            }
+            None
+        }
+        "onDisconnected" => Some(CameraCallback::Disconnected("手机已断开跨设备相机".into())),
+        "onError" => {
+            let code = msg["params"]
+                .as_array()
+                .and_then(|p| p.first())
+                .and_then(Value::as_i64)
+                .map_or_else(|| "未知错误".to_owned(), |c| c.to_string());
+            Some(CameraCallback::Disconnected(format!(
+                "手机相机发生错误（{code}）"
+            )))
+        }
+        _ => None,
+    }
+}
+
 struct Camera {
-    inbox: std::collections::VecDeque<Vec<u8>>,
+    inbox: VecDeque<Vec<u8>>,
+    notifications: VecDeque<Value>,
     remote: String,
-    primary: PrimaryClient,
+    bundle: IdentityCertBundle,
+    sync: Option<MirrorPrimaryBridge>,
+    primary: MirrorPrimaryBridge,
     channel: ChannelClient,
     tx: u64,
     id: u32,
@@ -129,6 +307,7 @@ impl Camera {
         peer: SocketAddr,
         bundle: &IdentityCertBundle,
         service: &str,
+        sync: Option<PrimaryClient>,
     ) -> Result<Self> {
         let started = Instant::now();
         let (primary, channel, hello, tx) = negotiate_service_channel(
@@ -140,15 +319,6 @@ impl Camera {
             started,
             started + Duration::from_secs(8),
         )?;
-        let cam = Self {
-            inbox: std::collections::VecDeque::new(),
-            remote: hello.device.device_id,
-            primary,
-            channel,
-            tx,
-            id: 0,
-            lens: None,
-        };
         if !hello
             .device
             .account_hash
@@ -156,6 +326,39 @@ impl Camera {
         {
             return Err("仅允许同账号手机".into());
         }
+        let sync = match sync {
+            Some(sync) => Some(MirrorPrimaryBridge::from_primary(
+                sync,
+                &hello,
+                name.to_owned(),
+                identity,
+                bundle.user_id.clone(),
+                None,
+                false,
+            )?),
+            None => None,
+        };
+        let primary = MirrorPrimaryBridge::from_primary(
+            primary,
+            &hello,
+            name.to_owned(),
+            identity,
+            bundle.user_id.clone(),
+            None,
+            false,
+        )?;
+        let cam = Self {
+            inbox: VecDeque::new(),
+            notifications: VecDeque::new(),
+            remote: hello.device.device_id,
+            bundle: bundle.clone(),
+            sync,
+            primary,
+            channel,
+            tx,
+            id: 0,
+            lens: None,
+        };
         std::thread::sleep(Duration::from_millis(100));
         Ok(cam)
     }
@@ -168,10 +371,22 @@ impl Camera {
     }
 
     fn pump(&mut self) -> Result<()> {
-        if self.primary.last_ping.elapsed() >= Duration::from_secs(15) {
-            self.primary.send_keepalive_ping()?;
+        if let Some(sync) = &mut self.sync {
+            let _ = sync.poll(Some(&self.bundle), &|_| {});
+            for data in sync.drain_hardware_payloads() {
+                if self.inbox.len() >= 64 {
+                    return Err("相机待处理消息过多".into());
+                }
+                self.inbox.push_back(data);
+            }
         }
-        let _ = self.primary.tick()?;
+        let _ = self.primary.poll(Some(&self.bundle), &|_| {});
+        for data in self.primary.drain_hardware_payloads() {
+            if self.inbox.len() >= 64 {
+                return Err("相机待处理消息过多".into());
+            }
+            self.inbox.push_back(data);
+        }
         for raw in self.channel.poll_raw()? {
             if let Some(
                 ChannelPayload::Bytes(data) | ChannelPayload::Message { payload: data, .. },
@@ -186,6 +401,15 @@ impl Camera {
         Ok(())
     }
 
+    fn drain_notifications(&mut self) -> Vec<Value> {
+        while let Some(data) = self.inbox.pop_front() {
+            if let Ok(msg) = serde_json::from_slice::<Value>(&data) {
+                self.notifications.push_back(msg);
+            }
+        }
+        self.notifications.drain(..).collect()
+    }
+
     fn hardware(
         &mut self,
         did: DidShort,
@@ -196,7 +420,8 @@ impl Camera {
         self.id += 1;
         self.channel
             .send_express(&hardware_packet(did, action, info, self.id))?;
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline =
+            Instant::now() + Duration::from_secs(if action == ASSOCIATE { 65 } else { 6 });
         while Instant::now() < deadline {
             if let Some(cam) = other.as_deref_mut() {
                 cam.pump()?;
@@ -207,6 +432,7 @@ impl Camera {
                     return Ok(reply);
                 }
             }
+            std::thread::sleep(Duration::from_millis(5));
         }
         if action != QUERY {
             return Ok(HardwareReply::Unconfirmed);
@@ -215,19 +441,37 @@ impl Camera {
     }
 
     fn call(&mut self, method: &str, params: &Value) -> Result<Value> {
+        self.call_with_hardware(method, params, None)
+    }
+
+    fn call_with_hardware(
+        &mut self,
+        method: &str,
+        params: &Value,
+        hardware: Option<&mut Self>,
+    ) -> Result<Value> {
         self.send_rpc(method, params)?;
-        self.wait_reply(method, None)
+        self.wait_reply(method, hardware)
     }
 
     fn send_rpc(&mut self, method: &str, params: &Value) -> Result<()> {
         self.id += 1;
-        let msg = json!({"jsonrpc":"2.0","id":self.id,"method":format!("rpcCamera.{method}"),"params":params});
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": self.id,
+            "method": format!("rpcCamera.{method}"),
+            "params": params,
+        });
         self.channel.send_express(&serde_json::to_vec(&msg)?)?;
         Ok(())
     }
 
     fn wait_reply(&mut self, method: &str, mut hardware: Option<&mut Self>) -> Result<Value> {
-        let limit = if method == "open" { 30 } else { 5 };
+        let limit = match method {
+            "open" => 30,
+            "configure" => 15,
+            _ => 5,
+        };
         let deadline = Instant::now() + Duration::from_secs(limit);
         while Instant::now() < deadline {
             if let Some(hw) = hardware.as_deref_mut() {
@@ -244,7 +488,9 @@ impl Camera {
                     check_camera_result(method, result)?;
                     return Ok(result.clone());
                 }
+                self.notifications.push_back(reply);
             }
+            std::thread::sleep(Duration::from_millis(5));
         }
         Err(format!("手机相机 {method} 请求超时").into())
     }
@@ -257,7 +503,11 @@ impl Camera {
     }
 
     fn open(&mut self, hw: &str, lens: u32, hardware: &mut Self) -> Result<()> {
-        let cb = json!({"packageName":"com.milink.service","name":"cameraCommand","handleName":format!("CameraCallback@{}",crate::now_millis())});
+        let cb = json!({
+            "packageName": "com.milink.service",
+            "name": "cameraCommand",
+            "handleName": format!("CameraCallback@{}", crate::now_millis()),
+        });
         self.send_rpc("open", &json!([1, lens, hw, 1, cb]))?;
         // The phone can indicate camera use before the RPC result arrives.
         // Track the close obligation even on timeout or rejection.
@@ -265,49 +515,146 @@ impl Camera {
         self.wait_reply("open", Some(hardware))?;
         Ok(())
     }
+
+    fn configure(
+        &mut self,
+        lens: &LensSpec,
+        fallback_ip: IpAddr,
+        hardware: &mut Self,
+    ) -> Result<StreamEndpoint> {
+        let (width, height) = lens.preferred_stream_size();
+        let params = json!([
+            1,
+            lens.camera_id,
+            lens.orientation,
+            1,
+            [{
+                "height": height,
+                "width": width,
+                "type": 1,
+                "origin_width": 0,
+                "origin_height": 0,
+            }]
+        ]);
+        let reply = self.call_with_hardware("configure", &params, Some(hardware))?;
+        parse_configure_endpoint(&reply, fallback_ip, (width, height))
+    }
 }
 
 impl Drop for Camera {
     fn drop(&mut self) {
         let _ = self.close();
-        let _ = self
-            .primary
-            .send(&mc_proto::announce::build_disconnect(self.tx));
+        let _ = self.primary.send_disconnect(self.tx);
     }
 }
 
-fn lens_list(info: &[u8]) -> Result<Vec<Value>> {
-    let obj = pb::decode(info)?;
-    let attrs: Value = serde_json::from_slice(pb::bytes(&obj, 6).ok_or("手机未返回相机参数")?)?;
-    let cameras = attrs["attr"].as_array().ok_or("手机未返回镜头列表")?;
-    let mut lenses = Vec::new();
-    for c in cameras {
-        let (Some(id), Some(facing)) = (c["cameraId"].as_u64(), c["facing"].as_str()) else {
-            continue;
-        };
-        let preview = &c["character"]["preview"];
-        let sizes: Vec<_> = preview["sizes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|size| {
-                let w = size["width"].as_u64()?;
-                let h = size["height"].as_u64()?;
-                (w > 0 && h > 0).then(|| format!("{w}×{h}"))
+struct ActiveWfd {
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ActiveWfd {
+    fn spawn<F>(endpoint: StreamEndpoint, mut on_video: F) -> Self
+    where
+        F: FnMut(VideoAccessUnit) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::Builder::new()
+            .name("mcl-camera-wfd".to_owned())
+            .spawn(move || {
+                let cfg = WfdConfig {
+                    server: endpoint.addr,
+                    connect_timeout: Duration::from_secs(5),
+                    prefer_tcp_interleaved: true,
+                    auth_key: None,
+                    preferred_video_size: Some((endpoint.width, endpoint.height)),
+                };
+                if let Err(err) = run_wfd_client(&cfg, &stop_bg, |ev| {
+                    if let WfdEvent::Video(au) = ev {
+                        on_video(au);
+                    }
+                }) {
+                    eprintln!("<- camera WFD stopped with error: {err}");
+                }
+                done_bg.store(true, Ordering::Release);
             })
-            .collect();
-        let max_fps = preview["fps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|range| range["upper"].as_u64())
-            .max();
-        lenses.push(json!({"cameraId":id, "facing":facing, "sizes":sizes, "maxFps":max_fps}));
+            .ok();
+        Self { stop, done, handle }
     }
-    if lenses.is_empty() {
-        return Err("未发现可用镜头".into());
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
     }
-    Ok(lenses)
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ActiveWfd {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn associate_and_open(
+    hw: &mut Camera,
+    cam: &mut Camera,
+    identity: DidShort,
+    info: &[u8],
+    hw_id: &str,
+    lens_id: u32,
+) -> Result<HardwareReply> {
+    let mut association = hw.hardware(identity, ASSOCIATE, Some(info), Some(cam))?;
+    if association != HardwareReply::Completed {
+        return Err("手机未确认相机硬件关联".into());
+    }
+    let first = cam.open(hw_id, lens_id, hw);
+    if !first
+        .as_ref()
+        .is_err_and(|error| error.is::<NoAssociation>())
+    {
+        first?;
+        return Ok(association);
+    }
+    // UPDATEDEFAULT is only for a stale association, never for permission errors.
+    association = hw.hardware(identity, REASSOCIATE, Some(info), Some(cam))?;
+    if association != HardwareReply::Completed {
+        first?;
+    }
+    cam.open(hw_id, lens_id, hw)?;
+    Ok(association)
+}
+
+fn release_hardware(
+    hw: &mut Camera,
+    identity: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    bundle: &IdentityCertBundle,
+    info: &[u8],
+) -> Result<HardwareReply> {
+    recover_release(hw.hardware(identity, RELEASE, Some(info), None), || {
+        let mut fresh = Camera::connect(
+            identity,
+            name,
+            peer,
+            bundle,
+            "com.milink.service:distributedHardware",
+            None,
+        )?;
+        if fresh.remote != hw.remote {
+            return Err("设备标识已变化，未发送释放请求".into());
+        }
+        fresh.hardware(identity, RELEASE, Some(info), None)
+    })
 }
 
 /// Read the phone's distributed camera capabilities without activating any lens.
@@ -322,12 +669,14 @@ pub fn capabilities(options: &crate::native_mirror::MirrorOptions) -> Result<Vec
         options.peer,
         bundle,
         "com.milink.service:distributedHardware",
+        None,
     )?;
     let info = hw.camera_info(options.identity)?;
     lens_list(&info)
 }
 
 /// A lens selected by the CLI or by a device-specific camera picker.
+#[derive(Debug, Clone, Copy)]
 pub enum Lens<'a> {
     /// Facing reported by the phone.
     Facing(&'a str),
@@ -335,7 +684,245 @@ pub enum Lens<'a> {
     Id(u32),
 }
 
-/// Query camera versions and capabilities or test a lens through the native permission flow.
+/// Control commands accepted by a live native camera streaming session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraSessionCommand {
+    /// Switch to another advertised numeric camera ID on the same phone.
+    SwitchLens(u32),
+    /// Stop streaming, close the lens, and release camera hardware.
+    Stop,
+}
+
+/// Lifecycle and metadata events emitted by [`run_stream`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CameraStreamEvent {
+    /// Establishing same-account mesh sync, hardware association, and WFD media link.
+    Connecting,
+    /// Video streaming is active on the selected lens.
+    Streaming {
+        /// Active numeric camera ID.
+        camera_id: u32,
+        /// Lens facing (`"front"` or `"back"`).
+        facing: String,
+        /// Negotiated video stream width in pixels.
+        width: u32,
+        /// Negotiated video stream height in pixels.
+        height: u32,
+        /// Full lens list advertised by the phone for in-window lens switching.
+        lenses: Vec<Value>,
+    },
+    /// Phone reported a device orientation callback in degrees.
+    OrientationChanged {
+        /// Device orientation degrees reported by `cameraCommand`.
+        degrees: i64,
+    },
+    /// Streaming stopped cleanly (locally or by phone user).
+    Stopped {
+        /// Human-readable stop reason.
+        reason: String,
+    },
+    /// Session terminated due to an error.
+    Error {
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+/// Runs a live same-account native phone camera streaming session until `stop`
+/// is triggered, [`CameraSessionCommand::Stop`] arrives, or the phone ends the stream.
+///
+/// Always tears down the WFD RTSP session, closes the active lens, and releases
+/// distributed camera hardware before returning.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn run_stream<V, E>(
+    identity: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    bundle: &IdentityCertBundle,
+    initial_lens: Lens<'_>,
+    stop: &Arc<AtomicBool>,
+    commands: &mpsc::Receiver<CameraSessionCommand>,
+    on_video: V,
+    mut on_event: E,
+) -> Result<()>
+where
+    V: FnMut(VideoAccessUnit) + Send + 'static,
+    E: FnMut(CameraStreamEvent),
+{
+    let _guard = CAMERA_SESSION_LOCK
+        .try_lock()
+        .map_err(|_| "已有原生相机任务正在运行")?;
+    on_event(CameraStreamEvent::Connecting);
+
+    let sync = crate::native_send::sync_camera_peer(identity, name, peer, bundle)?;
+    let mut hw = Camera::connect(
+        identity,
+        name,
+        peer,
+        bundle,
+        "com.milink.service:distributedHardware",
+        Some(sync),
+    )?;
+    let info = hw.camera_info(identity)?;
+    let specs = parse_lens_specs(&info)?;
+    let lenses_json: Vec<Value> = specs.iter().map(LensSpec::to_json).collect();
+    let hw_id = pb::text(&pb::decode(&info)?, 1)
+        .filter(|v| !v.is_empty())
+        .ok_or("手机未返回相机硬件标识")?;
+
+    let mut cam = Camera::connect(
+        identity,
+        name,
+        peer,
+        bundle,
+        "com.milink.service:cameraCommand",
+        None,
+    )?;
+    let versions = cam.call("querySupportedVersions", &json!([]))?;
+    if !versions["supportedVersions"]
+        .as_array()
+        .is_some_and(|v| v.contains(&json!(1)))
+    {
+        return Err("手机相机协议 v1 不可用".into());
+    }
+    if hw.remote.is_empty() || hw.remote != cam.remote {
+        return Err("相机命令与硬件服务的设备标识不一致".into());
+    }
+
+    let mut active_spec = find_lens(&specs, &initial_lens)
+        .ok_or("指定的手机镜头不可用")?
+        .clone();
+
+    let video_cb = Arc::new(Mutex::new(on_video));
+    let mut active_wfd: Option<ActiveWfd> = None;
+    let mut stop_reason = "已关闭手机相机".to_owned();
+
+    let session_result = (|| -> Result<()> {
+        let _ = associate_and_open(
+            &mut hw,
+            &mut cam,
+            identity,
+            &info,
+            &hw_id,
+            active_spec.camera_id,
+        )?;
+        let endpoint = cam.configure(&active_spec, peer.ip(), &mut hw)?;
+        let cb = Arc::clone(&video_cb);
+        active_wfd = Some(ActiveWfd::spawn(endpoint, move |au| {
+            if let Ok(mut guard) = cb.lock() {
+                guard(au);
+            }
+        }));
+        on_event(CameraStreamEvent::Streaming {
+            camera_id: active_spec.camera_id,
+            facing: active_spec.facing.clone(),
+            width: endpoint.width,
+            height: endpoint.height,
+            lenses: lenses_json.clone(),
+        });
+
+        while !stop.load(Ordering::Acquire) {
+            hw.pump()?;
+            cam.pump()?;
+
+            let mut phone_disconnected = false;
+            for msg in cam.drain_notifications() {
+                match parse_camera_callback(&msg) {
+                    Some(CameraCallback::Orientation(degrees)) => {
+                        on_event(CameraStreamEvent::OrientationChanged { degrees });
+                    }
+                    Some(CameraCallback::Disconnected(reason)) => {
+                        stop_reason = reason;
+                        phone_disconnected = true;
+                    }
+                    None => {}
+                }
+            }
+            if phone_disconnected {
+                break;
+            }
+            if active_wfd.as_ref().is_some_and(ActiveWfd::is_done) {
+                "手机已停止跨设备相机视频流".clone_into(&mut stop_reason);
+                break;
+            }
+
+            let mut switch_target = None;
+            let mut stop_requested = false;
+            while let Ok(cmd) = commands.try_recv() {
+                match cmd {
+                    CameraSessionCommand::Stop => stop_requested = true,
+                    CameraSessionCommand::SwitchLens(id) => switch_target = Some(id),
+                }
+            }
+            if stop_requested {
+                break;
+            }
+            if let Some(target_id) = switch_target
+                && target_id != active_spec.camera_id
+                && let Some(next_spec) = specs.iter().find(|s| s.camera_id == target_id).cloned()
+            {
+                if let Some(mut wfd) = active_wfd.take() {
+                    wfd.stop_and_join();
+                }
+                cam.close()?;
+                cam.open(&hw_id, next_spec.camera_id, &mut hw)?;
+                let next_endpoint = cam.configure(&next_spec, peer.ip(), &mut hw)?;
+                let cb = Arc::clone(&video_cb);
+                active_wfd = Some(ActiveWfd::spawn(next_endpoint, move |au| {
+                    if let Ok(mut guard) = cb.lock() {
+                        guard(au);
+                    }
+                }));
+                active_spec = next_spec;
+                on_event(CameraStreamEvent::Streaming {
+                    camera_id: active_spec.camera_id,
+                    facing: active_spec.facing.clone(),
+                    width: next_endpoint.width,
+                    height: next_endpoint.height,
+                    lenses: lenses_json.clone(),
+                });
+            }
+
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    })();
+
+    if let Some(mut wfd) = active_wfd.take() {
+        wfd.stop_and_join();
+    }
+    let closed = cam.close();
+    drop(cam);
+    let released = release_hardware(&mut hw, identity, name, peer, bundle, &info);
+    let _ = (closed, released);
+
+    match session_result {
+        Ok(()) => {
+            on_event(CameraStreamEvent::Stopped {
+                reason: stop_reason,
+            });
+            Ok(())
+        }
+        Err(err) => {
+            on_event(CameraStreamEvent::Error {
+                message: err.to_string(),
+            });
+            Err(err)
+        }
+    }
+}
+
+fn find_lens<'a>(specs: &'a [LensSpec], selected: &Lens<'_>) -> Option<&'a LensSpec> {
+    specs.iter().find(|c| match selected {
+        Lens::Facing(facing) => c.facing == *facing,
+        Lens::Id(id) => c.camera_id == *id,
+    })
+}
+
+/// Query camera versions and capabilities or test a lens through the native
+/// association, configuration, and WFD RTSP video frame flow.
+#[allow(clippy::too_many_lines)]
 pub fn probe(
     identity: DidShort,
     name: &str,
@@ -344,9 +931,19 @@ pub fn probe(
     hardware: Option<&str>,
     lens: Option<Lens<'_>>,
 ) -> Result<Value> {
-    static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = if lens.is_some() {
-        Some(TEST.try_lock().map_err(|_| "已有镜头正在测试")?)
+        Some(
+            CAMERA_SESSION_LOCK
+                .try_lock()
+                .map_err(|_| "已有原生相机任务正在运行")?,
+        )
+    } else {
+        None
+    };
+    let sync = if lens.is_some() {
+        Some(crate::native_send::sync_camera_peer(
+            identity, name, peer, bundle,
+        )?)
     } else {
         None
     };
@@ -356,9 +953,11 @@ pub fn probe(
         peer,
         bundle,
         "com.milink.service:distributedHardware",
+        sync,
     )?;
     let info = hw.camera_info(identity)?;
-    let lenses = lens_list(&info)?;
+    let specs = parse_lens_specs(&info)?;
+    let lenses: Vec<Value> = specs.iter().map(LensSpec::to_json).collect();
     let id = pb::text(&pb::decode(&info)?, 1)
         .filter(|v| !v.is_empty())
         .ok_or("missing camera id")?;
@@ -371,9 +970,14 @@ pub fn probe(
         peer,
         bundle,
         "com.milink.service:cameraCommand",
+        None,
     )?;
     let versions = cam.call("querySupportedVersions", &json!([]))?;
-    let mut report = json!({"versions":versions["supportedVersions"],"lenses":lenses});
+    let mut report = json!({
+        "versions": versions["supportedVersions"],
+        "lenses": lenses,
+    });
+
     if let Some(selected) = lens {
         if !versions["supportedVersions"]
             .as_array()
@@ -381,56 +985,59 @@ pub fn probe(
         {
             return Err("camera protocol v1 unavailable".into());
         }
-        let index = lenses
-            .iter()
-            .find(|c| match selected {
-                Lens::Facing(facing) => c["facing"] == facing,
-                Lens::Id(id) => c["cameraId"] == id,
-            })
-            .and_then(|c| c["cameraId"].as_u64())
-            .ok_or("unavailable lens")?;
-        let index = u32::try_from(index)?;
-        // SETDEFAULT is a one-way message. A missing callback is inconclusive;
-        // only a successful, authenticated open followed by close passes the test.
+        let spec = find_lens(&specs, &selected)
+            .ok_or("unavailable lens")?
+            .clone();
         if hw.remote.is_empty() || hw.remote != cam.remote {
             return Err("相机命令与硬件服务的设备标识不一致".into());
         }
+
         let mut association = HardwareReply::Unconfirmed;
+        let mut stream_info: Option<(StreamEndpoint, VideoCodec)> = None;
         let opened = (|| -> Result<()> {
-            association = hw.hardware(identity, ASSOCIATE, Some(&info), Some(&mut cam))?;
-            let first = cam.open(&id, index, &mut hw);
-            if !first
-                .as_ref()
-                .is_err_and(|error| error.is::<NoAssociation>())
-            {
-                return first;
+            association =
+                associate_and_open(&mut hw, &mut cam, identity, &info, &id, spec.camera_id)?;
+            let endpoint = cam.configure(&spec, peer.ip(), &mut hw)?;
+            let (frame_tx, frame_rx) = mpsc::channel::<VideoCodec>();
+            let mut wfd = ActiveWfd::spawn(endpoint, move |au| {
+                let _ = frame_tx.send(au.codec);
+            });
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut got_codec = None;
+            while Instant::now() < deadline {
+                hw.pump()?;
+                cam.pump()?;
+                if let Ok(codec) = frame_rx.try_recv() {
+                    got_codec = Some(codec);
+                    break;
+                }
+                if wfd.is_done() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            // UPDATEDEFAULT is only for a stale association, never for permission errors.
-            association = hw.hardware(identity, REASSOCIATE, Some(&info), Some(&mut cam))?;
-            if association != HardwareReply::Completed {
-                return first;
-            }
-            cam.open(&id, index, &mut hw)
+            wfd.stop_and_join();
+            let codec = got_codec.ok_or("已连接相机视频流但超时未收到视频帧")?;
+            stream_info = Some((endpoint, codec));
+            Ok(())
         })();
+
         let closed = cam.close();
         drop(cam);
-        let released = recover_release(hw.hardware(identity, RELEASE, Some(&info), None), || {
-            let mut fresh = Camera::connect(
-                identity,
-                name,
-                peer,
-                bundle,
-                "com.milink.service:distributedHardware",
-            )?;
-            if fresh.remote != hw.remote {
-                return Err("设备标识已变化，未发送释放请求".into());
-            }
-            fresh.hardware(identity, RELEASE, Some(&info), None)
-        });
+        let released = release_hardware(&mut hw, identity, name, peer, bundle, &info);
         let release_confirmed = finish_test(opened, closed, released)?;
-        report["testedCameraId"] = json!(index);
+        report["testedCameraId"] = json!(spec.camera_id);
         report["associationConfirmed"] = json!(association == HardwareReply::Completed);
         report["releaseConfirmed"] = json!(release_confirmed);
+        if let Some((endpoint, codec)) = stream_info {
+            report["videoFrameReceived"] = json!(true);
+            report["videoCodec"] = json!(match codec {
+                VideoCodec::H264 => "h264",
+                VideoCodec::Hevc => "hevc",
+            });
+            report["streamWidth"] = json!(endpoint.width);
+            report["streamHeight"] = json!(endpoint.height);
+        }
     }
     Ok(report)
 }
@@ -487,16 +1094,72 @@ fn finish_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn reports_only_camera_capabilities() {
         let mut info = Encoder::new();
-        info.text(1,"private-id").text(6,r#"{"attr":[{"facing":"front","cameraId":7,"character":{"preview":{"sizes":[{"width":1280,"height":720}],"fps":[{"upper":30}]}}}]}"#);
+        info.text(1, "private-id").text(
+            6,
+            r#"{"attr":[{"facing":"front","cameraId":7,"character":{"preview":{"sizes":[{"width":1280,"height":720}],"fps":[{"upper":30}]}}}]}"#,
+        );
         assert_eq!(
             lens_list(info.as_slice()).unwrap(),
             vec![json!({"cameraId":7,"facing":"front","sizes":["1280×720"],"maxFps":30})]
         );
         assert!(lens_list(&[]).is_err());
+    }
+
+    #[test]
+    fn selects_preferred_stream_resolution_and_orientation() {
+        let mut info = Encoder::new();
+        info.text(1, "cam-hw").text(
+            6,
+            r#"{"attr":[
+                {"facing":"back","cameraId":0,"orientation":90,"character":{"preview":{"sizes":[{"width":1280,"height":720},{"width":1920,"height":1080}],"fps":[{"upper":30}]}}},
+                {"facing":"front","cameraId":1,"character":{"preview":{"sizes":[{"width":1280,"height":720},{"width":640,"height":480}],"fps":[{"upper":30}]}}}
+            ]}"#,
+        );
+        let specs = parse_lens_specs(info.as_slice()).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].orientation, 90);
+        assert_eq!(specs[0].preferred_stream_size(), (1920, 1080));
+        assert_eq!(specs[1].orientation, 270);
+        assert_eq!(specs[1].preferred_stream_size(), (1280, 720));
+    }
+
+    #[test]
+    fn parses_configure_endpoint_and_callbacks() {
+        let reply = json!({
+            "cameraId": 1,
+            "code": 0,
+            "ip": "192.168.1.6",
+            "port": 8236,
+            "outputStreams": [{"width": 1920, "height": 1080, "type": 5}]
+        });
+        let ep =
+            parse_configure_endpoint(&reply, IpAddr::V4(Ipv4Addr::LOCALHOST), (1280, 720)).unwrap();
+        assert_eq!(ep.addr, "192.168.1.6:8236".parse::<SocketAddr>().unwrap());
+        assert_eq!((ep.width, ep.height), (1920, 1080));
+
+        let orient = json!({
+            "jsonrpc": "2.0",
+            "method": "CameraCallback@123.onCustomCallback",
+            "params": ["deviceOrientation", 90, 0, null]
+        });
+        assert_eq!(
+            parse_camera_callback(&orient),
+            Some(CameraCallback::Orientation(90))
+        );
+        let disc = json!({
+            "jsonrpc": "2.0",
+            "method": "CameraCallback@123.onDisconnected",
+            "params": []
+        });
+        assert!(matches!(
+            parse_camera_callback(&disc),
+            Some(CameraCallback::Disconnected(_))
+        ));
     }
 
     #[test]
