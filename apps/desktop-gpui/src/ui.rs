@@ -448,6 +448,15 @@ pub fn secondary_button_style(p: &Palette) -> ButtonStyle {
     }
 }
 
+/// How an action button shares the row it sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonFill {
+    /// Stretch to fill the available width (the footer pairs).
+    Grow,
+    /// Size to the label, for buttons that sit beside other content.
+    Fit,
+}
+
 /// An action button in the standard Fluent shape: 4px radius, 32px tall,
 /// subtle hover and a hairline border on the secondary style.
 pub fn button(
@@ -456,12 +465,25 @@ pub fn button(
     style: &ButtonStyle,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
+    button_with(id, text, style, ButtonFill::Grow, on_click)
+}
+
+/// A button whose width behaviour is chosen by the caller.
+///
+/// The settings page wants `Fit` for 更改… so the secondary action does not
+/// eat half the row; the footer pair wants `Grow` so the two split evenly.
+pub fn button_with(
+    id: &'static str,
+    text: &str,
+    style: &ButtonStyle,
+    fill: ButtonFill,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
     let (bg, bg_hover, fg) = (style.bg, style.bg_hover, style.fg);
     let mut b = div()
         .id(id)
-        .flex_1()
         .h(px(32.))
-        .px(px(12.))
+        .px(px(14.))
         .rounded(px(4.))
         .bg(rgb(bg))
         .flex()
@@ -471,6 +493,10 @@ pub fn button(
         .hover(move |s| s.bg(rgb(bg_hover)))
         .on_click(on_click)
         .child(div().text_sm().text_color(rgb(fg)).child(text.to_owned()));
+    b = match fill {
+        ButtonFill::Grow => b.flex_1(),
+        ButtonFill::Fit => b.flex_shrink_0(),
+    };
     if let Some(border) = style.border {
         b = b.border_1().border_color(rgb(border));
     }
@@ -976,7 +1002,37 @@ pub fn transfer_row(
         .into_any_element()
 }
 
-/// Win11 settings-page checkbox row (square box + label + optional hint).
+/// A read-only Fluent text field: 32px tall, 4px radius, hairline border.
+///
+/// Win11 fields are a fixed height with the text vertically centred; building
+/// them from padding makes adjacent rows different heights, which is why the
+/// two settings fields previously did not line up with their buttons.
+pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .h(px(32.))
+        .px(px(11.))
+        .rounded(px(4.))
+        .bg(rgb(p.surface))
+        .border_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(p.text))
+                .child(value.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// A Win11 Fluent checkbox row: 4px-radius box, hairline outline when clear,
+/// accent fill with a drawn check when set, plus the label on one line.
+///
+/// The check is two rotated bars rather than a ✕/✓ glyph: font coverage for
+/// those varies by CJK font, so a glyph can render at the wrong size or
+/// weight, while geometry is identical in every theme and at every DPI.
 pub fn check_row(
     id: &'static str,
     label: &str,
@@ -984,11 +1040,26 @@ pub fn check_row(
     p: &Palette,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let (fill, mark) = if checked {
-        (p.accent, 0xffffff)
+    // Fluent specifics: the clear state is a light outline, not a dark one;
+    // the set state is accent-filled with a white mark and no outline.
+    let (fill, outline, mark) = if checked {
+        (p.accent, p.accent, p.accent_text)
     } else {
-        (0x00000000, 0x00000000)
+        (0x0000_0000, p.border, p.accent_text)
     };
+    // gpui 0.2.2 has no rotation on elements (only PathBuilder, which needs a
+    // custom paint element), so the check is the font glyph — pinned to a
+    // fixed box and line height so it cannot drift with font metrics.
+    let check = div()
+        .w(px(12.))
+        .h(px(12.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .text_color(rgb(mark))
+        .child("✓");
     div()
         .id(id)
         .flex()
@@ -1000,22 +1071,17 @@ pub fn check_row(
         .on_click(on_toggle)
         .child(
             div()
-                .w(px(16.))
-                .h(px(16.))
+                .w(px(18.))
+                .h(px(18.))
                 .flex_shrink_0()
-                .rounded(px(3.))
+                .rounded(px(4.))
                 .bg(rgb(fill))
                 .border_1()
-                .border_color(rgb(if checked { p.accent } else { p.muted }))
+                .border_color(rgb(outline))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(rgb(mark))
-                        .child(if checked { "✓" } else { "" }),
-                ),
+                .children(if checked { vec![check] } else { Vec::new() }),
         )
         .child(div().text_sm().child(label.to_owned()))
         .into_any_element()

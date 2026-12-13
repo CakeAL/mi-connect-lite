@@ -1120,17 +1120,7 @@ impl RootView {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child("本机广播名称"),
             )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(5.))
-                    .bg(rgb(p.surface))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .child(div().text_sm().child(self.settings.device_name.clone())),
-            )
+            .child(ui::text_field(&self.settings.device_name, p))
             .child(div().h(px(4.)))
             .child(
                 div()
@@ -1144,25 +1134,17 @@ impl RootView {
                     .flex_row()
                     .items_center()
                     .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(5.))
-                            .bg(rgb(p.surface))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .child(self.settings.inbox_dir().to_string_lossy().to_string()),
-                            ),
-                    )
-                    .child(ui::button(
+                    .child(div().flex_1().child(ui::text_field(
+                        &self.settings.inbox_dir().to_string_lossy(),
+                        p,
+                    )))
+                    // Fit, not Grow: a secondary action should not take half
+                    // the row away from the path it acts on.
+                    .child(ui::button_with(
                         "inbox-pick",
                         "更改…",
                         &ui::secondary_button_style(p),
+                        ui::ButtonFill::Fit,
                         pick_inbox,
                     )),
             )
