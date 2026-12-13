@@ -23,6 +23,8 @@ pub struct Palette {
     pub surface_hover: u32,
     /// Hairline dividers and switch track.
     pub border: u32,
+    /// Outline of an empty control (Fluent `ControlStrongStrokeDefault`).
+    pub control_stroke: u32,
     /// Primary text.
     pub text: u32,
     /// Secondary text.
@@ -55,8 +57,7 @@ pub struct Palette {
     pub log_error_fg: u32,
     /// QR quiet-zone card background.
     pub qr_card: u32,
-    /// Hyperlink-ish action text.
-    pub link: u32,
+
     /// Dashed drop-zone border.
     pub dashed: u32,
     /// Success status dot ("online").
@@ -75,6 +76,7 @@ const DARK: Palette = Palette {
     surface: 0x272727,
     surface_hover: 0x2d2d2d,
     border: 0x2d2d2d,
+    control_stroke: 0x757575,
     text: 0xffffff,
     muted: 0x9d9d9d,
     // Win11 dark uses a light accent with dark text on it.
@@ -92,7 +94,6 @@ const DARK: Palette = Palette {
     log_error_bg: 0x4a2222,
     log_error_fg: 0xff8a80,
     qr_card: 0xffffff,
-    link: 0x6cb2ff,
     dashed: 0x8a8a8a,
     success: 0x6ccb5f,
     danger: 0xc42b1c,
@@ -106,6 +107,7 @@ const LIGHT: Palette = Palette {
     surface: 0xffffff,
     surface_hover: 0xf9f9f9,
     border: 0xe5e5e5,
+    control_stroke: 0x8a8a8a,
     text: 0x1a1a1a,
     muted: 0x5d5d5d,
     accent: 0x005fb8,
@@ -122,7 +124,6 @@ const LIGHT: Palette = Palette {
     log_error_bg: 0xfde8e8,
     log_error_fg: 0xb3261e,
     qr_card: 0xffffff,
-    link: 0x0067c0,
     dashed: 0x8a8a8a,
     success: 0x107c10,
     danger: 0xc42b1c,
@@ -216,15 +217,7 @@ pub fn titlebar(
 /// Win11 draws a crisp thin cross; the system font's ✕ at this size is the
 /// closest match without a vector path API, and it stays centred at any DPI.
 fn close_glyph(colour: u32) -> gpui::AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(rgb(colour))
-        .text_size(px(10.))
-        .child("✕")
-        .into_any_element()
+    icon(Icon::Dismiss, 12.0, colour, false)
 }
 
 /// Colour of a log line's level tag.
@@ -518,7 +511,7 @@ fn brand_tile(size: f32, p: &Palette) -> gpui::AnyElement {
         .justify_center()
         .text_color(rgb(0xffffff))
         .text_size(px(size * 0.5))
-        .child("⇄")
+        .child(icon(Icon::ArrowSync, size * 0.52, 0xffffff, true))
         .into_any_element()
 }
 
@@ -715,12 +708,22 @@ fn mix(from: u32, to: u32, t: f32) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
-/// Section title with an optional trailing action link.
-pub fn section_header(
-    title: &str,
-    action: Option<(&'static str, SectionAction)>,
-    p: &Palette,
-) -> gpui::AnyElement {
+/// A click handler boxed so it can be stored in a struct.
+pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// What a section header's trailing action looks like.
+pub struct HeaderAction {
+    /// Optional leading icon.
+    pub icon: Option<Icon>,
+    /// Label text.
+    pub label: &'static str,
+    /// Click handler.
+    pub handler: ClickHandler,
+}
+
+/// Section title with an optional trailing action, Fluent style: an icon plus
+/// a short label, sized to its content rather than stretched.
+pub fn section_header(title: &str, action: Option<HeaderAction>, p: &Palette) -> gpui::AnyElement {
     let mut row = div()
         .flex()
         .flex_row()
@@ -732,22 +735,32 @@ pub fn section_header(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(title.to_owned()),
         );
-    if let Some((label, handler)) = action {
-        row = row.child(
-            div()
-                .id("section-action")
-                .text_xs()
-                .text_color(rgb(p.link))
-                .cursor_pointer()
-                .on_click(handler)
-                .child(label),
-        );
+    if let Some(action) = action {
+        let HeaderAction {
+            icon: glyph,
+            label,
+            handler,
+        } = action;
+        let mut button = div()
+            .id("section-action")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(p.surface_hover)))
+            .on_click(handler);
+        if let Some(glyph) = glyph {
+            button = button.child(icon(glyph, 14.0, p.accent, false));
+        }
+        button = button.child(div().text_xs().text_color(rgb(p.accent)).child(label));
+        row = row.child(button);
     }
     row.into_any_element()
 }
-
-/// Boxed click handler so section headers can be built without turbofish.
-pub type SectionAction = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// Shared hover flag for [`hover_fill`].
 pub type HoverFlag = std::rc::Rc<std::cell::Cell<bool>>;
@@ -932,7 +945,7 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
             .flex_col()
             .items_center()
             .gap(px(4.))
-            .child(div().text_size(px(18.)).text_color(rgb(p.muted)).child("⇧"))
+            .child(icon(Icon::ArrowSync, 18.0, p.muted, false))
             .child(div().text_xs().text_color(rgb(p.muted)).child(if busy {
                 "正在发送…"
             } else {
@@ -947,7 +960,7 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().text_xs().text_color(rgb(p.accent)).child("▤"))
+                    .child(icon(Icon::DocumentText, 13.0, p.accent, false))
                     .child(div().text_sm().child(name.clone()))
             })
             .collect();
@@ -1027,218 +1040,68 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// A vector check mark, drawn as a stroked path.
+/// The set of Fluent System Icons the shell uses.
 ///
-/// The font glyph was too small, sat off-centre and carried the CJK font's
-/// weight, so it never matched Win11's check. This draws the two strokes
-/// directly, from the bounds the layout hands to `paint`.
-struct CheckGlyph {
-    /// Side of the square the glyph is drawn in.
-    size: f32,
-    /// Stroke colour.
-    colour: u32,
+/// These are Microsoft's own icons (MIT), vendored under `assets/icons`. The
+/// Regular weight is the resting state and the Filled weight marks an active
+/// or selected control, which is the Fluent convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    /// A tick, for checked boxes.
+    Checkmark,
+    /// Power, for quitting.
+    Power,
+    /// A page, for the log drawer.
+    DocumentText,
+    /// A circular pair of arrows, for refresh and reconnect.
+    ArrowSync,
+    /// A plus, for add actions.
+    Add,
+    /// An X, for dismissing.
+    Dismiss,
 }
 
-impl gpui::IntoElement for CheckGlyph {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl gpui::Element for CheckGlyph {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) -> (gpui::LayoutId, ()) {
-        let side = px(self.size);
-        let layout = window.request_layout(
-            gpui::Style {
-                size: gpui::Size {
-                    width: side.into(),
-                    height: side.into(),
-                },
-                ..Default::default()
-            },
-            None,
-            cx,
-        );
-        (layout, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector: Option<&gpui::InspectorElementId>,
-        _bounds: gpui::Bounds<gpui::Pixels>,
-        _request_layout: &mut (),
-        _window: &mut Window,
-        _cx: &mut gpui::App,
-    ) {
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector: Option<&gpui::InspectorElementId>,
-        bounds: gpui::Bounds<gpui::Pixels>,
-        _request_layout: &mut (),
-        _prepaint: &mut (),
-        window: &mut Window,
-        _cx: &mut gpui::App,
-    ) {
-        let side = f32::from(bounds.size.width);
-        let origin = bounds.origin;
-        let at = |x: f32, y: f32| {
-            gpui::point(
-                gpui::px(f32::from(origin.x) + side * x),
-                gpui::px(f32::from(origin.y) + side * y),
-            )
-        };
-        // Win11 proportions: joint low-left, long stroke to the upper right.
-        let mut builder = gpui::PathBuilder::stroke(gpui::px(side * 0.11));
-        builder.move_to(at(0.20, 0.50));
-        builder.line_to(at(0.42, 0.72));
-        builder.line_to(at(0.82, 0.28));
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, rgb(self.colour));
+impl Icon {
+    /// Asset path of this icon in the requested weight.
+    #[must_use]
+    pub const fn path(self, filled: bool) -> &'static str {
+        match (self, filled) {
+            (Self::Checkmark, false) => "icons/checkmark-regular.svg",
+            (Self::Checkmark, true) => "icons/checkmark-filled.svg",
+            (Self::Power, false) => "icons/power-regular.svg",
+            (Self::Power, true) => "icons/power-filled.svg",
+            (Self::DocumentText, false) => "icons/document-text-regular.svg",
+            (Self::DocumentText, true) => "icons/document-text-filled.svg",
+            (Self::ArrowSync, false) => "icons/arrow-sync-regular.svg",
+            (Self::ArrowSync, true) => "icons/arrow-sync-filled.svg",
+            (Self::Add, false) => "icons/add-regular.svg",
+            (Self::Add, true) => "icons/add-filled.svg",
+            (Self::Dismiss, false) => "icons/dismiss-regular.svg",
+            (Self::Dismiss, true) => "icons/dismiss-filled.svg",
         }
     }
 }
 
-/// A vector power glyph: an open ring with a stroke through the top.
+/// Renders a Fluent icon at `size`, tinted with `colour`.
 ///
-/// The ⏻ character is full-width in CJK fonts, so its size and baseline
-/// differ from the version text beside it and the pair never lines up.
-struct PowerGlyph {
-    /// Side of the square the glyph is drawn in.
-    size: f32,
-    /// Stroke colour.
-    colour: u32,
+/// gpui tints an SVG with the element's `text_color`, so the same asset works
+/// in both themes without shipping per-theme copies.
+pub fn icon(icon: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyElement {
+    gpui::svg()
+        .path(icon.path(filled))
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .text_color(rgb(colour))
+        .into_any_element()
 }
 
-impl gpui::IntoElement for PowerGlyph {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl gpui::Element for PowerGlyph {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) -> (gpui::LayoutId, ()) {
-        let side = px(self.size);
-        let layout = window.request_layout(
-            gpui::Style {
-                size: gpui::Size {
-                    width: side.into(),
-                    height: side.into(),
-                },
-                ..Default::default()
-            },
-            None,
-            cx,
-        );
-        (layout, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector: Option<&gpui::InspectorElementId>,
-        _bounds: gpui::Bounds<gpui::Pixels>,
-        _request_layout: &mut (),
-        _window: &mut Window,
-        _cx: &mut gpui::App,
-    ) {
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector: Option<&gpui::InspectorElementId>,
-        bounds: gpui::Bounds<gpui::Pixels>,
-        _request_layout: &mut (),
-        _prepaint: &mut (),
-        window: &mut Window,
-        _cx: &mut gpui::App,
-    ) {
-        let side = f32::from(bounds.size.width);
-        let (cx0, cy0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-        let r = side * 0.34;
-        let center = gpui::point(gpui::px(cx0 + side / 2.0), gpui::px(cy0 + side * 0.58));
-        // Open ring: the arc stops short of the top so the stem can pass.
-        let mut ring = gpui::PathBuilder::stroke(gpui::px(side * 0.11));
-        ring.move_to(gpui::point(
-            gpui::px(f32::from(center.x) - r * 0.94),
-            gpui::px(f32::from(center.y) - r * 0.34),
-        ));
-        for step in 0..=32 {
-            let t = step as f32 / 32.0;
-            // Sweep from upper-left around the bottom to upper-right.
-            let angle = std::f32::consts::PI * (0.72 + 1.56 * t);
-            ring.line_to(gpui::point(
-                gpui::px(f32::from(center.x) + r * angle.cos()),
-                gpui::px(f32::from(center.y) + r * angle.sin()),
-            ));
-        }
-        if let Ok(path) = ring.build() {
-            window.paint_path(path, rgb(self.colour));
-        }
-        // The stem runs from above the ring down into its opening.
-        let mut stem = gpui::PathBuilder::stroke(gpui::px(side * 0.11));
-        stem.move_to(gpui::point(
-            gpui::px(f32::from(center.x)),
-            gpui::px(cy0 + side * 0.12),
-        ));
-        stem.line_to(gpui::point(
-            gpui::px(f32::from(center.x)),
-            gpui::px(f32::from(center.y) - r * 0.10),
-        ));
-        if let Ok(path) = stem.build() {
-            window.paint_path(path, rgb(self.colour));
-        }
-    }
-}
-
-/// A Win11 Fluent checkbox row: 4px-radius box, hairline outline when clear,
-/// accent fill with a drawn check when set, plus the label on one line.
+/// A Win11 Fluent checkbox row.
 ///
-/// The check is two rotated bars rather than a ✕/✓ glyph: font coverage for
-/// those varies by CJK font, so a glyph can render at the wrong size or
-/// weight, while geometry is identical in every theme and at every DPI.
+/// Values follow the Fluent 2 control spec: an 18px box with a 4px radius and
+/// a 1px `ControlStrongStroke` outline when clear, accent-filled with a white
+/// check when set. The check scales in over 150ms rather than popping, which
+/// is what Win11 does.
 pub fn check_row(
     id: &'static str,
     label: &str,
@@ -1246,19 +1109,26 @@ pub fn check_row(
     p: &Palette,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    // Fluent specifics: the clear state is a light outline, not a dark one;
-    // the set state is accent-filled with a white mark and no outline.
-    let (fill, outline, mark) = if checked {
-        (p.accent, p.accent, p.accent_text)
-    } else {
-        (0x0000_0000, p.border, p.accent_text)
-    };
-    // A stroked path, not a glyph: the ✓ character is too small, sits
-    // off-centre and takes the CJK font's weight, which never matched Win11.
-    let check = CheckGlyph {
-        size: 12.0,
-        colour: mark,
-    };
+    // `ControlStrongStrokeDefault`: the outline of an empty checkbox is a mid
+    // grey, not the hairline used for dividers. Using the divider colour here
+    // made the box look disabled.
+    let outline = if checked { p.accent } else { p.control_stroke };
+    let fill = if checked { p.accent } else { p.surface };
+    // The glyph fades and scales in; an empty box renders no glyph at all.
+    let check: Option<gpui::AnyElement> = checked.then(|| {
+        // `svg()` is a Styled element, so the fade can wrap it directly.
+        gpui::svg()
+            .path(Icon::Checkmark.path(true))
+            .w(px(12.))
+            .h(px(12.))
+            .text_color(rgb(p.accent_text))
+            .with_animation(
+                "check",
+                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
+            .into_any_element()
+    });
     div()
         .id(id)
         .flex()
@@ -1280,7 +1150,7 @@ pub fn check_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .children(if checked { vec![check] } else { Vec::new() }),
+                .children(check),
         )
         .child(div().text_sm().child(label.to_owned()))
         .into_any_element()
@@ -1294,7 +1164,7 @@ pub fn check_row(
 /// just two text runs in one flex row.
 pub fn status_link(
     id: SharedString,
-    glyph: &str,
+    glyph: Icon,
     caption: &str,
     active: bool,
     p: &Palette,
@@ -1313,15 +1183,9 @@ pub fn status_link(
         .cursor_pointer()
         .hover(|style| style.bg(rgb(p.surface_hover)))
         .on_click(on_click)
-        // Both runs share text_xs and one line height, so the glyph sits on
-        // the caption's baseline instead of floating above it.
-        .child(
-            div()
-                .text_xs()
-                .line_height(px(16.))
-                .text_color(rgb(fg))
-                .child(glyph.to_owned()),
-        )
+        // An icon asset plus a text run in one row; the icon is a fixed box,
+        // so the pair aligns regardless of the caption's font metrics.
+        .child(icon(glyph, 14.0, fg, active))
         .child(
             div()
                 .text_xs()
@@ -1352,7 +1216,7 @@ pub fn status_bar(
         .border_color(rgb(p.border))
         .child(status_link(
             SharedString::from("status-log"),
-            "▤",
+            Icon::DocumentText,
             "日志",
             log_open,
             p,
@@ -1389,10 +1253,7 @@ pub fn status_bar(
                         // ⏻ is a full-width CJK glyph: it renders at a
                         // different size and baseline from the version text,
                         // which is why the pair never lined up. Drawn instead.
-                        .child(PowerGlyph {
-                            size: 14.0,
-                            colour: p.muted,
-                        }),
+                        .child(icon(Icon::Power, 14.0, p.muted, false)),
                 ),
         )
         .into_any_element()

@@ -24,6 +24,48 @@ use gpui::{
     WindowOptions, point, px, size,
 };
 
+/// The shell's embedded icon assets, served to gpui's SVG element.
+///
+/// Assets are baked into the binary with `include_bytes!` so the shell stays a
+/// single exe with no resource directory to install alongside it.
+struct Icons;
+
+impl gpui::AssetSource for Icons {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        // Paths come from `ui::Icon::path`, so the match is exhaustive.
+        let bytes: &'static [u8] = match path {
+            "icons/checkmark-regular.svg" => {
+                include_bytes!("../assets/icons/checkmark-regular.svg")
+            }
+            "icons/checkmark-filled.svg" => include_bytes!("../assets/icons/checkmark-filled.svg"),
+            "icons/power-regular.svg" => include_bytes!("../assets/icons/power-regular.svg"),
+            "icons/power-filled.svg" => include_bytes!("../assets/icons/power-filled.svg"),
+            "icons/document-text-regular.svg" => {
+                include_bytes!("../assets/icons/document-text-regular.svg")
+            }
+            "icons/document-text-filled.svg" => {
+                include_bytes!("../assets/icons/document-text-filled.svg")
+            }
+            "icons/arrow-sync-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-sync-regular.svg")
+            }
+            "icons/arrow-sync-filled.svg" => {
+                include_bytes!("../assets/icons/arrow-sync-filled.svg")
+            }
+            "icons/add-regular.svg" => include_bytes!("../assets/icons/add-regular.svg"),
+            "icons/add-filled.svg" => include_bytes!("../assets/icons/add-filled.svg"),
+            "icons/dismiss-regular.svg" => include_bytes!("../assets/icons/dismiss-regular.svg"),
+            "icons/dismiss-filled.svg" => include_bytes!("../assets/icons/dismiss-filled.svg"),
+            _ => return Ok(None),
+        };
+        Ok(Some(std::borrow::Cow::Borrowed(bytes)))
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
 /// `AppUserModelID` the shell registers with Windows.
 ///
 /// Windows 11 drops WinRT toasts from processes that have no AUMID, so it is
@@ -75,7 +117,7 @@ fn main() {
         ));
     }
 
-    Application::new().run(|cx: &mut App| {
+    Application::new().with_assets(Icons).run(|cx: &mut App| {
         // Create the panel already at its resting place (bottom-right of the
         // work area) so the very first show does not jump across the screen.
         let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));

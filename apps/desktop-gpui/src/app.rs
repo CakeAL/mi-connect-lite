@@ -807,10 +807,14 @@ impl RootView {
             .overflow_y_scroll()
             .child(ui::section_header(
                 "附近小米设备",
-                Some(if self.discovering {
-                    ("查找中…", Box::new(refresh) as ui::SectionAction)
-                } else {
-                    ("刷新", Box::new(refresh) as ui::SectionAction)
+                Some(ui::HeaderAction {
+                    icon: Some(ui::Icon::ArrowSync),
+                    label: if self.discovering {
+                        "查找中…"
+                    } else {
+                        "刷新"
+                    },
+                    handler: Box::new(refresh),
                 }),
                 p,
             ))
@@ -819,11 +823,19 @@ impl RootView {
                 "发送文件",
                 // The pick action lives in the section header, where the macOS
                 // app keeps 选择文件… ; once files are staged it flips to 清除.
-                if has_files {
-                    Some(("清除", Box::new(clear_picked) as ui::SectionAction))
-                } else {
-                    Some(("选择文件…", Box::new(pick_files) as ui::SectionAction))
-                },
+                Some(ui::HeaderAction {
+                    icon: Some(ui::Icon::Add),
+                    label: if has_files {
+                        "清除"
+                    } else {
+                        "选择文件…"
+                    },
+                    handler: if has_files {
+                        Box::new(clear_picked)
+                    } else {
+                        Box::new(pick_files)
+                    },
+                }),
                 p,
             ))
             .child(
@@ -853,7 +865,11 @@ impl RootView {
             )
             .child(ui::section_header(
                 "传输记录",
-                Some(("打开接收目录", Box::new(open_inbox) as ui::SectionAction)),
+                Some(ui::HeaderAction {
+                    icon: None,
+                    label: "打开接收目录",
+                    handler: Box::new(open_inbox),
+                }),
                 p,
             ))
             .child(transfer_list)
