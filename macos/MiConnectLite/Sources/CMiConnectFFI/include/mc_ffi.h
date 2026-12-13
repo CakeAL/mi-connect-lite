@@ -21,6 +21,11 @@ typedef struct McServiceHandle McServiceHandle;
 typedef struct McMirrorHandle McMirrorHandle;
 
 /**
+ * Opaque handle owning a running native phone camera streaming session.
+ */
+typedef struct McCameraHandle McCameraHandle;
+
+/**
  * Callback receiving Annex-B H.264 (codec=0) or HEVC (codec=1) video access units.
  */
 typedef void (*McMirrorVideoCallback)(
@@ -221,8 +226,28 @@ char *mc_mirror_recent_apps(const char *options_json);
 /* Queries same-account camera capabilities without activating a lens. */
 char *mc_camera_capabilities(const char *options_json);
 
-/* Explicitly request one lens, then close it. Returns owned JSON, no image data. */
+/* Explicitly request one lens, verify video frame receipt, then close and release it. */
 char *mc_camera_test_lens(const char *options_json, uint32_t camera_id);
+
+/**
+ * Starts a live same-account native phone camera streaming session on `camera_id`.
+ * `video_cb` receives Annex-B H.264/HEVC access units; `state_cb` receives JSON
+ * `CameraStreamEvent` updates. On failure returns NULL and writes `{"error": "..."}`
+ * into `*out_error_json`.
+ */
+McCameraHandle *mc_camera_start(
+    const char *options_json,
+    uint32_t camera_id,
+    McMirrorVideoCallback video_cb,
+    McMirrorStateCallback state_cb,
+    void *user_data,
+    char **out_error_json);
+
+/** Switches an active native camera stream to another advertised `camera_id`. */
+bool mc_camera_switch_lens(const McCameraHandle *handle, uint32_t camera_id);
+
+/** Stops the native camera stream, releases phone camera hardware, and frees the handle. */
+void mc_camera_stop(McCameraHandle *handle);
 
 /** Open an app display. Empty package moves the foreground task. Stop the new handle separately. */
 McMirrorHandle *mc_mirror_open_window(

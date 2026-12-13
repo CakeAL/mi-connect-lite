@@ -192,6 +192,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var loginItemNeedsApproval = false
     @Published public private(set) var loginItemError: String?
     @Published private var mirrors: [String: Process] = [:]
+    private var cameras: [String: Process] = [:]
     public var isMirrorOpen: Bool { !mirrors.isEmpty }
 
     func hasMirror(for peer: DiscoveredPeer) -> Bool {
@@ -898,9 +899,48 @@ public final class AppModel: ObservableObject {
         showBanner("已清除本地触控 ID 解锁绑定密钥", isError: false)
     }
 
+    public func openCamera(device: DiscoveredPeer, cameraId: UInt32) {
+        guard useAccount, device.sameAccount else {
+            showBanner("手机相机需要同账号登录", isError: true)
+            return
+        }
+        guard let helperURL = resolveMirrorHelperURL() else {
+            showBanner("未找到 MiConnectMirror 组件", isError: true)
+            return
+        }
+        let key = device.did
+        if let existing = cameras[key], existing.isRunning {
+            existing.terminate()
+            cameras[key] = nil
+        }
+        let proc = Process()
+        proc.executableURL = helperURL
+        proc.arguments = [
+            "--name", deviceName,
+            "--label", device.name,
+            "--target", device.socketAddress,
+            "--camera", String(cameraId),
+        ]
+        proc.terminationHandler = { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, self.cameras[key] === finished else { return }
+                self.cameras[key] = nil
+            }
+        }
+        cameras[key] = proc
+        do {
+            try proc.run()
+        } catch {
+            cameras[key] = nil
+            showBanner("打开手机相机失败: \(error.localizedDescription)", isError: true)
+        }
+    }
+
     public func closeMirror() {
         for process in mirrors.values where process.isRunning { process.terminate() }
         mirrors.removeAll()
+        for process in cameras.values where process.isRunning { process.terminate() }
+        cameras.removeAll()
         resumeClipboardAfterMirror()
     }
 
