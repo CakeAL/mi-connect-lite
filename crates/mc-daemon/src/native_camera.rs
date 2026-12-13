@@ -617,10 +617,12 @@ impl LocalTsBroadcaster {
                             let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
                             let mut req = [0_u8; 1024];
                             let _ = stream.read(&mut req);
-                            let header = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                            if stream.write_all(header).is_err() {
-                                continue;
-                            }
+                            let header: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                            // Register the stream *before* replying, and reply through the
+                            // registered handle. A consumer that has read the response head
+                            // is then guaranteed to receive everything pushed afterwards.
+                            // Replying first left a window where a push right after the head
+                            // was dropped, which Windows thread scheduling hit deterministically.
                             if let Ok(mut guard) = state_bg.lock() {
                                 if let Some(pat) = guard.pat_packet {
                                     let _ = stream.write_all(&pat);
@@ -632,6 +634,9 @@ impl LocalTsBroadcaster {
                                     guard.clients.remove(0);
                                 }
                                 guard.clients.push(stream);
+                                if let Some(registered) = guard.clients.last_mut() {
+                                    let _ = registered.write_all(header);
+                                }
                             }
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {

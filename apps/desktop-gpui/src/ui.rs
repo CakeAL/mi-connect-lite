@@ -4,6 +4,8 @@
 //! (titlebar strip, switch row, action buttons) so the panel and any
 //! future windows share exactly one implementation.
 
+use std::time::Duration;
+
 use gpui::{
     Animation, AnimationExt, App, ClickEvent, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, WindowAppearance, div,
@@ -589,17 +591,26 @@ pub fn status_header(
         .into_any_element()
 }
 
-/// Win11 Pivot / NavigationView-style tab strip.
+/// Win11 Pivot / NavigationView-style tab strip with an animated indicator.
 ///
-/// Transparent track, muted labels, and a short accent underline under the
-/// selected tab — the Win11 signature, rather than a filled pill.
+/// The accent underline is one element positioned under the selected tab,
+/// and it *slides* between tabs (220ms, ease-out) instead of blinking out on
+/// one tab and in on another. Label colour cross-fades over the same span.
+///
+/// `previous` is the tab that was selected last render; pass the same value
+/// as `selected` on first paint so there is no phantom slide.
 pub fn segmented(
     selected: u8,
+    previous: u8,
     p: &Palette,
     on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     const LABELS: [&str; 4] = ["互传", "剪贴板", "账号", "设置"];
     let on_select = std::rc::Rc::new(on_select);
+    let track_w = PANEL_W - 28.0;
+    let seg_w = track_w / LABELS.len() as f32;
+    let ind_w = 16.0;
+
     let items: Vec<_> = LABELS
         .iter()
         .enumerate()
@@ -608,42 +619,74 @@ pub fn segmented(
                 return div().into_any_element();
             };
             let is_selected = index == selected;
-            let fg = if is_selected { p.text } else { p.muted };
+            let was_selected = index == previous;
+            // Cross-fade the label: it was muted before, full colour now.
+            let from = if was_selected { p.text } else { p.muted };
+            let to = if is_selected { p.text } else { p.muted };
             let on_select = std::rc::Rc::clone(&on_select);
             div()
                 .id(SharedString::from(format!("seg-{index}")))
-                .flex_1()
+                .w(px(seg_w))
+                .h_full()
                 .flex()
-                .flex_col()
                 .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(p.surface_hover)))
                 .on_click(move |_, window, cx| on_select(index, window, cx))
                 .child(
                     div()
-                        .py(px(6.))
                         .text_sm()
-                        .text_color(rgb(fg))
-                        .child((*label).to_owned()),
-                )
-                .child(
-                    // 16px-wide, 3px-tall accent pill: the Pivot indicator.
-                    div()
-                        .w(if is_selected { px(16.) } else { px(0.) })
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(if is_selected { p.accent } else { p.bg })),
+                        .child((*label).to_owned())
+                        // The label colour cross-fades over the slide.
+                        .with_animation(
+                            ("seg-label", usize::from(index)),
+                            Animation::new(Duration::from_millis(220))
+                                .with_easing(ease_out_quint()),
+                            move |el, delta| el.text_color(rgb(mix(from, to, delta))),
+                        ),
                 )
                 .into_any_element()
         })
         .collect();
+
+    // One indicator, animated from the old tab's centre to the new one.
+    let from_x = seg_w * f32::from(previous) + (seg_w - ind_w) / 2.0;
+    let to_x = seg_w * f32::from(selected) + (seg_w - ind_w) / 2.0;
+    let indicator = div()
+        .id("seg-indicator")
+        .absolute()
+        .bottom(px(0.))
+        .w(px(ind_w))
+        .h(px(3.))
+        .rounded_full()
+        .bg(rgb(p.accent))
+        .with_animation(
+            ("seg-indicator", usize::from(selected)),
+            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+            move |el, delta| el.left(px(from_x + (to_x - from_x) * delta)),
+        );
+
     div()
-        .flex()
-        .flex_row()
+        .relative()
+        .w(px(track_w))
+        .h(px(34.))
         .border_b_1()
         .border_color(rgb(p.border))
-        .children(items)
+        .child(div().w_full().h_full().flex().flex_row().children(items))
+        .child(indicator)
         .into_any_element()
+}
+
+/// Linear blend of two 0xRRGGBB colours.
+fn mix(from: u32, to: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| {
+        let a = ((from >> shift) & 0xff) as f32;
+        let b = ((to >> shift) & 0xff) as f32;
+        ((a + (b - a) * t).round() as u32) << shift
+    };
+    ch(16) | ch(8) | ch(0)
 }
 
 /// Section title with an optional trailing action link.
@@ -680,25 +723,67 @@ pub fn section_header(
 /// Boxed click handler so section headers can be built without turbofish.
 pub type SectionAction = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// A text link that acts as a section action (Fluent HyperlinkButton).
-pub fn hyperlink(
-    id: SharedString,
-    label: &str,
-    p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
+/// Shared hover flag for [`hover_fill`].
+pub type HoverFlag = std::rc::Rc<std::cell::Cell<bool>>;
+
+/// A new hover flag, initially clear.
+#[must_use]
+pub fn hover_flag() -> HoverFlag {
+    std::rc::Rc::new(std::cell::Cell::new(false))
+}
+
+/// Stable 64-bit hash of a string, for deriving element ids from borrowed keys.
+fn stable_hash(key: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish() as usize
+}
+
+/// A Fluent hover tint that *fades* in and out instead of snapping.
+///
+/// gpui's `.hover()` pseudo-class applies instantly, which reads as a flicker
+/// next to Win11's ~100ms transitions. This paints a tinted layer and
+/// animates its opacity; the animation id includes the hover state, so
+/// entering plays the fade-in and leaving plays the fade-out.
+///
+/// Place it as the *first* child of a `relative()` container, before the
+/// content, so it sits underneath and never intercepts clicks. The caller
+/// owns the flag: set it from a `cx.listener` on the outer element (the
+/// ui layer has no view to notify on its own).
+pub fn hover_fill(key: &str, flag: &HoverFlag, colour: u32, radius: f32) -> gpui::AnyElement {
+    let hovered = flag.get();
+    // Element ids must be stable across frames for the animation to be
+    // tracked; hash the key so callers can pass borrowed strings.
+    let id = stable_hash(key);
     div()
-        .id(id)
-        .px(px(6.))
-        .py(px(3.))
-        .rounded(px(4.))
-        .text_xs()
-        .text_color(rgb(p.accent))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(p.surface_hover)))
-        .on_click(on_click)
-        .child(label.to_owned())
+        .id(SharedString::from(format!("hover-{id}")))
+        .absolute()
+        .size_full()
+        .rounded(px(radius))
+        .bg(rgb(colour))
+        // Encode the hover state into the id: a new id restarts the
+        // animation, which is what makes leave play the reverse fade.
+        .with_animation(
+            ("hover", id ^ usize::from(hovered)),
+            Animation::new(Duration::from_millis(110)).with_easing(ease_out_quint()),
+            move |el, delta| el.opacity(if hovered { delta } else { 1.0 - delta }),
+        )
         .into_any_element()
+}
+
+/// What a device card needs to know about its peer.
+pub struct PeerCardInfo<'a> {
+    /// Short device id.
+    pub did: &'a str,
+    /// Advertised model or name.
+    pub name: &'a str,
+    /// `ip:port` shown as secondary text.
+    pub addr: &'a str,
+    /// Whether the peer shares the signed-in Xiaomi account.
+    pub same_account: bool,
+    /// Whether clicking would send (files staged, nothing in flight).
+    pub enabled: bool,
 }
 
 /// One nearby-device card, clickable to send the picked files to it.
@@ -707,14 +792,18 @@ pub fn hyperlink(
 /// model name as the title, and the address as secondary text. Dimmed until
 /// files are picked, so it never looks clickable while it would do nothing.
 pub fn peer_card(
-    did: &str,
-    name: &str,
-    addr: &str,
-    same_account: bool,
-    enabled: bool,
+    info: PeerCardInfo<'_>,
     p: &Palette,
+    hover: (&HoverFlag, impl Fn(&bool, &mut Window, &mut App) + 'static),
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
+    let PeerCardInfo {
+        did,
+        name,
+        addr,
+        same_account,
+        enabled,
+    } = info;
     let mut title = div()
         .flex()
         .flex_row()
@@ -738,6 +827,7 @@ pub fn peer_card(
     }
     let mut card = div()
         .id(SharedString::from(format!("peer-{did}")))
+        .relative()
         .w_full()
         .flex()
         .flex_row()
@@ -749,6 +839,16 @@ pub fn peer_card(
         .bg(rgb(p.surface))
         .border_1()
         .border_color(rgb(p.border))
+        // The listener lives on the container (so it sees the pointer over
+        // any part of the card); the fade layer goes first so content paints
+        // above it and keeps receiving clicks.
+        .on_hover(hover.1)
+        .child(hover_fill(
+            &format!("peer-{did}"),
+            hover.0,
+            p.surface_hover,
+            6.0,
+        ))
         .child(
             // Phone glyph: outlined handset with a speaker slit.
             div()
@@ -785,50 +885,12 @@ pub fn peer_card(
                 .child("发送 ⇢"),
         );
     card = if enabled {
+        // Pointer only; the tint is the animated overlay, not :hover.
         card.cursor_pointer()
-            .hover(|style| style.bg(rgb(p.surface_hover)).border_color(rgb(p.accent)))
     } else {
         card.opacity(0.55)
     };
     card.on_click(on_click).into_any_element()
-}
-
-/// Fluent accent button with a leading glyph, not stretched to full width.
-pub fn accent_button(
-    id: &'static str,
-    glyph: &str,
-    text: &str,
-    enabled: bool,
-    p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    div()
-        .id(id)
-        .h(px(32.))
-        .px(px(12.))
-        .rounded(px(4.))
-        .bg(rgb(p.accent))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .cursor_pointer()
-        .hover(move |style| style.bg(rgb(if enabled { p.accent_hover } else { p.accent })))
-        .opacity(if enabled { 1.0 } else { 0.5 })
-        .on_click(on_click)
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(p.accent_text))
-                .child(glyph.to_owned()),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(p.accent_text))
-                .child(text.to_owned()),
-        )
-        .into_any_element()
 }
 
 /// The send box: a native drop target that lists what is staged or being
@@ -959,52 +1021,54 @@ pub fn check_row(
         .into_any_element()
 }
 
-/// A fixed-size Fluent icon button: a 28x28 hit target with the glyph
-/// centred in a square box.
+/// One glyph-plus-caption pair laid out on a single baseline.
 ///
-/// Text glyphs carry their own font metrics (full-width in CJK fonts,
-/// differing baselines), so sizing the button to its content makes a row of
-/// them sit at different heights and widths. The fixed box plus explicit
-/// centring keeps every icon button in a bar aligned.
-pub fn icon_button(
+/// The macOS status bar puts the document glyph immediately left of 日志 with
+/// both sharing one text line. Sizing the glyph into a fixed square box (the
+/// previous attempt) lifts it off that line, so here glyph and caption are
+/// just two text runs in one flex row.
+pub fn status_link(
     id: SharedString,
     glyph: &str,
+    caption: &str,
     active: bool,
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
+    let fg = if active { p.text } else { p.muted };
     div()
         .id(id)
-        .w(px(28.))
-        .h(px(28.))
-        .flex_shrink_0()
-        .rounded(px(4.))
-        .bg(rgb(if active { p.surface_hover } else { p.bg }))
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
+        .gap(px(6.))
+        .px(px(6.))
+        .h(px(28.))
+        .rounded(px(4.))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(p.surface_hover)))
         .on_click(on_click)
+        // Both runs share text_xs and one line height, so the glyph sits on
+        // the caption's baseline instead of floating above it.
         .child(
             div()
-                .w(px(16.))
-                .h(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
+                .text_xs()
                 .line_height(px(16.))
-                .text_color(rgb(if active { p.text } else { p.muted }))
+                .text_color(rgb(fg))
                 .child(glyph.to_owned()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .line_height(px(16.))
+                .text_color(rgb(fg))
+                .child(caption.to_owned()),
         )
         .into_any_element()
 }
 
-/// Bottom status bar: log toggle on the left, version and quit on the right.
-///
-/// Every interactive glyph goes through [`icon_button`] so the row's icons
-/// share one box size, one centre line and one optical weight.
+/// Bottom status bar, laid out like the macOS app's: 日志 on the left,
+/// version and the power glyph on the right, all on one text line.
 pub fn status_bar(
     version: &str,
     log_open: bool,
@@ -1021,34 +1085,51 @@ pub fn status_bar(
         .pr(px(6.))
         .border_t_1()
         .border_color(rgb(p.border))
-        .child(icon_button(
+        .child(status_link(
             SharedString::from("status-log"),
             "▤",
+            "日志",
             log_open,
             p,
             on_log,
         ))
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(if log_open { p.text } else { p.muted }))
-                .child("日志"),
-        )
         .child(div().flex_1())
+        // Version and quit are one right-hand group: the version is plain
+        // text on the same 16px line as the glyph, so they cannot drift.
         .child(
             div()
-                .pr(px(8.))
-                .text_xs()
-                .text_color(rgb(p.muted))
-                .child(version.to_owned()),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(rgb(p.muted))
+                        .child(version.to_owned()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from("status-quit"))
+                        .w(px(28.))
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(p.surface_hover)))
+                        .on_click(on_quit)
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(px(16.))
+                                .text_color(rgb(p.muted))
+                                .child("⏻"),
+                        ),
+                ),
         )
-        .child(icon_button(
-            SharedString::from("status-quit"),
-            "⏻",
-            false,
-            p,
-            on_quit,
-        ))
         .into_any_element()
 }
 
