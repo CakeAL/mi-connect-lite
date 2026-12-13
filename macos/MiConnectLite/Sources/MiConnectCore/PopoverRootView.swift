@@ -738,6 +738,17 @@ public struct PopoverRootView: View {
                     ))
                     Toggle("拖拽文件时自动弹出顶部接收框", isOn: $appModel.dragAutoPopupEnabled)
                     Toggle("发送传输与更新通知", isOn: $appModel.notificationsEnabled)
+                    Toggle("同步手机锁屏通知", isOn: Binding(
+                        get: { appModel.notificationSync },
+                        set: { appModel.setNotificationSync($0) }
+                    ))
+                    .disabled(appModel.isServiceTransitioning)
+                    if appModel.notificationSync {
+                        Text(appModel.useAccount ? appModel.notificationStatus : "请启用小米账号并登录")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text("由手机在锁屏或熄屏时推送。点击通知可在独立窗口打开应用。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("登录时自动启动", isOn: Binding(
                         get: { appModel.startsAtLogin },
                         set: { appModel.setStartsAtLogin($0) }

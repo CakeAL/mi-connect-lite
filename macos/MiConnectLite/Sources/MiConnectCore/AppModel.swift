@@ -151,6 +151,21 @@ public final class AppModel: ObservableObject {
     @Published public var autoAccept: Bool {
         didSet { UserDefaults.standard.set(autoAccept, forKey: Keys.autoAccept) }
     }
+    @Published public private(set) var notificationSync = UserDefaults.standard.bool(forKey: "mcl.notificationSync")
+    @Published public private(set) var notificationStatus = "等待手机连接"
+    private let phoneNotifications = PhoneNotificationDelegate()
+
+    func setNotificationSync(_ enabled: Bool) {
+        notificationSync = enabled
+        UserDefaults.standard.set(enabled, forKey: "mcl.notificationSync")
+        notificationStatus = "等待手机连接"
+        if service?.setNotificationSync(enabled) == false { restartService() }
+        if enabled {
+            userDisconnectedClipboard = false
+            maybeAutoConnectClipboard()
+        }
+    }
+
     @Published public var clipboardEnabled: Bool {
         didSet { UserDefaults.standard.set(clipboardEnabled, forKey: Keys.clipboardEnabled) }
     }
@@ -334,6 +349,15 @@ public final class AppModel: ObservableObject {
 
     public func bootstrap() {
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        phoneNotifications.install { [weak self] target in
+            guard let self, self.notificationSync, self.useAccount else { return }
+            guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
+                NotificationHelper.post(title: "无法打开手机应用", body: "请重新连接发送通知的手机")
+                self.refreshPeers()
+                return
+            }
+            self.openMirror(for: peer, action: .application, application: target)
+        }
         NotificationHelper.requestPermissionIfBundled()
         checkForUpdatesIfDue()
         bleScanner.onBecameReady = { [weak self] in
@@ -392,6 +416,7 @@ public final class AppModel: ObservableObject {
             deviceName: deviceName,
             inboxDir: inboxDir,
             autoAccept: autoAccept,
+            notificationSync: notificationSync,
             clipboardEnabled: clipboardEnabled,
             externalClipboard: true,
             useAccount: useAccount,
@@ -536,7 +561,7 @@ public final class AppModel: ObservableObject {
 
     public func selectPeer(_ peer: DiscoveredPeer) {
         pinnedPeerAddress = peer.socketAddress
-        if clipboardEnabled && isServiceRunning && !userDisconnectedClipboard {
+        if (clipboardEnabled || notificationSync) && isServiceRunning && !userDisconnectedClipboard {
             connectClipboard(to: peer, silent: true)
         }
     }
@@ -812,7 +837,8 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func openMirror(for peer: DiscoveredPeer? = nil, action: MirrorAction = .desktop) {
+    public func openMirror(for peer: DiscoveredPeer? = nil, action: MirrorAction = .desktop, application: PhoneApplication? = nil) {
+        let command = MirrorCommand(action: action, application: application)
         let device = peer ?? selectedPeer
         let target = device?.socketAddress ?? manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else {
@@ -821,7 +847,7 @@ public final class AppModel: ObservableObject {
         }
         let key = device?.did ?? target
         if let existing = mirrors[key] {
-            send(action, to: existing)
+            send(command, to: existing)
             return
         }
         guard let helperURL = resolveMirrorHelperURL() else {
@@ -830,7 +856,7 @@ public final class AppModel: ObservableObject {
         }
         let proc = Process()
         proc.executableURL = helperURL
-        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions", String(action.rawValue)]
+        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions", command.line]
         if !useAccount { args.append("--no-account") }
         proc.arguments = args
         let pipe = Pipe()
@@ -864,10 +890,10 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func send(_ action: MirrorAction, to process: Process) {
+    private func send(_ command: MirrorCommand, to process: Process) {
         guard let pipe = process.standardInput as? Pipe else { return }
         do {
-            try pipe.fileHandleForWriting.write(contentsOf: Data([action.rawValue]))
+            try pipe.fileHandleForWriting.write(contentsOf: Data((command.line + "\n").utf8))
         } catch {
             showBanner("投屏已断开，请重新打开", isError: true)
         }
@@ -1034,7 +1060,7 @@ public final class AppModel: ObservableObject {
     }
 
     private func maybeAutoConnectClipboard() {
-        guard clipboardEnabled,
+        guard clipboardEnabled || notificationSync,
               isServiceRunning,
               !isMirrorOpen,
               !isConnectingClipboard,
@@ -1117,7 +1143,7 @@ public final class AppModel: ObservableObject {
                     delayMs = 100
                 } else if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
                     delayMs = 400
-                } else if self.clipboardEnabled
+                } else if (self.clipboardEnabled || self.notificationSync)
                     && (self.serviceStatus?.meshSynced == true || self.serviceStatus?.peerConnected == true)
                 {
                     delayMs = 1500
@@ -1221,6 +1247,17 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("接收文件失败: \(error)", isError: true)
+        case let .notificationSyncState(state, count, message):
+            notificationStatus = switch state {
+            case "active": "已订阅 \(count) 个手机应用"
+            case "subscribing": "正在订阅手机通知…"
+            case "disabled", "waiting_mesh": "等待同账号手机连接"
+            default: message
+            }
+        case let .phoneNotification(peerDid, package, name, title, content):
+            guard notificationSync, useAccount else { return }
+            phoneNotifications.post(target: PhoneApplication(peerDid: peerDid, package: package, name: name),
+                                    title: title, body: content)
         case let .clipboardReceived(sourceDid, preview, charCount, text):
             applyRemoteClipboardToPasteboard(text)
             clipboardLogs.insert(

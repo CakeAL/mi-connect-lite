@@ -898,9 +898,28 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     private var selectedApp: (package: String, title: String)?
 
-    public func start(options: MirrorStartOptions, initialAction: MirrorAction = .desktop) {
+    public func start(options: MirrorStartOptions, initialCommand: MirrorCommand = MirrorCommand(action: .desktop)) {
         mainOptions = options
-        performDeviceAction(initialAction)
+        perform(initialCommand)
+    }
+
+    private var openPackage: String?
+
+    public func perform(_ command: MirrorCommand) {
+        if let target = command.application, command.action == .application {
+            if openPackage == target.package, let appWindow {
+                appWindow.bringToFront()
+                return
+            }
+            if appWindow == nil {
+                let panel = picker
+                picker = nil
+                panel?.delegate = nil
+                panel?.close()
+                selectedApp = (target.package, target.name)
+            }
+        }
+        performDeviceAction(command.action)
     }
 
     private func connectIfNeeded() {
@@ -1610,9 +1629,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private func openApplication(package: String, title: String) {
         guard isStreaming, let session, appWindow == nil else { return }
         let child = MirrorWindowController(peerLabel: peerLabel, appTitle: title) { [weak self] in
+            self?.openPackage = nil
             self?.appWindow = nil
             if self?.applicationOnly == true { self?.close() }
         }
+        openPackage = package
         appWindow = child
         if !applicationOnly, let frame = window?.frame {
             child.window?.setFrameTopLeftPoint(NSPoint(x: frame.maxX + 12, y: frame.maxY))
