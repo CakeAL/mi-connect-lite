@@ -323,12 +323,6 @@ impl IdentityCertBundle {
         DeviceKey::from_scalar(&bytes).map_err(|error| CloudCertError::Key(error.to_string()))
     }
 
-    /// Parses the stored `did_long`.
-    pub fn parsed_did_long(&self) -> Result<DidLong, CloudCertError> {
-        DidLong::parse(&self.did_long)
-            .map_err(|error| CloudCertError::MalformedResponse(error.to_string()))
-    }
-
     /// Parses the stored `did_short`.
     pub fn parsed_did_short(&self) -> Result<DidShort, CloudCertError> {
         DidShort::parse(&self.did_short)
