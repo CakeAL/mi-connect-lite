@@ -164,8 +164,17 @@ char *mc_service_connect_clipboard(const McServiceHandle *handle, const char *pe
  */
 char *mc_service_disconnect_clipboard(const McServiceHandle *handle);
 
+/**
+ * Ensures `~/.config/mcl/notification-apps.json` exists with the default common
+ * apps list and returns `{"ok": "<path>"}` or `{"error": "..."}`.
+ */
+char *mc_notification_config_path(void);
+
 /** Queue a live subscription change. Returns false if the service is unavailable. */
 bool mc_service_set_notification_sync(const McServiceHandle *handle, bool enabled);
+
+/** Reloads `notification-apps.json` and updates active subscriptions. Returns false if unavailable. */
+bool mc_service_reload_notification_config(const McServiceHandle *handle);
 
 /**
  * Pushes locally observed UTF-8 clipboard text into the running service without

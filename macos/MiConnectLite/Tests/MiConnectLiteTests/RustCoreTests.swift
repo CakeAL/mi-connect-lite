@@ -30,6 +30,7 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
     #expect(status.listenPort > 0)
     #expect(service.eventSequence() >= 1)
     #expect(service.setNotificationSync(false))
+    #expect(service.reloadNotificationConfig())
     try service.pushClipboardText("hello MiConnectLite")
 
     let events = try service.pollEvents()
@@ -681,11 +682,18 @@ func phoneNotificationAndMirrorRouting() throws {
     let decoder = JSONDecoder()
     let json = #"{"kind":"phone_notification_received","peer_did":"11223344","app_name":"微信","package_name":"com.tencent.mm","title":"Alice","content":"hello"}"#
     let event = try decoder.decode(NativeEvent.self, from: Data(json.utf8))
-    guard case let .phoneNotification(peer, package, name, title, content) = event else {
+    guard case let .phoneNotification(peer, package, name, title, content, verifyCode) = event else {
         Issue.record("通知事件未识别")
         return
     }
-    #expect(title == "Alice" && content == "hello")
+    #expect(title == "Alice" && content == "hello" && verifyCode == nil)
+    let otpJson = #"{"kind":"phone_notification_received","peer_did":"11223344","app_name":"短信","package_name":"com.android.mms","title":"【支付宝】","content":"验证码：123456","verify_code":"123456"}"#
+    let otpEvent = try decoder.decode(NativeEvent.self, from: Data(otpJson.utf8))
+    guard case let .phoneNotification(_, otpPkg, otpApp, _, _, otpCode) = otpEvent else {
+        Issue.record("短信验证码事件未识别")
+        return
+    }
+    #expect(otpPkg == "com.android.mms" && otpApp == "短信" && otpCode == "123456")
     let target = PhoneApplication(peerDid: peer, package: package, name: name)
     let command = MirrorCommand(action: .application, application: target)
     #expect(MirrorCommand(line: command.line) == command)

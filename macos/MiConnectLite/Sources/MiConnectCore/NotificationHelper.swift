@@ -48,11 +48,14 @@ final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
         }
     }
 
-    func post(target: PhoneApplication, title: String, body: String) {
+    func post(target: PhoneApplication, title: String, subtitle: String? = nil, body: String) {
         guard Bundle.main.bundleURL.pathExtension == "app",
               let route = try? JSONEncoder().encode(target) else { return }
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? "手机通知" : title
+        content.title = title.isEmpty ? (target.name.isEmpty ? "手机通知" : target.name) : title
+        if let subtitle, !subtitle.isEmpty {
+            content.subtitle = subtitle
+        }
         content.body = body
         content.sound = .default
         content.userInfo = ["phoneApplication": route]

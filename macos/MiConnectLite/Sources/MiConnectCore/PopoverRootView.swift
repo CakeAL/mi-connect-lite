@@ -749,7 +749,20 @@ public struct PopoverRootView: View {
                         if let warning = appModel.notificationWarning {
                             Text(warning).font(.caption).foregroundStyle(.orange)
                         }
-                        Text("连接时订阅手机最近使用的应用。手机锁屏或熄屏时推送，点击通知可打开独立窗口。")
+                        HStack(spacing: 8) {
+                            Button("编辑订阅名单 (JSON)") {
+                                appModel.openNotificationConfigFile()
+                            }
+                            .miGlassControlButton()
+                            .controlSize(.small)
+                            Button("重新加载名单") {
+                                appModel.reloadNotificationConfig()
+                            }
+                            .miGlassControlButton()
+                            .controlSize(.small)
+                            .disabled(appModel.isServiceTransitioning)
+                        }
+                        Text("默认订阅微信、QQ、飞书、外卖、打车、快递与短信等常用应用，可自由编辑 JSON 名单。手机锁屏时推送，短信验证码自动复制到剪贴板，点击通知可打开对应独立窗口。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Toggle("登录时自动启动", isOn: Binding(

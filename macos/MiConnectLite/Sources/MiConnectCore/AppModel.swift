@@ -166,6 +166,27 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    public func openNotificationConfigFile() {
+        do {
+            let path = try RustCore.notificationConfigPath()
+            let url = URL(fileURLWithPath: path)
+            if !NSWorkspace.shared.open(url) {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        } catch {
+            showBanner("无法打开通知订阅名单: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    public func reloadNotificationConfig() {
+        guard notificationSync else { return }
+        if service?.reloadNotificationConfig() == true {
+            notificationStatus = "正在重新加载订阅名单…"
+        } else {
+            restartService()
+        }
+    }
+
     @Published public var clipboardEnabled: Bool {
         didSet { UserDefaults.standard.set(clipboardEnabled, forKey: Keys.clipboardEnabled) }
     }
@@ -1259,15 +1280,42 @@ public final class AppModel: ObservableObject {
         case let .notificationSyncState(state, count, message):
             if state == "active" { refreshNotificationPermission() }
             notificationStatus = switch state {
-            case "active": count > 0 ? "手机已确认订阅 \(count) 个最近应用" : "手机未确认任何应用，请打开目标应用后重新开启同步"
+            case "active": count > 0 ? "手机已确认订阅 \(count) 个应用" : "手机未确认任何应用，请检查订阅名单 JSON 或在手机上确认授权"
             case "subscribing": "正在订阅手机通知…"
             case "disabled", "waiting_mesh": "等待同账号手机连接"
             default: message
             }
-        case let .phoneNotification(peerDid, package, name, title, content):
+        case let .phoneNotification(peerDid, package, name, title, content, verifyCode):
             guard notificationSync, useAccount else { return }
-            phoneNotifications.post(target: PhoneApplication(peerDid: peerDid, package: package, name: name),
-                                    title: title, body: content)
+            let trimmedCode = verifyCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let copiedCode = (trimmedCode?.isEmpty == false) ? trimmedCode : nil
+            if let copiedCode {
+                applyRemoteClipboardToPasteboard(copiedCode)
+                clipboardLogs.insert(
+                    ClipboardLogItem(
+                        direction: .incoming,
+                        summary: "短信验证码已自动复制",
+                        detail: copiedCode,
+                        timestamp: Date()
+                    ),
+                    at: 0
+                )
+                trimHistory()
+            }
+            let appLabel = name.isEmpty || name == package ? nil : name
+            let subtitle: String? = if let copiedCode {
+                appLabel.map { "\($0) · 验证码 \(copiedCode) 已复制" } ?? "验证码 \(copiedCode) 已复制"
+            } else if let appLabel, appLabel != title {
+                appLabel
+            } else {
+                nil
+            }
+            phoneNotifications.post(
+                target: PhoneApplication(peerDid: peerDid, package: package, name: name),
+                title: title,
+                subtitle: subtitle,
+                body: content
+            )
         case let .clipboardReceived(sourceDid, preview, charCount, text):
             applyRemoteClipboardToPasteboard(text)
             clipboardLogs.insert(

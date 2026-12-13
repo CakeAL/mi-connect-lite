@@ -210,7 +210,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
     case meshSynced(peerDid: String)
     case fileReceived(streamId: Int32, path: String, filename: String, bytes: UInt64, sha256Hex: String)
     case fileReceiveFailed(streamId: Int32, error: String)
-    case phoneNotification(peerDid: String, package: String, appName: String, title: String, content: String)
+    case phoneNotification(peerDid: String, package: String, appName: String, title: String, content: String, verifyCode: String?)
     case notificationSyncState(state: String, count: Int, message: String)
     case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
     case clipboardSent(sequence: UInt64, channel: String)
@@ -221,6 +221,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case kind, title, content, state, message
         case package = "package_name"
         case appName = "app_name"
+        case verifyCode = "verify_code"
         case subscribedCount = "subscribed_count"
         case port
         case did
@@ -284,7 +285,8 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
                 package: try container.decode(String.self, forKey: .package),
                 appName: try container.decode(String.self, forKey: .appName),
                 title: try container.decode(String.self, forKey: .title),
-                content: try container.decode(String.self, forKey: .content)
+                content: try container.decode(String.self, forKey: .content),
+                verifyCode: try container.decodeIfPresent(String.self, forKey: .verifyCode)
             )
         case "notification_sync_state_changed":
             self = .notificationSyncState(
@@ -449,6 +451,10 @@ public enum RustCore {
         }
     }
 
+    public static func notificationConfigPath() throws -> String {
+        try decodeResult(mc_notification_config_path(), as: String.self)
+    }
+
     public static func recentPhoneApps(_ options: MirrorStartOptions) throws -> [RecentPhoneApp] {
         let json = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
         return try json.withCString { try decodeResult(mc_mirror_recent_apps($0), as: [RecentPhoneApp].self) }
@@ -564,6 +570,14 @@ public final class ManagedNativeService: @unchecked Sendable {
         lock.withLock {
             guard let handle else { return false }
             return mc_service_set_notification_sync(handle, enabled)
+        }
+    }
+
+    @discardableResult
+    public func reloadNotificationConfig() -> Bool {
+        lock.withLock {
+            guard let handle else { return false }
+            return mc_service_reload_notification_config(handle)
         }
     }
 
