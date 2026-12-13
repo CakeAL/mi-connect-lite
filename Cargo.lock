@@ -718,6 +718,7 @@ version = "0.1.0"
 dependencies = [
  "mc-ble",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
