@@ -7,9 +7,12 @@
 use std::time::Instant;
 
 use mc_proto::did::DidShort;
+use mc_proto::discovery::TYPE_COMPUTER;
 use mc_proto::discovery::{
     ComputerAdvert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
 };
+use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::pb::Field;
 use serde::Serialize;
 
 pub mod config;
@@ -110,8 +113,48 @@ pub enum NativeEvent {
     },
 }
 
-/// Callback type receiving [`NativeEvent`] updates from long-running loops.
-pub type EventCallback = dyn Fn(NativeEvent) + Send + Sync;
+enum HelloRole {
+    Initiator,
+    Responder,
+}
+
+impl HelloRole {
+    fn build(self, identity: DidShort, name: &str, account_hash: &str) -> Hello {
+        let (role, body_field) = match self {
+            Self::Initiator => (1, 3),
+            Self::Responder => (2, 4),
+        };
+        let now = now_millis();
+        Hello {
+            message_id: now & u64::from(u32::MAX),
+            role,
+            body_field,
+            sent_at_ms: now,
+            device: DeviceInfo {
+                device_id: identity.to_text(),
+                marker: 1,
+                account_hash: account_hash.to_owned(),
+                device_type: u64::from(TYPE_COMPUTER),
+                name: name.to_owned(),
+                app_version: VERSION.to_owned(),
+                extras: vec![
+                    (9, Field::Varint(262_274)),
+                    (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                    (12, Field::Bytes(vec![0x08, 0x01])),
+                    (13, Field::Varint(256)),
+                ],
+                ..DeviceInfo::default()
+            },
+            advert: Vec::new(),
+            extras: vec![
+                (3, Field::Varint(256)),
+                (6, Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
+                (6, Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
+                (7, Field::Bytes(Vec::new())),
+            ],
+        }
+    }
+}
 
 /// Builds a computer TXT record from a captured template and local identity/port.
 pub fn computer_txt(
