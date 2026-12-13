@@ -869,8 +869,8 @@ public final class AppModel: ObservableObject {
         }
         mirrors[key] = proc
         Task { [weak self] in
-            if let service = self?.service,
-               self?.serviceStatus?.meshSynced == true || self?.serviceStatus?.clipboardActive == true {
+            // The status snapshot can lag an in-flight mesh reconnect.
+            if let service = self?.service {
                 await Task.detached {
                     _ = try? service.disconnectClipboard()
                     try? await Task.sleep(for: .milliseconds(80))
