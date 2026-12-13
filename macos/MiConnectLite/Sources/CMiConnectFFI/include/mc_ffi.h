@@ -129,7 +129,8 @@ char *mc_send_files(const char *request_json);
 
 /**
  * Starts the native background receiver (`native-serve` equivalent) on a worker thread.
- * `config_json`: `{ device_name, inbox_dir, auto_accept, clipboard_enabled, external_clipboard?, use_account, port }`.
+ * Optional notification_sync enables phone_notification_received and notification_sync_state_changed events (default false).
+ * `config_json`: `{ device_name, inbox_dir, auto_accept, clipboard_enabled, notification_sync?, external_clipboard?, use_account, port }`.
  * On failure returns NULL and writes `{"error": "..."}` into `*out_error_json` (if non-NULL).
  */
 McServiceHandle *mc_service_start(const char *config_json, char **out_error_json);
@@ -162,6 +163,9 @@ char *mc_service_connect_clipboard(const McServiceHandle *handle, const char *pe
  * Stops any active outbound clipboard synchronization session.
  */
 char *mc_service_disconnect_clipboard(const McServiceHandle *handle);
+
+/** Queue a live subscription change. Returns false if the service is unavailable. */
+bool mc_service_set_notification_sync(const McServiceHandle *handle, bool enabled);
 
 /**
  * Pushes locally observed UTF-8 clipboard text into the running service without

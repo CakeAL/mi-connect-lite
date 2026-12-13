@@ -111,6 +111,45 @@ pub enum NativeEvent {
         /// Empty for `"bind"`; lowercase hex TLV prefix to sign via RSA PKCS#1 v1.5 SHA-256 for `"auth"`.
         payload_hex: String,
     },
+    /// Lock-screen notification pushed by a synced phone over `00150323` `notifi_trans`.
+    PhoneNotificationReceived {
+        /// Requesting phone short device ID.
+        peer_did: String,
+        /// Phone socket address (`ip:port`) when known.
+        peer_addr: String,
+        /// Phone market / display name (e.g. `"Xiaomi 16"`).
+        device_name: String,
+        /// Source Android package name (e.g. `"com.tencent.mm"`).
+        package_name: String,
+        /// Human-readable app label (e.g. `"微信"`).
+        app_name: String,
+        /// Android notification ID.
+        notification_id: i32,
+        /// Android `StatusBarNotification.getKey()`.
+        notification_key: String,
+        /// Optional Android notification category (e.g. `"msg"`).
+        category: Option<String>,
+        /// Notification title.
+        title: String,
+        /// Notification body text.
+        content: String,
+        /// Post timestamp in milliseconds since Unix epoch.
+        timestamp: i64,
+        /// Optional extracted verification code.
+        verify_code: Option<String>,
+    },
+    /// Cross-device notification subscription state changed.
+    NotificationSyncStateChanged {
+        /// Peer short device ID (empty if not yet connected).
+        peer_did: String,
+        /// Lifecycle state (`"disabled"`, `"waiting_mesh"`, `"subscribing"`,
+        /// `"awaiting_phone_permission"`, `"switch_off"`, `"active"`, `"error"`).
+        state: String,
+        /// Number of subscribed phone apps when active.
+        subscribed_count: usize,
+        /// Optional detail / error message.
+        message: String,
+    },
 }
 
 enum HelloRole {

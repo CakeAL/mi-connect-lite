@@ -379,7 +379,7 @@ fn print_help() {
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
     println!(
-        "    native-serve [--dir PATH] [--did ID] [--name NAME] [--port N] [--peer IP] [--no-clipboard]"
+        "    native-serve [--dir PATH] [--did ID] [--name NAME] [--port N] [--peer IP] [--no-clipboard] [--notify] [--connect IP:PORT]"
     );
     println!(
         "                run the independent native Lyra receiver + clipboard bridge (no Xiaomi app needed)"
@@ -2037,6 +2037,8 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         auto_accept,
         clipboard,
         external_clipboard: false,
+        notification_sync: false,
+        notification_packages: Vec::new(),
         identity_bundle: None,
     })
 }
@@ -2078,7 +2080,14 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .map_or_else(|| config.receive_directory(), std::path::PathBuf::from);
     let auto_accept = !args.iter().any(|arg| arg == "--no-auto-accept");
     let clipboard = !args.iter().any(|arg| arg == "--no-clipboard");
-    receive_probe::run_with_options(&receive_probe::ReceiveOptions {
+    let notification_sync = args.iter().any(|arg| arg == "--notify");
+    if notification_sync && identity_bundle.is_none() {
+        return Err("通知同步需要先登录小米账号并签发证书".into());
+    }
+    let connect_peer = flag_value(args, "--connect")
+        .map(|raw| raw.parse::<std::net::SocketAddr>())
+        .transpose()?;
+    let options = receive_probe::ReceiveOptions {
         template: None,
         identity: did,
         name: &name,
@@ -2090,8 +2099,19 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         auto_accept,
         clipboard,
         external_clipboard: false,
+        notification_sync,
+        notification_packages: Vec::new(),
         identity_bundle,
-    })
+    };
+    if let Some(target) = connect_peer {
+        let stop = mc_daemon::install_signal_flag().map_err(std::io::Error::other)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(receive_probe::ServiceCommand::ConnectMesh(target));
+        receive_probe::run_with_stop_and_commands(&options, &stop, Some(&rx), None)?;
+        Ok(())
+    } else {
+        receive_probe::run_with_options(&options)
+    }
 }
 
 /// Resolves `--to <did|name|ip:port>` either directly or via `_lyra-mdns._udp` discovery.
