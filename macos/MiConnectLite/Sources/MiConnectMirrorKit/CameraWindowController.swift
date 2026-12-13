@@ -241,16 +241,20 @@ private final class CameraControlBarView: NSView {
 
     private func rebuildOrientationMenu() {
         let menu = NSMenu()
-        let aspectLabel = presentation.portrait ? "竖屏" : "横屏"
-        let modeSuffix = switch presentation.mode {
-        case .auto: "自动"
-        case .portrait, .landscape: "锁定"
+        let baseLabel: String
+        switch presentation.mode {
+        case .auto:
+            baseLabel = presentation.portrait ? "竖屏(自动)" : "横屏(自动)"
+        case .landscape:
+            baseLabel = "横屏 16:9"
+        case .portrait:
+            baseLabel = presentation.cropToFill ? "竖屏裁切" : "竖屏 9:16"
         }
         let rotSuffix = presentation.rotationDegrees == 0 ? "" : " · \(presentation.rotationDegrees)°"
-        menu.addItem(withTitle: "\(aspectLabel)(\(modeSuffix))\(rotSuffix)", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "\(baseLabel)\(rotSuffix)", action: nil, keyEquivalent: "")
 
         let autoItem = NSMenuItem(
-            title: "自动跟随手机（竖/横持）",
+            title: "自动（按视频流原比例，不裁切）",
             action: #selector(handleOrientationAutoTap),
             keyEquivalent: ""
         )
@@ -258,23 +262,23 @@ private final class CameraControlBarView: NSView {
         autoItem.state = presentation.mode == .auto ? .on : .off
         menu.addItem(autoItem)
 
-        let portraitItem = NSMenuItem(
-            title: "锁定竖屏（9:16）",
-            action: #selector(handleOrientationPortraitTap),
-            keyEquivalent: ""
-        )
-        portraitItem.target = self
-        portraitItem.state = presentation.mode == .portrait ? .on : .off
-        menu.addItem(portraitItem)
-
         let landscapeItem = NSMenuItem(
-            title: "锁定横屏（16:9）",
+            title: "横屏（16:9）",
             action: #selector(handleOrientationLandscapeTap),
             keyEquivalent: ""
         )
         landscapeItem.target = self
         landscapeItem.state = presentation.mode == .landscape ? .on : .off
         menu.addItem(landscapeItem)
+
+        let portraitItem = NSMenuItem(
+            title: "竖屏裁切（9:16）",
+            action: #selector(handleOrientationPortraitTap),
+            keyEquivalent: ""
+        )
+        portraitItem.target = self
+        portraitItem.state = presentation.mode == .portrait ? .on : .off
+        menu.addItem(portraitItem)
 
         menu.addItem(.separator())
 
@@ -611,9 +615,11 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
 
     private func refreshStatusSummary() {
         var parts = [lastBaseStatus]
-        let orientationText = presentation.portrait ? "竖屏 9:16" : "横屏 16:9"
-        let modeSuffix = presentation.mode == .auto ? "自动" : "锁定"
-        parts.append("\(orientationText)（\(modeSuffix)）")
+        if presentation.portrait {
+            parts.append(presentation.cropToFill ? "竖屏裁切 9:16" : "竖屏 9:16")
+        } else {
+            parts.append("横屏 16:9")
+        }
         if presentation.rotationDegrees != 0 {
             parts.append("旋转 \(presentation.rotationDegrees)°")
         }
