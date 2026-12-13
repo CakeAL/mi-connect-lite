@@ -164,6 +164,10 @@ impl Service {
                     auto_accept: true,
                     clipboard,
                     external_clipboard: false,
+                    // Upstream added lock-screen notification sync; the Windows
+                    // shell has no UI for it yet, so keep it off rather than
+                    // advertising a service the panel cannot configure.
+                    notification_sync: false,
                     identity_bundle: bundle,
                 };
                 let sink = Arc::clone(&events);

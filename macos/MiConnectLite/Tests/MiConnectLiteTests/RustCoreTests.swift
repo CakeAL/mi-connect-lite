@@ -29,6 +29,8 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
     #expect(status.running)
     #expect(status.listenPort > 0)
     #expect(service.eventSequence() >= 1)
+    #expect(service.setNotificationSync(false))
+    #expect(service.reloadNotificationConfig())
     try service.pushClipboardText("hello MiConnectLite")
 
     let events = try service.pollEvents()
@@ -61,6 +63,21 @@ func expandsDroppedFilesAndSkipsHiddenEntries() throws {
     let names = Set(expanded.map(\.lastPathComponent))
     #expect(names == ["note.txt", "pic.jpg"])
     #expect(expanded.count == 2)
+}
+
+@Test
+func rustProbePlanFiltersLocalAndDuplicateEndpoints() throws {
+    let hint = BleLyraHint(did: "ABCD0123", uidHashHex: "AB12", ip: "192.0.2.1", port: 8080, deviceType: 1)
+    let plan = try RustCore.probePlan(
+        mdns: [], hints: [hint, hint], cached: [], localDid: nil, localHash: "ab12"
+    )
+    #expect(plan.targets == ["192.0.2.1:8080"])
+    #expect(plan.hasFallback)
+    let local = try RustCore.probePlan(
+        mdns: [], hints: [hint], cached: [], localDid: "abcd0123", localHash: nil
+    )
+    #expect(local.targets.isEmpty)
+    #expect(!local.hasFallback)
 }
 
 @Test
@@ -137,9 +154,9 @@ func githubReleaseDecodesTagAndUrl() throws {
 }
 
 @Test
-func appMetadataDefaultsToVersion010() {
-    #expect(AppMetadata.fallbackVersion == "0.1.0")
-    #expect(AppMetadata.currentVersion == "0.1.0")
+func appMetadataDefaultsToVersion020() {
+    #expect(AppMetadata.fallbackVersion == "0.2.0")
+    #expect(AppMetadata.currentVersion == "0.2.0")
     #expect(AppMetadata.githubRepoURL.absoluteString == "https://github.com/CakeAL/mi-connect-lite")
 }
 
@@ -183,6 +200,111 @@ func mirrorParserSplitsAnnexBHevcAndSeparatesVpsSpsPps() {
     #expect(parsed.ppsList.count == 1)
     #expect(parsed.containsMediaSlice)
     #expect(parsed.samplePayload == Data([0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xAF, 0x10]))
+}
+
+@Test
+func mirrorParserHandlesSlicedDataAndSkipsMetadataOnlyFrames() {
+    let storage = Data([0xFF, 0x00, 0x00, 0x01, 0x06, 0x82, 0xFF])
+    let sliced = storage[1..<6]
+    #expect(MirrorVideoParser.splitAnnexBNALUs(sliced) == [Data([0x06, 0x82])])
+    let parsed = MirrorVideoParser.parseAccessUnit(sliced, codec: .h264)
+    #expect(!parsed.containsMediaSlice)
+}
+
+@Test
+func mirrorTrackpadSwipeStartsWithEnoughRoomForSlowHorizontalDrags() throws {
+    let video = CGRect(x: 20, y: 10, width: 300, height: 600)
+    let cursor = CGPoint(x: video.midX, y: video.midY)
+    var right = MirrorTrackpadScrollStart()
+    let belowThreshold = right.accumulate(CGPoint(x: 3, y: 1), at: cursor, in: video)
+    #expect(belowThreshold == nil)
+    let rightSwipe = right.accumulate(CGPoint(x: 5, y: 0), at: cursor, in: video)
+    let rightStart = try #require(rightSwipe)
+    #expect(video.maxX - rightStart.position.x >= video.width * 0.77)
+    #expect(rightStart.position.y == cursor.y)
+    #expect(rightStart.delta.x == 8)
+
+    var left = MirrorTrackpadScrollStart()
+    let leftSwipe = left.accumulate(CGPoint(x: -8, y: 1), at: cursor, in: video)
+    let leftStart = try #require(leftSwipe)
+    #expect(leftStart.position.x - video.minX >= video.width * 0.77)
+    var vertical = MirrorTrackpadScrollStart()
+    let verticalSwipe = vertical.accumulate(CGPoint(x: 1, y: 8), at: cursor, in: video)
+    let verticalStart = try #require(verticalSwipe)
+    #expect(verticalStart.position == cursor)
+}
+
+@Test
+func mirrorTrackpadTransformKeepsBothFingersOrderedAndWithinThePhone() {
+    let gesture = MirrorTrackpadTransform(
+        anchor: MirrorTouchPoint(id: 0, x: 16, y: 1199),
+        phoneSize: CGSize(width: 1080, height: 2400)
+    )
+    let start = gesture.points()
+    let spread = gesture.points(scale: 2)
+    let pinch = gesture.points(scale: 0.4)
+    let rotated = gesture.points(rotation: .pi / 2)
+    #expect(spread.map(\.id) == [0, 1])
+    #expect(spread[0].x < start[0].x && spread[1].x > start[1].x)
+    #expect(pinch[0].x > start[0].x && pinch[1].x < start[1].x)
+    #expect(spread[0].x >= 0 && spread[1].x < 1080)
+    #expect(rotated[0].x == rotated[1].x && rotated[0].y > rotated[1].y)
+    #expect(MirrorTrackpadTransform.scale(forMagnification: 0.25) > 1.4)
+    #expect(MirrorTrackpadTransform.scale(forMagnification: -0.25) < 0.7)
+}
+
+@Test
+func mirrorPinchStartsWideAndCanShrinkOrSpreadNearScreenEdges() {
+    for size in [CGSize(width: 1080, height: 2400), CGSize(width: 2400, height: 1080)] {
+        let gesture = MirrorTrackpadTransform(
+            anchor: MirrorTouchPoint(id: 0, x: 8, y: 16), phoneSize: size, kind: .pinch
+        )
+        let start = gesture.points()
+        let spread = gesture.points(scale: 1.8)
+        let pinch = gesture.points(scale: 0.7)
+        func span(_ points: [MirrorTouchPoint]) -> Double {
+            hypot(Double(points[1].x - points[0].x), Double(points[1].y - points[0].y))
+        }
+        #expect(span(start) > 0.4 * min(size.width, size.height))
+        #expect(span(spread) > 1.75 * span(start))
+        #expect(span(pinch) < 0.75 * span(start))
+        #expect(spread.allSatisfy { $0.x >= 0 && $0.y >= 0 && $0.x < Int32(size.width) && $0.y < Int32(size.height) })
+        #expect(abs((spread[0].x + spread[1].x) - (start[0].x + start[1].x)) <= 1)
+        #expect(abs((pinch[0].y + pinch[1].y) - (start[0].y + start[1].y)) <= 1)
+    }
+}
+
+@Test
+func mirrorTrackpadNavigationSendsOneCommandPerThreeFingerDrag() {
+    func touches(y: CGFloat) -> [CGPoint] {
+        [CGPoint(x: 0.2, y: y), CGPoint(x: 0.5, y: y), CGPoint(x: 0.8, y: y)]
+    }
+    var navigation = MirrorTrackpadNavigation()
+    let began = navigation.update(touches(y: 0.4))
+    let smallMovement = navigation.update(touches(y: 0.44))
+    let up = navigation.update(touches(y: 0.6))
+    let held = navigation.update(touches(y: 0.8))
+    _ = navigation.update([])
+    let secondBegin = navigation.update(touches(y: 0.6))
+    let down = navigation.update(touches(y: 0.4))
+    #expect(began == nil && smallMovement == nil && secondBegin == nil)
+    #expect(up == .menu && held == nil)
+    #expect(down == .home)
+}
+
+@Test
+func mirrorCapturedNavigationUsesPhysicalDirectionAndFiresOnce() {
+    var up = MirrorCapturedNavigation()
+    #expect(up.update(travel: 0.01, progress: -0.01, ended: false) == nil)
+    #expect(up.update(travel: 0.07, progress: -0.1, ended: false) == .menu)
+    #expect(up.update(travel: 0.4, progress: -0.4, ended: true) == nil)
+
+    var down = MirrorCapturedNavigation()
+    #expect(down.update(travel: -0.02, progress: 0.15, ended: true) == .home)
+
+    var withoutContacts = MirrorCapturedNavigation()
+    #expect(withoutContacts.update(travel: nil, progress: -0.2, ended: false) == nil)
+    #expect(withoutContacts.update(travel: nil, progress: 0, ended: true) == .home)
 }
 
 @Test
@@ -433,6 +555,18 @@ func nativeEventAndMirrorStateDecodeTrustPayloads() throws {
 }
 
 @Test
+func desktopVolumeStartsMutedAndReadsSavedPercent() throws {
+    let suite = "test.mirrorVolume.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    #expect(MirrorVolumePreference.percent(in: defaults) == 0)
+    for (stored, expected) in [(37.0, 37), (-5.0, 0), (120.0, 100)] {
+        defaults.set(stored, forKey: MirrorVolumePreference.key)
+        #expect(MirrorVolumePreference.percent(in: defaults) == expected)
+    }
+}
+
+@Test
 func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
     let screen = NSRect(x: 0, y: 0, width: 1512, height: 944)
     let portrait = CGSize(width: 1200, height: 2668)
@@ -441,6 +575,7 @@ func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
         currentContentHeight: nil,
         visibleFrame: screen
     )
+    #expect(fitted.height == screen.height)
     let canvasH = fitted.height - MirrorWindowLayout.chromeVerticalHeight
     let ratioDiff = abs((fitted.width / canvasH) - (portrait.width / portrait.height))
     #expect(ratioDiff < 0.004)
@@ -455,4 +590,114 @@ func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
     let lCanvasH = landscapeFitted.height - MirrorWindowLayout.chromeVerticalHeight
     let lRatioDiff = abs((landscapeFitted.width / lCanvasH) - (landscape.width / landscape.height))
     #expect(lRatioDiff < 0.004)
+}
+
+@Test
+func applicationViewportTracksBothWindowAxes() {
+    let wide = MirrorWindowLayout.applicationViewport(CGSize(width: 840, height: 520))
+    #expect(wide.0 == 1680 && wide.1 == 1040)
+    let tall = MirrorWindowLayout.applicationViewport(CGSize(width: 420, height: 720))
+    #expect(tall.0 == 840 && tall.1 == 1440)
+    let large = MirrorWindowLayout.applicationViewport(CGSize(width: 3048, height: 2032))
+    #expect(large.0 == 3048 && large.1 == 2032)
+}
+
+@Test
+func cameraTestRequiresAnExplicitSameAccountTarget() {
+    for options in [
+        MirrorStartOptions(target: nil, deviceName: "Test"),
+        MirrorStartOptions(target: "127.0.0.1:9", deviceName: "Test", useAccount: false),
+    ] {
+        do {
+            _ = try RustCore.testCameraLens(options, id: 0)
+            Issue.record("Unexpected camera access")
+        } catch {
+            #expect(error.localizedDescription.contains("同账号手机"))
+        }
+        do {
+            _ = try ManagedCameraSession(
+                options: options,
+                cameraId: 0,
+                onVideo: { _, _, _, _ in },
+                onState: { _ in }
+            )
+            Issue.record("Unexpected camera stream start")
+        } catch {
+            #expect(error.localizedDescription.contains("同账号手机"))
+        }
+    }
+}
+
+@Test
+func cameraStreamEventsAndReportsDecodeCleanly() throws {
+    let reportJson = Data(#"""
+    {"testedCameraId":1,"associationConfirmed":true,"releaseConfirmed":true,"videoFrameReceived":true,"videoCodec":"hevc","streamWidth":1920,"streamHeight":1080}
+    """#.utf8)
+    let report = try JSONDecoder().decode(CameraTestReport.self, from: reportJson)
+    #expect(report.testedCameraId == 1)
+    #expect(report.videoFrameReceived == true)
+    #expect(report.videoCodec == "hevc")
+    #expect(report.streamWidth == 1920)
+    #expect(report.streamHeight == 1080)
+
+    let streamJson = Data(#"""
+    {"kind":"streaming","camera_id":0,"facing":"back","width":1920,"height":1080,"lenses":[{"cameraId":0,"facing":"back","sizes":["1920×1080"],"maxFps":30}]}
+    """#.utf8)
+    let event = try JSONDecoder().decode(CameraStreamEvent.self, from: streamJson)
+    #expect(event == .streaming(
+        cameraId: 0,
+        facing: "back",
+        width: 1920,
+        height: 1080,
+        lenses: [PhoneLens(cameraId: 0, facing: "back", sizes: ["1920×1080"], maxFps: 30)]
+    ))
+
+    let localStreamJson = Data(#"""
+    {"kind":"local_stream_changed","url":"http://127.0.0.1:51234/camera.ts"}
+    """#.utf8)
+    let localEvent = try JSONDecoder().decode(CameraStreamEvent.self, from: localStreamJson)
+    #expect(localEvent == .localStreamChanged(url: "http://127.0.0.1:51234/camera.ts"))
+
+    let orientationJson = Data(#"""
+    {"kind":"orientation_changed","degrees":0,"presentation":{"portrait":true,"rotationDegrees":0,"aspectWidth":9,"aspectHeight":16,"cropToFill":true,"cropRect":{"x":656,"y":0,"width":608,"height":1080},"deviceOrientation":0,"mode":"auto"}}
+    """#.utf8)
+    let orientationEvent = try JSONDecoder().decode(CameraStreamEvent.self, from: orientationJson)
+    #expect(orientationEvent == .orientationChanged(
+        degrees: 0,
+        presentation: CameraPresentation(
+            portrait: true,
+            rotationDegrees: 0,
+            aspectWidth: 9,
+            aspectHeight: 16,
+            cropToFill: true,
+            cropRect: CameraCropRect(x: 656, y: 0, width: 608, height: 1080),
+            deviceOrientation: 0,
+            mode: .auto
+        )
+    ))
+}
+
+@Test
+func phoneNotificationAndMirrorRouting() throws {
+    let decoder = JSONDecoder()
+    let json = #"{"kind":"phone_notification_received","peer_did":"11223344","app_name":"微信","package_name":"com.tencent.mm","title":"Alice","content":"hello"}"#
+    let event = try decoder.decode(NativeEvent.self, from: Data(json.utf8))
+    guard case let .phoneNotification(peer, package, name, title, content, verifyCode) = event else {
+        Issue.record("通知事件未识别")
+        return
+    }
+    #expect(title == "Alice" && content == "hello" && verifyCode == nil)
+    let otpJson = #"{"kind":"phone_notification_received","peer_did":"11223344","app_name":"短信","package_name":"com.android.mms","title":"【支付宝】","content":"验证码：123456","verify_code":"123456"}"#
+    let otpEvent = try decoder.decode(NativeEvent.self, from: Data(otpJson.utf8))
+    guard case let .phoneNotification(_, otpPkg, otpApp, _, _, otpCode) = otpEvent else {
+        Issue.record("短信验证码事件未识别")
+        return
+    }
+    #expect(otpPkg == "com.android.mms" && otpApp == "短信" && otpCode == "123456")
+    let target = PhoneApplication(peerDid: peer, package: package, name: name)
+    let command = MirrorCommand(action: .application, application: target)
+    #expect(MirrorCommand(line: command.line) == command)
+    #expect(!command.line.contains("Alice") && !command.line.contains("hello"))
+    let status = #"{"kind":"notification_sync_state_changed","state":"active","subscribed_count":2,"message":""}"#
+    #expect(try decoder.decode(NativeEvent.self, from: Data(status.utf8)) == .notificationSyncState(state: "active", count: 2, message: ""))
 }

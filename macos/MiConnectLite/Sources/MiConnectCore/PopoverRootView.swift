@@ -12,6 +12,7 @@ public enum RootTab: String, CaseIterable, Identifiable {
 
 public struct PopoverRootView: View {
     @ObservedObject var appModel: AppModel
+    @AppStorage(MirrorVolumePreference.key) private var desktopVolume = 0.0
     @State private var selectedTab: RootTab = .transfer
     @State private var isInlineDropTargeted = false
 
@@ -226,7 +227,7 @@ public struct PopoverRootView: View {
                 VStack(spacing: 6) {
                     ForEach(appModel.peers) { peer in
                         let isSelected = appModel.selectedPeer?.id == peer.id
-                        HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 7) {
                             HStack(spacing: 8) {
                                 Image(systemName: "iphone")
                                     .font(.system(size: 15))
@@ -249,25 +250,17 @@ public struct PopoverRootView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                }
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 appModel.selectPeer(peer)
                             }
                             if peer.sameAccount {
-                                Button {
-                                    appModel.selectPeer(peer)
-                                    appModel.openMirror(for: peer)
-                                } label: {
-                                    Label(appModel.isMirrorOpen ? "查看投屏" : "妙享桌面", systemImage: "iphone.and.arrow.forward")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                .miGlassControlButton(prominent: appModel.isMirrorOpen)
-                                .controlSize(.mini)
-                            }
-                            if isSelected {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.accentColor)
+                                deviceActions(for: peer)
                             }
                         }
                         .padding(8)
@@ -275,6 +268,36 @@ public struct PopoverRootView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func deviceActions(for peer: DiscoveredPeer) -> some View {
+        HStack(spacing: 5) {
+            ForEach(MirrorAction.allCases, id: \.rawValue) { action in
+                let active = action == .desktop && appModel.hasMirror(for: peer)
+                Button {
+                    appModel.openMirror(for: peer, action: action)
+                } label: {
+                    Text(active ? "查看投屏" : action.title)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                }
+                .miGlassControlButton(prominent: active)
+                .controlSize(.small)
+            }
+            let cameraActive = appModel.hasCamera(for: peer)
+            Button {
+                appModel.openCamera(device: peer)
+            } label: {
+                Text(cameraActive ? "查看相机" : "手机相机")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+            }
+            .miGlassControlButton(prominent: cameraActive)
+            .controlSize(.small)
+            .help("打开原生手机相机窗口，可切换镜头并嫁接到 OBS 虚拟摄像头")
         }
     }
 
@@ -714,7 +737,81 @@ public struct PopoverRootView: View {
                         }
                     ))
                     Toggle("拖拽文件时自动弹出顶部接收框", isOn: $appModel.dragAutoPopupEnabled)
-                    Toggle("接收/发送完成时发送系统通知", isOn: $appModel.notificationsEnabled)
+                    Toggle("发送传输与更新通知", isOn: $appModel.notificationsEnabled)
+                    Toggle("同步手机锁屏通知", isOn: Binding(
+                        get: { appModel.notificationSync },
+                        set: { appModel.setNotificationSync($0) }
+                    ))
+                    .disabled(appModel.isServiceTransitioning)
+                    if appModel.notificationSync {
+                        Text(appModel.useAccount ? appModel.notificationStatus : "请启用小米账号并登录")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let warning = appModel.notificationWarning {
+                            Text(warning).font(.caption).foregroundStyle(.orange)
+                        }
+                        HStack(spacing: 8) {
+                            Button("编辑订阅名单 (JSON)") {
+                                appModel.openNotificationConfigFile()
+                            }
+                            .miGlassControlButton()
+                            .controlSize(.small)
+                            Button("重新加载名单") {
+                                appModel.reloadNotificationConfig()
+                            }
+                            .miGlassControlButton()
+                            .controlSize(.small)
+                            .disabled(appModel.isServiceTransitioning)
+                        }
+                        Text("默认订阅微信、QQ、飞书、外卖、打车、快递与短信等常用应用，可自由编辑 JSON 名单。手机锁屏时推送，短信验证码自动复制到剪贴板，点击通知可打开对应独立窗口。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Toggle("登录时自动启动", isOn: Binding(
+                        get: { appModel.startsAtLogin },
+                        set: { appModel.setStartsAtLogin($0) }
+                    ))
+                    .disabled(!appModel.canStartAtLogin)
+                    if appModel.loginItemNeedsApproval {
+                        Button("前往系统设置允许登录时启动") {
+                            appModel.openLoginItemSettings()
+                        }
+                        .buttonStyle(.link)
+                    }
+                    if let error = appModel.loginItemError {
+                        Text(error)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .font(.system(size: 12))
+
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("妙享桌面")
+                        .fontWeight(.semibold)
+                    HStack(spacing: 14) {
+                        Text("默认音量")
+                            .fixedSize()
+                        Slider(value: Binding(
+                            get: { desktopVolume },
+                            set: { desktopVolume = $0.rounded() }
+                        ), in: 0...100)
+                        .accessibilityLabel("默认音量")
+                        .accessibilityValue("\(Int(desktopVolume))%")
+                        Text(desktopVolume == 0 ? "静音" : "\(Int(desktopVolume))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                    .padding(.vertical, 3)
+                    .help("仅用于新打开的妙享桌面，不改变手机音量")
+                    Toggle("接管三指手势", isOn: $appModel.mirrorGestureTakeoverEnabled)
+                    if appModel.mirrorGestureTakeoverEnabled {
+                        Button("系统手势授权…") {
+                            appModel.openMirrorGesturePermissionSettings()
+                        }
+                        .buttonStyle(.link)
+                    }
                 }
                 .font(.system(size: 12))
 
@@ -728,6 +825,10 @@ public struct PopoverRootView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
+        }
+        .onAppear { appModel.refreshLoginItemStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appModel.refreshLoginItemStatus()
         }
     }
 
@@ -823,6 +924,9 @@ public struct PopoverRootView: View {
             }
 
             updateStatusView
+            Text("每 7 天自动检查更新")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
         }
     }
 

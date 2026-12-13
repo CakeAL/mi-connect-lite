@@ -1,0 +1,58 @@
+# macOS 与 Windows 共用 Rust 核心
+
+**两端共用的代码必须用 Rust 实现。** 判断方法是把 macOS 换成 Windows，若输入相同、结果也应相同，这条规则就放在 Rust。即使目前只有 macOS 调用，也遵循这个边界。
+
+## 功能归属
+
+「迁移前」记录本轮重构的起点。表中列出目标分工，实际进度见下方清单。
+
+| 功能 | 迁移前 | Rust 负责 | 平台负责 |
+|---|---|---|---|
+| 小米账号、扫码登录和证书 | Rust + Swift | 登录状态、轮询、超时、证书注册和注销 | 展示二维码、系统凭据存储 |
+| 小米互联协议与认证 | Rust | 报文、加密、握手和权限状态 | 系统密钥与用户授权 |
+| 双向文件传输 | Rust + Swift | 收发、校验、进度、任务状态和取消 | 文件选择、拖放、目录授权、通知 |
+| mDNS 发现 | Rust | 广播、浏览、地址和端口解析 | 网络权限 |
+| BLE 发现 | Swift | FC66 字段解析、合法性检查、候选优先级 | CoreBluetooth 或 Windows 蓝牙扫描 |
+| 设备合并 | Swift + Rust | DID 去重、地址更新、过期、排序和探测计划 | 展示列表和选择设备 |
+| 历史设备 | Swift + Rust | 缓存格式、上限、合并和文件读写 | 提供存储路径、迁移旧偏好 |
+| 剪贴板连接 | Swift + Rust | 自动连接、退避、手动断开、与投屏互斥和恢复 | 接收用户操作 |
+| 剪贴板内容 | Swift + Rust | MIME 编解码、敏感标记策略、去重和防回环 | 读取系统标记、监听及写入剪贴板 |
+| 投屏协议 | Rust | 控制通道、RTSP、RTP、MPEG-TS 解封装 | 网络权限 |
+| 投屏会话 | Swift + Rust | 生命周期、重试、认证顺序、多设备隔离 | 辅助进程、窗口创建和焦点 |
+| 独立应用、接力 | Swift + Rust | 最近应用、选定后认证、横竖屏和画布尺寸协商 | 选择界面、报告可用尺寸和缩放比例 |
+| 视频解码与显示 | Swift | 编码协商、帧顺序、关键帧恢复策略 | VideoToolbox 或 Media Foundation 解码与渲染 |
+| 音频播放 | Swift + Rust | 格式协商、时间戳、缓冲与丢包策略、默认音量规则 | 系统解码、Core Audio 或 WASAPI 输出 |
+| 原生手机相机 | Rust | 同账号镜头发现、关联、授权状态、取流、横竖屏裁剪/旋转规则和释放 | 显示镜头与预览、窗口尺寸切换、系统授权交互 |
+| 虚拟摄像头 | Rust + Swift（OBS 桥接） | 本地回环 MPEG-TS 广播（供 OBS 媒体源）与流生命周期 | macOS CoreMediaIO 推流至 OBS Virtual Camera（免 Apple 付费签名）；独立系统相机扩展仍需付费签名 |
+| 指纹解锁 | Swift + Rust | 挑战处理、绑定、认证状态与超时 | Touch ID 或 Windows Hello、私钥签名 |
+| 设置和配置 | Swift + Rust | 共用配置模型、默认值、校验与迁移 | 平台偏好、登录项和权限设置 |
+| 更新检查 | Swift | 版本比较、检查间隔、发布信息解析 | 选择安装方式、系统提示 |
+| 界面、系统托盘和通知 | Swift | 可复用的事件、状态和错误类型 | 界面布局、系统菜单、通知和交互 |
+
+## 依赖与接口
+
+- `mc-proto` 等协议 crate 处理协议细节。`mc-core` 汇总跨平台业务规则，不依赖 Swift、Windows SDK 或 `mc-ffi`。
+- `mc-daemon` 负责网络和服务运行时，CLI 及 `mc-ffi` 共用同一套 Rust 规则。平台通过 C ABI 或 Rust API 输入事件并消费结果。
+- `mc-ffi` 负责参数转换、句柄和内存所有权。修改 C ABI 时同步两份 `mc_ffi.h` 和调用端，保留既有 JSON 字段与错误语义。
+- 平台输入应转换为普通数据。例如系统蓝牙 API 提交 FC66 字节，Rust 返回候选地址。蓝牙广播只提供线索，不能替代同账号认证。
+
+## 迁移与验收
+
+1. **已迁移第一批设备发现规则。** `mc_ble::parse_fc66` 解析广播，`mc_core::peers` 统一历史设备去重、数量上限、在线列表合并、过期、排序和探测候选选择。Swift 经 `mc_ble_parse_fc66` 和 `mc_peer_request` 调用，仍负责扫描、调度网络探测、读写原有偏好和缓存文件。下一步统一持久化与探测执行。
+2. 隔离 Unix 控制套接字、目录和剪贴板实现，补充 Windows 编译检查。先验证纯 Rust crate，再验证服务与 C ABI。
+3. 迁移登录、剪贴板、文件任务和服务管理，覆盖手动断开、重连及取消。
+4. 迁移投屏、独立窗口、接力与音视频策略，分别验证状态机和真机音画。
+5. 完善相机取流与平台输出。单独记录镜头发现、关联、收到视频帧和会议软件选用结果。
+6. 接入 Windows 客户端，验收蓝牙、网络、剪贴板、身份认证和媒体设备。编译通过不能替代 Windows 真机测试。
+
+每次迁移同时删除平台端对应算法，保留 Rust 单元测试和平台接口回归测试。跨平台规则变更时同步更新本表。
+
+### 原生相机验收记录
+
+2026-12-13 在 Xiaomi 16 上实测：
+
+- **同账号设备在线同步与硬件关联**：通过 `00150323` Mesh 完成 `SyncFrame` 后，手机将本机标记为在线（`isRemoteDeviceOnline=true`）；`distributedHardware` 查询返回前后两颗镜头（均支持 `1920×1080`、最高 30 fps），`ASSOCIATE` 返回完成回调，`rpcCamera.open` 返回 `code=0`。
+- **反向 `cameraP2P` 通道与实时视频流**：手机在 `rpcCamera.configure` 阶段复用已有物理 KCP 连接反向发起 `com.milink.service:cameraP2P` 通道；本机通过 `MirrorPrimaryBridge` 承接并完成同账号认证与二级通道协商后，`configure` 返回 `ip`、WFD RTSP 端口（如 `8236`）与 `outputStreams`。WFD RTSP 按镜头能力对齐 `1920×1080` 协商后，前后两颗镜头均实测收到 1080p ~30fps HEVC 实时视频帧，并在结束时干净完成 `TEARDOWN`、`rpcCamera.close` 与 `RELEASE`（`releaseConfirmed=true`）。
+- **macOS 实时预览与 OBS 虚拟摄像头桥接**：点击菜单栏面板中的「手机相机」会直接打开原生实时预览窗口（通过 `--camera auto` / `UINT32_MAX` 自动优先前置镜头、回退首颗镜头，无需先展开只读参数面板）。实测 Xiaomi 16 上 `vtcamera` + WFD 1.0 编码器固定输出 `1920×1080` 正向横屏流（请求 `1080×1920` 会导致编码器缓冲不匹配 0 帧超时，传入 `rotation=0` 或 `origin_width=1080, origin_height=1920` 后手机端仍覆盖回传感器角度并以 `zoom: 1.5` 输出 `1920×1080` 横屏）；因此 Rust 侧（`mc-core::camera` + `mc-daemon`）即时应答 `onCustomCallback("deviceOrientation", degrees)` 消除 30 秒超时，同时默认「自动」模式按实际编码流比例完整展示 16:9 横屏（避免二次裁切），并在底部菜单保留手动「竖屏裁切（9:16）」「横屏（16:9）」「顺时针旋转 90° / 重置旋转」选项且同步作用到 OBS 直推像素流。预览窗口底部提供「OBS 虚拟相机」菜单，在仅临时签名（ad-hoc）条件下提供两种桥接方式：① 直接向已启用的 `OBS Virtual Camera` CoreMediaIO Sink 流推帧（免开 OBS 主界面，需在 macOS「系统设置 → 登录项与扩展 → 相机扩展」启用 OBS Virtual Camera）；② 开启 Rust 侧 `127.0.0.1` 回环 HTTP MPEG-TS 服务（`http://127.0.0.1:<端口>/camera.ts`）供 OBS 媒体源或跨平台客户端拉流。已在 Xiaomi 16 上实测 `--camera auto` 独立拉起、即时承接反向 `distributedHardware` 与 `cameraP2P` 通道、`deviceOrientation` 回调毫秒级应答零超时、1080p ~30fps HEVC 编码出流与 `SIGTERM` 干净释放闭环；画面比例/旋转状态机、本地回环 MPEG-TS 服务均已通过单元测试。**OBS 虚拟摄像头实际推流与 OBS 媒体源拉流尚待用户现场验收；独立系统级 CMIO 相机扩展受 macOS SIP 与 Apple Developer 签名要求限制，暂不内建。**
+
+硬件查询使用带序号的 REQUEST，关联与释放使用 MESSAGE。Rust 负责设备同步、硬件关联/释放、`cameraP2P` 承接、WFD RTSP 取流与镜头切换状态机；macOS 负责镜头列表、窗口渲染与交互。CLI 可用 `mcl camera-probe --to <地址:端口>` 只读查询，显式添加 `--lens front` 或 `--lens back` 会完整测试关联、收帧并释放。

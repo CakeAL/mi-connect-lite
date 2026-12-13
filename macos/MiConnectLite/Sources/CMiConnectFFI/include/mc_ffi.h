@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,6 +21,11 @@ typedef struct McServiceHandle McServiceHandle;
 typedef struct McMirrorHandle McMirrorHandle;
 
 /**
+ * Opaque handle owning a running native phone camera streaming session.
+ */
+typedef struct McCameraHandle McCameraHandle;
+
+/**
  * Callback receiving Annex-B H.264 (codec=0) or HEVC (codec=1) video access units.
  */
 typedef void (*McMirrorVideoCallback)(
@@ -29,6 +35,21 @@ typedef void (*McMirrorVideoCallback)(
     uint64_t pts_90khz,
     bool has_pts,
     bool is_keyframe,
+    void *user_data);
+
+/**
+ * Callback for raw AAC-LC (codec=0) or interleaved S16LE PCM (codec=1).
+ * The packet data is valid for the duration of the callback.
+ */
+typedef void (*McMirrorAudioCallback)(
+    const uint8_t *data,
+    uintptr_t len,
+    uint8_t codec,
+    uint32_t sample_rate,
+    uint8_t channels,
+    uint32_t frame_count,
+    uint64_t pts_90khz,
+    bool has_pts,
     void *user_data);
 
 /**
@@ -85,6 +106,12 @@ char *mc_account_logout(bool remove_cert);
  */
 char *mc_discover_peers(uint32_t timeout_ms);
 
+/* FC66 service bytes without UUID. Invalid adverts return NULL, otherwise free JSON with mc_string_free. */
+char *mc_ble_parse_fc66(const uint8_t *data, size_t len);
+
+/* Discovery policies: operation = remembered, refresh or plan. Free the JSON with mc_string_free. */
+char *mc_peer_request(const char *request);
+
 /**
  * Probes a remembered `ip:port` directly via UDP/KCP `Hello` within `timeout_ms`.
  * Returns `{"ok": { did, name, ip, port, uid_hash_hex, same_account }}`
@@ -102,7 +129,8 @@ char *mc_send_files(const char *request_json);
 
 /**
  * Starts the native background receiver (`native-serve` equivalent) on a worker thread.
- * `config_json`: `{ device_name, inbox_dir, auto_accept, clipboard_enabled, external_clipboard?, use_account, port }`.
+ * Optional notification_sync enables phone_notification_received and notification_sync_state_changed events (default false).
+ * `config_json`: `{ device_name, inbox_dir, auto_accept, clipboard_enabled, notification_sync?, external_clipboard?, use_account, port }`.
  * On failure returns NULL and writes `{"error": "..."}` into `*out_error_json` (if non-NULL).
  */
 McServiceHandle *mc_service_start(const char *config_json, char **out_error_json);
@@ -135,6 +163,18 @@ char *mc_service_connect_clipboard(const McServiceHandle *handle, const char *pe
  * Stops any active outbound clipboard synchronization session.
  */
 char *mc_service_disconnect_clipboard(const McServiceHandle *handle);
+
+/**
+ * Ensures `~/.config/mcl/notification-apps.json` exists with the default common
+ * apps list and returns `{"ok": "<path>"}` or `{"error": "..."}`.
+ */
+char *mc_notification_config_path(void);
+
+/** Queue a live subscription change. Returns false if the service is unavailable. */
+bool mc_service_set_notification_sync(const McServiceHandle *handle, bool enabled);
+
+/** Reloads `notification-apps.json` and updates active subscriptions. Returns false if unavailable. */
+bool mc_service_reload_notification_config(const McServiceHandle *handle);
 
 /**
  * Pushes locally observed UTF-8 clipboard text into the running service without
@@ -180,6 +220,68 @@ McMirrorHandle *mc_mirror_start(
     char **out_error_json);
 
 /**
+ * Starts a mirror session with an additional optional media audio callback.
+ */
+McMirrorHandle *mc_mirror_start_with_audio(
+    const char *options_json,
+    McMirrorVideoCallback video_cb,
+    McMirrorAudioCallback audio_cb,
+    McMirrorStateCallback state_cb,
+    void *user_data,
+    char **out_error_json);
+
+/** Resize the phone viewport associated with an application window. */
+bool mc_mirror_resize_window(const McMirrorHandle *handle, uint32_t width, uint32_t height);
+
+/** Read recent apps using the same target options as mc_mirror_start. */
+char *mc_mirror_recent_apps(const char *options_json);
+
+/* Queries same-account camera capabilities without activating a lens. */
+char *mc_camera_capabilities(const char *options_json);
+
+/* Explicitly request one lens, verify video frame receipt, then close and release it. */
+char *mc_camera_test_lens(const char *options_json, uint32_t camera_id);
+
+/**
+ * Starts a live same-account native phone camera streaming session on `camera_id`
+ * (pass `UINT32_MAX` to automatically choose the front lens or first available lens).
+ * `video_cb` receives Annex-B H.264/HEVC access units; `state_cb` receives JSON
+ * `CameraStreamEvent` updates. On failure returns NULL and writes `{"error": "..."}`
+ * into `*out_error_json`.
+ */
+McCameraHandle *mc_camera_start(
+    const char *options_json,
+    uint32_t camera_id,
+    McMirrorVideoCallback video_cb,
+    McMirrorStateCallback state_cb,
+    void *user_data,
+    char **out_error_json);
+
+/** Switches an active native camera stream to another advertised `camera_id`. */
+bool mc_camera_switch_lens(const McCameraHandle *handle, uint32_t camera_id);
+
+/** Enables or disables the loopback HTTP MPEG-TS stream (`127.0.0.1`) for OBS Media Source. */
+bool mc_camera_set_local_stream(const McCameraHandle *handle, bool enabled);
+
+/** Sets the camera framing mode: `"auto"`, `"portrait"`, or `"landscape"`. */
+bool mc_camera_set_orientation_mode(const McCameraHandle *handle, const char *mode);
+
+/** Advances manual clockwise rotation by 90 degrees (`0 -> 90 -> 180 -> 270 -> 0`). */
+bool mc_camera_rotate_clockwise(const McCameraHandle *handle);
+
+/** Resets manual camera rotation back to 0 degrees. */
+bool mc_camera_reset_rotation(const McCameraHandle *handle);
+
+/** Stops the native camera stream, releases phone camera hardware, and frees the handle. */
+void mc_camera_stop(McCameraHandle *handle);
+
+/** Open an app display. Empty package moves the foreground task. Stop the new handle separately. */
+McMirrorHandle *mc_mirror_open_window(
+    const McMirrorHandle *parent, const char *package,
+    McMirrorVideoCallback video_cb, McMirrorAudioCallback audio_cb,
+    McMirrorStateCallback state_cb, void *user_data, char **out_error_json);
+
+/**
  * Sends a mouse event (`action`: 0=LeftDown, 1=LeftUp, 2=RightDown, 3=RightUp, 4=DoubleClick, 5=Move, 6..9=Wheel).
  * Returns 0 on success or -1 on invalid handle/action.
  */
@@ -190,6 +292,20 @@ int32_t mc_mirror_send_mouse(McMirrorHandle *handle, int32_t action, int32_t x, 
  * Returns 0 on success or -1 on invalid handle/action.
  */
 int32_t mc_mirror_send_touch(McMirrorHandle *handle, int32_t action, int32_t x, int32_t y);
+
+typedef struct McMirrorTouchPoint {
+    int32_t x;
+    int32_t y;
+    int32_t pointer_id;
+} McMirrorTouchPoint;
+
+/**
+ * Sends an Android touch action and its complete pointer list (1–32 points).
+ * For pointer down/up, the changed pointer index occupies bits 8 and above.
+ * Returns 0 on success or -1 if invalid or disconnected.
+ */
+int32_t mc_mirror_send_touch_frame(
+    McMirrorHandle *handle, uint32_t action, const McMirrorTouchPoint *points, size_t count);
 
 /**
  * Sends a navigation command (`command_type`: 0=Home, 1=Back, 2=Menu).

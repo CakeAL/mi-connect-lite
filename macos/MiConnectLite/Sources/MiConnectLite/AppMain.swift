@@ -19,7 +19,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var dragMonitor: DragMonitor?
-    private var dropOverlay: StatusBarDropOverlayView?
     private var cancellables: Set<AnyCancellable> = []
 
     private let panelSize = NSSize(width: 380, height: 540)
@@ -38,6 +37,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupDragMonitor()
         observeStatusIconChanges()
         appModel.bootstrap()
+        #if DEBUG
+        if CommandLine.arguments.contains("--show-panel") {
+            DispatchQueue.main.async { self.togglePopover() }
+        }
+        #endif
     }
 
     private func redirectLogsIfBundled() {
@@ -67,30 +71,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setupStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
             button.image = AppIconFactory.menuBarTemplateImage(
                 running: appModel.isServiceRunning,
                 transferring: appModel.isSending
             )
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleProportionallyDown
             button.toolTip = "MiConnectLite"
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-
-            let overlay = StatusBarDropOverlayView(
-                frame: button.bounds,
-                onDragEnteredFiles: { [weak self] in
-                    self?.showDropShelf()
-                },
-                onFilesDropped: { [weak self] urls in
-                    self?.showDropShelf()
-                    self?.dropShelf.handleDroppedFiles(urls)
-                }
-            )
-            overlay.autoresizingMask = [.width, .height]
-            button.addSubview(overlay)
-            self.dropOverlay = overlay
         }
         self.statusItem = item
     }

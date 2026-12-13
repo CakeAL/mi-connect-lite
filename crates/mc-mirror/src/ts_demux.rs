@@ -1,5 +1,6 @@
-//! RTP + MPEG-2 Transport Stream (`MP2T`) demuxer producing H.264 / HEVC Annex-B
-//! video access units.
+//! RTP + MPEG-2 Transport Stream (`MP2T`) demuxer for WFD video and audio.
+
+use crate::audio::{AdtsStream, AudioAccessUnit, AudioStreamFormat, decode_wfd_pcm};
 
 const TS_PACKET_SIZE: usize = 188;
 const TS_SYNC_BYTE: u8 = 0x47;
@@ -78,20 +79,97 @@ pub struct VideoAccessUnit {
     pub codec: VideoCodec,
     /// Presentation timestamp in 90 kHz clock ticks, when present in the PES header.
     pub pts_90khz: Option<u64>,
-    /// Whether this access unit contains an IDR keyframe or parameter set.
+    /// Whether this access unit contains an independently decodable picture.
     pub is_keyframe: bool,
     /// Annex-B NAL unit byte stream (`00 00 00 01 ...`).
     pub annex_b: Vec<u8>,
 }
 
-/// Stateful MPEG-2 TS demuxer (`PAT` -> `PMT` -> video `PES` -> [`VideoAccessUnit`]).
+/// One completed media access unit, in transport order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaAccessUnit {
+    /// Compressed H.264 or HEVC video.
+    Video(VideoAccessUnit),
+    /// One AAC-LC packet or a block of PCM.
+    Audio(AudioAccessUnit),
+}
+
+#[derive(Debug)]
+struct AudioTrack {
+    pid: u16,
+    format: AudioStreamFormat,
+    continuity: Option<u8>,
+    pes: Vec<u8>,
+    adts: AdtsStream,
+}
+
+impl AudioTrack {
+    fn receive(
+        &mut self,
+        payload: &[u8],
+        starts_pes: bool,
+        continuity: u8,
+        out: &mut Vec<MediaAccessUnit>,
+    ) {
+        if let Some(previous) = self.continuity {
+            if continuity == previous {
+                return;
+            }
+            if continuity != (previous + 1) & 0x0f {
+                self.pes.clear();
+                self.adts.reset();
+            }
+        }
+        self.continuity = Some(continuity);
+        if starts_pes {
+            if !self.pes.is_empty() {
+                self.adts.reset();
+            }
+            self.pes.clear();
+        } else if self.pes.is_empty() {
+            return;
+        }
+        self.pes.extend_from_slice(payload);
+        let Some(length) = pes_total_length(&self.pes) else {
+            if self.pes.len() >= 6 {
+                self.pes.clear();
+                self.adts.reset();
+            }
+            return;
+        };
+        if self.pes.len() >= length {
+            if let Some((data, pts)) = pes_payload(&self.pes[..length], |id| {
+                (0xc0..=0xdf).contains(&id) || id == 0xbd
+            }) {
+                match self.format {
+                    AudioStreamFormat::AacAdts => self.adts.push(data, pts, |unit| {
+                        out.push(MediaAccessUnit::Audio(unit));
+                    }),
+                    AudioStreamFormat::WfdPcm { sample_rate } => {
+                        if let Some(unit) = decode_wfd_pcm(data, sample_rate, pts) {
+                            out.push(MediaAccessUnit::Audio(unit));
+                        }
+                    }
+                }
+            } else {
+                self.adts.reset();
+            }
+            self.pes.clear();
+        }
+    }
+}
+
+/// Stateful MPEG-2 TS demuxer (`PAT` -> `PMT` -> video and audio `PES`).
 #[derive(Debug, Default)]
 pub struct TsDemuxer {
     buffer: Vec<u8>,
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
     video_codec: Option<VideoCodec>,
+    video_continuity: Option<u8>,
+    video_gap: bool,
     pes_buf: Vec<u8>,
+    audio: Option<AudioTrack>,
 }
 
 impl TsDemuxer {
@@ -101,38 +179,51 @@ impl TsDemuxer {
         Self::default()
     }
 
-    /// Feeds raw RTP payload (or raw TS bytes) into the demuxer and returns any
-    /// newly completed video access units.
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<VideoAccessUnit> {
+    fn push_media_bytes(&mut self, bytes: &[u8]) -> Vec<MediaAccessUnit> {
         self.buffer.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(sync_idx) = self.buffer.iter().position(|&b| b == TS_SYNC_BYTE) {
-            if sync_idx > 0 {
-                self.buffer.drain(..sync_idx);
-            }
-            if self.buffer.len() < TS_PACKET_SIZE {
+        let mut consumed = 0;
+        loop {
+            let Some(sync_offset) = self.buffer[consumed..]
+                .iter()
+                .position(|&b| b == TS_SYNC_BYTE)
+            else {
+                consumed = self.buffer.len();
+                break;
+            };
+            consumed += sync_offset;
+            let remaining = &self.buffer[consumed..];
+            if remaining.len() < TS_PACKET_SIZE {
                 break;
             }
             // Verify next sync byte when a second packet is already buffered.
-            if self.buffer.len() > TS_PACKET_SIZE && self.buffer[TS_PACKET_SIZE] != TS_SYNC_BYTE {
-                self.buffer.drain(..1);
+            if remaining.len() > TS_PACKET_SIZE && remaining[TS_PACKET_SIZE] != TS_SYNC_BYTE {
+                consumed += 1;
                 continue;
             }
-            let packet: Vec<u8> = self.buffer.drain(..TS_PACKET_SIZE).collect();
-            if let Some(au) = self.handle_ts_packet(&packet) {
-                out.push(au);
+            let mut packet = [0_u8; TS_PACKET_SIZE];
+            packet.copy_from_slice(&remaining[..TS_PACKET_SIZE]);
+            consumed += TS_PACKET_SIZE;
+            if let Some(au) = self.handle_ts_packet(&packet, &mut out) {
+                out.push(MediaAccessUnit::Video(au));
+            }
+            if pes_total_length(&self.pes_buf).is_some_and(|length| self.pes_buf.len() >= length)
+                && let Some(au) = self.flush_pes()
+            {
+                out.push(MediaAccessUnit::Video(au));
             }
         }
+        self.buffer.drain(..consumed);
         out
     }
 
-    /// Parses a complete RTP packet (or raw TS payload if non-RTP) and returns completed access units.
-    pub fn push_rtp_or_ts(&mut self, packet: &[u8]) -> Vec<VideoAccessUnit> {
-        if let Some(rtp) = parse_rtp_packet(packet) {
-            self.push_bytes(rtp.payload)
-        } else {
-            self.push_bytes(packet)
-        }
+    /// Parses an RTP packet or raw TS bytes and returns both video and audio units.
+    pub fn push_media_packet(&mut self, packet: &[u8]) -> Vec<MediaAccessUnit> {
+        self.push_media_bytes(parse_rtp_packet(packet).map_or(packet, |rtp| rtp.payload))
+    }
+
+    pub(crate) fn take_video_gap(&mut self) -> bool {
+        std::mem::take(&mut self.video_gap)
     }
 
     /// Flushes any trailing buffered PES frame (for example, at stream EOF).
@@ -141,7 +232,11 @@ impl TsDemuxer {
         self.flush_pes()
     }
 
-    fn handle_ts_packet(&mut self, pkt: &[u8]) -> Option<VideoAccessUnit> {
+    fn handle_ts_packet(
+        &mut self,
+        pkt: &[u8],
+        out: &mut Vec<MediaAccessUnit>,
+    ) -> Option<VideoAccessUnit> {
         if pkt.len() != TS_PACKET_SIZE || pkt[0] != TS_SYNC_BYTE {
             return None;
         }
@@ -171,6 +266,12 @@ impl TsDemuxer {
             }
             return None;
         }
+        if let Some(audio) = &mut self.audio
+            && audio.pid == pid
+        {
+            audio.receive(payload, pusi, pkt[3] & 0x0f, out);
+            return None;
+        }
 
         // Fallback detection if video starts before PAT/PMT is seen: look for PES video stream 0xE0..0xEF.
         if self.video_pid.is_none()
@@ -183,6 +284,17 @@ impl TsDemuxer {
         }
 
         if Some(pid) == self.video_pid {
+            let counter = pkt[3] & 0x0f;
+            if let Some(previous) = self.video_continuity.replace(counter) {
+                if counter == previous {
+                    return None;
+                }
+                if counter != (previous + 1) & 0x0f {
+                    // Unbounded video PES has no length check to reject a missing fragment.
+                    self.pes_buf.clear();
+                    self.video_gap = true;
+                }
+            }
             let emitted = if pusi && !self.pes_buf.is_empty() {
                 self.flush_pes()
             } else {
@@ -191,7 +303,10 @@ impl TsDemuxer {
             if pusi {
                 self.pes_buf.clear();
             }
-            self.pes_buf.extend_from_slice(payload);
+            // Ignore continuations when the PES ended earlier or its start was lost.
+            if pusi || !self.pes_buf.is_empty() {
+                self.pes_buf.extend_from_slice(payload);
+            }
             return emitted;
         }
         None
@@ -226,9 +341,13 @@ impl TsDemuxer {
             return;
         }
         let sec_len = usize::from(((u16::from(sec[1] & 0x0f)) << 8) | u16::from(sec[2]));
-        let end = (3 + sec_len).saturating_sub(4).min(sec.len());
+        if sec.len() < 3 + sec_len {
+            return;
+        }
+        let end = (3 + sec_len).saturating_sub(4);
         let prog_info_len = usize::from(((u16::from(sec[10] & 0x0f)) << 8) | u16::from(sec[11]));
         let mut i = 12 + prog_info_len;
+        let mut audio = None;
         while i + 5 <= end {
             let stream_type = sec[i];
             let es_pid = (u16::from(sec[i + 1] & 0x1f) << 8) | u16::from(sec[i + 2]);
@@ -243,32 +362,42 @@ impl TsDemuxer {
                     self.video_pid = Some(es_pid);
                     self.video_codec = Some(VideoCodec::Hevc);
                 }
+                _ if audio.is_none() => {
+                    if let Some(format) =
+                        sec.get(i + 5..i + 5 + es_info_len).and_then(|descriptors| {
+                            AudioStreamFormat::from_pmt(stream_type, descriptors)
+                        })
+                    {
+                        audio = Some((es_pid, format));
+                    }
+                }
                 _ => {}
             }
             i += 5 + es_info_len;
         }
+        if self.audio.as_ref().map(|track| (track.pid, track.format)) != audio {
+            self.audio = audio.map(|(pid, format)| AudioTrack {
+                pid,
+                format,
+                continuity: None,
+                pes: Vec::new(),
+                adts: AdtsStream::default(),
+            });
+        }
     }
 
     fn flush_pes(&mut self) -> Option<VideoAccessUnit> {
-        let pes = std::mem::take(&mut self.pes_buf);
-        if pes.len() < 9 || pes[0..3] != [0x00, 0x00, 0x01] || !(0xE0..=0xEF).contains(&pes[3]) {
-            return None;
+        let mut pes = std::mem::take(&mut self.pes_buf);
+        if let Some(length) = pes_total_length(&pes) {
+            if pes.len() < length {
+                return None;
+            }
+            pes.truncate(length);
         }
-        let pts_dts_flags = (pes[7] >> 6) & 0x03;
-        let header_data_len = usize::from(pes[8]);
-        let payload_start = 9 + header_data_len;
-        if payload_start >= pes.len() {
-            return None;
-        }
-        let pts_90khz = if (pts_dts_flags == 2 || pts_dts_flags == 3)
-            && header_data_len >= 5
-            && pes.len() >= 14
-        {
-            parse_pts(&pes[9..14])
-        } else {
-            None
-        };
-        let annex_b = pes[payload_start..].to_vec();
+        let (payload, pts_90khz) = pes_payload(&pes, |id| (0xe0..=0xef).contains(&id))?;
+        let prefix_len = pes.len() - payload.len();
+        pes.drain(..prefix_len);
+        let annex_b = pes;
         let codec = self
             .video_codec
             .unwrap_or_else(|| infer_codec_from_annex_b(&annex_b));
@@ -280,6 +409,28 @@ impl TsDemuxer {
             annex_b,
         })
     }
+}
+
+fn pes_payload(pes: &[u8], valid_id: impl FnOnce(u8) -> bool) -> Option<(&[u8], Option<u64>)> {
+    if pes.len() < 9 || pes[..3] != [0, 0, 1] || !valid_id(pes[3]) {
+        return None;
+    }
+    let header_data_len = usize::from(pes[8]);
+    let payload = pes
+        .get(9 + header_data_len..)
+        .filter(|data| !data.is_empty())?;
+    let pts = if matches!(pes[7] >> 6, 2 | 3) && header_data_len >= 5 {
+        parse_pts(&pes[9..14])
+    } else {
+        None
+    };
+    Some((payload, pts))
+}
+
+fn pes_total_length(pes: &[u8]) -> Option<usize> {
+    let size = u16::from_be_bytes(pes.get(4..6)?.try_into().ok()?);
+    // Video may declare zero (no length), so its next start remains the boundary.
+    (size != 0).then(|| 6 + usize::from(size))
 }
 
 fn psi_section(payload: &[u8]) -> Option<&[u8]> {
@@ -343,8 +494,8 @@ fn contains_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
             return false;
         };
         match codec {
-            VideoCodec::H264 => matches!(b0 & 0x1f, 5 | 7 | 8),
-            VideoCodec::Hevc => matches!((b0 >> 1) & 0x3f, 19 | 20 | 32 | 33 | 34),
+            VideoCodec::H264 => b0 & 0x1f == 5,
+            VideoCodec::Hevc => matches!((b0 >> 1) & 0x3f, 16..=21),
         }
     })
 }
@@ -352,6 +503,7 @@ fn contains_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::AudioCodec;
 
     fn ts_packet(pid: u16, pusi: bool, payload: &[u8]) -> [u8; TS_PACKET_SIZE] {
         let mut pkt = [0xff_u8; TS_PACKET_SIZE];
@@ -455,7 +607,8 @@ mod tests {
             0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x41,
             0x9a,
         ];
-        let vid2 = ts_packet(0x0101, true, &pes2);
+        let mut vid2 = ts_packet(0x0101, true, &pes2);
+        vid2[3] |= 1;
 
         let mut stream = Vec::new();
         stream.extend_from_slice(&pat);
@@ -463,12 +616,14 @@ mod tests {
         stream.extend_from_slice(&vid1);
         stream.extend_from_slice(&vid2);
 
-        let units = demux.push_bytes(&stream);
-        assert_eq!(units.len(), 1);
-        assert_eq!(units[0].codec, VideoCodec::H264);
-        assert!(units[0].is_keyframe);
-        assert!(units[0].pts_90khz.is_some());
-        let nalus = split_annex_b_nalus(&units[0].annex_b);
+        let units = demux.push_media_packet(&stream);
+        let [MediaAccessUnit::Video(video)] = units.as_slice() else {
+            panic!("expected a single video unit");
+        };
+        assert_eq!(video.codec, VideoCodec::H264);
+        assert!(video.is_keyframe);
+        assert!(video.pts_90khz.is_some());
+        let nalus = split_annex_b_nalus(&video.annex_b);
         assert_eq!(nalus.len(), 3);
         assert_eq!(nalus[0][0] & 0x1f, 7);
         assert_eq!(nalus[2][0] & 0x1f, 5);
@@ -476,5 +631,90 @@ mod tests {
         let tail = demux.flush().expect("flushed tail frame");
         assert!(!tail.is_keyframe);
         assert_eq!(split_annex_b_nalus(&tail.annex_b).len(), 1);
+    }
+
+    #[test]
+    fn video_gap_discards_partial_pes_and_resumes_at_next_start() {
+        let mut demux = TsDemuxer::new();
+        let mut start = ts_packet(
+            0x101,
+            true,
+            &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x65],
+        );
+        start[3] |= 15;
+        let mut fragment = ts_packet(0x101, false, &[0x88; 184]);
+        assert_eq!(demux.push_media_packet(&start), []);
+        assert_eq!(demux.push_media_packet(&fragment), []);
+        assert_eq!(demux.push_media_packet(&fragment), []);
+        assert_eq!(demux.pes_buf.len(), 368);
+        assert!(!demux.take_video_gap());
+        fragment[3] |= 2;
+        assert_eq!(demux.push_media_packet(&fragment), []);
+        assert!(demux.take_video_gap());
+        assert!(!demux.take_video_gap());
+        start[3] = 0x13;
+        assert_eq!(demux.push_media_packet(&start), []);
+        assert!(demux.flush().unwrap().is_keyframe);
+    }
+
+    #[test]
+    fn emits_bounded_pes_as_soon_as_the_last_ts_packet_arrives() {
+        let mut demux = TsDemuxer::new();
+        let mut annex_b = vec![0, 0, 0, 1, 0x65];
+        annex_b.resize(250, 0x88);
+        let pes_length = u16::try_from(3 + annex_b.len()).unwrap().to_be_bytes();
+        let mut pes = vec![0, 0, 1, 0xe0, pes_length[0], pes_length[1], 0x80, 0, 0];
+        pes.extend_from_slice(&annex_b);
+        let first = ts_packet(0x0101, true, &pes[..184]);
+        let mut second = ts_packet(0x0101, false, &pes[184..]);
+        second[3] |= 1;
+        assert_eq!(demux.push_media_packet(&first), []);
+        let units = demux.push_media_packet(&second);
+        let [MediaAccessUnit::Video(video)] = units.as_slice() else {
+            panic!("expected a single video unit");
+        };
+        assert_eq!(video.annex_b, annex_b);
+        assert!(demux.flush().is_none());
+    }
+
+    #[test]
+    fn demuxes_aac_and_pcm_from_the_pmt_audio_pid() {
+        let pat = build_pat(0x1000);
+        for (stream_type, stream_id, payload, codec, samples) in [
+            (
+                0x0f,
+                0xc0,
+                &[0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 0x12, 0x34][..],
+                AudioCodec::AacLc,
+                &[0x12, 0x34][..],
+            ),
+            (
+                0x83,
+                0xbd,
+                &[0xa0, 0, 0, 0, 0x12, 0x34, 0xab, 0xcd],
+                AudioCodec::PcmS16Le,
+                &[0x34, 0x12, 0xcd, 0xab],
+            ),
+        ] {
+            let mut demux = TsDemuxer::new();
+            let pmt = build_pmt(0x1000, stream_type, 0x0110);
+            assert_eq!(demux.push_media_packet(&pat), []);
+            assert_eq!(demux.push_media_packet(&pmt), []);
+
+            let length = u8::try_from(8 + payload.len()).unwrap();
+            let mut pes = vec![
+                0, 0, 1, stream_id, 0, length, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21,
+            ];
+            pes.extend_from_slice(payload);
+            let units = demux.push_media_packet(&ts_packet(0x0110, true, &pes));
+            let [MediaAccessUnit::Audio(audio)] = units.as_slice() else {
+                panic!("expected one audio unit, got {units:?}");
+            };
+            assert_eq!(audio.codec, codec);
+            assert_eq!(audio.sample_rate, 48_000);
+            assert_eq!(audio.channels, 2);
+            assert_eq!(audio.pts_90khz, Some(90_000));
+            assert_eq!(audio.data, samples);
+        }
     }
 }

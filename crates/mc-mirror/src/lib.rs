@@ -3,10 +3,11 @@
 //! * [`wire`] encodes and decodes the 5-byte `LiveScreen` channel envelopes and
 //!   `duo.screen.*` Protobuf messages;
 //! * [`ts_demux`] parses RTP + MPEG-2 Transport Streams (`PAT`/`PMT`/`PES`)
-//!   into Annex-B H.264 / HEVC video access units;
+//!   into Annex-B H.264 / HEVC video and WFD audio access units;
 //! * [`wfd_rtsp`] runs the Wi-Fi Display 1.0 (`MiPlay` WFD) RTSP/1.0 client over TCP
 //!   (with TCP interleaved or UDP RTP transport).
 
+pub mod audio;
 pub mod ts_demux;
 pub mod wfd_rtsp;
 pub mod wire;

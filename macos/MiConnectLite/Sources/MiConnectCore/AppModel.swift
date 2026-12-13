@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SwiftUI
 
 public struct TransferItem: Identifiable, Sendable {
@@ -51,29 +52,13 @@ public func mergeDiscoveredPeers(
     lastSeen: inout [String: Date],
     discovered: [DiscoveredPeer],
     now: Date = Date(),
-    ttl: TimeInterval = 1800
+    ttl: TimeInterval? = nil
 ) -> [DiscoveredPeer] {
-    var byDid: [String: DiscoveredPeer] = [:]
-    for peer in existing {
-        if let seen = lastSeen[peer.did], now.timeIntervalSince(seen) <= ttl {
-            byDid[peer.did] = peer
-        } else {
-            lastSeen.removeValue(forKey: peer.did)
-        }
-    }
-    for peer in discovered {
-        byDid[peer.did] = peer
-        lastSeen[peer.did] = now
-    }
-    return byDid.values.sorted { lhs, rhs in
-        if lhs.sameAccount != rhs.sameAccount {
-            return lhs.sameAccount && !rhs.sameAccount
-        }
-        if lhs.name != rhs.name {
-            return lhs.name < rhs.name
-        }
-        return lhs.did < rhs.did
-    }
+    guard let result = try? RustCore.refreshPeers(
+        snapshot: .init(peers: existing, lastSeen: lastSeen), discovered: discovered, now: now, ttl: ttl
+    ) else { return existing }
+    lastSeen = result.lastSeen
+    return result.peers
 }
 
 public enum RememberedPeerStore {
@@ -95,7 +80,7 @@ public enum RememberedPeerStore {
         else {
             return []
         }
-        return normalize(decoded)
+        return merge(existing: decoded, fresh: [])
     }
 
     public static func save(
@@ -103,7 +88,7 @@ public enum RememberedPeerStore {
         to defaults: UserDefaults = .standard,
         key: String = defaultKey
     ) {
-        let normalized = normalize(peers)
+        guard let normalized = try? RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil) else { return }
         guard let data = try? JSONEncoder().encode(normalized) else { return }
         defaults.set(data, forKey: key)
     }
@@ -114,11 +99,11 @@ public enum RememberedPeerStore {
         else {
             return []
         }
-        return normalize(decoded)
+        return merge(existing: decoded, fresh: [])
     }
 
     public static func saveFile(_ peers: [DiscoveredPeer], to url: URL = sharedCacheURL) {
-        let normalized = normalize(peers)
+        guard let normalized = try? RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil) else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(normalized) else { return }
@@ -149,23 +134,9 @@ public enum RememberedPeerStore {
     public static func merge(
         existing: [DiscoveredPeer],
         fresh: [DiscoveredPeer],
-        limit: Int = 8
+        limit: Int? = nil
     ) -> [DiscoveredPeer] {
-        normalize(fresh + existing, limit: limit)
-    }
-
-    private static func normalize(_ peers: [DiscoveredPeer], limit: Int = 8) -> [DiscoveredPeer] {
-        var seenDid = Set<String>()
-        var result: [DiscoveredPeer] = []
-        for peer in peers where !peer.did.isEmpty && !peer.ip.isEmpty && peer.port > 0 {
-            if seenDid.insert(peer.did).inserted {
-                result.append(peer)
-            }
-            if result.count >= limit {
-                break
-            }
-        }
-        return result
+        (try? RustCore.rememberedPeers(existing: existing, fresh: fresh, limit: limit)) ?? existing
     }
 }
 
@@ -180,6 +151,42 @@ public final class AppModel: ObservableObject {
     @Published public var autoAccept: Bool {
         didSet { UserDefaults.standard.set(autoAccept, forKey: Keys.autoAccept) }
     }
+    @Published public private(set) var notificationSync = UserDefaults.standard.bool(forKey: "mcl.notificationSync")
+    @Published public private(set) var notificationStatus = "等待手机连接"
+    private let phoneNotifications = PhoneNotificationDelegate()
+
+    func setNotificationSync(_ enabled: Bool) {
+        notificationSync = enabled
+        UserDefaults.standard.set(enabled, forKey: "mcl.notificationSync")
+        notificationStatus = "等待手机连接"
+        if service?.setNotificationSync(enabled) == false { restartService() }
+        if enabled {
+            userDisconnectedClipboard = false
+            maybeAutoConnectClipboard()
+        }
+    }
+
+    public func openNotificationConfigFile() {
+        do {
+            let path = try RustCore.notificationConfigPath()
+            let url = URL(fileURLWithPath: path)
+            if !NSWorkspace.shared.open(url) {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        } catch {
+            showBanner("无法打开通知订阅名单: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    public func reloadNotificationConfig() {
+        guard notificationSync else { return }
+        if service?.reloadNotificationConfig() == true {
+            notificationStatus = "正在重新加载订阅名单…"
+        } else {
+            restartService()
+        }
+    }
+
     @Published public var clipboardEnabled: Bool {
         didSet { UserDefaults.standard.set(clipboardEnabled, forKey: Keys.clipboardEnabled) }
     }
@@ -194,6 +201,9 @@ public final class AppModel: ObservableObject {
     }
     @Published public var notificationsEnabled: Bool {
         didSet { UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
+    }
+    @Published public var mirrorGestureTakeoverEnabled = MirrorGesturePreference.isEnabled {
+        didSet { MirrorGesturePreference.setEnabled(mirrorGestureTakeoverEnabled) }
     }
     @Published public var pinnedPeerAddress: String? {
         didSet { UserDefaults.standard.set(pinnedPeerAddress, forKey: Keys.pinnedPeerAddress) }
@@ -214,7 +224,19 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var isConnectingClipboard = false
     @Published public private(set) var userDisconnectedClipboard = false
     @Published public private(set) var updateState: UpdateCheckState = .idle
-    @Published public private(set) var isMirrorOpen = false
+    @Published public private(set) var startsAtLogin = false
+    @Published public private(set) var loginItemNeedsApproval = false
+    @Published public private(set) var loginItemError: String?
+    @Published private var mirrors: [String: Process] = [:]
+    @Published private var cameras: [String: Process] = [:]
+    public var isMirrorOpen: Bool { !mirrors.isEmpty }
+    public func hasCamera(for peer: DiscoveredPeer) -> Bool {
+        cameras[peer.did]?.isRunning == true
+    }
+
+    func hasMirror(for peer: DiscoveredPeer) -> Bool {
+        mirrors[peer.did] != nil
+    }
     @Published public private(set) var touchIdAvailable = false
     @Published public private(set) var hasLocalTrustKey = false
     @Published public var bannerMessage: String?
@@ -224,14 +246,26 @@ public final class AppModel: ObservableObject {
         AppMetadata.currentVersion
     }
 
-    public var isPopoverVisible = false
+    @Published public private(set) var notificationWarning: String?
+    private func refreshNotificationPermission() {
+        phoneNotifications.checkAlerts { [weak self] warning in self?.notificationWarning = warning }
+    }
+
+    public var isPopoverVisible = false {
+        didSet {
+            if isPopoverVisible && notificationSync { refreshNotificationPermission() }
+        }
+    }
     public var onDragAutoPopupChanged: ((Bool) -> Void)?
 
     private var service: ManagedNativeService?
     private let bleScanner = BlePeerScanner()
-    private var mirrorProcess: Process?
-    private var isLaunchingMirror = false
     private var pollTask: Task<Void, Never>?
+    private lazy var nextUpdateCheck: Date = {
+        let lastCheck = UserDefaults.standard.object(forKey: Keys.lastUpdateCheck) as? Date
+        return lastCheck?.addingTimeInterval(Self.updateCheckInterval) ?? .distantPast
+    }()
+    private static let updateCheckInterval: TimeInterval = 7 * 24 * 60 * 60
     private var qrTask: Task<Void, Never>?
     private var qrCountdownTask: Task<Void, Never>?
     private var lastObservedEventSeq: UInt64 = .max
@@ -259,6 +293,8 @@ public final class AppModel: ObservableObject {
         static let useAccount = "mcl.useAccount"
         static let dragAutoPopupEnabled = "mcl.dragAutoPopupEnabled"
         static let notificationsEnabled = "mcl.notificationsEnabled"
+        static let lastUpdateCheck = "mcl.lastUpdateCheck"
+        static let lastNotifiedRelease = "mcl.lastNotifiedRelease"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
         static let manualPeerAddress = "mcl.manualPeerAddress"
         static let rememberedPeers = RememberedPeerStore.defaultKey
@@ -343,7 +379,17 @@ public final class AppModel: ObservableObject {
 
     public func bootstrap() {
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        phoneNotifications.install { [weak self] target in
+            guard let self, self.notificationSync, self.useAccount else { return }
+            guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
+                NotificationHelper.post(title: "无法打开手机应用", body: "请重新连接发送通知的手机")
+                self.refreshPeers()
+                return
+            }
+            self.openMirror(for: peer, action: .application, application: target)
+        }
         NotificationHelper.requestPermissionIfBundled()
+        checkForUpdatesIfDue()
         bleScanner.onBecameReady = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.peers.isEmpty else { return }
@@ -400,6 +446,7 @@ public final class AppModel: ObservableObject {
             deviceName: deviceName,
             inboxDir: inboxDir,
             autoAccept: autoAccept,
+            notificationSync: notificationSync,
             clipboardEnabled: clipboardEnabled,
             externalClipboard: true,
             useAccount: useAccount,
@@ -476,36 +523,22 @@ public final class AppModel: ObservableObject {
 
             let (mdnsResult, bleHints) = await (mdnsTask, bleTask)
             let mdnsPeers = (try? mdnsResult.get()) ?? []
-            var seenAddresses = Set(mdnsPeers.map(\.socketAddress))
-            var probeTargets: [String] = []
-
-            let sortedBleHints = bleHints
-                .filter { hint in
-                    guard let localDid else { return true }
-                    return hint.did.caseInsensitiveCompare(localDid) != .orderedSame
+            let plan: RustCore.ProbePlan
+            do {
+                plan = try RustCore.probePlan(
+                    mdns: mdnsPeers, hints: bleHints, cached: fallbackCandidates,
+                    localDid: localDid, localHash: localHash
+                )
+            } catch {
+                await MainActor.run {
+                    self.isDiscovering = false
+                    self.showBanner("设备发现计划生成失败", isError: true)
                 }
-                .sorted { lhs, rhs in
-                    let lhsMatch = localHash.map { lhs.uidHashHex.caseInsensitiveCompare($0) == .orderedSame } ?? false
-                    let rhsMatch = localHash.map { rhs.uidHashHex.caseInsensitiveCompare($0) == .orderedSame } ?? false
-                    if lhsMatch != rhsMatch {
-                        return lhsMatch && !rhsMatch
-                    }
-                    return lhs.did < rhs.did
-                }
-
-            for hint in sortedBleHints where seenAddresses.insert(hint.socketAddress).inserted {
-                probeTargets.append(hint.socketAddress)
-            }
-
-            let mdnsDids = Set(mdnsPeers.map { $0.did.uppercased() })
-            for candidate in fallbackCandidates where !mdnsDids.contains(candidate.did.uppercased()) {
-                if seenAddresses.insert(candidate.socketAddress).inserted {
-                    probeTargets.append(candidate.socketAddress)
-                }
+                return
             }
 
             let probedPeers: [DiscoveredPeer] = await withTaskGroup(of: DiscoveredPeer?.self) { group in
-                for address in probeTargets {
+                for address in plan.targets {
                     group.addTask {
                         try? RustCore.probePeer(
                             address: address,
@@ -526,16 +559,11 @@ public final class AppModel: ObservableObject {
             let finalResult: Result<[DiscoveredPeer], Error>
             if case let .failure(error) = mdnsResult,
                probedPeers.isEmpty,
-               sortedBleHints.isEmpty,
-               fallbackCandidates.isEmpty
+               !plan.hasFallback
             {
                 finalResult = .failure(error)
             } else {
-                var byDid: [String: DiscoveredPeer] = [:]
-                for peer in mdnsPeers + probedPeers {
-                    byDid[peer.did.uppercased()] = peer
-                }
-                finalResult = .success(Array(byDid.values))
+                finalResult = .success(mdnsPeers + probedPeers)
             }
 
             await MainActor.run {
@@ -563,7 +591,7 @@ public final class AppModel: ObservableObject {
 
     public func selectPeer(_ peer: DiscoveredPeer) {
         pinnedPeerAddress = peer.socketAddress
-        if clipboardEnabled && isServiceRunning && !userDisconnectedClipboard {
+        if (clipboardEnabled || notificationSync) && isServiceRunning && !userDisconnectedClipboard {
             connectClipboard(to: peer, silent: true)
         }
     }
@@ -825,92 +853,86 @@ public final class AppModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    public func openMirror(for peer: DiscoveredPeer? = nil) {
-        if let existing = mirrorProcess, existing.isRunning {
-            NSRunningApplication(processIdentifier: existing.processIdentifier)?.activate()
+    func openMirrorGesturePermissionSettings() {
+        var pane = "Privacy_Accessibility"
+        if !AXIsProcessTrusted() {
+            let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(prompt)
+        } else if !CGPreflightListenEventAccess() {
+            _ = CGRequestListenEventAccess()
+            pane = "Privacy_ListenEvent"
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func openMirror(for peer: DiscoveredPeer? = nil, action: MirrorAction = .desktop, application: PhoneApplication? = nil) {
+        let command = MirrorCommand(action: action, application: application)
+        let device = peer ?? selectedPeer
+        let target = device?.socketAddress ?? manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            showBanner("请先发现或填写小米手机地址后再开启妙享桌面", isError: true)
             return
         }
-        guard !isLaunchingMirror else { return }
-
-        let target: String?
-        let label: String
-        if let peer {
-            target = peer.socketAddress
-            label = peer.name
-        } else if let selected = selectedPeer {
-            target = selected.socketAddress
-            label = selected.name
-        } else {
-            let manual = manualPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !manual.isEmpty else {
-                showBanner("请先发现或填写小米手机地址后再开启妙享桌面", isError: true)
-                return
-            }
-            target = manual
-            label = manual
+        let key = device?.did ?? target
+        if let existing = mirrors[key] {
+            send(command, to: existing)
+            return
         }
-
         guard let helperURL = resolveMirrorHelperURL() else {
             showBanner("未找到 MiConnectMirror 投屏组件", isError: true)
             return
         }
-
-        isLaunchingMirror = true
-        isMirrorOpen = true
-        if let activeService = service,
-           serviceStatus?.meshSynced == true || serviceStatus?.clipboardActive == true
-        {
-            Task { [weak self] in
+        let proc = Process()
+        proc.executableURL = helperURL
+        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions", command.line]
+        if !useAccount { args.append("--no-account") }
+        proc.arguments = args
+        let pipe = Pipe()
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        proc.standardInput = pipe
+        proc.terminationHandler = { [weak self] finished in
+            Task { @MainActor [weak self] in
+                self?.removeMirror(finished, key: key)
+            }
+        }
+        mirrors[key] = proc
+        Task { [weak self] in
+            // The status snapshot can lag an in-flight mesh reconnect.
+            if let service = self?.service {
                 await Task.detached {
-                    _ = try? activeService.disconnectClipboard()
+                    _ = try? service.disconnectClipboard()
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
-                await MainActor.run {
-                    self?.launchMirrorHelper(helperURL: helperURL, target: target, label: label)
-                }
             }
-        } else {
-            launchMirrorHelper(helperURL: helperURL, target: target, label: label)
+            guard let self, self.mirrors[key] === proc else { return }
+            do {
+                try proc.run()
+                if self.service != nil {
+                    self.startPollingLoop()
+                    self.refreshStatusNow()
+                }
+            } catch {
+                self.removeMirror(proc, key: key)
+                self.showBanner("启动妙享桌面失败: \(error.localizedDescription)", isError: true)
+            }
         }
     }
 
-    private func launchMirrorHelper(helperURL: URL, target: String?, label: String) {
-        isLaunchingMirror = false
-        let proc = Process()
-        proc.executableURL = helperURL
-        var args = ["--name", deviceName, "--label", label]
-        if let target {
-            args.append(contentsOf: ["--target", target])
-        }
-        if !useAccount {
-            args.append("--no-account")
-        }
-        proc.arguments = args
-        proc.terminationHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.mirrorProcess = nil
-                self.isMirrorOpen = false
-                self.nextClipboardRetryAt = Date().addingTimeInterval(1.0)
-                if self.service != nil {
-                    self.startPollingLoop()
-                    self.maybeAutoConnectClipboard()
-                }
-            }
-        }
-
+    private func send(_ command: MirrorCommand, to process: Process) {
+        guard let pipe = process.standardInput as? Pipe else { return }
         do {
-            try proc.run()
-            mirrorProcess = proc
-            isMirrorOpen = true
-            if service != nil {
-                startPollingLoop()
-                refreshStatusNow()
-            }
+            try pipe.fileHandleForWriting.write(contentsOf: Data((command.line + "\n").utf8))
         } catch {
-            isMirrorOpen = false
-            showBanner("启动妙享桌面失败: \(error.localizedDescription)", isError: true)
+            showBanner("投屏已断开，请重新打开", isError: true)
         }
+    }
+
+    private func removeMirror(_ process: Process, key: String) {
+        guard mirrors[key] === process else { return }
+        mirrors[key] = nil
+        if !isMirrorOpen { resumeClipboardAfterMirror() }
     }
 
     public func syncTrustCapability() {
@@ -936,13 +958,57 @@ public final class AppModel: ObservableObject {
         showBanner("已清除本地触控 ID 解锁绑定密钥", isError: false)
     }
 
-    public func closeMirror() {
-        isLaunchingMirror = false
-        if let existing = mirrorProcess, existing.isRunning {
-            existing.terminate()
+    public func openCamera(device: DiscoveredPeer, cameraId: UInt32? = nil) {
+        guard useAccount, device.sameAccount else {
+            showBanner("手机相机需要同账号登录", isError: true)
+            return
         }
-        mirrorProcess = nil
-        isMirrorOpen = false
+        let key = device.did
+        if let existing = cameras[key], existing.isRunning {
+            if let app = NSRunningApplication(processIdentifier: existing.processIdentifier) {
+                app.activate(options: [.activateAllWindows])
+                return
+            }
+            existing.terminate()
+            cameras[key] = nil
+        }
+        guard let helperURL = resolveMirrorHelperURL() else {
+            showBanner("未找到 MiConnectMirror 组件", isError: true)
+            return
+        }
+        let proc = Process()
+        proc.executableURL = helperURL
+        let cameraArg = cameraId.map(String.init) ?? "auto"
+        proc.arguments = [
+            "--name", deviceName,
+            "--label", device.name,
+            "--target", device.socketAddress,
+            "--camera", cameraArg,
+        ]
+        proc.terminationHandler = { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, self.cameras[key] === finished else { return }
+                self.cameras[key] = nil
+            }
+        }
+        cameras[key] = proc
+        do {
+            try proc.run()
+        } catch {
+            cameras[key] = nil
+            showBanner("打开手机相机失败: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    public func closeMirror() {
+        for process in mirrors.values where process.isRunning { process.terminate() }
+        mirrors.removeAll()
+        for process in cameras.values where process.isRunning { process.terminate() }
+        cameras.removeAll()
+        resumeClipboardAfterMirror()
+    }
+
+    private func resumeClipboardAfterMirror() {
         nextClipboardRetryAt = Date().addingTimeInterval(1.0)
         if service != nil {
             startPollingLoop()
@@ -963,20 +1029,68 @@ public final class AppModel: ObservableObject {
     }
 
     public func checkForUpdates() {
-        if case .checking = updateState {
-            return
-        }
+        checkForUpdates(automatically: false)
+    }
+
+    private func checkForUpdatesIfDue() {
+        guard Bundle.main.bundleURL.pathExtension == "app", Date() >= nextUpdateCheck else { return }
+        checkForUpdates(automatically: true)
+    }
+
+    private func checkForUpdates(automatically: Bool) {
+        guard updateState != .checking else { return }
+        let now = Date()
+        UserDefaults.standard.set(now, forKey: Keys.lastUpdateCheck)
+        nextUpdateCheck = now.addingTimeInterval(Self.updateCheckInterval)
         let version = appVersion
         updateState = .checking
         Task { [weak self] in
             let result = await UpdateChecker.checkLatestRelease(currentVersion: version)
             guard let self else { return }
             self.updateState = result
+            if automatically, self.notificationsEnabled,
+               case let .updateAvailable(latest, _, _) = result,
+               UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != latest
+            {
+                UserDefaults.standard.set(latest, forKey: Keys.lastNotifiedRelease)
+                NotificationHelper.post(title: "MiConnectLite 有新版本", body: "版本 \(latest) 已发布，可前往设置下载。")
+            }
         }
     }
 
+    public var canStartAtLogin: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    public func refreshLoginItemStatus() {
+        guard canStartAtLogin else { return }
+        let status = SMAppService.mainApp.status
+        loginItemNeedsApproval = status == .requiresApproval
+        startsAtLogin = status == .enabled || loginItemNeedsApproval
+    }
+
+    public func setStartsAtLogin(_ enabled: Bool) {
+        guard canStartAtLogin else { return }
+        loginItemError = nil
+        let item = SMAppService.mainApp
+        do {
+            if enabled {
+                try item.register()
+            } else {
+                try item.unregister()
+            }
+        } catch {
+            loginItemError = "无法更改登录项：\(error.localizedDescription)"
+        }
+        refreshLoginItemStatus()
+    }
+
+    public func openLoginItemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
     private func maybeAutoConnectClipboard() {
-        guard clipboardEnabled,
+        guard clipboardEnabled || notificationSync,
               isServiceRunning,
               !isMirrorOpen,
               !isConnectingClipboard,
@@ -1059,7 +1173,7 @@ public final class AppModel: ObservableObject {
                     delayMs = 100
                 } else if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
                     delayMs = 400
-                } else if self.clipboardEnabled
+                } else if (self.clipboardEnabled || self.notificationSync)
                     && (self.serviceStatus?.meshSynced == true || self.serviceStatus?.peerConnected == true)
                 {
                     delayMs = 1500
@@ -1068,6 +1182,7 @@ public final class AppModel: ObservableObject {
                 }
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
+                self.checkForUpdatesIfDue()
                 await self.pollServiceTick(forceSnapshot: false)
             }
         }
@@ -1162,6 +1277,45 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("接收文件失败: \(error)", isError: true)
+        case let .notificationSyncState(state, count, message):
+            if state == "active" { refreshNotificationPermission() }
+            notificationStatus = switch state {
+            case "active": count > 0 ? "手机已确认订阅 \(count) 个应用" : "手机未确认任何应用，请检查订阅名单 JSON 或在手机上确认授权"
+            case "subscribing": "正在订阅手机通知…"
+            case "disabled", "waiting_mesh": "等待同账号手机连接"
+            default: message
+            }
+        case let .phoneNotification(peerDid, package, name, title, content, verifyCode):
+            guard notificationSync, useAccount else { return }
+            let trimmedCode = verifyCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let copiedCode = (trimmedCode?.isEmpty == false) ? trimmedCode : nil
+            if let copiedCode {
+                applyRemoteClipboardToPasteboard(copiedCode)
+                clipboardLogs.insert(
+                    ClipboardLogItem(
+                        direction: .incoming,
+                        summary: "短信验证码已自动复制",
+                        detail: copiedCode,
+                        timestamp: Date()
+                    ),
+                    at: 0
+                )
+                trimHistory()
+            }
+            let appLabel = name.isEmpty || name == package ? nil : name
+            let subtitle: String? = if let copiedCode {
+                appLabel.map { "\($0) · 验证码 \(copiedCode) 已复制" } ?? "验证码 \(copiedCode) 已复制"
+            } else if let appLabel, appLabel != title {
+                appLabel
+            } else {
+                nil
+            }
+            phoneNotifications.post(
+                target: PhoneApplication(peerDid: peerDid, package: package, name: name),
+                title: title,
+                subtitle: subtitle,
+                body: content
+            )
         case let .clipboardReceived(sourceDid, preview, charCount, text):
             applyRemoteClipboardToPasteboard(text)
             clipboardLogs.insert(

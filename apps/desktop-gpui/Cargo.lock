@@ -3354,11 +3354,14 @@ dependencies = [
 
 [[package]]
 name = "mc-ble"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "mc-channel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "thiserror 2.0.21",
@@ -3366,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "mc-clipboard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clipboard-win",
  "mc-proto",
@@ -3375,13 +3378,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-core"
+version = "0.2.0"
+dependencies = [
+ "mc-ble",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mc-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "mc-ble",
  "mc-channel",
  "mc-clipboard",
+ "mc-core",
  "mc-discovery",
  "mc-express",
  "mc-identity",
@@ -3400,18 +3413,17 @@ dependencies = [
 
 [[package]]
 name = "mc-discovery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hickory-proto",
  "if-addrs",
  "mc-proto",
  "socket2",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "mc-express"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "ring",
@@ -3420,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "mc-identity"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -3445,15 +3457,17 @@ dependencies = [
 
 [[package]]
 name = "mc-mirror"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
+ "rustix 1.1.6",
+ "socket2",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "mc-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "thiserror 2.0.21",
@@ -3461,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "mc-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mc-proto",
  "thiserror 2.0.21",

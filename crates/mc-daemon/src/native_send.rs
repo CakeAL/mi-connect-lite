@@ -8,11 +8,12 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write as _};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::HelloRole;
 use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as SERVICE_CLIPBOARD,
     decode_message_center_clipboard, encode_message_center_clipboard,
@@ -42,9 +43,8 @@ use mc_proto::file_send::{
     FileInfo, FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
     TYPE_SEND_COMPLETE_RESPONSE, TYPE_SEND_REQUEST_RESPONSE,
 };
-use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::hello::Hello;
 use mc_proto::logical::{self, ConnectionRequest};
-use mc_proto::pb::Field;
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 use mc_transport::link::{Envelope, KIND_ENCRYPTED};
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -85,24 +85,8 @@ pub struct SendReport {
     pub total_bytes: u64,
 }
 
-/// A nearby Lyra device discovered via `_lyra-mdns._udp`, BLE `FC66`, or direct probe.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DiscoveredPeer {
-    /// Peer short device ID.
-    pub did: String,
-    /// Human-readable device model or advertised name.
-    pub name: String,
-    /// Peer IPv4 address.
-    pub ip: String,
-    /// Peer UDP/KCP link port from the mDNS `AppData` advert.
-    pub port: u16,
-    /// Four-hex-character account hash advertised by the peer.
-    pub uid_hash_hex: String,
-    /// Whether `uid_hash_hex` matches the local Xiaomi account hash.
-    pub same_account: bool,
-}
-
-const MAX_CACHED_PEERS: usize = 8;
+pub use mc_core::peers::DiscoveredPeer;
+use mc_core::peers::{remembered, sort_peers};
 
 /// Returns the shared peer cache path (`~/.config/mcl/peers.json`).
 #[must_use]
@@ -110,28 +94,6 @@ pub fn default_peer_cache_path() -> PathBuf {
     crate::config::Config::default_path()
         .parent()
         .map_or_else(|| PathBuf::from("peers.json"), |dir| dir.join("peers.json"))
-}
-
-fn normalize_cached_peers(peers: Vec<DiscoveredPeer>) -> Vec<DiscoveredPeer> {
-    let mut seen_dids = Vec::new();
-    let mut normalized = Vec::new();
-    for peer in peers {
-        if peer.did.trim().is_empty() || peer.ip.trim().is_empty() || peer.port == 0 {
-            continue;
-        }
-        if seen_dids
-            .iter()
-            .any(|seen: &String| seen.eq_ignore_ascii_case(&peer.did))
-        {
-            continue;
-        }
-        seen_dids.push(peer.did.clone());
-        normalized.push(peer);
-        if normalized.len() >= MAX_CACHED_PEERS {
-            break;
-        }
-    }
-    normalized
 }
 
 /// Loads cached peers from `path`, returning an empty list if missing or invalid.
@@ -143,14 +105,12 @@ pub fn load_cached_peers(path: &Path) -> Vec<DiscoveredPeer> {
     let Ok(peers) = serde_json::from_slice::<Vec<DiscoveredPeer>>(&bytes) else {
         return Vec::new();
     };
-    normalize_cached_peers(peers)
+    remembered(peers, Vec::new(), None)
 }
 
 /// Merges `fresh` peers ahead of any existing entries at `path` and atomically writes `peers.json`.
 pub fn save_cached_peers(path: &Path, fresh: &[DiscoveredPeer]) -> io::Result<()> {
-    let mut merged = fresh.to_vec();
-    merged.extend(load_cached_peers(path));
-    let normalized = normalize_cached_peers(merged);
+    let normalized = remembered(load_cached_peers(path), fresh.to_vec(), None);
     let payload = serde_json::to_vec_pretty(&normalized).map_err(io::Error::other)?;
     let parent = path
         .parent()
@@ -172,6 +132,14 @@ pub fn save_cached_peers(path: &Path, fresh: &[DiscoveredPeer]) -> io::Result<()
     Ok(())
 }
 
+fn peer_endpoint(peer: &mc_discovery::peer::PeerRecord, local: DidShort) -> Option<SocketAddr> {
+    if peer.did == local {
+        return None;
+    }
+    let port = peer.link_port().filter(|port| *port != 0)?;
+    Some(SocketAddr::from((peer.address()?, port)))
+}
+
 /// Discovers nearby Xiaomi / Lyra peers on `_lyra-mdns._udp`.
 pub fn discover_peers(
     self_did: DidShort,
@@ -181,7 +149,6 @@ pub fn discover_peers(
     let mut browser = Browser::new()?.with_interval(Duration::from_secs(1));
     let _ = browser.query_if_due();
     let deadline = Instant::now() + timeout;
-    let self_text = self_did.to_text();
 
     while Instant::now() < deadline {
         let _ = browser.query_if_due();
@@ -191,16 +158,10 @@ pub fn discover_peers(
 
     let mut peers = Vec::new();
     for peer in browser.peers().iter() {
+        let Some(endpoint) = peer_endpoint(peer, self_did) else {
+            continue;
+        };
         let did = peer.did.to_text();
-        if did.eq_ignore_ascii_case(&self_text) {
-            continue;
-        }
-        let Some(ip) = peer.address() else {
-            continue;
-        };
-        let Some(port) = peer.link_port().filter(|p| *p != 0) else {
-            continue;
-        };
         let name = peer.model_name().unwrap_or(&did).to_owned();
         let uid_hash_hex = peer.advert().map_or_else(
             || "0000".to_owned(),
@@ -215,20 +176,14 @@ pub fn discover_peers(
         peers.push(DiscoveredPeer {
             did,
             name,
-            ip: ip.to_string(),
-            port,
+            ip: endpoint.ip().to_string(),
+            port: endpoint.port(),
             uid_hash_hex,
             same_account,
         });
     }
 
-    peers.sort_by(|left, right| {
-        right
-            .same_account
-            .cmp(&left.same_account)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.did.cmp(&right.did))
-    });
+    sort_peers(&mut peers);
     Ok(peers)
 }
 
@@ -246,22 +201,15 @@ pub fn discover_peer(
     let _ = browser.query_if_due();
     let deadline = Instant::now() + timeout;
     let needle = filter.map(str::to_lowercase);
-    let self_text = self_did.to_text();
 
     while Instant::now() < deadline {
         let _ = browser.query_if_due();
         let _ = browser.poll()?;
         for peer in browser.peers().iter() {
+            let Some(endpoint) = peer_endpoint(peer, self_did) else {
+                continue;
+            };
             let did = peer.did.to_text();
-            if did.eq_ignore_ascii_case(&self_text) {
-                continue;
-            }
-            let Some(ip) = peer.address() else {
-                continue;
-            };
-            let Some(port) = peer.link_port().filter(|p| *p != 0) else {
-                continue;
-            };
             let display = peer.model_name().unwrap_or(&did).to_owned();
             if let Some(needle) = &needle {
                 let matches =
@@ -270,10 +218,7 @@ pub fn discover_peer(
                     continue;
                 }
             }
-            return Ok((
-                format!("{display} ({did})"),
-                SocketAddr::new(IpAddr::V4(ip), port),
-            ));
+            return Ok((format!("{display} ({did})"), endpoint));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -307,7 +252,7 @@ pub fn probe_peer_hello(
     let deadline = started + timeout;
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = local_uid_hash_hex.unwrap_or("0000");
-    let hello = initiator_hello(self_did, name, account_hash);
+    let hello = HelloRole::Initiator.build(self_did, name, account_hash);
     primary.send(&hello.to_bytes())?;
     let peer_hello = primary
         .wait_until(deadline, |msg| {
@@ -379,7 +324,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         .identity_bundle
         .as_ref()
         .map_or("0000", |b| b.uid_hash_hex.as_str());
-    let hello = initiator_hello(options.identity, &options.name, account_hash);
+    let hello = HelloRole::Initiator.build(options.identity, &options.name, account_hash);
     primary.send(&hello.to_bytes())?;
     println!(
         "-> hello to {} ({}, account {account_hash})",
@@ -911,6 +856,52 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
     Ok(())
 }
 
+/// Opens a same-account `00150323` mesh session and waits briefly for the peer's
+/// `ReplySyncFrame` (`type = 2`) so the phone marks this device online before
+/// `distributedHardware` association and `rpcCamera.open`.
+pub(crate) fn sync_camera_peer(
+    identity: DidShort,
+    name: &str,
+    peer: SocketAddr,
+    bundle: &IdentityCertBundle,
+) -> Result<PrimaryClient, Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let (mut primary, mesh) = open_mesh_initiator(
+        identity,
+        name,
+        peer,
+        bundle,
+        start,
+        start + Duration::from_secs(8),
+    )?;
+    let MeshStage::Protected { key, .. } = mesh.stage else {
+        return Err("未获得设备同步会话密钥".into());
+    };
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        let mut iter = primary.tick()?.into_iter();
+        while let Some(msg) = iter.next() {
+            let is_reply_sync = if msg.kind == Some(KIND_ENCRYPTED) {
+                Envelope::parse(&msg.bytes)
+                    .ok()
+                    .and_then(|(env, _)| decode_kind41_payload(&key, &env.body).ok())
+                    .filter(|plain| plain.first() == Some(&0))
+                    .and_then(|plain| mc_proto::pb::decode(&plain[1..]).ok())
+                    .is_some_and(|packet| matches!(mc_proto::pb::varint(&packet, 1), Some(1 | 2)))
+            } else {
+                false
+            };
+            if is_reply_sync {
+                primary.queued.extend(iter);
+                return Ok(primary);
+            }
+            primary.queued.push(msg);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(primary)
+}
+
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
 /// initial `SyncFrame` so `MessageCenter` clipboard topics can flow immediately in both directions.
 #[allow(clippy::too_many_lines)]
@@ -923,7 +914,7 @@ fn open_mesh_initiator(
     deadline: Instant,
 ) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
-    let hello = initiator_hello(identity, name, &bundle.uid_hash_hex);
+    let hello = HelloRole::Initiator.build(identity, name, &bundle.uid_hash_hex);
     primary.send(&hello.to_bytes())?;
 
     let peer_hello = primary.wait_until(deadline, |msg| {
@@ -1301,9 +1292,21 @@ impl MeshSession {
 }
 
 /// Builds a `00150323` `module_id = 0` `SyncFrame` (`type = 1`, `field 5 = SyncFrame`)
-/// advertising this Mac as an online same-account computer device.
+/// advertising this Mac as an online same-account device.
 pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
-    let dev = encode_trusted_device_info(local_name, bundle);
+    build_mesh_sync_frame_with_options(local_name, bundle, false)
+}
+
+/// Builds a `00150323` `module_id = 0` `SyncFrame` with optional `NotificationTrans`
+/// support. When `notification_sync` is `true`, advertises `TYPE_PAD` (`2`) and
+/// `com.milink.service:NotificationTrans` so `HyperOS` routes lock-screen
+/// notifications over local LAN `00150323` `notifi_trans` instead of cloud push.
+pub(crate) fn build_mesh_sync_frame_with_options(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+    notification_sync: bool,
+) -> Vec<u8> {
+    let dev = encode_trusted_device_info(local_name, bundle, notification_sync);
     let mut sync = mc_proto::pb::Encoder::new();
     sync.varint(1, 1).bytes(2, &dev);
 
@@ -1317,12 +1320,22 @@ pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundl
 }
 
 /// Builds a `00150323` `module_id = 0` `ReplySyncFrame` (`type = 2`, `field 6 = ReplySyncFrame`)
-/// advertising this Mac as an online same-account computer device in the peer's `lyra-net-sync` `DevRepo`.
+/// advertising this Mac as an online same-account device in the peer's `lyra-net-sync` `DevRepo`.
 pub(crate) fn build_mesh_reply_sync_frame(
     local_name: &str,
     bundle: &IdentityCertBundle,
 ) -> Vec<u8> {
-    let dev = encode_trusted_device_info(local_name, bundle);
+    build_mesh_reply_sync_frame_with_options(local_name, bundle, false)
+}
+
+/// Builds a `00150323` `module_id = 0` `ReplySyncFrame` with optional `NotificationTrans`
+/// support.
+pub(crate) fn build_mesh_reply_sync_frame_with_options(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+    notification_sync: bool,
+) -> Vec<u8> {
+    let dev = encode_trusted_device_info(local_name, bundle, notification_sync);
     let mut reply_sync = mc_proto::pb::Encoder::new();
     reply_sync.varint(1, 1).varint(2, 1).bytes(3, &dev);
 
@@ -1336,14 +1349,30 @@ pub(crate) fn build_mesh_reply_sync_frame(
 }
 
 fn encode_service_info(app_name: &str, service_name: &str) -> Vec<u8> {
+    encode_service_info_with_data(app_name, service_name, None)
+}
+
+fn encode_service_info_with_data(
+    app_name: &str,
+    service_name: &str,
+    service_data: Option<&[u8]>,
+) -> Vec<u8> {
     let mut svc = mc_proto::pb::Encoder::new();
     // HyperOS `ServiceInfoFrame`: field 1 = service_name, field 2 = app_name,
-    // registered in DevRepo under key `app_name:service_name`.
-    svc.text(1, service_name).text(2, app_name).varint(4, 1);
+    // field 3 = service_data, field 4 = state (1 = online).
+    svc.text(1, service_name).text(2, app_name);
+    if let Some(data) = service_data {
+        svc.bytes(3, data);
+    }
+    svc.varint(4, 1);
     svc.into_vec()
 }
 
-fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
+fn encode_trusted_device_info(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+    notification_sync: bool,
+) -> Vec<u8> {
     use sha2::{Digest as _, Sha256};
 
     let uid_sha = Sha256::digest(bundle.user_id.as_bytes());
@@ -1354,9 +1383,15 @@ fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> 
     let mut full_did = format!("{:0<64}", bundle.did_short);
     full_did.truncate(64);
 
+    let device_type = if notification_sync {
+        u64::from(mc_proto::discovery::TYPE_PAD)
+    } else {
+        u64::from(TYPE_COMPUTER)
+    };
+
     let mut dev = mc_proto::pb::Encoder::new();
     dev.text(1, local_name)
-        .varint(2, u64::from(TYPE_COMPUTER))
+        .varint(2, device_type)
         .text(3, &full_did)
         .text(4, &uid_hex)
         .varint(10, 1)
@@ -1371,8 +1406,22 @@ fn encode_trusted_device_info(local_name: &str, bundle: &IdentityCertBundle) -> 
         .bytes(14, &encode_service_info("pcmanager", "synergy"))
         .bytes(
             14,
+            &encode_service_info("com.milink.service", "distributedHardware"),
+        )
+        .bytes(
+            14,
             &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),
         );
+    if notification_sync {
+        dev.bytes(
+            14,
+            &encode_service_info_with_data(
+                mc_core::notification::SERVICE_APP_NOTIFICATION_TRANS,
+                mc_core::notification::SERVICE_NAME_NOTIFICATION_TRANS,
+                Some(&mc_core::notification::SERVICE_DATA_NOTIFICATION_TRANS),
+            ),
+        );
+    }
     if let Ok(group_info) = mc_identity::account_pair::build_same_account_trusted_group_info(bundle)
     {
         dev.bytes(15, &group_info);
@@ -1564,7 +1613,7 @@ pub(crate) fn negotiate_service_channel(
 ) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
-    let hello = initiator_hello(identity, name, account_hash);
+    let hello = HelloRole::Initiator.build(identity, name, account_hash);
     primary.send(&hello.to_bytes())?;
 
     let peer_hello = primary.wait_until(deadline, |msg| {
@@ -1779,8 +1828,10 @@ impl PrimaryClient {
         mut matcher: impl FnMut(&Message) -> Option<T>,
     ) -> Result<T, Box<dyn std::error::Error>> {
         while Instant::now() < deadline {
-            for msg in self.tick()? {
+            let mut iter = self.tick()?.into_iter();
+            while let Some(msg) = iter.next() {
                 if let Some(found) = matcher(&msg) {
+                    self.queued.extend(iter);
                     return Ok(found);
                 }
                 self.queued.push(msg);
@@ -1985,38 +2036,6 @@ impl ChannelClient {
     }
 }
 
-pub(crate) fn initiator_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
-    let now = super::now_millis();
-    Hello {
-        message_id: now & u64::from(u32::MAX),
-        role: 1,
-        body_field: 3,
-        sent_at_ms: now,
-        device: DeviceInfo {
-            device_id: identity.to_text(),
-            marker: 1,
-            account_hash: account_hash.to_owned(),
-            device_type: u64::from(TYPE_COMPUTER),
-            name: name.to_owned(),
-            app_version: super::VERSION.to_owned(),
-            extras: vec![
-                (9, Field::Varint(262_274)),
-                (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
-                (12, Field::Bytes(vec![0x08, 0x01])),
-                (13, Field::Varint(256)),
-            ],
-            ..DeviceInfo::default()
-        },
-        advert: Vec::new(),
-        extras: vec![
-            (3, Field::Varint(256)),
-            (6, Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
-            (6, Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
-            (7, Field::Bytes(Vec::new())),
-        ],
-    }
-}
-
 pub(crate) fn decode_kind41_payload(
     record_key: &RecordKey,
     body: &[u8],
@@ -2131,6 +2150,7 @@ mod tests {
                 auto_accept: true,
                 clipboard: false,
                 external_clipboard: false,
+                notification_sync: false,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -2217,6 +2237,7 @@ mod tests {
                 auto_accept: true,
                 clipboard: true,
                 external_clipboard: false,
+                notification_sync: false,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -2361,6 +2382,7 @@ mod tests {
                 auto_accept: true,
                 clipboard: false,
                 external_clipboard: false,
+                notification_sync: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -2469,6 +2491,7 @@ mod tests {
                 auto_accept: true,
                 clipboard: true,
                 external_clipboard: false,
+                notification_sync: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -2561,6 +2584,7 @@ mod tests {
                 auto_accept: false,
                 clipboard: false,
                 external_clipboard: false,
+                notification_sync: false,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()

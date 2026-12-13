@@ -12,6 +12,57 @@
 
 use mc_proto::pb::{self, DecodedField, Encoder, Field, PbError, decode_varint};
 
+/// Same-account service supplying the phone's recent tasks.
+pub const SERVICE_RECENT_APPS: &str = "com.xiaomi.mirror:RecentApps";
+/// Query and response envelope for `duo.screen.ProtoRecentApps`.
+pub const MSG_RECENT_APPS: u8 = 72;
+
+/// Application metadata returned by the phone, in recent-task order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecentApp {
+    /// User-visible application label.
+    pub name: String,
+    /// Android package identifier.
+    pub package: String,
+    /// Optional encoded application image.
+    pub icon: Vec<u8>,
+}
+
+/// Pair the parallel Data (label) and File (package, icon) arrays by index.
+pub fn recent_apps(body: &[u8]) -> Result<Vec<RecentApp>, PbError> {
+    let root = decode_pb_lenient(body)?;
+    let Some(payload) = pb::bytes(&root, 1) else {
+        return Ok(Vec::new());
+    };
+    let clip = decode_pb_lenient(payload)?;
+    let entries = |number| {
+        clip.iter().filter_map(move |field| match &field.value {
+            Field::Bytes(bytes) if field.number == number => Some(bytes.as_slice()),
+            _ => None,
+        })
+    };
+    let mut apps: Vec<RecentApp> = Vec::new();
+    for (file, data) in entries(2).zip(entries(3)) {
+        let fields = decode_pb_lenient(file)?;
+        let Some(package) = pb::text(&fields, 2) else {
+            continue;
+        };
+        if package.is_empty() || apps.iter().any(|app| app.package == package) {
+            continue;
+        }
+        let name = pb::text(&decode_pb_lenient(data)?, 2)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| package.clone());
+        let icon = pb::bytes(&fields, 4).unwrap_or_default().to_vec();
+        apps.push(RecentApp {
+            name,
+            package,
+            icon,
+        });
+    }
+    Ok(apps)
+}
+
 /// Lyra service name for Xiaomi `PhoneMirror` / `LiveScreen`.
 pub const SERVICE_MIRROR_CAST: &str = "com.xiaomi.mirror:cast";
 
@@ -231,6 +282,33 @@ impl RequestAppScreen {
             screen_from: 0,
             activity_mode: 0,
             screen_density_pad: 0,
+        }
+    }
+
+    /// Open a parallel app display or resize the phone-assigned display.
+    #[must_use]
+    pub fn application(package: &str, screen: Option<u32>, width: u32, height: u32) -> Self {
+        Self {
+            window_type: if width > height {
+                WindowType::ParallelScreen
+            } else {
+                WindowType::PhoneFullScreen
+            },
+            orientation: if width >= height {
+                Orientation::Horizontal
+            } else {
+                Orientation::Vertical
+            },
+            request_type: if screen.is_some() {
+                RequestType::Resize
+            } else {
+                RequestType::Open
+            },
+            package_name: package.to_owned(),
+            screen_id: screen.unwrap_or_default(),
+            screen_from: if screen.is_some() { 0 } else { 19 },
+            screen_density: 0,
+            ..Self::main_screen(width, height)
         }
     }
 
@@ -486,7 +564,7 @@ pub struct ProtoMouse {
     pub x: i32,
     /// Y coordinate in target screen pixels.
     pub y: i32,
-    /// Scroll delta.
+    /// Local scroll delta. Wheel actions encode its magnitude on the wire.
     pub scroll_delta: i32,
     /// Event timestamp in milliseconds.
     pub event_time: u64,
@@ -503,8 +581,16 @@ impl ProtoMouse {
             .varint(4, u64::from(self.state));
         encode_i32(&mut enc, 5, self.x);
         encode_i32(&mut enc, 6, self.y);
-        if self.scroll_delta != 0 {
-            encode_i32(&mut enc, 7, self.scroll_delta);
+        let scroll_delta = match self.action {
+            // The wheel action already carries the direction.
+            MouseAction::WheelForward
+            | MouseAction::WheelBackward
+            | MouseAction::WheelLeft
+            | MouseAction::WheelRight => self.scroll_delta.saturating_abs(),
+            _ => self.scroll_delta,
+        };
+        if scroll_delta != 0 {
+            encode_i32(&mut enc, 7, scroll_delta);
         }
         if self.event_time != 0 {
             enc.varint(8, self.event_time);
@@ -529,6 +615,7 @@ pub enum TouchAction {
 
 /// Single pointer coordinate in `duo.screen.ProtoFinger`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct FingerCoord {
     /// X coordinate in target screen pixels.
     pub x: i32,
@@ -545,7 +632,7 @@ pub struct ProtoFinger {
     pub session_id: u64,
     /// Target screen ID.
     pub screen_id: u32,
-    /// Touch action (`0` = down, `1` = up, `2` = move).
+    /// Android touch action, including the pointer index for pointer-down/up.
     pub action: u32,
     /// Pointer coordinates.
     pub coords: Vec<FingerCoord>,
@@ -558,6 +645,9 @@ pub struct ProtoFinger {
 }
 
 impl ProtoFinger {
+    /// Maximum number of Android touch pointers in one event.
+    pub const MAX_POINTERS: usize = 32;
+
     /// Convenience constructor for a single-finger touch event.
     #[must_use]
     pub fn single(session_id: u64, screen_id: u32, action: TouchAction, x: i32, y: i32) -> Self {
@@ -574,6 +664,36 @@ impl ProtoFinger {
             y_precision: 1,
             pointer_count: 1,
         }
+    }
+
+    /// Creates a touch frame from the complete, ordered pointer list.
+    #[must_use]
+    pub fn from_pointers(action: u32, coords: &[FingerCoord]) -> Option<Self> {
+        match (action & 0xff, action >> 8) {
+            (0 | 1, 0) if coords.len() == 1 => {}
+            (2 | 3, 0) if (1..=Self::MAX_POINTERS).contains(&coords.len()) => {}
+            (5 | 6, index)
+                if (2..=Self::MAX_POINTERS).contains(&coords.len())
+                    && (index as usize) < coords.len() => {}
+            _ => return None,
+        }
+        let mut seen = 0_u32;
+        for coord in coords {
+            let bit = 1_u32.checked_shl(u32::try_from(coord.pointer_id).ok()?)?;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+        }
+        Some(Self {
+            session_id: 0,
+            screen_id: 0,
+            action,
+            coords: coords.to_vec(),
+            x_precision: 1,
+            y_precision: 1,
+            pointer_count: i32::try_from(coords.len()).ok()?,
+        })
     }
 
     /// Serializes to protobuf bytes.
@@ -766,6 +886,8 @@ pub mod value_changed_type {
     pub const REQUEST_WAKE_UP: u32 = 9;
     /// Request remote device lock (`REQUEST_LOCK = 15`).
     pub const REQUEST_LOCK: u32 = 15;
+    /// External input device connected to this display.
+    pub const HAS_INPUT_DEVICE: u32 = 17;
 }
 
 /// `duo.screen.ProtoValueChanged` (wire message type [`MSG_VALUE_CHANGED`]).
@@ -788,6 +910,16 @@ pub struct ProtoValueChanged {
 }
 
 impl ProtoValueChanged {
+    /// Advertise a hardware keyboard for this display only.
+    #[must_use]
+    pub fn input_device(screen_id: u32, connected: bool) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        enc.varint(1, u64::from(value_changed_type::HAS_INPUT_DEVICE))
+            .varint(2, u64::from(screen_id))
+            .varint(6, u64::from(connected));
+        enc.into_vec()
+    }
+
     /// Decodes from protobuf bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
         let fields = decode_pb_lenient(bytes)?;
@@ -1172,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn proto_mouse_and_finger_encode_signed_and_nested_coords() {
+    fn proto_mouse_encodes_wheel_direction_and_positive_magnitude() {
         let mouse = ProtoMouse {
             session_id: 7,
             screen_id: 0,
@@ -1182,12 +1314,29 @@ mod tests {
             y: 960,
             scroll_delta: -3,
             event_time: 123_456,
+        };
+        for (action, delta, action_code, magnitude) in [
+            (MouseAction::WheelForward, 3, 6, 3),
+            (MouseAction::WheelBackward, -3, 7, 3),
+            (MouseAction::WheelLeft, 2, 8, 2),
+            (MouseAction::WheelRight, -2, 9, 2),
+            (MouseAction::WheelBackward, i32::MIN, 7, i32::MAX),
+        ] {
+            let encoded = ProtoMouse {
+                action,
+                scroll_delta: delta,
+                ..mouse
+            }
+            .encode();
+            let fields = decode_pb_lenient(&encoded).expect("mouse pb");
+            assert_eq!(pb::varint(&fields, 3), Some(action_code));
+            assert_eq!(pb::varint(&fields, 5), Some(540));
+            assert_eq!(varint_i32(&fields, 7), Some(magnitude));
         }
-        .encode();
-        let fields = decode_pb_lenient(&mouse).expect("mouse pb");
-        assert_eq!(pb::varint(&fields, 5), Some(540));
-        assert_eq!(varint_i32(&fields, 7), Some(-3));
+    }
 
+    #[test]
+    fn proto_finger_encodes_nested_coordinates() {
         let finger = ProtoFinger::single(7, 0, TouchAction::Down, 300, 700).encode();
         let f_fields = decode_pb_lenient(&finger).expect("finger pb");
         let coord = pb::bytes(&f_fields, 4).expect("coord bytes");
@@ -1195,6 +1344,42 @@ mod tests {
         assert_eq!(varint_i32(&c_fields, 1), Some(300));
         assert_eq!(varint_i32(&c_fields, 2), Some(700));
         assert_eq!(varint_i32(&c_fields, 3), Some(0));
+    }
+
+    #[test]
+    fn proto_finger_preserves_pointer_order_and_changed_index() {
+        let coords = [
+            FingerCoord {
+                x: 100,
+                y: 200,
+                pointer_id: 3,
+            },
+            FingerCoord {
+                x: 120,
+                y: 250,
+                pointer_id: 7,
+            },
+        ];
+        for action in [0x105, 2, 0x106] {
+            let frame = ProtoFinger::from_pointers(action, &coords).expect("two pointers");
+            let fields = decode_pb_lenient(&frame.encode()).expect("finger pb");
+            assert_eq!(pb::varint(&fields, 3), Some(u64::from(action)));
+            assert_eq!(varint_i32(&fields, 7), Some(2));
+            let pointer_ids: Vec<_> = fields
+                .iter()
+                .filter_map(|field| {
+                    if let Field::Bytes(bytes) = &field.value
+                        && field.number == 4
+                    {
+                        return varint_i32(&decode_pb_lenient(bytes).expect("coord pb"), 3);
+                    }
+                    None
+                })
+                .collect();
+            assert_eq!(pointer_ids, [3, 7]);
+        }
+        assert!(ProtoFinger::from_pointers(0x205, &coords).is_none());
+        assert!(ProtoFinger::from_pointers(2, &[coords[0], coords[0]]).is_none());
     }
 
     #[test]
@@ -1273,5 +1458,48 @@ mod tests {
         assert_eq!(auth_st.support_version, 2);
         assert_eq!(auth_st.enable_status, 1);
         assert_eq!(auth_st.bind_status, 1);
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::{Encoder, ProtoValueChanged, RequestAppScreen, pb, recent_apps};
+
+    #[test]
+    fn pairs_recent_apps_in_phone_order() {
+        let mut clip = Encoder::new();
+        for (pkg, label) in [("com.test.b", "测试"), ("com.test.a", "Notes")] {
+            clip.bytes(2, Encoder::new().text(2, pkg).bytes(4, b"icon").as_slice());
+            clip.bytes(3, Encoder::new().text(2, label).as_slice());
+        }
+        let mut outer = Encoder::new();
+        outer.bytes(1, clip.as_slice()).varint(2, 2);
+        let apps = recent_apps(outer.as_slice()).unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "测试");
+        assert_eq!(apps[0].package, "com.test.b");
+        assert_eq!(apps[1].package, "com.test.a");
+        assert_eq!(apps[0].icon, b"icon");
+    }
+
+    #[test]
+    fn keyboard_presence_is_scoped_to_display() {
+        for connected in [true, false] {
+            let data = ProtoValueChanged::input_device(7, connected);
+            let value = ProtoValueChanged::decode(&data).unwrap();
+            assert_eq!(value.value_type, 17);
+            assert_eq!(value.screen_id, 7);
+            assert_eq!(value.v_bool, connected);
+        }
+    }
+
+    #[test]
+    fn application_resize_addresses_child_and_changes_orientation() {
+        let data = RequestAppScreen::application("com.test.app", Some(7), 1920, 1080).encode();
+        let fields = pb::decode(&data).unwrap();
+        assert_eq!(pb::varint(&fields, 2), Some(0));
+        assert_eq!(pb::varint(&fields, 3), Some(1));
+        assert_eq!(pb::varint(&fields, 7), Some(7));
+        assert_eq!(pb::text(&fields, 4).unwrap(), "com.test.app");
     }
 }

@@ -140,6 +140,12 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         self.apply_remote_text(&text)
     }
 
+    /// Writes `text` to the local pasteboard and records its SHA-256 digest so
+    /// subsequent local polling will not echo it back to connected peers.
+    pub fn apply_local_text_without_echo(&mut self, text: &str) -> Result<bool, SyncError> {
+        Ok(self.apply_remote_text(text)?.is_some())
+    }
+
     fn apply_remote_text(&mut self, text: &str) -> Result<Option<String>, SyncError> {
         if text.is_empty() {
             return Ok(None);

@@ -21,7 +21,7 @@ use mc_daemon::native_send::{
     probe_peer_hello, save_cached_peers, send_files,
 };
 use mc_daemon::receive_probe::{
-    OfferMode, ReceiveOptions, ServiceCommand, run_with_stop_and_commands,
+    OfferMode, ReceiveOptions, ServiceCommand, notification_config_path, run_with_stop_and_commands,
 };
 use mc_identity::account::{AccountMaterial, StoredAccount};
 use mc_identity::cloud_cert::{
@@ -84,6 +84,7 @@ struct ServiceState {
     clipboard_active: bool,
     clipboard_peer_addr: Option<String>,
     last_error: Option<String>,
+    clipboard_error: Option<String>,
 }
 
 impl ServiceState {
@@ -175,6 +176,8 @@ struct ServiceConfigRequest {
     #[serde(default = "default_true")]
     clipboard_enabled: bool,
     #[serde(default)]
+    notification_sync: bool,
+    #[serde(default)]
     external_clipboard: bool,
     #[serde(default = "default_true")]
     use_account: bool,
@@ -202,6 +205,12 @@ fn mask_id(value: &str) -> String {
     let head: String = chars.iter().take(2).collect();
     let tail: String = chars.iter().skip(chars.len() - 2).collect();
     format!("{head}****{tail}")
+}
+
+fn notification_config_path_value() -> Result<Value, String> {
+    let path = mc_core::notification::ensure_config_file(&notification_config_path())
+        .map_err(|e| e.to_string())?;
+    Ok(json!(path.display().to_string()))
 }
 
 fn account_status_value() -> Result<Value, String> {
@@ -339,6 +348,64 @@ fn resolve_local_identity(
         None => config.device_id().map_err(|e| e.to_string())?,
     };
     Ok((did, bundle))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum PeerRequest {
+    Remembered {
+        existing: Vec<mc_core::peers::DiscoveredPeer>,
+        fresh: Vec<mc_core::peers::DiscoveredPeer>,
+        limit: Option<usize>,
+    },
+    Refresh {
+        snapshot: mc_core::peers::PeerSnapshot,
+        discovered: Vec<mc_core::peers::DiscoveredPeer>,
+        now: f64,
+        ttl: Option<f64>,
+    },
+    Plan {
+        mdns: Vec<mc_core::peers::DiscoveredPeer>,
+        hints: Vec<mc_ble::BleHint>,
+        cached: Vec<mc_core::peers::DiscoveredPeer>,
+        local_did: Option<String>,
+        local_hash: Option<String>,
+    },
+}
+
+fn peer_request_value(input: &str) -> Result<Value, String> {
+    use mc_core::peers::{plan_probes, remembered};
+    let request: PeerRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        PeerRequest::Remembered {
+            existing,
+            fresh,
+            limit,
+        } => serde_json::to_value(remembered(existing, fresh, limit)),
+        PeerRequest::Refresh {
+            mut snapshot,
+            discovered,
+            now,
+            ttl,
+        } => {
+            snapshot.refresh(discovered, now, ttl);
+            serde_json::to_value(snapshot)
+        }
+        PeerRequest::Plan {
+            mdns,
+            hints,
+            cached,
+            local_did,
+            local_hash,
+        } => serde_json::to_value(plan_probes(
+            &mdns,
+            hints,
+            &cached,
+            local_did.as_deref(),
+            local_hash.as_deref(),
+        )),
+    }
+    .map_err(|e| e.to_string())
 }
 
 fn discover_peers_value(timeout_ms: u32) -> Result<Value, String> {
@@ -521,16 +588,22 @@ fn push_event(
             NativeEvent::FileReceived { .. } => {
                 guard.received_count = guard.received_count.saturating_add(1);
             }
-            NativeEvent::FileReceiveFailed { stream_id, error } => {
+            NativeEvent::FileReceiveFailed { error, .. } => {
                 guard.last_error = Some(error.clone());
-                if *stream_id == 0 && !guard.mesh_synced {
+            }
+            NativeEvent::ClipboardFailed { error } => {
+                // Return the error to the caller without triggering the global service banner.
+                if !guard.mesh_synced {
+                    guard.clipboard_error = Some(error.clone());
                     guard.clipboard_active = false;
                     guard.clipboard_peer_addr = None;
                 }
             }
             NativeEvent::ClipboardReceived { .. }
             | NativeEvent::ClipboardSent { .. }
-            | NativeEvent::TrustAuthRequest { .. } => {}
+            | NativeEvent::TrustAuthRequest { .. }
+            | NativeEvent::PhoneNotificationReceived { .. }
+            | NativeEvent::NotificationSyncStateChanged { .. } => {}
         }
     }
     if let Ok(mut queue) = events.lock() {
@@ -595,6 +668,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
         clipboard_active: false,
         clipboard_peer_addr: None,
         last_error: None,
+        clipboard_error: None,
     }));
     let events = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
     let event_seq = Arc::new(AtomicU64::new(0));
@@ -622,6 +696,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 auto_accept: cfg.auto_accept,
                 clipboard: cfg.clipboard_enabled,
                 external_clipboard: cfg.external_clipboard,
+                notification_sync: cfg.notification_sync && bundle_clone.is_some(),
                 identity_bundle: bundle_clone,
             };
             let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, &seq_worker, ev);
@@ -739,7 +814,7 @@ fn service_connect_clipboard_value(
     if let Ok(mut state_guard) = handle.state.lock() {
         state_guard.clipboard_active = true;
         state_guard.clipboard_peer_addr = Some(peer.to_string());
-        state_guard.last_error = None;
+        state_guard.clipboard_error = None;
         state_guard.mesh_synced = false;
     }
     handle.event_seq.fetch_add(1, Ordering::Release);
@@ -751,16 +826,15 @@ fn service_connect_clipboard_value(
         if let Ok(guard) = handle.state.lock() {
             if !guard.running || !guard.clipboard_active {
                 let err = guard
-                    .last_error
-                    .clone()
+                    .clipboard_error
+                    .as_ref()
+                    .or(guard.last_error.as_ref().filter(|_| !guard.running))
+                    .cloned()
                     .unwrap_or_else(|| "clipboard connection failed".to_owned());
                 return Err(err);
             }
             if guard.mesh_synced {
                 break;
-            }
-            if let Some(err) = &guard.last_error {
-                return Err(err.clone());
             }
         }
         thread::sleep(Duration::from_millis(25));
@@ -920,17 +994,19 @@ pub fn next_trace_id() -> u64 {
 
 #[allow(unsafe_code)]
 mod capi {
+    use mc_mirror::wire::{FingerCoord, ProtoFinger};
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::sync::atomic::Ordering;
 
     use super::{
         McMirrorHandle, McServiceHandle, MirrorController, MirrorInputCommand,
         account_logout_value, account_status_value, cert_enroll_value, discover_peers_value,
-        map_command_type, map_mouse_action, map_touch_action, nudge_service_socket,
-        parse_mirror_options, probe_peer_value, qr_login_poll_value, qr_login_start_value,
-        run_json, send_files_value, service_connect_clipboard_value, service_poll_events_value,
-        service_push_clipboard_text_value, service_status_value, service_submit_trust_response,
-        service_update_trust_capability, start_service_inner, stop_outbound_clipboard, wrap_err,
+        map_command_type, map_mouse_action, map_touch_action, notification_config_path_value,
+        nudge_service_socket, parse_mirror_options, probe_peer_value, qr_login_poll_value,
+        qr_login_start_value, run_json, send_files_value, service_connect_clipboard_value,
+        service_poll_events_value, service_push_clipboard_text_value, service_status_value,
+        service_submit_trust_response, service_update_trust_capability, start_service_inner,
+        stop_outbound_clipboard, wrap_err,
     };
 
     /// Callback receiving Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access units.
@@ -949,6 +1025,21 @@ mod capi {
     /// Callback receiving JSON-encoded `MirrorStateEvent` updates.
     pub type McMirrorStateCallback =
         Option<unsafe extern "C" fn(state_json: *const c_char, user_data: *mut c_void)>;
+
+    /// Callback receiving raw AAC-LC (`codec = 0`) or S16LE PCM (`codec = 1`).
+    pub type McMirrorAudioCallback = Option<
+        unsafe extern "C" fn(
+            data: *const u8,
+            len: usize,
+            codec: u8,
+            sample_rate: u32,
+            channels: u8,
+            frame_count: u32,
+            pts_90khz: u64,
+            has_pts: bool,
+            user_data: *mut c_void,
+        ),
+    >;
 
     #[derive(Clone, Copy)]
     struct SendUserData(usize);
@@ -1035,6 +1126,37 @@ mod capi {
     #[unsafe(no_mangle)]
     pub extern "C" fn mc_account_logout(remove_cert: bool) -> *mut c_char {
         into_c_char(run_json(|| account_logout_value(remove_cert)))
+    }
+
+    /// Applies shared discovery policy to a JSON request.
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_peer_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::peer_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Decodes FC66 service bytes into a discovery hint. Invalid adverts return null.
+    ///
+    /// # Safety
+    /// A non-null pointer must be readable for `len` bytes during this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_ble_parse_fc66(data: *const u8, len: usize) -> *mut c_char {
+        if data.is_null() || len > isize::MAX as usize {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller supplies a readable buffer for the duration of this call.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let Some(hint) = mc_ble::parse_fc66(bytes) else {
+            return std::ptr::null_mut();
+        };
+        into_c_char(run_json(|| {
+            serde_json::to_value(hint).map_err(|e| e.to_string())
+        }))
     }
 
     /// Discovers nearby Xiaomi / Lyra devices on `_lyra-mdns._udp`.
@@ -1182,6 +1304,47 @@ mod capi {
         into_c_char(out)
     }
 
+    /// Ensures `~/.config/mcl/notification-apps.json` exists with the default common
+    /// apps list and returns its absolute path in a JSON envelope.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_notification_config_path() -> *mut c_char {
+        into_c_char(run_json(notification_config_path_value))
+    }
+
+    /// Changes notification subscriptions without restarting other services.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_set_notification_sync(
+        handle: *const McServiceHandle,
+        enabled: bool,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(
+                handle,
+                super::ServiceCommand::SetNotificationSync { enabled },
+            )
+            .is_ok()
+        })
+    }
+
+    /// Reloads `~/.config/mcl/notification-apps.json` and updates active phone
+    /// notification subscriptions without restarting the service.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_reload_notification_config(
+        handle: *const McServiceHandle,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(handle, super::ServiceCommand::ReloadNotificationConfig).is_ok()
+        })
+    }
+
     /// Stops any active outbound clipboard worker thread.
     ///
     /// # Safety
@@ -1313,56 +1476,494 @@ mod capi {
         user_data: *mut c_void,
         out_error_json: *mut *mut c_char,
     ) -> *mut McMirrorHandle {
+        // SAFETY: this entry point has the same pointer contract as the audio-enabled version.
+        unsafe {
+            mc_mirror_start_with_audio(
+                options_json,
+                video_cb,
+                None,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    /// Requests a new viewport on an application display.
+    ///
+    /// # Safety
+    /// Handle must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_resize_window(
+        handle: *const McMirrorHandle,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        width > 0
+            && height > 0
+            && handle
+                .controller
+                .send_input(MirrorInputCommand::ResizeApplication { width, height })
+    }
+
+    /// Lists native camera lenses without starting a video session.
+    ///
+    /// # Safety
+    /// The options pointer must reference a valid UTF-8 C string for this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_capabilities(options_json: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let options =
+                parse_mirror_options(unsafe { read_c_str(options_json, "options_json") }?)?;
+            mc_daemon::native_camera::capabilities(&options)
+                .map(serde_json::Value::Array)
+                .map_err(|e| e.to_string())
+        }))
+    }
+
+    /// Opaque FFI handle owning a running native phone camera streaming session.
+    pub struct McCameraHandle {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        commands: std::sync::mpsc::Sender<mc_daemon::native_camera::CameraSessionCommand>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    unsafe fn parse_camera_options(
+        options_json: *const c_char,
+    ) -> Result<
+        (
+            super::MirrorOptions,
+            mc_identity::cloud_cert::IdentityCertBundle,
+        ),
+        String,
+    > {
+        let raw = unsafe { read_c_str(options_json, "options_json") }?;
+        let request: super::MirrorStartRequest =
+            serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        if !request.use_account
+            || request
+                .target
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+        {
+            return Err("请指定同账号手机".into());
+        }
+        let options = parse_mirror_options(raw)?;
+        let bundle = options
+            .identity_bundle
+            .clone()
+            .ok_or_else(|| "请先登录同一小米账号".to_owned())?;
+        Ok((options, bundle))
+    }
+
+    /// Tests one advertised lens, verifies video frame receipt, and closes it before returning.
+    ///
+    /// # Safety
+    /// The options pointer must reference a valid UTF-8 C string for this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_test_lens(
+        options_json: *const c_char,
+        camera_id: u32,
+    ) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let (options, bundle) = unsafe { parse_camera_options(options_json) }?;
+            mc_daemon::native_camera::probe(
+                options.identity,
+                &options.name,
+                options.peer,
+                &bundle,
+                None,
+                Some(mc_daemon::native_camera::Lens::Id(camera_id)),
+            )
+            .map_err(|e| e.to_string())
+        }))
+    }
+
+    /// Starts a live native phone camera streaming session on `camera_id`.
+    ///
+    /// # Safety
+    /// `options_json` must be a valid NUL-terminated UTF-8 C string, `out_error_json`
+    /// must be null or writable, and `user_data` must outlive [`mc_camera_stop`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_start(
+        options_json: *const c_char,
+        camera_id: u32,
+        video_cb: McMirrorVideoCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McCameraHandle {
+        let (options, bundle) = match unsafe { parse_camera_options(options_json) } {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: caller guarantees `out_error_json` is writable when non-null.
+                    unsafe { *out_error_json = into_c_char(wrap_err(&err)) };
+                }
+                return std::ptr::null_mut();
+            }
+        };
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let (cmd_tx, cmd_rx) =
+            std::sync::mpsc::channel::<mc_daemon::native_camera::CameraSessionCommand>();
+        let ud = SendUserData::from_ptr(user_data);
+
+        let worker = match std::thread::Builder::new()
+            .name("mcl-camera-session".to_owned())
+            .spawn(move || {
+                let video = move |au: mc_mirror::ts_demux::VideoAccessUnit| {
+                    if let Some(cb) = video_cb {
+                        let codec_byte = match au.codec {
+                            mc_mirror::ts_demux::VideoCodec::H264 => 0_u8,
+                            mc_mirror::ts_demux::VideoCodec::Hevc => 1_u8,
+                        };
+                        let (pts, has_pts) = match au.pts_90khz {
+                            Some(p) => (p, true),
+                            None => (0, false),
+                        };
+                        // SAFETY: `ud` outlives `mc_camera_stop` and `au.annex_b` is live during call.
+                        unsafe {
+                            cb(
+                                au.annex_b.as_ptr(),
+                                au.annex_b.len(),
+                                codec_byte,
+                                pts,
+                                has_pts,
+                                au.is_keyframe,
+                                ud.as_ptr(),
+                            );
+                        }
+                    }
+                };
+                let state = move |ev: mc_daemon::native_camera::CameraStreamEvent| {
+                    if let Some(cb) = state_cb
+                        && let Ok(json_str) = serde_json::to_string(&ev)
+                        && let Ok(cstr) = CString::new(json_str)
+                    {
+                        // SAFETY: `ud` outlives `mc_camera_stop` and `cstr` is NUL-terminated.
+                        unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
+                    }
+                };
+                let lens = if camera_id == u32::MAX {
+                    mc_daemon::native_camera::Lens::Auto
+                } else {
+                    mc_daemon::native_camera::Lens::Id(camera_id)
+                };
+                let _ = mc_daemon::native_camera::run_stream(
+                    options.identity,
+                    &options.name,
+                    options.peer,
+                    &bundle,
+                    lens,
+                    &stop_bg,
+                    &cmd_rx,
+                    video,
+                    state,
+                );
+            }) {
+            Ok(worker) => worker,
+            Err(err) => {
+                if !out_error_json.is_null() {
+                    // SAFETY: caller guarantees `out_error_json` is writable when non-null.
+                    unsafe {
+                        *out_error_json =
+                            into_c_char(wrap_err(&format!("无法启动相机线程: {err}")));
+                    }
+                }
+                return std::ptr::null_mut();
+            }
+        };
+
+        Box::into_raw(Box::new(McCameraHandle {
+            stop,
+            commands: cmd_tx,
+            worker: Some(worker),
+        }))
+    }
+
+    /// Switches an active native camera stream to another advertised `camera_id`.
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_switch_lens(
+        handle: *const McCameraHandle,
+        camera_id: u32,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::SwitchLens(
+                camera_id,
+            ))
+            .is_ok()
+    }
+
+    /// Enables or disables the loopback HTTP MPEG-TS bridge (`127.0.0.1`) for OBS Media Source.
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_set_local_stream(
+        handle: *const McCameraHandle,
+        enabled: bool,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::SetLocalStream(enabled))
+            .is_ok()
+    }
+
+    /// Sets the framing orientation mode (`"auto"`, `"portrait"`, or `"landscape"`).
+    ///
+    /// # Safety
+    /// `handle` and `mode` must be null or valid pointers until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_set_orientation_mode(
+        handle: *const McCameraHandle,
+        mode: *const c_char,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let Ok(mode_str) = (unsafe { read_c_str(mode, "mode") }) else {
+            return false;
+        };
+        let Some(parsed) = mc_core::camera::CameraOrientationMode::parse(mode_str) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::SetOrientationMode(parsed))
+            .is_ok()
+    }
+
+    /// Advances manual clockwise rotation by 90 degrees (`0 -> 90 -> 180 -> 270 -> 0`).
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_rotate_clockwise(handle: *const McCameraHandle) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::RotateClockwise)
+            .is_ok()
+    }
+
+    /// Resets manual rotation back to 0 degrees.
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_reset_rotation(handle: *const McCameraHandle) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::ResetRotation)
+            .is_ok()
+    }
+
+    /// Stops the native camera stream, releases phone camera hardware, and frees the handle.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_camera_start`]
+    /// that has not yet been freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_stop(handle: *mut McCameraHandle) {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: `handle` was allocated by `Box::into_raw` in `mc_camera_start`.
+        let mut boxed = unsafe { Box::from_raw(handle) };
+        boxed.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = boxed
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::Stop);
+        if let Some(worker) = boxed.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// Reads recent applications from a trusted phone.
+    ///
+    /// # Safety
+    /// The options pointer must reference a valid UTF-8 C string for this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_recent_apps(options_json: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let options =
+                parse_mirror_options(unsafe { read_c_str(options_json, "options_json") }?)?;
+            let apps =
+                mc_daemon::native_mirror::query_recent(&options).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(apps))
+        }))
+    }
+
+    /// Starts a mirror session with an optional host playback callback.
+    ///
+    /// # Safety
+    /// The pointers and callback context must satisfy the contract of [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_start_with_audio(
+        options_json: *const c_char,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
         let raw = if options_json.is_null() {
             Ok("{}")
         } else {
             // SAFETY: caller passes valid NUL-terminated string.
             unsafe { read_c_str(options_json, "options_json") }
         };
-        let res = raw.and_then(parse_mirror_options);
-        match res {
-            Ok(options) => {
+        // SAFETY: forward the callback lifetime and error pointer contract.
+        unsafe {
+            start_display(
+                raw.and_then(parse_mirror_options)
+                    .map(Box::new)
+                    .map(Display::Main),
+                video_cb,
+                audio_cb,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    enum Display<'a> {
+        Main(Box<super::MirrorOptions>),
+        Window(&'a MirrorController, String),
+    }
+
+    /// Opens a separate application display on an existing authenticated connection.
+    ///
+    /// # Safety
+    /// Parent must be live during this call. Package must be a C string, empty for
+    /// current task. Callbacks follow the same lifetime rules as [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_open_window(
+        parent: *const McMirrorHandle,
+        package: *const c_char,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
+        // SAFETY: parent and package are borrowed only during this call.
+        let request = unsafe { parent.as_ref() }
+            .ok_or_else(|| "主投屏已断开".to_owned())
+            .and_then(|handle| {
+                let name = unsafe { read_c_str(package, "package") }?;
+                Ok(Display::Window(&handle.controller, name.to_owned()))
+            });
+        // SAFETY: forward the callback lifetime and error pointer contract.
+        unsafe {
+            start_display(
+                request,
+                video_cb,
+                audio_cb,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    unsafe fn start_display(
+        request: Result<Display<'_>, String>,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
+        let result = request.and_then(|display| {
+            let ud = SendUserData::from_ptr(user_data);
+            let video = move |au: mc_mirror::ts_demux::VideoAccessUnit| {
+                if let Some(cb) = video_cb {
+                    let codec_byte = match au.codec {
+                        mc_mirror::ts_demux::VideoCodec::H264 => 0_u8,
+                        mc_mirror::ts_demux::VideoCodec::Hevc => 1_u8,
+                    };
+                    let (pts, has_pts) = match au.pts_90khz {
+                        Some(p) => (p, true),
+                        None => (0, false),
+                    };
+                    // SAFETY: `ud` outlives `mc_mirror_stop` and `au.annex_b` is live during call.
+                    unsafe {
+                        cb(
+                            au.annex_b.as_ptr(),
+                            au.annex_b.len(),
+                            codec_byte,
+                            pts,
+                            has_pts,
+                            au.is_keyframe,
+                            ud.as_ptr(),
+                        );
+                    }
+                }
+            };
+            let audio = move |au: mc_mirror::audio::AudioAccessUnit| {
+                if let Some(cb) = audio_cb {
+                    // SAFETY: the packet and context both live for the synchronous callback.
+                    unsafe {
+                        cb(
+                            au.data.as_ptr(),
+                            au.data.len(),
+                            au.codec as u8,
+                            au.sample_rate,
+                            au.channels,
+                            au.frame_count,
+                            au.pts_90khz.unwrap_or_default(),
+                            au.pts_90khz.is_some(),
+                            ud.as_ptr(),
+                        );
+                    }
+                }
+            };
+            let state = move |state: mc_daemon::native_mirror::MirrorStateEvent| {
+                if let Some(cb) = state_cb
+                    && let Ok(json_str) = serde_json::to_string(&state)
+                    && let Ok(cstr) = CString::new(json_str)
+                {
+                    // SAFETY: `ud` outlives `mc_mirror_stop` and `cstr` is NUL-terminated.
+                    unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
+                }
+            };
+
+            match display {
+                Display::Main(options) => Ok(MirrorController::start_with_audio(
+                    *options, video, audio, state,
+                )),
+                Display::Window(parent, package) => {
+                    parent.open_window(package, video, audio, state)
+                }
+            }
+        });
+        match result {
+            Ok(controller) => {
                 if !out_error_json.is_null() {
-                    // SAFETY: `out_error_json` is a valid writable pointer.
                     unsafe { *out_error_json = std::ptr::null_mut() };
                 }
-                let ud = SendUserData::from_ptr(user_data);
-                let controller = MirrorController::start(
-                    options,
-                    move |au| {
-                        if let Some(cb) = video_cb {
-                            let codec_byte = match au.codec {
-                                mc_mirror::ts_demux::VideoCodec::H264 => 0_u8,
-                                mc_mirror::ts_demux::VideoCodec::Hevc => 1_u8,
-                            };
-                            let (pts, has_pts) = match au.pts_90khz {
-                                Some(p) => (p, true),
-                                None => (0, false),
-                            };
-                            // SAFETY: `ud` outlives `mc_mirror_stop` and `au.annex_b` is live during call.
-                            unsafe {
-                                cb(
-                                    au.annex_b.as_ptr(),
-                                    au.annex_b.len(),
-                                    codec_byte,
-                                    pts,
-                                    has_pts,
-                                    au.is_keyframe,
-                                    ud.as_ptr(),
-                                );
-                            }
-                        }
-                    },
-                    move |state| {
-                        if let Some(cb) = state_cb
-                            && let Ok(json_str) = serde_json::to_string(&state)
-                            && let Ok(cstr) = CString::new(json_str)
-                        {
-                            // SAFETY: `ud` outlives `mc_mirror_stop` and `cstr` is NUL-terminated.
-                            unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
-                        }
-                    },
-                );
                 Box::into_raw(Box::new(McMirrorHandle { controller }))
             }
             Err(err) => {
@@ -1427,6 +2028,41 @@ mod capi {
         if handle
             .controller
             .send_input(MirrorInputCommand::Touch { action, x, y })
+        {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Sends all active pointers for one Android touch event.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    /// `points` must be null or point to `count` initialized, aligned coordinates
+    /// readable for the duration of this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_touch_frame(
+        handle: *mut McMirrorHandle,
+        action: u32,
+        points: *const FingerCoord,
+        count: usize,
+    ) -> i32 {
+        // SAFETY: the caller provides a live handle or null.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        if points.is_null() || !(1..=ProtoFinger::MAX_POINTERS).contains(&count) {
+            return -1;
+        }
+        // SAFETY: count is bounded above and the caller guarantees a readable buffer.
+        let coords = unsafe { std::slice::from_raw_parts(points, count) };
+        let Some(frame) = ProtoFinger::from_pointers(action, coords) else {
+            return -1;
+        };
+        if handle
+            .controller
+            .send_input(MirrorInputCommand::TouchFrame(frame))
         {
             0
         } else {
@@ -1622,6 +2258,41 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_camera_start_rejects_missing_target_and_null_handles_are_safe() {
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let bad = CString::new(r#"{"use_account":true}"#).unwrap();
+        let handle = unsafe {
+            mc_camera_start(
+                bad.as_ptr(),
+                1,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &raw mut err_ptr,
+            )
+        };
+        assert!(handle.is_null());
+        assert!(!err_ptr.is_null());
+        let err_json = unsafe { CStr::from_ptr(err_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(err_ptr) };
+        assert!(
+            err_json.contains("请指定同账号手机"),
+            "unexpected: {err_json}"
+        );
+
+        assert!(!unsafe { mc_camera_switch_lens(std::ptr::null(), 0) });
+        assert!(!unsafe { mc_camera_set_local_stream(std::ptr::null(), true) });
+        assert!(!unsafe { mc_camera_set_orientation_mode(std::ptr::null(), std::ptr::null()) });
+        assert!(!unsafe { mc_camera_rotate_clockwise(std::ptr::null()) });
+        assert!(!unsafe { mc_camera_reset_rotation(std::ptr::null()) });
+        unsafe { mc_camera_stop(std::ptr::null_mut()) };
+    }
+
+    #[test]
     fn mask_id_redacts_middle_characters() {
         assert_eq!(mask_id("1234567890"), "12****90");
         assert_eq!(mask_id("123"), "***");
@@ -1703,6 +2374,18 @@ mod tests {
         let push_val: Value = serde_json::from_str(&push_json).unwrap();
         assert_eq!(push_val["ok"], true);
 
+        // A rejected clipboard handshake must not create a failed file transfer.
+        let service = unsafe { &*handle };
+        let error = service_connect_clipboard_value(service, "127.0.0.1:12345").unwrap_err();
+        assert!(error.contains("剪贴板"));
+        let status = service_status_value(service).unwrap();
+        assert_eq!(status["clipboard_active"], false);
+        assert!(status["last_error"].is_null());
+        let events = service_poll_events_value(service).unwrap();
+        let events = events.as_array().unwrap();
+        assert!(events.iter().any(|e| e["kind"] == "clipboard_failed"));
+        assert!(!events.iter().any(|e| e["kind"] == "file_receive_failed"));
+
         let t0 = Instant::now();
         unsafe { mc_service_stop(handle) };
         assert!(
@@ -1743,6 +2426,7 @@ mod tests {
         assert!(!unsafe {
             mc_service_update_trust_capability(std::ptr::null(), std::ptr::null(), true)
         });
+        assert!(!unsafe { mc_service_reload_notification_config(std::ptr::null()) });
         assert!(!unsafe {
             mc_service_submit_trust_response(std::ptr::null(), 1, false, std::ptr::null(), 2)
         });
