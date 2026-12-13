@@ -72,7 +72,8 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         redirectLogsIfBundled()
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
+        installApplicationIcon()
         installMainMenu()
         installSignalHandlers()
         DistributedNotificationCenter.default().addObserver(
@@ -135,14 +136,41 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private func installApplicationIcon() {
+        if let icon = Bundle.main.image(forResource: "AppIcon")
+            ?? Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap(NSImage.init(contentsOf:))
+        {
+            NSApp.applicationIconImage = icon
+        }
+    }
+
     private func installMainMenu(quitTitle: String = "退出妙享桌面") {
         let mainMenu = NSMenu()
+
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: quitTitle, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
         NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let cameraController {
+            cameraController.bringToFront()
+        } else {
+            controller?.bringToFront()
+        }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
