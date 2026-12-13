@@ -129,55 +129,52 @@ private final class CameraControlBarView: NSView {
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         lensStack.orientation = .horizontal
         lensStack.spacing = 4
+        lensStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        lensStack.setContentHuggingPriority(.required, for: .horizontal)
 
         mirrorButton.bezelStyle = .rounded
         mirrorButton.controlSize = .small
         mirrorButton.setButtonType(.pushOnPushOff)
+        mirrorButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         mirrorButton.target = self
         mirrorButton.action = #selector(handleMirrorTap)
 
         pinButton.bezelStyle = .rounded
         pinButton.controlSize = .small
         pinButton.setButtonType(.pushOnPushOff)
+        pinButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         pinButton.target = self
         pinButton.action = #selector(handlePinTap)
 
         orientationButton.bezelStyle = .rounded
         orientationButton.controlSize = .small
         orientationButton.autoenablesItems = false
+        orientationButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         rebuildOrientationMenu()
 
         obsButton.bezelStyle = .rounded
         obsButton.controlSize = .small
         obsButton.autoenablesItems = false
+        obsButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         rebuildObsMenu()
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let controlsRow = NSStackView(
-            views: [lensStack, spacer, orientationButton, obsButton, mirrorButton, pinButton]
+        let row = NSStackView(
+            views: [lensStack, statusLabel, orientationButton, obsButton, mirrorButton, pinButton]
         )
-        controlsRow.orientation = .horizontal
-        controlsRow.alignment = .centerY
-        controlsRow.spacing = 6
-
-        let stack = NSStackView(views: [statusLabel, controlsRow])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
-            statusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            controlsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            row.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
         ])
     }
 
@@ -187,6 +184,7 @@ private final class CameraControlBarView: NSView {
 
     func setStatus(_ text: String, isError: Bool = false) {
         statusLabel.stringValue = text
+        statusLabel.toolTip = text
         statusLabel.textColor = isError ? .systemRed : .secondaryLabelColor
     }
 
@@ -429,7 +427,7 @@ private final class CameraStreamIDBox: @unchecked Sendable {
 
 @MainActor
 public final class CameraWindowController: NSObject, NSWindowDelegate {
-    private static let controlBarHeight: CGFloat = 58
+    private static let controlBarHeight: CGFloat = 38
 
     private let peerLabel: String
     private let onClosed: () -> Void
