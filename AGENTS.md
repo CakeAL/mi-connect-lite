@@ -6,12 +6,12 @@
 
 ## 1. 项目定位与核心目标
 
-`mi-connect-lite` 是用 Rust 独立实现的小米互联（HyperConnect / Lyra）macOS 后台服务，核心目标是**不运行 Electron、不依赖官方「小米互联服务.app」，也不要求手机端安装任何第三方伴侣 App**，直接与 HyperOS 系统自带的「小米互传」与跨设备剪贴板互通：
+`mi-connect-lite` 是用 Rust 独立实现的小米互联（HyperConnect / Lyra）跨平台互联核心与 macOS 客户端，Windows 客户端为适配目标。核心目标是**不运行 Electron、不依赖官方「小米互联服务.app」，也不要求手机端安装任何第三方伴侣 App**，直接与 HyperOS 系统自带的「小米互传」与跨设备剪贴板互通：
 
 1. **设备互认**：通过 `_lyra-mdns._udp` 实现手机与 Mac 互相发现（无账号 `00 40 0e` 计算机广播）。
 2. **双向文件收发**：支持手机 → Mac 自动接收（`mcl native-serve`）以及 Mac → 手机主动发送（`mcl native-send`）。
 3. **跨设备剪贴板同步**：支持 `universalClipboard` 编解码与 macOS 剪贴板双向同步（`mcl native-clipboard` 及内置于 `native-serve`），具备密码管理器/敏感内容过滤与防回环机制。
-4. **投屏/镜像**：**当前不做**，留待后续里程碑规划。
+4. **投屏/镜像**：使用 Rust 实现投屏协议和会话逻辑，平台负责窗口与媒体输出。
 
 
 ---
@@ -30,6 +30,14 @@
 
 ## 3. 仓库结构与 Crate 职责
 
+### 跨平台边界（强制）
+
+- **所有可在 macOS、Windows 或其他客户端共用的代码必须使用 Rust 实现。** 仅有一个平台在调用时也适用。协议解析、业务规则、状态机、合并与缓存策略、重试、配置默认值和媒体调度均属此列。
+- Swift 和 Windows 客户端只负责界面、系统 API、权限、硬件适配和必要的数据转换。不得在客户端或 FFI 层另写一份共用算法。平台差异通过明确的适配接口隔离。
+- 修改现有平台端共用逻辑时，同步迁入合适的 Rust crate，删除重复实现。为共用行为添加 Rust 测试，跨语言接口变更须同步两份 C 头文件、绑定和平台回归测试。
+- 详见[跨平台职责表和迁移清单](docs/cross-platform.md)。分别说明各平台的编译、自动化测试和真机验证状态。
+
+
 ```text
 crates/
   mc-proto/         纯 wire 编解码：mDNS AppData、KCP、Hello/Keepalive、Kind-17/41、
@@ -40,7 +48,10 @@ crates/
   mc-channel/       服务通道生命周期与状态模型
   mc-express/       ExpressChannel 多连接 AES-GCM TCP 实时数据面（ExpressDataServer / ExpressDataClient）
   mc-clipboard/     dist_clipboard BroadcastCodec / MimeMapper 与零 unsafe macOS 剪贴板桥接
-  mc-ble/           CoreBluetooth 广播扫描辅助
+  mc-ble/           FC66 蓝牙广播解析，扫描由平台提供
+  mc-core/          跨平台业务规则与设备管理
+  mc-mirror/        投屏协议与媒体解封装
+  mc-ffi/           面向平台客户端的 C ABI 绑定
   mc-daemon/        mcl 唯一可执行文件（CLI、native-serve/send/clipboard、receive-probe、launchd）
 
 ```

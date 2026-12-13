@@ -64,6 +64,8 @@
 
 Xiaomi 16 已实测读取最近应用与接力视频。部分情况下手机没有创建子屏，应用打开与自由布局仍在适配中。
 
+开发分工见[跨平台职责表和迁移清单](docs/cross-platform.md)。
+
 ## 快速开始
 
 ### 方式一：构建并运行 macOS 菜单栏应用（推荐）
@@ -153,7 +155,8 @@ crates/
   mc-channel/       服务通道生命周期与状态模型
   mc-express/       ExpressChannel 多连接 AES-GCM TCP 实时文件收发数据面
   mc-clipboard/     dist_clipboard BroadcastCodec / MimeMapper 与防回环剪贴板桥接
-  mc-ble/           CoreBluetooth 被动扫描辅助
+  mc-ble/           FC66 蓝牙广播解析
+  mc-core/          跨平台业务规则与设备管理
   mc-mirror/        LiveScreen（妙享桌面）Protobuf 编解码、WFD RTSP 客户端与 MPEG-2 TS 解复用
   mc-ffi/           提供给 macOS SwiftUI 应用的 C-ABI 静态库（libmc_ffi.a）
   mc-daemon/        mcl 唯一命令行入口（CLI、native-*、launchd）
