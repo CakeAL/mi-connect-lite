@@ -349,6 +349,14 @@ public enum RustCore {
         }
     }
 
+    static func parseFC66(_ data: Data) -> BleLyraHint? {
+        data.withUnsafeBytes { bytes in
+            guard let result = mc_ble_parse_fc66(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            else { return nil }
+            return try? decodeResult(result, as: BleLyraHint.self)
+        }
+    }
+
     static func cameraLenses(_ options: MirrorStartOptions) throws -> [PhoneLens] {
         let json = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
         return try json.withCString { try decodeResult(mc_camera_capabilities($0), as: [PhoneLens].self) }

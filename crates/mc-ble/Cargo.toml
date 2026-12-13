@@ -1,6 +1,6 @@
 [package]
 name = "mc-ble"
-description = "CoreBluetooth scanning of Xiaomi FC66 advertisements and the restricted advertising subset."
+description = "Cross-platform decoding of Xiaomi FC66 advertisements."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde.workspace = true
 
 [lints]
 workspace = true

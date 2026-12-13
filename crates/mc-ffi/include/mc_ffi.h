@@ -101,6 +101,9 @@ char *mc_account_logout(bool remove_cert);
  */
 char *mc_discover_peers(uint32_t timeout_ms);
 
+/* FC66 service bytes without UUID. Invalid adverts return NULL, otherwise free JSON with mc_string_free. */
+char *mc_ble_parse_fc66(const uint8_t *data, size_t len);
+
 /**
  * Probes a remembered `ip:port` directly via UDP/KCP `Hello` within `timeout_ms`.
  * Returns `{"ok": { did, name, ip, port, uid_hash_hex, same_account }}`
