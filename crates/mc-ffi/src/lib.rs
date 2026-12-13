@@ -1058,6 +1058,25 @@ mod capi {
         into_c_char(run_json(|| account_logout_value(remove_cert)))
     }
 
+    /// Decodes FC66 service bytes into a discovery hint. Invalid adverts return null.
+    ///
+    /// # Safety
+    /// A non-null pointer must be readable for `len` bytes during this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_ble_parse_fc66(data: *const u8, len: usize) -> *mut c_char {
+        if data.is_null() || len > isize::MAX as usize {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller supplies a readable buffer for the duration of this call.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let Some(hint) = mc_ble::parse_fc66(bytes) else {
+            return std::ptr::null_mut();
+        };
+        into_c_char(run_json(|| {
+            serde_json::to_value(hint).map_err(|e| e.to_string())
+        }))
+    }
+
     /// Discovers nearby Xiaomi / Lyra devices on `_lyra-mdns._udp`.
     #[unsafe(no_mangle)]
     pub extern "C" fn mc_discover_peers(timeout_ms: u32) -> *mut c_char {

@@ -11,6 +11,7 @@ rust-version.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+mc-ble.workspace = true
 mc-daemon.workspace = true
 mc-identity.workspace = true
 mc-mirror.workspace = true

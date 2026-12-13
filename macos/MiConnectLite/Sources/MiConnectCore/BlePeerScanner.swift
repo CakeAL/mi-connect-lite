@@ -1,7 +1,7 @@
 import CoreBluetooth
 import Foundation
 
-public struct BleLyraHint: Equatable, Sendable {
+public struct BleLyraHint: Codable, Equatable, Sendable {
     public let did: String
     public let uidHashHex: String
     public let ip: String
@@ -22,47 +22,8 @@ public struct BleLyraHint: Equatable, Sendable {
 public enum XiaomiBleAdvertParser {
     public static let serviceUuidString = "FC66"
 
-    /// Parses HyperOS 24+ byte `FC66` BLE service data carrying local IP and UDP/KCP port.
-    ///
-    /// Layout:
-    /// - `bytes[0] == 0x02`
-    /// - `bytes[2]` = device type
-    /// - `bytes[3..7]` = 4-byte short DID
-    /// - `bytes[7..9]` = 2-byte account hash
-    /// - `bytes[18..22]` = IPv4 octets
-    /// - `bytes[22..24]` = big-endian UDP/KCP port
     public static func parseFC66(_ data: Data) -> BleLyraHint? {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 24, bytes[0] == 0x02 else {
-            return nil
-        }
-
-        let did = String(format: "%02X%02X%02X%02X", bytes[3], bytes[4], bytes[5], bytes[6])
-        guard did != "00000000" else {
-            return nil
-        }
-
-        let uidHashHex = String(format: "%02X%02X", bytes[7], bytes[8])
-        let a = bytes[18]
-        let b = bytes[19]
-        let c = bytes[20]
-        let d = bytes[21]
-        guard a != 0, a != 127, a < 224 else {
-            return nil
-        }
-
-        let port = (UInt16(bytes[22]) << 8) | UInt16(bytes[23])
-        guard port != 0 else {
-            return nil
-        }
-
-        return BleLyraHint(
-            did: did,
-            uidHashHex: uidHashHex,
-            ip: "\(a).\(b).\(c).\(d)",
-            port: port,
-            deviceType: bytes[2]
-        )
+        RustCore.parseFC66(data)
     }
 }
 
