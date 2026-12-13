@@ -22,7 +22,7 @@
 | 独立应用、接力 | Swift + Rust | 最近应用、选定后认证、横竖屏和画布尺寸协商 | 选择界面、报告可用尺寸和缩放比例 |
 | 视频解码与显示 | Swift | 编码协商、帧顺序、关键帧恢复策略 | VideoToolbox 或 Media Foundation 解码与渲染 |
 | 音频播放 | Swift + Rust | 格式协商、时间戳、缓冲与丢包策略、默认音量规则 | 系统解码、Core Audio 或 WASAPI 输出 |
-| 原生手机相机 | Rust | 同账号镜头发现、关联、授权状态、取流和释放 | 显示镜头与预览、系统授权交互 |
+| 原生手机相机 | Rust | 同账号镜头发现、关联、授权状态、取流、横竖屏裁剪/旋转规则和释放 | 显示镜头与预览、窗口尺寸切换、系统授权交互 |
 | 虚拟摄像头 | Rust + Swift（OBS 桥接） | 本地回环 MPEG-TS 广播（供 OBS 媒体源）与流生命周期 | macOS CoreMediaIO 推流至 OBS Virtual Camera（免 Apple 付费签名）；独立系统相机扩展仍需付费签名 |
 | 指纹解锁 | Swift + Rust | 挑战处理、绑定、认证状态与超时 | Touch ID 或 Windows Hello、私钥签名 |
 | 设置和配置 | Swift + Rust | 共用配置模型、默认值、校验与迁移 | 平台偏好、登录项和权限设置 |
@@ -53,6 +53,6 @@
 
 - **同账号设备在线同步与硬件关联**：通过 `00150323` Mesh 完成 `SyncFrame` 后，手机将本机标记为在线（`isRemoteDeviceOnline=true`）；`distributedHardware` 查询返回前后两颗镜头（均支持 `1920×1080`、最高 30 fps），`ASSOCIATE` 返回完成回调，`rpcCamera.open` 返回 `code=0`。
 - **反向 `cameraP2P` 通道与实时视频流**：手机在 `rpcCamera.configure` 阶段复用已有物理 KCP 连接反向发起 `com.milink.service:cameraP2P` 通道；本机通过 `MirrorPrimaryBridge` 承接并完成同账号认证与二级通道协商后，`configure` 返回 `ip`、WFD RTSP 端口（如 `8236`）与 `outputStreams`。WFD RTSP 按镜头能力对齐 `1920×1080` 协商后，前后两颗镜头均实测收到 1080p ~30fps HEVC 实时视频帧，并在结束时干净完成 `TEARDOWN`、`rpcCamera.close` 与 `RELEASE`（`releaseConfirmed=true`）。
-- **macOS 实时预览与 OBS 虚拟摄像头桥接**：点击菜单栏面板中的「手机相机」会直接打开原生实时预览窗口（通过 `--camera auto` / `UINT32_MAX` 自动优先前置镜头、回退首颗镜头，无需先展开只读参数面板）。预览窗口底部提供「OBS 虚拟相机」菜单，在仅临时签名（ad-hoc）条件下提供两种桥接方式：① 直接向已启用的 `OBS Virtual Camera` CoreMediaIO Sink 流推帧（免开 OBS 主界面，需在 macOS「系统设置 → 登录项与扩展 → 相机扩展」启用 OBS Virtual Camera）；② 开启 Rust 侧 `127.0.0.1` 回环 HTTP MPEG-TS 服务（`http://127.0.0.1:<端口>/camera.ts`）供 OBS 媒体源或跨平台客户端拉流。已在 Xiaomi 16 上实测 `--camera auto` 独立拉起、即时承接反向 `distributedHardware` 与 `cameraP2P` 通道、1080p ~30fps HEVC 编码出流与 `SIGTERM` 干净释放闭环；本地回环 MPEG-TS 服务已通过回环单元测试。**镜头切换按钮交互、OBS 虚拟摄像头实际推流与 OBS 媒体源拉流尚待用户在启用 OBS 相机扩展 / 打开 OBS 后现场验收；独立系统级 CMIO 相机扩展受 macOS SIP 与 Apple Developer 签名要求限制，暂不内建。**
+- **macOS 实时预览与 OBS 虚拟摄像头桥接**：点击菜单栏面板中的「手机相机」会直接打开原生实时预览窗口（通过 `--camera auto` / `UINT32_MAX` 自动优先前置镜头、回退首颗镜头，无需先展开只读参数面板）。Rust 侧（`mc-core::camera` + `mc-daemon`）即时应答手机 `onCustomCallback("deviceOrientation", degrees)` 同步 JSON-RPC 回调（消除此前 30 秒超时阻塞），并在竖持（`0°`/`180°`）与横持（`90°`/`270°`）间自动切换 9:16 竖屏（居中裁切填充）与 16:9 横屏画幅，同时提供「自动跟随 / 锁定竖屏 / 锁定横屏 / 顺时针旋转 90° / 重置旋转」菜单并同步作用到 OBS 直推像素流。预览窗口底部提供「OBS 虚拟相机」菜单，在仅临时签名（ad-hoc）条件下提供两种桥接方式：① 直接向已启用的 `OBS Virtual Camera` CoreMediaIO Sink 流推帧（免开 OBS 主界面，需在 macOS「系统设置 → 登录项与扩展 → 相机扩展」启用 OBS Virtual Camera）；② 开启 Rust 侧 `127.0.0.1` 回环 HTTP MPEG-TS 服务（`http://127.0.0.1:<端口>/camera.ts`）供 OBS 媒体源或跨平台客户端拉流。已在 Xiaomi 16 上实测 `--camera auto` 独立拉起、即时承接反向 `distributedHardware` 与 `cameraP2P` 通道、`deviceOrientation` 回调毫秒级应答零超时、1080p ~30fps HEVC 编码出流与 `SIGTERM` 干净释放闭环；横竖屏裁剪与旋转状态机、本地回环 MPEG-TS 服务均已通过单元测试。**手持物理旋转动态切换窗口、OBS 虚拟摄像头实际推流与 OBS 媒体源拉流尚待用户现场验收；独立系统级 CMIO 相机扩展受 macOS SIP 与 Apple Developer 签名要求限制，暂不内建。**
 
 硬件查询使用带序号的 REQUEST，关联与释放使用 MESSAGE。Rust 负责设备同步、硬件关联/释放、`cameraP2P` 承接、WFD RTSP 取流与镜头切换状态机；macOS 负责镜头列表、窗口渲染与交互。CLI 可用 `mcl camera-probe --to <地址:端口>` 只读查询，显式添加 `--lens front` 或 `--lens back` 会完整测试关联、收帧并释放。
