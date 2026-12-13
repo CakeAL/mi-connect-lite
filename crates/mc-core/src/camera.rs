@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CameraOrientationMode {
-    /// Follow the phone's reported orientation (`0`/`180` → portrait, `90`/`270` → landscape).
+    /// Follow the encoded video stream's aspect ratio (after any manual rotation) without cropping.
     #[default]
     Auto,
-    /// Lock the display and virtual camera framing to 9:16 portrait.
+    /// Explicitly frame and center-crop to 9:16 portrait.
     Portrait,
-    /// Lock the display and virtual camera framing to 16:9 landscape.
+    /// Explicitly frame to 16:9 landscape.
     Landscape,
 }
 
@@ -177,11 +177,11 @@ impl CameraLayoutState {
         let portrait = match self.mode {
             CameraOrientationMode::Portrait => true,
             CameraOrientationMode::Landscape => false,
-            CameraOrientationMode::Auto => match self.device_orientation {
-                Some(0 | 180) => true,
-                Some(90 | 270) => false,
-                _ => rot_h > rot_w,
-            },
+            // Xiaomi `vtcamera` over WFD 1.0 always renders an upright 1920×1080 landscape stream
+            // (applying sensor rotation + zoom on the phone when held vertically). Follow the
+            // actual rotated stream dimensions so Auto never double-crops a landscape stream,
+            // while still adapting automatically if a peer streams native portrait or is rotated.
+            CameraOrientationMode::Auto => rot_h > rot_w,
         };
 
         let (aspect_width, aspect_height) = if portrait { (9, 16) } else { (16, 9) };
@@ -279,23 +279,52 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_switches_between_portrait_and_landscape_on_1920x1080() {
+    fn auto_mode_follows_stream_dimensions_without_double_cropping_1920x1080() {
         let mut state = CameraLayoutState::new(1920, 1080);
 
-        // Before any deviceOrientation arrives, fall back to stream dimensions (landscape).
+        // 1920×1080 stays uncropped 16:9 landscape regardless of phone vertical/horizontal hold
+        // because Xiaomi vtcamera already rotates and crops into 1920×1080 on the phone.
         let initial = state.presentation();
         assert!(!initial.portrait);
         assert!(!initial.crop_to_fill);
         assert_eq!(initial.crop_rect, None);
         assert_eq!((initial.aspect_width, initial.aspect_height), (16, 9));
 
-        // Upright phone (0°) → 9:16 portrait with centered 608×1080 crop.
-        let portrait = state.set_device_orientation(0).unwrap();
-        assert!(portrait.portrait);
-        assert!(portrait.crop_to_fill);
-        assert_eq!((portrait.aspect_width, portrait.aspect_height), (9, 16));
+        let vertical_phone = state.set_device_orientation(0).unwrap();
+        assert!(!vertical_phone.portrait);
+        assert!(!vertical_phone.crop_to_fill);
+        assert_eq!(vertical_phone.crop_rect, None);
+        assert_eq!(vertical_phone.device_orientation, Some(0));
+
+        let horizontal_phone = state.set_device_orientation(270).unwrap();
+        assert!(!horizontal_phone.portrait);
+        assert!(!horizontal_phone.crop_to_fill);
+        assert_eq!(horizontal_phone.device_orientation, Some(270));
+
+        // If a stream actually arrives as native 1080×1920 portrait, Auto adapts to 9:16 uncropped.
+        let native_portrait = state.set_stream_size(1080, 1920);
+        assert!(native_portrait.portrait);
+        assert!(!native_portrait.crop_to_fill);
+        assert_eq!(native_portrait.crop_rect, None);
         assert_eq!(
-            portrait.crop_rect,
+            (native_portrait.aspect_width, native_portrait.aspect_height),
+            (9, 16)
+        );
+
+        // Unknown orientation (-1) is ignored.
+        assert_eq!(state.set_device_orientation(-1), None);
+    }
+
+    #[test]
+    fn manual_portrait_crop_and_clockwise_rotation_adjust_framing_correctly() {
+        let mut state = CameraLayoutState::new(1920, 1080);
+
+        // Explicit portrait crop mode produces a centered even-aligned 608×1080 9:16 crop.
+        let manual_port = state.set_mode(CameraOrientationMode::Portrait);
+        assert!(manual_port.portrait);
+        assert!(manual_port.crop_to_fill);
+        assert_eq!(
+            manual_port.crop_rect,
             Some(CameraCropRect {
                 x: 656,
                 y: 0,
@@ -304,43 +333,28 @@ mod tests {
             })
         );
 
-        // Landscape phone (270° / 90°) → full 16:9 without crop.
-        let landscape = state.set_device_orientation(270).unwrap();
-        assert!(!landscape.portrait);
-        assert!(!landscape.crop_to_fill);
-        assert_eq!(landscape.crop_rect, None);
-        assert_eq!((landscape.aspect_width, landscape.aspect_height), (16, 9));
-
-        // Unknown orientation (-1) is ignored.
-        assert_eq!(state.set_device_orientation(-1), None);
-    }
-
-    #[test]
-    fn manual_locks_and_clockwise_rotation_adjust_crop_correctly() {
-        let mut state = CameraLayoutState::new(1920, 1080);
-        let _ = state.set_device_orientation(0);
-
-        // Lock landscape ignores vertical phone orientation.
-        let locked_land = state.set_mode(CameraOrientationMode::Landscape);
-        assert!(!locked_land.portrait);
-        assert!(!locked_land.crop_to_fill);
-
-        // Lock portrait forces 9:16 even when phone rotates to 90°.
-        let _ = state.set_device_orientation(90);
-        let locked_port = state.set_mode(CameraOrientationMode::Portrait);
-        assert!(locked_port.portrait);
-        assert!(locked_port.crop_to_fill);
-
-        // Rotating a 1920×1080 sideways source by 90° produces 1080×1920 portrait → no crop needed.
+        // Rotating a 1920×1080 stream by 90° yields 1080×1920 portrait → no crop needed.
         let rotated = state.rotate_clockwise();
         assert!(rotated.portrait);
         assert_eq!(rotated.rotation_degrees, 90);
         assert!(!rotated.crop_to_fill);
         assert_eq!(rotated.crop_rect, None);
 
+        // Switching back to Auto while rotated 90° still shows the full 1080×1920 portrait frame.
+        let auto_rotated = state.set_mode(CameraOrientationMode::Auto);
+        assert!(auto_rotated.portrait);
+        assert!(!auto_rotated.crop_to_fill);
+
+        // Resetting rotation returns Auto to full 16:9 landscape.
         let reset = state.reset_rotation();
         assert_eq!(reset.rotation_degrees, 0);
-        assert!(reset.crop_to_fill);
+        assert!(!reset.portrait);
+        assert!(!reset.crop_to_fill);
+
+        // Lock landscape stays 16:9.
+        let locked_land = state.set_mode(CameraOrientationMode::Landscape);
+        assert!(!locked_land.portrait);
+        assert!(!locked_land.crop_to_fill);
     }
 
     #[test]

@@ -720,14 +720,13 @@ public enum CameraStreamEvent: Decodable, Sendable, Equatable {
             self = .localStreamChanged(url: try container.decodeIfPresent(String.self, forKey: .url))
         case "orientation_changed":
             let degrees = try container.decode(Int64.self, forKey: .degrees)
-            let fallbackPortrait = (degrees == 0 || degrees == 180)
             let presentation = try container.decodeIfPresent(CameraPresentation.self, forKey: .presentation)
                 ?? CameraPresentation(
-                    portrait: fallbackPortrait,
+                    portrait: false,
                     rotationDegrees: 0,
-                    aspectWidth: fallbackPortrait ? 9 : 16,
-                    aspectHeight: fallbackPortrait ? 16 : 9,
-                    cropToFill: fallbackPortrait,
+                    aspectWidth: 16,
+                    aspectHeight: 9,
+                    cropToFill: false,
                     cropRect: nil,
                     deviceOrientation: UInt16(exactly: ((degrees % 360) + 360) % 360),
                     mode: .auto
