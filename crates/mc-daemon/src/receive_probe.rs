@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use crate::HelloRole;
 use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as CLIPBOARD_SERVICE,
     decode_message_center_clipboard, encode_message_center_clipboard,
@@ -42,10 +43,9 @@ use mc_proto::file_send::{
     FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
     TYPE_SEND_COMPLETE, TYPE_SEND_COMPLETE_RESPONSE, TYPE_SEND_REQUEST, TYPE_SEND_REQUEST_RESPONSE,
 };
-use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::hello::Hello;
 use mc_proto::kcp::{CONV, Command, Segment};
 use mc_proto::logical::{self, ConnectionRequest};
-use mc_proto::pb::Field;
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 use mc_transport::link::{Envelope, KIND_ENCRYPTED};
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -398,11 +398,8 @@ fn process_command<P: Pasteboard>(
                 }
             }
             let mut endpoint = Endpoint::new();
-            let hello = super::native_send::initiator_hello(
-                options.identity,
-                options.name,
-                &bundle.uid_hash_hex,
-            );
+            let hello =
+                HelloRole::Initiator.build(options.identity, options.name, &bundle.uid_hash_hex);
             match endpoint
                 .send_datagrams(&hello.to_bytes(), now)
                 .map_err(|e| e.to_string())
@@ -787,7 +784,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                     same_account,
                 });
             }
-            let response = response_hello(options.identity, options.name, account_hash);
+            let response = HelloRole::Responder.build(options.identity, options.name, account_hash);
             send(
                 socket,
                 from,
@@ -2682,38 +2679,6 @@ fn incoming_hello(datagram: &[u8], now: u32) -> Option<(Endpoint, Hello)> {
     Some((endpoint, request))
 }
 
-fn response_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
-    let now = super::now_millis();
-    Hello {
-        message_id: now & u64::from(u32::MAX),
-        role: 2,
-        body_field: 4,
-        sent_at_ms: now,
-        device: DeviceInfo {
-            device_id: identity.to_text(),
-            marker: 1,
-            account_hash: account_hash.to_owned(),
-            device_type: u64::from(mc_proto::discovery::TYPE_COMPUTER),
-            name: name.to_owned(),
-            app_version: super::VERSION.to_owned(),
-            extras: vec![
-                (9, Field::Varint(262_274)),
-                (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
-                (12, Field::Bytes(vec![0x08, 0x01])),
-                (13, Field::Varint(256)),
-            ],
-            ..DeviceInfo::default()
-        },
-        advert: Vec::new(),
-        extras: vec![
-            (3, Field::Varint(256)),
-            (6, Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
-            (6, Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
-            (7, Field::Bytes(Vec::new())),
-        ],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2721,6 +2686,7 @@ mod tests {
     use mc_identity::device_key::DeviceKey;
     use mc_proto::channel::PortResponse;
     use mc_proto::file_send::FileInfo;
+    use mc_proto::hello::DeviceInfo;
 
     #[test]
     fn answers_the_phone_initiated_hello_and_acks_its_sequence() {
@@ -2738,7 +2704,7 @@ mod tests {
         let (mut mac, decoded) = incoming_hello(&packet, 15).unwrap();
         assert_eq!(decoded, request);
         let identity = DidShort::parse("11223344").unwrap();
-        let answer = response_hello(identity, "Test Mac", "0000");
+        let answer = HelloRole::Responder.build(identity, "Test Mac", "0000");
         let answer = phone
             .receive(&mac.send(&answer.to_bytes(), 20).unwrap(), 25)
             .unwrap();
@@ -2798,7 +2764,9 @@ mod tests {
             phone_addr,
             mac_ep
                 .send_datagrams(
-                    &response_hello(identity, "MCL Native", "0000").to_bytes(),
+                    &HelloRole::Responder
+                        .build(identity, "MCL Native", "0000")
+                        .to_bytes(),
                     now,
                 )
                 .unwrap(),
@@ -3437,12 +3405,13 @@ mod tests {
             mac_addr,
             phone_ep
                 .send_datagrams(
-                    &response_hello(
-                        phone_bundle.parsed_did_short().unwrap(),
-                        "Xiaomi 16",
-                        &phone_bundle.uid_hash_hex,
-                    )
-                    .to_bytes(),
+                    &HelloRole::Responder
+                        .build(
+                            phone_bundle.parsed_did_short().unwrap(),
+                            "Xiaomi 16",
+                            &phone_bundle.uid_hash_hex,
+                        )
+                        .to_bytes(),
                     now,
                 )
                 .unwrap(),

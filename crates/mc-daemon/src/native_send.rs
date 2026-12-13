@@ -8,11 +8,12 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write as _};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::HelloRole;
 use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as SERVICE_CLIPBOARD,
     decode_message_center_clipboard, encode_message_center_clipboard,
@@ -42,9 +43,8 @@ use mc_proto::file_send::{
     FileInfo, FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
     TYPE_SEND_COMPLETE_RESPONSE, TYPE_SEND_REQUEST_RESPONSE,
 };
-use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::hello::Hello;
 use mc_proto::logical::{self, ConnectionRequest};
-use mc_proto::pb::Field;
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 use mc_transport::link::{Envelope, KIND_ENCRYPTED};
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -132,6 +132,14 @@ pub fn save_cached_peers(path: &Path, fresh: &[DiscoveredPeer]) -> io::Result<()
     Ok(())
 }
 
+fn peer_endpoint(peer: &mc_discovery::peer::PeerRecord, local: DidShort) -> Option<SocketAddr> {
+    if peer.did == local {
+        return None;
+    }
+    let port = peer.link_port().filter(|port| *port != 0)?;
+    Some(SocketAddr::from((peer.address()?, port)))
+}
+
 /// Discovers nearby Xiaomi / Lyra peers on `_lyra-mdns._udp`.
 pub fn discover_peers(
     self_did: DidShort,
@@ -141,7 +149,6 @@ pub fn discover_peers(
     let mut browser = Browser::new()?.with_interval(Duration::from_secs(1));
     let _ = browser.query_if_due();
     let deadline = Instant::now() + timeout;
-    let self_text = self_did.to_text();
 
     while Instant::now() < deadline {
         let _ = browser.query_if_due();
@@ -151,16 +158,10 @@ pub fn discover_peers(
 
     let mut peers = Vec::new();
     for peer in browser.peers().iter() {
+        let Some(endpoint) = peer_endpoint(peer, self_did) else {
+            continue;
+        };
         let did = peer.did.to_text();
-        if did.eq_ignore_ascii_case(&self_text) {
-            continue;
-        }
-        let Some(ip) = peer.address() else {
-            continue;
-        };
-        let Some(port) = peer.link_port().filter(|p| *p != 0) else {
-            continue;
-        };
         let name = peer.model_name().unwrap_or(&did).to_owned();
         let uid_hash_hex = peer.advert().map_or_else(
             || "0000".to_owned(),
@@ -175,8 +176,8 @@ pub fn discover_peers(
         peers.push(DiscoveredPeer {
             did,
             name,
-            ip: ip.to_string(),
-            port,
+            ip: endpoint.ip().to_string(),
+            port: endpoint.port(),
             uid_hash_hex,
             same_account,
         });
@@ -200,22 +201,15 @@ pub fn discover_peer(
     let _ = browser.query_if_due();
     let deadline = Instant::now() + timeout;
     let needle = filter.map(str::to_lowercase);
-    let self_text = self_did.to_text();
 
     while Instant::now() < deadline {
         let _ = browser.query_if_due();
         let _ = browser.poll()?;
         for peer in browser.peers().iter() {
+            let Some(endpoint) = peer_endpoint(peer, self_did) else {
+                continue;
+            };
             let did = peer.did.to_text();
-            if did.eq_ignore_ascii_case(&self_text) {
-                continue;
-            }
-            let Some(ip) = peer.address() else {
-                continue;
-            };
-            let Some(port) = peer.link_port().filter(|p| *p != 0) else {
-                continue;
-            };
             let display = peer.model_name().unwrap_or(&did).to_owned();
             if let Some(needle) = &needle {
                 let matches =
@@ -224,10 +218,7 @@ pub fn discover_peer(
                     continue;
                 }
             }
-            return Ok((
-                format!("{display} ({did})"),
-                SocketAddr::new(IpAddr::V4(ip), port),
-            ));
+            return Ok((format!("{display} ({did})"), endpoint));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -261,7 +252,7 @@ pub fn probe_peer_hello(
     let deadline = started + timeout;
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = local_uid_hash_hex.unwrap_or("0000");
-    let hello = initiator_hello(self_did, name, account_hash);
+    let hello = HelloRole::Initiator.build(self_did, name, account_hash);
     primary.send(&hello.to_bytes())?;
     let peer_hello = primary
         .wait_until(deadline, |msg| {
@@ -333,7 +324,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         .identity_bundle
         .as_ref()
         .map_or("0000", |b| b.uid_hash_hex.as_str());
-    let hello = initiator_hello(options.identity, &options.name, account_hash);
+    let hello = HelloRole::Initiator.build(options.identity, &options.name, account_hash);
     primary.send(&hello.to_bytes())?;
     println!(
         "-> hello to {} ({}, account {account_hash})",
@@ -877,7 +868,7 @@ fn open_mesh_initiator(
     deadline: Instant,
 ) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
-    let hello = initiator_hello(identity, name, &bundle.uid_hash_hex);
+    let hello = HelloRole::Initiator.build(identity, name, &bundle.uid_hash_hex);
     primary.send(&hello.to_bytes())?;
 
     let peer_hello = primary.wait_until(deadline, |msg| {
@@ -1518,7 +1509,7 @@ pub(crate) fn negotiate_service_channel(
 ) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
-    let hello = initiator_hello(identity, name, account_hash);
+    let hello = HelloRole::Initiator.build(identity, name, account_hash);
     primary.send(&hello.to_bytes())?;
 
     let peer_hello = primary.wait_until(deadline, |msg| {
@@ -1936,38 +1927,6 @@ impl ChannelClient {
             }
         }
         Err("timed out waiting for FileSendProtocol message".into())
-    }
-}
-
-pub(crate) fn initiator_hello(identity: DidShort, name: &str, account_hash: &str) -> Hello {
-    let now = super::now_millis();
-    Hello {
-        message_id: now & u64::from(u32::MAX),
-        role: 1,
-        body_field: 3,
-        sent_at_ms: now,
-        device: DeviceInfo {
-            device_id: identity.to_text(),
-            marker: 1,
-            account_hash: account_hash.to_owned(),
-            device_type: u64::from(TYPE_COMPUTER),
-            name: name.to_owned(),
-            app_version: super::VERSION.to_owned(),
-            extras: vec![
-                (9, Field::Varint(262_274)),
-                (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
-                (12, Field::Bytes(vec![0x08, 0x01])),
-                (13, Field::Varint(256)),
-            ],
-            ..DeviceInfo::default()
-        },
-        advert: Vec::new(),
-        extras: vec![
-            (3, Field::Varint(256)),
-            (6, Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
-            (6, Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
-            (7, Field::Bytes(Vec::new())),
-        ],
     }
 }
 
