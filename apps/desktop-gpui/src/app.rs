@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgb,
+    StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgba,
 };
 
 use crate::login::{self, LoginEvent, QrMatrix};
@@ -584,7 +584,7 @@ impl RootView {
                             .w(cell)
                             .h(cell)
                             .flex_shrink_0()
-                            .bg(rgb(if matrix.row(y)[x] { 0x000000 } else { 0xffffff }))
+                            .bg(rgba(if matrix.row(y)[x] { 0x000000 } else { 0xffffff }))
                     })
                     .collect();
                 div().flex().flex_row().children(row)
@@ -599,8 +599,8 @@ impl RootView {
 
         div()
             .size_full()
-            .bg(rgb(p.bg))
-            .text_color(rgb(p.text))
+            .bg(rgba(p.bg))
+            .text_color(rgba(p.text))
             .flex()
             .flex_col()
             .child(self.render_titlebar(p, cx))
@@ -616,7 +616,7 @@ impl RootView {
                         div()
                             .p(px(6.))
                             .rounded(px(8.))
-                            .bg(rgb(p.qr_card))
+                            .bg(rgba(p.layer_alt))
                             .flex()
                             .flex_col()
                             .children(rows)
@@ -630,7 +630,7 @@ impl RootView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(p.muted))
+                            .text_color(rgba(p.text_secondary))
                             .max_w(px(300.))
                             .child(tips.to_owned()),
                     )
@@ -653,7 +653,8 @@ impl RootView {
                     .child(ui::button(
                         "cancel-login",
                         "取消登录",
-                        &ui::secondary_button_style(p),
+                        ui::ButtonVariant::Standard,
+                        p,
                         cancel,
                     )),
             )
@@ -680,7 +681,7 @@ impl RootView {
             Status::Stopped => "接收服务未运行".to_owned(),
         };
         let action: (&'static str, u32) = if running {
-            ("停止", p.danger)
+            ("停止", p.critical)
         } else {
             ("启动", p.success)
         };
@@ -729,7 +730,7 @@ impl RootView {
             div()
                 .py(px(10.))
                 .text_xs()
-                .text_color(rgb(p.muted))
+                .text_color(rgba(p.text_secondary))
                 .child(if self.discovering {
                     "正在查找附近的小米设备…"
                 } else {
@@ -774,7 +775,7 @@ impl RootView {
             div()
                 .py(px(6.))
                 .text_xs()
-                .text_color(rgb(p.muted))
+                .text_color(rgba(p.text_secondary))
                 .child("本次启动暂无收发记录")
                 .into_any_element()
         } else {
@@ -1013,7 +1014,7 @@ impl RootView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(p.muted))
+                    .text_color(rgba(p.text_secondary))
                     .child("密码管理器与标记为敏感的内容不会被同步。"),
             )
             .child(div().flex_1())
@@ -1048,11 +1049,11 @@ impl RootView {
                             .w(px(64.))
                             .h(px(64.))
                             .rounded_full()
-                            .bg(rgb(p.accent))
+                            .bg(rgba(p.accent))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(p.accent_text))
+                            .text_color(rgba(p.on_accent))
                             .text_size(px(26.))
                             .child(initial),
                     )
@@ -1060,16 +1061,21 @@ impl RootView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(p.muted))
+                            .text_color(rgba(p.text_secondary))
                             .child("已登录 · 凭据与设备证书保存在本机"),
                     )
                     .child(div().flex_1())
-                    .child(div().flex().flex_row().child(ui::button(
-                        "sign-out",
-                        "退出登录",
-                        &ui::primary_button_style(p),
-                        sign_out,
-                    )))
+                    .child(div().flex().flex_row().child(
+                        // Signing out deletes the stored credentials, so it reads as a
+                        // destructive action.
+                        ui::button(
+                            "sign-out",
+                            "退出登录",
+                            ui::ButtonVariant::Critical,
+                            p,
+                            sign_out,
+                        ),
+                    ))
                     .into_any_element()
             }
             None => div()
@@ -1082,20 +1088,21 @@ impl RootView {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(p.text))
+                        .text_color(rgba(p.text))
                         .child("未登录小米账号"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(p.muted))
+                        .text_color(rgba(p.text_secondary))
                         .child("登录后可与同账号手机免确认互传，并同步跨设备剪贴板。"),
                 )
                 .child(div().flex_1())
                 .child(div().flex().flex_row().child(ui::button(
                     "login",
                     "扫码登录",
-                    &ui::primary_button_style(p),
+                    ui::ButtonVariant::Accent,
+                    p,
                     login,
                 )))
                 .into_any_element(),
@@ -1159,8 +1166,9 @@ impl RootView {
                     .child(ui::button_with(
                         "inbox-pick",
                         "更改…",
-                        &ui::secondary_button_style(p),
+                        ui::ButtonVariant::Standard,
                         ui::ButtonFill::Fit,
+                        p,
                         pick_inbox,
                     )),
             )
@@ -1176,7 +1184,8 @@ impl RootView {
             .child(div().flex().flex_row().child(ui::button(
                 "inbox-open",
                 "打开接收目录",
-                &ui::secondary_button_style(p),
+                ui::ButtonVariant::Standard,
+                p,
                 open_inbox,
             )))
             .into_any_element()
@@ -1197,7 +1206,7 @@ impl RootView {
             .px(px(12.))
             .py(px(8.))
             .border_t_1()
-            .border_color(rgb(p.border))
+            .border_color(rgba(p.divider))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -1286,17 +1295,19 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(p.bg))
-            .text_color(rgb(p.text))
+            .bg(rgba(p.bg))
+            .text_color(rgba(p.text))
             .child(self.render_titlebar(p, cx))
-            .child(div().h(px(1.)).w_full().bg(rgb(p.border)))
+            .child(div().h(px(1.)).w_full().bg(rgba(p.divider)))
             .child(
                 div()
                     .px(px(14.))
                     .pt(px(12.))
                     .child(self.render_header(p, cx)),
             )
-            .child(div().px(px(14.)).pt(px(12.)).child(ui::segmented(
+            // The Pivot sits directly under the header: its 48px height already
+            // carries the breathing room an extra top margin would double.
+            .child(div().px(px(14.)).child(ui::segmented(
                 selected,
                 match self.tab_previous {
                     Tab::Share => 0u8,

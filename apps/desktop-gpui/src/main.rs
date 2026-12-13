@@ -56,6 +56,15 @@ impl gpui::AssetSource for Icons {
             "icons/add-filled.svg" => include_bytes!("../assets/icons/add-filled.svg"),
             "icons/dismiss-regular.svg" => include_bytes!("../assets/icons/dismiss-regular.svg"),
             "icons/dismiss-filled.svg" => include_bytes!("../assets/icons/dismiss-filled.svg"),
+            "icons/phone-regular.svg" => include_bytes!("../assets/icons/phone-regular.svg"),
+            "icons/phone-filled.svg" => include_bytes!("../assets/icons/phone-filled.svg"),
+
+            "icons/arrow-upload-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-upload-regular.svg")
+            }
+            "icons/arrow-upload-filled.svg" => {
+                include_bytes!("../assets/icons/arrow-upload-filled.svg")
+            }
             _ => return Ok(None),
         };
         Ok(Some(std::borrow::Cow::Borrowed(bytes)))
