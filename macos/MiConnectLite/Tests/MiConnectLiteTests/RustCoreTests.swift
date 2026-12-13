@@ -649,4 +649,10 @@ func cameraStreamEventsAndReportsDecodeCleanly() throws {
         height: 1080,
         lenses: [PhoneLens(cameraId: 0, facing: "back", sizes: ["1920×1080"], maxFps: 30)]
     ))
+
+    let localStreamJson = Data(#"""
+    {"kind":"local_stream_changed","url":"http://127.0.0.1:51234/camera.ts"}
+    """#.utf8)
+    let localEvent = try JSONDecoder().decode(CameraStreamEvent.self, from: localStreamJson)
+    #expect(localEvent == .localStreamChanged(url: "http://127.0.0.1:51234/camera.ts"))
 }

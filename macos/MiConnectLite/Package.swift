@@ -68,7 +68,9 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreMediaIO"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("VideoToolbox"),
             ]
         ),
         .executableTarget(

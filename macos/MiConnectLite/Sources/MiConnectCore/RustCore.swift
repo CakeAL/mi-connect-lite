@@ -613,6 +613,7 @@ public struct PhoneLens: Decodable, Sendable, Equatable {
 public enum CameraStreamEvent: Decodable, Sendable, Equatable {
     case connecting
     case streaming(cameraId: UInt32, facing: String, width: UInt32, height: UInt32, lenses: [PhoneLens])
+    case localStreamChanged(url: String?)
     case orientationChanged(degrees: Int64)
     case stopped(reason: String)
     case error(message: String)
@@ -624,6 +625,7 @@ public enum CameraStreamEvent: Decodable, Sendable, Equatable {
         case width
         case height
         case lenses
+        case url
         case degrees
         case reason
         case message
@@ -643,6 +645,8 @@ public enum CameraStreamEvent: Decodable, Sendable, Equatable {
                 height: try container.decode(UInt32.self, forKey: .height),
                 lenses: try container.decodeIfPresent([PhoneLens].self, forKey: .lenses) ?? []
             )
+        case "local_stream_changed":
+            self = .localStreamChanged(url: try container.decodeIfPresent(String.self, forKey: .url))
         case "orientation_changed":
             self = .orientationChanged(degrees: try container.decode(Int64.self, forKey: .degrees))
         case "stopped":
@@ -1051,11 +1055,12 @@ public final class ManagedCameraSession: @unchecked Sendable {
 
     public init(
         options: MirrorStartOptions,
-        cameraId: UInt32,
+        cameraId: UInt32? = nil,
         onVideo: @escaping @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void,
         onState: @escaping @Sendable (CameraStreamEvent) -> Void
     ) throws {
         let optionsJson = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
+        let rawCameraId = cameraId ?? UInt32.max
         let box = CallbackBox(onVideo: onVideo, onState: onState)
         let boxPtr = Unmanaged.passRetained(box).toOpaque()
         var errPtr: UnsafeMutablePointer<CChar>?
@@ -1079,7 +1084,7 @@ public final class ManagedCameraSession: @unchecked Sendable {
         }
 
         let created = optionsJson.withCString { cStr in
-            mc_camera_start(cStr, cameraId, videoCallback, stateCallback, boxPtr, &errPtr)
+            mc_camera_start(cStr, rawCameraId, videoCallback, stateCallback, boxPtr, &errPtr)
         }
         if let errMsg = RustCore.decodeErrorEnvelope(errPtr) {
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
@@ -1102,6 +1107,14 @@ public final class ManagedCameraSession: @unchecked Sendable {
         lock.withLock {
             guard let handle else { return false }
             return mc_camera_switch_lens(handle, cameraId)
+        }
+    }
+
+    @discardableResult
+    public func setLocalStream(_ enabled: Bool) -> Bool {
+        lock.withLock {
+            guard let handle else { return false }
+            return mc_camera_set_local_stream(handle, enabled)
         }
     }
 

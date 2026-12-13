@@ -14,7 +14,6 @@ public struct PopoverRootView: View {
     @ObservedObject var appModel: AppModel
     @AppStorage(MirrorVolumePreference.key) private var desktopVolume = 0.0
     @State private var selectedTab: RootTab = .transfer
-    @State private var cameraDevice: String?
     @State private var isInlineDropTargeted = false
 
     public init(appModel: AppModel) {
@@ -262,18 +261,6 @@ public struct PopoverRootView: View {
                             }
                             if peer.sameAccount {
                                 deviceActions(for: peer)
-                                if cameraDevice == peer.did {
-                                    CameraCapabilitiesView(
-                                        options: MirrorStartOptions(
-                                            target: peer.socketAddress, deviceName: appModel.deviceName,
-                                            useAccount: appModel.useAccount
-                                        ),
-                                        onPreview: { lens in
-                                            appModel.openCamera(device: peer, cameraId: lens.cameraId)
-                                        }
-                                    )
-                                    .id(peer.socketAddress)
-                                }
                             }
                         }
                         .padding(8)
@@ -299,18 +286,18 @@ public struct PopoverRootView: View {
                 .miGlassControlButton(prominent: active)
                 .controlSize(.small)
             }
-            let expanded = cameraDevice == peer.did
+            let cameraActive = appModel.hasCamera(for: peer)
             Button {
-                cameraDevice = expanded ? nil : peer.did
+                appModel.openCamera(device: peer)
             } label: {
-                Text("手机相机")
+                Text(cameraActive ? "查看相机" : "手机相机")
                     .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)
             }
-            .miGlassControlButton(prominent: expanded)
+            .miGlassControlButton(prominent: cameraActive)
             .controlSize(.small)
-            .help("查看原生镜头参数，不开启摄像头")
+            .help("打开原生手机相机窗口，可切换镜头并嫁接到 OBS 虚拟摄像头")
         }
     }
 
