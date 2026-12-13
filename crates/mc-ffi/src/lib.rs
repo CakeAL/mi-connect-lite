@@ -1596,12 +1596,17 @@ mod capi {
                         unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
                     }
                 };
+                let lens = if camera_id == u32::MAX {
+                    mc_daemon::native_camera::Lens::Auto
+                } else {
+                    mc_daemon::native_camera::Lens::Id(camera_id)
+                };
                 let _ = mc_daemon::native_camera::run_stream(
                     options.identity,
                     &options.name,
                     options.peer,
                     &bundle,
-                    mc_daemon::native_camera::Lens::Id(camera_id),
+                    lens,
                     &stop_bg,
                     &cmd_rx,
                     video,
@@ -1645,6 +1650,24 @@ mod capi {
             .send(mc_daemon::native_camera::CameraSessionCommand::SwitchLens(
                 camera_id,
             ))
+            .is_ok()
+    }
+
+    /// Enables or disables the loopback HTTP MPEG-TS bridge (`127.0.0.1`) for OBS Media Source.
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_set_local_stream(
+        handle: *const McCameraHandle,
+        enabled: bool,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::SetLocalStream(enabled))
             .is_ok()
     }
 
@@ -2155,6 +2178,7 @@ mod tests {
         );
 
         assert!(!unsafe { mc_camera_switch_lens(std::ptr::null(), 0) });
+        assert!(!unsafe { mc_camera_set_local_stream(std::ptr::null(), true) });
         unsafe { mc_camera_stop(std::ptr::null_mut()) };
     }
 

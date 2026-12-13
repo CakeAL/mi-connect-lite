@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::audio::AudioAccessUnit;
-use crate::ts_demux::{MediaAccessUnit, TsDemuxer, VideoAccessUnit};
+use crate::ts_demux::{MediaAccessUnit, TsDemuxer, VideoAccessUnit, parse_rtp_packet};
 
 const READ_SLICE: Duration = Duration::from_millis(20);
 const USER_AGENT: &str = "stagefright/1.1 (Linux;Android 4.1)";
@@ -42,6 +42,9 @@ pub struct WfdConfig {
     /// Optional `(width, height)` cap advertised in `wfd_video_formats` so
     /// source-side hardware encoders match a pre-configured surface size.
     pub preferred_video_size: Option<(u32, u32)>,
+    /// When `true`, emits raw `MP2T` payload bytes via [`WfdEvent::TransportStream`]
+    /// for zero-transcode local loopback forwarding (for example, OBS Media Source).
+    pub emit_raw_ts: bool,
 }
 
 /// Events surfaced during WFD RTSP streaming.
@@ -63,6 +66,8 @@ pub enum WfdEvent {
     Video(VideoAccessUnit),
     /// Demuxed audio packet for the host audio output.
     Audio(AudioAccessUnit),
+    /// Raw MPEG-2 Transport Stream bytes unwrapped from RTP when `emit_raw_ts` is enabled.
+    TransportStream(Vec<u8>),
 }
 
 /// Errors returned by the WFD RTSP client.
@@ -351,6 +356,13 @@ pub fn run_wfd_client_with_refresh(
                         );
                     }
                     if channel == 0 {
+                        if config.emit_raw_ts {
+                            let ts = parse_rtp_packet(&payload)
+                                .map_or(payload.as_slice(), |rtp| rtp.payload);
+                            if !ts.is_empty() {
+                                on_event(WfdEvent::TransportStream(ts.to_vec()));
+                            }
+                        }
                         emit_media(
                             demux.push_media_packet(&payload),
                             &mut first_frame_logged,
@@ -556,6 +568,13 @@ pub fn run_wfd_client_with_refresh(
                             "<- WFD UDP packet from {from} len={len} head={:02x?}",
                             &udp_buf[..head_len]
                         );
+                    }
+                    if config.emit_raw_ts {
+                        let pkt = &udp_buf[..len];
+                        let ts = parse_rtp_packet(pkt).map_or(pkt, |rtp| rtp.payload);
+                        if !ts.is_empty() {
+                            on_event(WfdEvent::TransportStream(ts.to_vec()));
+                        }
                     }
                     emit_media(
                         demux.push_media_packet(&udp_buf[..len]),
@@ -1093,6 +1112,7 @@ mod tests {
                 prefer_tcp_interleaved: true,
                 auth_key: None,
                 preferred_video_size: None,
+                emit_raw_ts: false,
             },
             &stop,
             &AtomicBool::new(true),
@@ -1335,6 +1355,7 @@ mod tests {
                 prefer_tcp_interleaved: true,
                 auth_key: None,
                 preferred_video_size: None,
+                emit_raw_ts: false,
             },
             &stop,
             |ev| {

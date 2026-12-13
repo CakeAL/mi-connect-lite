@@ -11,7 +11,8 @@ use mc_transport::{endpoint::EndpointError, session::SessionError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -347,7 +348,7 @@ impl Camera {
             None,
             false,
         )?;
-        let cam = Self {
+        let mut cam = Self {
             inbox: VecDeque::new(),
             notifications: VecDeque::new(),
             remote: hello.device.device_id,
@@ -359,7 +360,11 @@ impl Camera {
             id: 0,
             lens: None,
         };
-        std::thread::sleep(Duration::from_millis(100));
+        let settle = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < settle {
+            cam.pump()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(cam)
     }
 
@@ -548,6 +553,163 @@ impl Drop for Camera {
     }
 }
 
+const TS_PACKET_LEN: usize = 188;
+const TS_SYNC_BYTE: u8 = 0x47;
+const MAX_LOCAL_TS_CLIENTS: usize = 4;
+
+struct LocalTsState {
+    clients: Vec<TcpStream>,
+    pat_packet: Option<[u8; TS_PACKET_LEN]>,
+    pmt_pid: Option<u16>,
+    pmt_packet: Option<[u8; TS_PACKET_LEN]>,
+}
+
+/// Loopback-only HTTP MPEG-2 TS fan-out server (`http://127.0.0.1:<port>/camera.ts`)
+/// for OBS Studio Media Source and other local consumers without transcoding.
+struct LocalTsBroadcaster {
+    url: String,
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<LocalTsState>>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl LocalTsBroadcaster {
+    fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let url = format!("http://127.0.0.1:{port}/camera.ts");
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(LocalTsState {
+            clients: Vec::new(),
+            pat_packet: None,
+            pmt_pid: None,
+            pmt_packet: None,
+        }));
+        let stop_bg = Arc::clone(&stop);
+        let state_bg = Arc::clone(&state);
+        let accept_thread = std::thread::Builder::new()
+            .name("mcl-camera-ts-http".to_owned())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
+                            let mut req = [0_u8; 1024];
+                            let _ = stream.read(&mut req);
+                            let header = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                            if stream.write_all(header).is_err() {
+                                continue;
+                            }
+                            if let Ok(mut guard) = state_bg.lock() {
+                                if let Some(pat) = guard.pat_packet {
+                                    let _ = stream.write_all(&pat);
+                                }
+                                if let Some(pmt) = guard.pmt_packet {
+                                    let _ = stream.write_all(&pmt);
+                                }
+                                if guard.clients.len() >= MAX_LOCAL_TS_CLIENTS {
+                                    guard.clients.remove(0);
+                                }
+                                guard.clients.push(stream);
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            url,
+            stop,
+            state,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn push_ts(&self, bytes: &[u8]) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        Self::cache_psi_packets(&mut guard, bytes);
+        guard
+            .clients
+            .retain_mut(|client| client.write_all(bytes).is_ok());
+    }
+
+    fn cache_psi_packets(state: &mut LocalTsState, bytes: &[u8]) {
+        for chunk in bytes.chunks_exact(TS_PACKET_LEN) {
+            if chunk[0] != TS_SYNC_BYTE {
+                continue;
+            }
+            let pid = (u16::from(chunk[1] & 0x1f) << 8) | u16::from(chunk[2]);
+            let pusi = (chunk[1] & 0x40) != 0;
+            if pid == 0x0000 && pusi {
+                let mut pkt = [0_u8; TS_PACKET_LEN];
+                pkt.copy_from_slice(chunk);
+                state.pat_packet = Some(pkt);
+                if let Some(pmt_pid) = parse_pat_pmt_pid(chunk) {
+                    state.pmt_pid = Some(pmt_pid);
+                }
+            } else if state.pmt_pid == Some(pid) && pusi {
+                let mut pkt = [0_u8; TS_PACKET_LEN];
+                pkt.copy_from_slice(chunk);
+                state.pmt_packet = Some(pkt);
+            }
+        }
+    }
+}
+
+impl Drop for LocalTsBroadcaster {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.clients.clear();
+        }
+    }
+}
+
+fn parse_pat_pmt_pid(pkt: &[u8]) -> Option<u16> {
+    let afc = (pkt[3] >> 4) & 0x03;
+    let mut offset = 4_usize;
+    if afc == 2 || afc == 3 {
+        let adap_len = usize::from(*pkt.get(offset)?);
+        offset = offset.checked_add(1 + adap_len)?;
+    }
+    if afc == 0 || afc == 2 || offset >= pkt.len() {
+        return None;
+    }
+    let payload = &pkt[offset..];
+    let pointer = usize::from(*payload.first()?);
+    let sec = payload.get(1 + pointer..)?;
+    if *sec.first()? != 0x00 || sec.len() < 12 {
+        return None;
+    }
+    let section_len = usize::from(u16::from_be_bytes([sec[1] & 0x0f, sec[2]]));
+    let entries_end = (3 + section_len).saturating_sub(4).min(sec.len());
+    let mut pos = 8_usize;
+    while pos + 4 <= entries_end {
+        let program_num = u16::from_be_bytes([sec[pos], sec[pos + 1]]);
+        let pid = u16::from_be_bytes([sec[pos + 2] & 0x1f, sec[pos + 3]]);
+        if program_num != 0 {
+            return Some(pid);
+        }
+        pos += 4;
+    }
+    None
+}
+
 struct ActiveWfd {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -555,7 +717,11 @@ struct ActiveWfd {
 }
 
 impl ActiveWfd {
-    fn spawn<F>(endpoint: StreamEndpoint, mut on_video: F) -> Self
+    fn spawn<F>(
+        endpoint: StreamEndpoint,
+        ts_sink: Option<Arc<Mutex<Option<LocalTsBroadcaster>>>>,
+        mut on_video: F,
+    ) -> Self
     where
         F: FnMut(VideoAccessUnit) + Send + 'static,
     {
@@ -563,6 +729,7 @@ impl ActiveWfd {
         let done = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let done_bg = Arc::clone(&done);
+        let emit_raw_ts = ts_sink.is_some();
         let handle = std::thread::Builder::new()
             .name("mcl-camera-wfd".to_owned())
             .spawn(move || {
@@ -572,11 +739,19 @@ impl ActiveWfd {
                     prefer_tcp_interleaved: true,
                     auth_key: None,
                     preferred_video_size: Some((endpoint.width, endpoint.height)),
+                    emit_raw_ts,
                 };
-                if let Err(err) = run_wfd_client(&cfg, &stop_bg, |ev| {
-                    if let WfdEvent::Video(au) = ev {
-                        on_video(au);
+                if let Err(err) = run_wfd_client(&cfg, &stop_bg, |ev| match ev {
+                    WfdEvent::Video(au) => on_video(au),
+                    WfdEvent::TransportStream(bytes) => {
+                        if let Some(sink) = &ts_sink
+                            && let Ok(guard) = sink.lock()
+                            && let Some(broadcaster) = guard.as_ref()
+                        {
+                            broadcaster.push_ts(&bytes);
+                        }
                     }
+                    _ => {}
                 }) {
                     eprintln!("<- camera WFD stopped with error: {err}");
                 }
@@ -678,6 +853,8 @@ pub fn capabilities(options: &crate::native_mirror::MirrorOptions) -> Result<Vec
 /// A lens selected by the CLI or by a device-specific camera picker.
 #[derive(Debug, Clone, Copy)]
 pub enum Lens<'a> {
+    /// Automatically choose the front lens when available, otherwise the first lens.
+    Auto,
     /// Facing reported by the phone.
     Facing(&'a str),
     /// Numeric camera ID from the latest capability list.
@@ -689,6 +866,8 @@ pub enum Lens<'a> {
 pub enum CameraSessionCommand {
     /// Switch to another advertised numeric camera ID on the same phone.
     SwitchLens(u32),
+    /// Enable or disable the local loopback HTTP MPEG-TS bridge (`127.0.0.1`) for OBS Media Source.
+    SetLocalStream(bool),
     /// Stop streaming, close the lens, and release camera hardware.
     Stop,
 }
@@ -711,6 +890,11 @@ pub enum CameraStreamEvent {
         height: u32,
         /// Full lens list advertised by the phone for in-window lens switching.
         lenses: Vec<Value>,
+    },
+    /// Local loopback HTTP MPEG-TS bridge was started or stopped.
+    LocalStreamChanged {
+        /// Loopback URL (`http://127.0.0.1:<port>/camera.ts`) when active, or `None` when disabled.
+        url: Option<String>,
     },
     /// Phone reported a device orientation callback in degrees.
     OrientationChanged {
@@ -795,6 +979,7 @@ where
         .clone();
 
     let video_cb = Arc::new(Mutex::new(on_video));
+    let ts_sink: Arc<Mutex<Option<LocalTsBroadcaster>>> = Arc::new(Mutex::new(None));
     let mut active_wfd: Option<ActiveWfd> = None;
     let mut stop_reason = "已关闭手机相机".to_owned();
 
@@ -809,11 +994,15 @@ where
         )?;
         let endpoint = cam.configure(&active_spec, peer.ip(), &mut hw)?;
         let cb = Arc::clone(&video_cb);
-        active_wfd = Some(ActiveWfd::spawn(endpoint, move |au| {
-            if let Ok(mut guard) = cb.lock() {
-                guard(au);
-            }
-        }));
+        active_wfd = Some(ActiveWfd::spawn(
+            endpoint,
+            Some(Arc::clone(&ts_sink)),
+            move |au| {
+                if let Ok(mut guard) = cb.lock() {
+                    guard(au);
+                }
+            },
+        ));
         on_event(CameraStreamEvent::Streaming {
             camera_id: active_spec.camera_id,
             facing: active_spec.facing.clone(),
@@ -848,15 +1037,46 @@ where
             }
 
             let mut switch_target = None;
+            let mut local_stream_toggle = None;
             let mut stop_requested = false;
             while let Ok(cmd) = commands.try_recv() {
                 match cmd {
                     CameraSessionCommand::Stop => stop_requested = true,
                     CameraSessionCommand::SwitchLens(id) => switch_target = Some(id),
+                    CameraSessionCommand::SetLocalStream(enable) => {
+                        local_stream_toggle = Some(enable);
+                    }
                 }
             }
             if stop_requested {
                 break;
+            }
+            if let Some(enable) = local_stream_toggle
+                && let Ok(mut guard) = ts_sink.lock()
+            {
+                if enable {
+                    if let Some(existing) = guard.as_ref() {
+                        on_event(CameraStreamEvent::LocalStreamChanged {
+                            url: Some(existing.url().to_owned()),
+                        });
+                    } else {
+                        match LocalTsBroadcaster::start() {
+                            Ok(broadcaster) => {
+                                let url = broadcaster.url().to_owned();
+                                *guard = Some(broadcaster);
+                                on_event(CameraStreamEvent::LocalStreamChanged { url: Some(url) });
+                            }
+                            Err(err) => {
+                                on_event(CameraStreamEvent::Error {
+                                    message: format!("无法启动本地 OBS 流服务：{err}"),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    *guard = None;
+                    on_event(CameraStreamEvent::LocalStreamChanged { url: None });
+                }
             }
             if let Some(target_id) = switch_target
                 && target_id != active_spec.camera_id
@@ -869,11 +1089,15 @@ where
                 cam.open(&hw_id, next_spec.camera_id, &mut hw)?;
                 let next_endpoint = cam.configure(&next_spec, peer.ip(), &mut hw)?;
                 let cb = Arc::clone(&video_cb);
-                active_wfd = Some(ActiveWfd::spawn(next_endpoint, move |au| {
-                    if let Ok(mut guard) = cb.lock() {
-                        guard(au);
-                    }
-                }));
+                active_wfd = Some(ActiveWfd::spawn(
+                    next_endpoint,
+                    Some(Arc::clone(&ts_sink)),
+                    move |au| {
+                        if let Ok(mut guard) = cb.lock() {
+                            guard(au);
+                        }
+                    },
+                ));
                 active_spec = next_spec;
                 on_event(CameraStreamEvent::Streaming {
                     camera_id: active_spec.camera_id,
@@ -891,6 +1115,9 @@ where
 
     if let Some(mut wfd) = active_wfd.take() {
         wfd.stop_and_join();
+    }
+    if let Ok(mut guard) = ts_sink.lock() {
+        *guard = None;
     }
     let closed = cam.close();
     drop(cam);
@@ -914,10 +1141,14 @@ where
 }
 
 fn find_lens<'a>(specs: &'a [LensSpec], selected: &Lens<'_>) -> Option<&'a LensSpec> {
-    specs.iter().find(|c| match selected {
-        Lens::Facing(facing) => c.facing == *facing,
-        Lens::Id(id) => c.camera_id == *id,
-    })
+    match selected {
+        Lens::Auto => specs
+            .iter()
+            .find(|c| c.facing == "front")
+            .or_else(|| specs.first()),
+        Lens::Facing(facing) => specs.iter().find(|c| c.facing == *facing),
+        Lens::Id(id) => specs.iter().find(|c| c.camera_id == *id),
+    }
 }
 
 /// Query camera versions and capabilities or test a lens through the native
@@ -999,7 +1230,7 @@ pub fn probe(
                 associate_and_open(&mut hw, &mut cam, identity, &info, &id, spec.camera_id)?;
             let endpoint = cam.configure(&spec, peer.ip(), &mut hw)?;
             let (frame_tx, frame_rx) = mpsc::channel::<VideoCodec>();
-            let mut wfd = ActiveWfd::spawn(endpoint, move |au| {
+            let mut wfd = ActiveWfd::spawn(endpoint, None, move |au| {
                 let _ = frame_tx.send(au.codec);
             });
             let deadline = Instant::now() + Duration::from_secs(6);
@@ -1108,6 +1339,69 @@ mod tests {
             vec![json!({"cameraId":7,"facing":"front","sizes":["1280×720"],"maxFps":30})]
         );
         assert!(lens_list(&[]).is_err());
+    }
+
+    #[test]
+    fn auto_lens_prefers_front_then_falls_back_to_first() {
+        let back = LensSpec {
+            camera_id: 0,
+            facing: "back".to_owned(),
+            orientation: 90,
+            sizes: vec![(1920, 1080)],
+            max_fps: Some(30),
+        };
+        let front = LensSpec {
+            camera_id: 1,
+            facing: "front".to_owned(),
+            orientation: 270,
+            sizes: vec![(1920, 1080)],
+            max_fps: Some(30),
+        };
+        assert_eq!(
+            find_lens(&[back.clone(), front], &Lens::Auto).map(|l| l.camera_id),
+            Some(1)
+        );
+        assert_eq!(
+            find_lens(&[back], &Lens::Auto).map(|l| l.camera_id),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn local_ts_broadcaster_serves_http_mp2t_on_loopback() {
+        let broadcaster = LocalTsBroadcaster::start().unwrap();
+        let addr = broadcaster
+            .url()
+            .strip_prefix("http://")
+            .and_then(|s| s.strip_suffix("/camera.ts"))
+            .unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"GET /camera.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+
+        let mut header_buf = [0_u8; 256];
+        let n = client.read(&mut header_buf).unwrap();
+        let head = String::from_utf8_lossy(&header_buf[..n]);
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "unexpected head: {head}"
+        );
+        assert!(head.contains("video/mp2t"));
+
+        let mut ts_pkt = [0_u8; TS_PACKET_LEN];
+        ts_pkt[0] = TS_SYNC_BYTE;
+        ts_pkt[1] = 0x41;
+        ts_pkt[2] = 0x00;
+        ts_pkt[3] = 0x10;
+        broadcaster.push_ts(&ts_pkt);
+
+        let mut payload = [0_u8; TS_PACKET_LEN];
+        client.read_exact(&mut payload).unwrap();
+        assert_eq!(payload, ts_pkt);
     }
 
     #[test]

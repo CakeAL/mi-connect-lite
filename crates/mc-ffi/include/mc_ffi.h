@@ -230,7 +230,8 @@ char *mc_camera_capabilities(const char *options_json);
 char *mc_camera_test_lens(const char *options_json, uint32_t camera_id);
 
 /**
- * Starts a live same-account native phone camera streaming session on `camera_id`.
+ * Starts a live same-account native phone camera streaming session on `camera_id`
+ * (pass `UINT32_MAX` to automatically choose the front lens or first available lens).
  * `video_cb` receives Annex-B H.264/HEVC access units; `state_cb` receives JSON
  * `CameraStreamEvent` updates. On failure returns NULL and writes `{"error": "..."}`
  * into `*out_error_json`.
@@ -245,6 +246,9 @@ McCameraHandle *mc_camera_start(
 
 /** Switches an active native camera stream to another advertised `camera_id`. */
 bool mc_camera_switch_lens(const McCameraHandle *handle, uint32_t camera_id);
+
+/** Enables or disables the loopback HTTP MPEG-TS stream (`127.0.0.1`) for OBS Media Source. */
+bool mc_camera_set_local_stream(const McCameraHandle *handle, bool enabled);
 
 /** Stops the native camera stream, releases phone camera hardware, and frees the handle. */
 void mc_camera_stop(McCameraHandle *handle);
