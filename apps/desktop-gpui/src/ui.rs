@@ -1027,6 +1027,212 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// A vector check mark, drawn as a stroked path.
+///
+/// The font glyph was too small, sat off-centre and carried the CJK font's
+/// weight, so it never matched Win11's check. This draws the two strokes
+/// directly, from the bounds the layout hands to `paint`.
+struct CheckGlyph {
+    /// Side of the square the glyph is drawn in.
+    size: f32,
+    /// Stroke colour.
+    colour: u32,
+}
+
+impl gpui::IntoElement for CheckGlyph {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for CheckGlyph {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        let side = px(self.size);
+        let layout = window.request_layout(
+            gpui::Style {
+                size: gpui::Size {
+                    width: side.into(),
+                    height: side.into(),
+                },
+                ..Default::default()
+            },
+            None,
+            cx,
+        );
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        _request_layout: &mut (),
+        _window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _request_layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+        let side = f32::from(bounds.size.width);
+        let origin = bounds.origin;
+        let at = |x: f32, y: f32| {
+            gpui::point(
+                gpui::px(f32::from(origin.x) + side * x),
+                gpui::px(f32::from(origin.y) + side * y),
+            )
+        };
+        // Win11 proportions: joint low-left, long stroke to the upper right.
+        let mut builder = gpui::PathBuilder::stroke(gpui::px(side * 0.11));
+        builder.move_to(at(0.20, 0.50));
+        builder.line_to(at(0.42, 0.72));
+        builder.line_to(at(0.82, 0.28));
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, rgb(self.colour));
+        }
+    }
+}
+
+/// A vector power glyph: an open ring with a stroke through the top.
+///
+/// The ⏻ character is full-width in CJK fonts, so its size and baseline
+/// differ from the version text beside it and the pair never lines up.
+struct PowerGlyph {
+    /// Side of the square the glyph is drawn in.
+    size: f32,
+    /// Stroke colour.
+    colour: u32,
+}
+
+impl gpui::IntoElement for PowerGlyph {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for PowerGlyph {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        let side = px(self.size);
+        let layout = window.request_layout(
+            gpui::Style {
+                size: gpui::Size {
+                    width: side.into(),
+                    height: side.into(),
+                },
+                ..Default::default()
+            },
+            None,
+            cx,
+        );
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        _request_layout: &mut (),
+        _window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _request_layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+        let side = f32::from(bounds.size.width);
+        let (cx0, cy0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+        let r = side * 0.34;
+        let center = gpui::point(gpui::px(cx0 + side / 2.0), gpui::px(cy0 + side * 0.58));
+        // Open ring: the arc stops short of the top so the stem can pass.
+        let mut ring = gpui::PathBuilder::stroke(gpui::px(side * 0.11));
+        ring.move_to(gpui::point(
+            gpui::px(f32::from(center.x) - r * 0.94),
+            gpui::px(f32::from(center.y) - r * 0.34),
+        ));
+        for step in 0..=32 {
+            let t = step as f32 / 32.0;
+            // Sweep from upper-left around the bottom to upper-right.
+            let angle = std::f32::consts::PI * (0.72 + 1.56 * t);
+            ring.line_to(gpui::point(
+                gpui::px(f32::from(center.x) + r * angle.cos()),
+                gpui::px(f32::from(center.y) + r * angle.sin()),
+            ));
+        }
+        if let Ok(path) = ring.build() {
+            window.paint_path(path, rgb(self.colour));
+        }
+        // The stem runs from above the ring down into its opening.
+        let mut stem = gpui::PathBuilder::stroke(gpui::px(side * 0.11));
+        stem.move_to(gpui::point(
+            gpui::px(f32::from(center.x)),
+            gpui::px(cy0 + side * 0.12),
+        ));
+        stem.line_to(gpui::point(
+            gpui::px(f32::from(center.x)),
+            gpui::px(f32::from(center.y) - r * 0.10),
+        ));
+        if let Ok(path) = stem.build() {
+            window.paint_path(path, rgb(self.colour));
+        }
+    }
+}
+
 /// A Win11 Fluent checkbox row: 4px-radius box, hairline outline when clear,
 /// accent fill with a drawn check when set, plus the label on one line.
 ///
@@ -1047,19 +1253,12 @@ pub fn check_row(
     } else {
         (0x0000_0000, p.border, p.accent_text)
     };
-    // gpui 0.2.2 has no rotation on elements (only PathBuilder, which needs a
-    // custom paint element), so the check is the font glyph — pinned to a
-    // fixed box and line height so it cannot drift with font metrics.
-    let check = div()
-        .w(px(12.))
-        .h(px(12.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(10.))
-        .line_height(px(12.))
-        .text_color(rgb(mark))
-        .child("✓");
+    // A stroked path, not a glyph: the ✓ character is too small, sits
+    // off-centre and takes the CJK font's weight, which never matched Win11.
+    let check = CheckGlyph {
+        size: 12.0,
+        colour: mark,
+    };
     div()
         .id(id)
         .flex()
@@ -1187,13 +1386,13 @@ pub fn status_bar(
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(p.surface_hover)))
                         .on_click(on_quit)
-                        .child(
-                            div()
-                                .text_xs()
-                                .line_height(px(16.))
-                                .text_color(rgb(p.muted))
-                                .child("⏻"),
-                        ),
+                        // ⏻ is a full-width CJK glyph: it renders at a
+                        // different size and baseline from the version text,
+                        // which is why the pair never lined up. Drawn instead.
+                        .child(PowerGlyph {
+                            size: 14.0,
+                            colour: p.muted,
+                        }),
                 ),
         )
         .into_any_element()
