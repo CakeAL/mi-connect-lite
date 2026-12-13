@@ -1671,6 +1671,60 @@ mod capi {
             .is_ok()
     }
 
+    /// Sets the framing orientation mode (`"auto"`, `"portrait"`, or `"landscape"`).
+    ///
+    /// # Safety
+    /// `handle` and `mode` must be null or valid pointers until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_set_orientation_mode(
+        handle: *const McCameraHandle,
+        mode: *const c_char,
+    ) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let Ok(mode_str) = (unsafe { read_c_str(mode, "mode") }) else {
+            return false;
+        };
+        let Some(parsed) = mc_core::camera::CameraOrientationMode::parse(mode_str) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::SetOrientationMode(parsed))
+            .is_ok()
+    }
+
+    /// Advances manual clockwise rotation by 90 degrees (`0 -> 90 -> 180 -> 270 -> 0`).
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_rotate_clockwise(handle: *const McCameraHandle) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::RotateClockwise)
+            .is_ok()
+    }
+
+    /// Resets manual rotation back to 0 degrees.
+    ///
+    /// # Safety
+    /// `handle` must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_camera_reset_rotation(handle: *const McCameraHandle) -> bool {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        handle
+            .commands
+            .send(mc_daemon::native_camera::CameraSessionCommand::ResetRotation)
+            .is_ok()
+    }
+
     /// Stops the native camera stream, releases phone camera hardware, and frees the handle.
     ///
     /// # Safety
@@ -2179,6 +2233,9 @@ mod tests {
 
         assert!(!unsafe { mc_camera_switch_lens(std::ptr::null(), 0) });
         assert!(!unsafe { mc_camera_set_local_stream(std::ptr::null(), true) });
+        assert!(!unsafe { mc_camera_set_orientation_mode(std::ptr::null(), std::ptr::null()) });
+        assert!(!unsafe { mc_camera_rotate_clockwise(std::ptr::null()) });
+        assert!(!unsafe { mc_camera_reset_rotation(std::ptr::null()) });
         unsafe { mc_camera_stop(std::ptr::null_mut()) };
     }
 
