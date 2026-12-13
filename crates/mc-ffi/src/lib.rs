@@ -21,7 +21,7 @@ use mc_daemon::native_send::{
     probe_peer_hello, save_cached_peers, send_files,
 };
 use mc_daemon::receive_probe::{
-    OfferMode, ReceiveOptions, ServiceCommand, run_with_stop_and_commands,
+    OfferMode, ReceiveOptions, ServiceCommand, notification_config_path, run_with_stop_and_commands,
 };
 use mc_identity::account::{AccountMaterial, StoredAccount};
 use mc_identity::cloud_cert::{
@@ -205,6 +205,12 @@ fn mask_id(value: &str) -> String {
     let head: String = chars.iter().take(2).collect();
     let tail: String = chars.iter().skip(chars.len() - 2).collect();
     format!("{head}****{tail}")
+}
+
+fn notification_config_path_value() -> Result<Value, String> {
+    let path = mc_core::notification::ensure_config_file(&notification_config_path())
+        .map_err(|e| e.to_string())?;
+    Ok(json!(path.display().to_string()))
 }
 
 fn account_status_value() -> Result<Value, String> {
@@ -995,11 +1001,12 @@ mod capi {
     use super::{
         McMirrorHandle, McServiceHandle, MirrorController, MirrorInputCommand,
         account_logout_value, account_status_value, cert_enroll_value, discover_peers_value,
-        map_command_type, map_mouse_action, map_touch_action, nudge_service_socket,
-        parse_mirror_options, probe_peer_value, qr_login_poll_value, qr_login_start_value,
-        run_json, send_files_value, service_connect_clipboard_value, service_poll_events_value,
-        service_push_clipboard_text_value, service_status_value, service_submit_trust_response,
-        service_update_trust_capability, start_service_inner, stop_outbound_clipboard, wrap_err,
+        map_command_type, map_mouse_action, map_touch_action, notification_config_path_value,
+        nudge_service_socket, parse_mirror_options, probe_peer_value, qr_login_poll_value,
+        qr_login_start_value, run_json, send_files_value, service_connect_clipboard_value,
+        service_poll_events_value, service_push_clipboard_text_value, service_status_value,
+        service_submit_trust_response, service_update_trust_capability, start_service_inner,
+        stop_outbound_clipboard, wrap_err,
     };
 
     /// Callback receiving Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access units.
@@ -1297,6 +1304,13 @@ mod capi {
         into_c_char(out)
     }
 
+    /// Ensures `~/.config/mcl/notification-apps.json` exists with the default common
+    /// apps list and returns its absolute path in a JSON envelope.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_notification_config_path() -> *mut c_char {
+        into_c_char(run_json(notification_config_path_value))
+    }
+
     /// Changes notification subscriptions without restarting other services.
     ///
     /// # Safety
@@ -1313,6 +1327,21 @@ mod capi {
                 super::ServiceCommand::SetNotificationSync { enabled },
             )
             .is_ok()
+        })
+    }
+
+    /// Reloads `~/.config/mcl/notification-apps.json` and updates active phone
+    /// notification subscriptions without restarting the service.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_reload_notification_config(
+        handle: *const McServiceHandle,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(handle, super::ServiceCommand::ReloadNotificationConfig).is_ok()
         })
     }
 
@@ -2397,6 +2426,7 @@ mod tests {
         assert!(!unsafe {
             mc_service_update_trust_capability(std::ptr::null(), std::ptr::null(), true)
         });
+        assert!(!unsafe { mc_service_reload_notification_config(std::ptr::null()) });
         assert!(!unsafe {
             mc_service_submit_trust_response(std::ptr::null(), 1, false, std::ptr::null(), 2)
         });
