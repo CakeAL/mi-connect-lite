@@ -29,6 +29,7 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
     #expect(status.running)
     #expect(status.listenPort > 0)
     #expect(service.eventSequence() >= 1)
+    #expect(service.setNotificationSync(false))
     try service.pushClipboardText("hello MiConnectLite")
 
     let events = try service.pollEvents()
@@ -673,4 +674,22 @@ func cameraStreamEventsAndReportsDecodeCleanly() throws {
             mode: .auto
         )
     ))
+}
+
+@Test
+func phoneNotificationAndMirrorRouting() throws {
+    let decoder = JSONDecoder()
+    let json = #"{"kind":"phone_notification_received","peer_did":"11223344","app_name":"微信","package_name":"com.tencent.mm","title":"Alice","content":"hello"}"#
+    let event = try decoder.decode(NativeEvent.self, from: Data(json.utf8))
+    guard case let .phoneNotification(peer, package, name, title, content) = event else {
+        Issue.record("通知事件未识别")
+        return
+    }
+    #expect(title == "Alice" && content == "hello")
+    let target = PhoneApplication(peerDid: peer, package: package, name: name)
+    let command = MirrorCommand(action: .application, application: target)
+    #expect(MirrorCommand(line: command.line) == command)
+    #expect(!command.line.contains("Alice") && !command.line.contains("hello"))
+    let status = #"{"kind":"notification_sync_state_changed","state":"active","subscribed_count":2,"message":""}"#
+    #expect(try decoder.decode(NativeEvent.self, from: Data(status.utf8)) == .notificationSyncState(state: "active", count: 2, message: ""))
 }

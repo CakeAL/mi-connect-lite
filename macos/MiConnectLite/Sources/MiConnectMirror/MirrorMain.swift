@@ -109,22 +109,20 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
 
         let windowController = MirrorWindowController(peerLabel: parsed.peerLabel, onClose: onSessionClosed)
         self.controller = windowController
-        var initialAction = MirrorAction.desktop
+        var initialCommand = MirrorCommand(action: .desktop)
         if let index = CommandLine.arguments.firstIndex(of: "--actions"),
            CommandLine.arguments.indices.contains(index + 1),
-           let raw = UInt8(CommandLine.arguments[index + 1]),
-           let action = MirrorAction(rawValue: raw) {
-            initialAction = action
-            FileHandle.standardInput.readabilityHandler = { [weak self] handle in
-                let bytes = handle.availableData
-                if bytes.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                Task { @MainActor in
-                    for action in bytes.compactMap(MirrorAction.init(rawValue:)) {
-                        self?.controller?.performDeviceAction(action)
+           let command = MirrorCommand(line: CommandLine.arguments[index + 1]) {
+            initialCommand = command
+            Task { [weak self] in
+                do {
+                    for try await line in FileHandle.standardInput.bytes.lines {
+                        if let command = MirrorCommand(line: line) {
+                            self?.controller?.perform(command)
+                        }
                     }
+                } catch {
+                    NSLog("投屏控制管道已断开")
                 }
             }
         }
@@ -133,7 +131,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 target: parsed.target,
                 deviceName: parsed.deviceName,
                 useAccount: parsed.useAccount
-            ), initialAction: initialAction
+            ), initialCommand: initialCommand
         )
     }
 

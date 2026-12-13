@@ -137,6 +137,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
     public let deviceName: String
     public let inboxDir: String
     public let autoAccept: Bool
+    public let notificationSync: Bool
     public let clipboardEnabled: Bool
     public let externalClipboard: Bool
     public let useAccount: Bool
@@ -146,6 +147,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         deviceName: String,
         inboxDir: String,
         autoAccept: Bool = true,
+        notificationSync: Bool = false,
         clipboardEnabled: Bool = true,
         externalClipboard: Bool = true,
         useAccount: Bool = true,
@@ -154,6 +156,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         self.deviceName = deviceName
         self.inboxDir = inboxDir
         self.autoAccept = autoAccept
+        self.notificationSync = notificationSync
         self.clipboardEnabled = clipboardEnabled
         self.externalClipboard = externalClipboard
         self.useAccount = useAccount
@@ -164,6 +167,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         case deviceName = "device_name"
         case inboxDir = "inbox_dir"
         case autoAccept = "auto_accept"
+        case notificationSync = "notification_sync"
         case clipboardEnabled = "clipboard_enabled"
         case externalClipboard = "external_clipboard"
         case useAccount = "use_account"
@@ -206,13 +210,18 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
     case meshSynced(peerDid: String)
     case fileReceived(streamId: Int32, path: String, filename: String, bytes: UInt64, sha256Hex: String)
     case fileReceiveFailed(streamId: Int32, error: String)
+    case phoneNotification(peerDid: String, package: String, appName: String, title: String, content: String)
+    case notificationSyncState(state: String, count: Int, message: String)
     case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
     case clipboardSent(sequence: UInt64, channel: String)
     case trustAuthRequest(requestId: UInt64, operation: String, peerDid: String, payloadHex: String)
     case unknown(kind: String)
 
     enum CodingKeys: String, CodingKey {
-        case kind
+        case kind, title, content, state, message
+        case package = "package_name"
+        case appName = "app_name"
+        case subscribedCount = "subscribed_count"
         case port
         case did
         case accountHash = "account_hash"
@@ -268,6 +277,20 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
             self = .fileReceiveFailed(
                 streamId: try container.decode(Int32.self, forKey: .streamId),
                 error: try container.decode(String.self, forKey: .error)
+            )
+        case "phone_notification_received":
+            self = .phoneNotification(
+                peerDid: try container.decode(String.self, forKey: .peerDid),
+                package: try container.decode(String.self, forKey: .package),
+                appName: try container.decode(String.self, forKey: .appName),
+                title: try container.decode(String.self, forKey: .title),
+                content: try container.decode(String.self, forKey: .content)
+            )
+        case "notification_sync_state_changed":
+            self = .notificationSyncState(
+                state: try container.decode(String.self, forKey: .state),
+                count: try container.decode(Int.self, forKey: .subscribedCount),
+                message: try container.decode(String.self, forKey: .message)
             )
         case "clipboard_received":
             let preview = try container.decode(String.self, forKey: .preview)
@@ -535,6 +558,13 @@ public final class ManagedNativeService: @unchecked Sendable {
             throw RustCoreError.remote("后台服务未运行")
         }
         return try RustCore.decodeResult(mc_service_disconnect_clipboard(ptr), as: ServiceStatus.self)
+    }
+
+    public func setNotificationSync(_ enabled: Bool) -> Bool {
+        lock.withLock {
+            guard let handle else { return false }
+            return mc_service_set_notification_sync(handle, enabled)
+        }
     }
 
     public func pushClipboardText(_ text: String) throws {
