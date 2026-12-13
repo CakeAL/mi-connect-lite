@@ -192,8 +192,11 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var loginItemNeedsApproval = false
     @Published public private(set) var loginItemError: String?
     @Published private var mirrors: [String: Process] = [:]
-    private var cameras: [String: Process] = [:]
+    @Published private var cameras: [String: Process] = [:]
     public var isMirrorOpen: Bool { !mirrors.isEmpty }
+    public func hasCamera(for peer: DiscoveredPeer) -> Bool {
+        cameras[peer.did]?.isRunning == true
+    }
 
     func hasMirror(for peer: DiscoveredPeer) -> Bool {
         mirrors[peer.did] != nil
@@ -899,27 +902,32 @@ public final class AppModel: ObservableObject {
         showBanner("已清除本地触控 ID 解锁绑定密钥", isError: false)
     }
 
-    public func openCamera(device: DiscoveredPeer, cameraId: UInt32) {
+    public func openCamera(device: DiscoveredPeer, cameraId: UInt32? = nil) {
         guard useAccount, device.sameAccount else {
             showBanner("手机相机需要同账号登录", isError: true)
             return
+        }
+        let key = device.did
+        if let existing = cameras[key], existing.isRunning {
+            if let app = NSRunningApplication(processIdentifier: existing.processIdentifier) {
+                app.activate(options: [.activateAllWindows])
+                return
+            }
+            existing.terminate()
+            cameras[key] = nil
         }
         guard let helperURL = resolveMirrorHelperURL() else {
             showBanner("未找到 MiConnectMirror 组件", isError: true)
             return
         }
-        let key = device.did
-        if let existing = cameras[key], existing.isRunning {
-            existing.terminate()
-            cameras[key] = nil
-        }
         let proc = Process()
         proc.executableURL = helperURL
+        let cameraArg = cameraId.map(String.init) ?? "auto"
         proc.arguments = [
             "--name", deviceName,
             "--label", device.name,
             "--target", device.socketAddress,
-            "--camera", String(cameraId),
+            "--camera", cameraArg,
         ]
         proc.terminationHandler = { [weak self] finished in
             Task { @MainActor [weak self] in

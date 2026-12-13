@@ -9,6 +9,7 @@ private struct MirrorLaunchArgs {
     let deviceName: String
     let peerLabel: String
     let useAccount: Bool
+    let launchCamera: Bool
     let cameraId: UInt32?
 
     static func parse(_ args: [String]) -> MirrorLaunchArgs {
@@ -16,6 +17,7 @@ private struct MirrorLaunchArgs {
         var deviceName = Host.current().localizedName ?? "MacBook"
         var peerLabel = "小米设备"
         var useAccount = true
+        var launchCamera = false
         var cameraId: UInt32?
 
         var idx = 1
@@ -31,7 +33,9 @@ private struct MirrorLaunchArgs {
                 peerLabel = args[idx + 1]
                 idx += 2
             case "--camera" where idx + 1 < args.count:
-                cameraId = UInt32(args[idx + 1])
+                launchCamera = true
+                let raw = args[idx + 1]
+                cameraId = raw == "auto" ? nil : UInt32(raw)
                 idx += 2
             case "--no-account":
                 useAccount = false
@@ -45,6 +49,7 @@ private struct MirrorLaunchArgs {
             deviceName: deviceName,
             peerLabel: peerLabel,
             useAccount: useAccount,
+            launchCamera: launchCamera,
             cameraId: cameraId
         )
     }
@@ -87,7 +92,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.terminate(nil)
             }
         }
-        if let cameraId = parsed.cameraId {
+        if parsed.launchCamera {
             installMainMenu(quitTitle: "退出手机相机")
             let camController = CameraWindowController(peerLabel: parsed.peerLabel, onClosed: onSessionClosed)
             self.cameraController = camController
@@ -97,7 +102,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                     deviceName: parsed.deviceName,
                     useAccount: parsed.useAccount
                 ),
-                cameraId: cameraId
+                cameraId: parsed.cameraId
             )
             return
         }

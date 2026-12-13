@@ -73,16 +73,23 @@ private final class CameraCanvasNSView: NSView {
 private final class CameraControlBarView: NSView {
     private let statusLabel = NSTextField(labelWithString: "正在连接手机相机…")
     private let lensStack = NSStackView()
+    private let obsButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private let mirrorButton: NSButton
     private let pinButton: NSButton
 
     var onSwitchLens: ((UInt32) -> Void)?
+    var onToggleObsDirect: (() -> Void)?
+    var onToggleObsLocalStream: (() -> Void)?
+    var onCopyLocalStreamURL: (() -> Void)?
+    var onOpenCameraExtensionSettings: (() -> Void)?
     var onToggleMirror: (() -> Void)?
     var onTogglePin: (() -> Void)?
 
     private var activeLensId: UInt32?
     private var lenses: [PhoneLens] = []
     private var switching = false
+    private var obsDirectActive = false
+    private var localStreamURL: String?
 
     override init(frame frameRect: NSRect) {
         mirrorButton = NSButton(
@@ -119,10 +126,15 @@ private final class CameraControlBarView: NSView {
         pinButton.target = self
         pinButton.action = #selector(handlePinTap)
 
+        obsButton.bezelStyle = .rounded
+        obsButton.controlSize = .small
+        obsButton.autoenablesItems = false
+        rebuildObsMenu()
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let row = NSStackView(views: [statusLabel, spacer, lensStack, mirrorButton, pinButton])
+        let row = NSStackView(views: [statusLabel, spacer, lensStack, obsButton, mirrorButton, pinButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 8
@@ -189,6 +201,82 @@ private final class CameraControlBarView: NSView {
         onSwitchLens?(targetId)
     }
 
+    func updateObsState(directActive: Bool, localStreamURL: String?) {
+        self.obsDirectActive = directActive
+        self.localStreamURL = localStreamURL
+        rebuildObsMenu()
+    }
+
+    private func rebuildObsMenu() {
+        let menu = NSMenu()
+        let title: String
+        if obsDirectActive && localStreamURL != nil {
+            title = "OBS · 双路"
+        } else if obsDirectActive {
+            title = "OBS · 直推"
+        } else if localStreamURL != nil {
+            title = "OBS · 本地流"
+        } else {
+            title = "OBS 虚拟相机"
+        }
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+
+        let directItem = NSMenuItem(
+            title: "直推到 OBS 虚拟摄像头（免开 OBS）",
+            action: #selector(handleObsDirectTap),
+            keyEquivalent: ""
+        )
+        directItem.target = self
+        directItem.state = obsDirectActive ? .on : .off
+        menu.addItem(directItem)
+
+        let localItem = NSMenuItem(
+            title: "本地流给 OBS 媒体源（MPEG-TS）",
+            action: #selector(handleObsLocalStreamTap),
+            keyEquivalent: ""
+        )
+        localItem.target = self
+        localItem.state = localStreamURL != nil ? .on : .off
+        menu.addItem(localItem)
+
+        if let url = localStreamURL {
+            let copyItem = NSMenuItem(
+                title: "复制本地流地址（\(url)）",
+                action: #selector(handleCopyLocalStreamTap),
+                keyEquivalent: ""
+            )
+            copyItem.target = self
+            menu.addItem(copyItem)
+        }
+
+        menu.addItem(.separator())
+        let settingsItem = NSMenuItem(
+            title: "打开系统「相机扩展」设置…",
+            action: #selector(handleOpenSettingsTap),
+            keyEquivalent: ""
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        obsButton.menu = menu
+    }
+
+    @objc private func handleObsDirectTap() {
+        onToggleObsDirect?()
+    }
+
+    @objc private func handleObsLocalStreamTap() {
+        onToggleObsLocalStream?()
+    }
+
+    @objc private func handleCopyLocalStreamTap() {
+        onCopyLocalStreamURL?()
+    }
+
+    @objc private func handleOpenSettingsTap() {
+        onOpenCameraExtensionSettings?()
+    }
+
     @objc private func handleMirrorTap() {
         onToggleMirror?()
     }
@@ -224,11 +312,14 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
     private let canvasView = CameraCanvasNSView(frame: .zero)
     private let controlBar = CameraControlBarView(frame: .zero)
     private let renderer: MirrorVideoRenderer
+    private let obsSink = ObsVirtualCameraSink()
     private let streamIDBox = CameraStreamIDBox()
 
     private var session: ManagedCameraSession?
-    private var activeLensId: UInt32 = 0
+    private var activeLensId: UInt32?
     private var lenses: [PhoneLens] = []
+    private var localStreamURL: String?
+    private var lastBaseStatus = "正在连接手机相机…"
     private var mirrored = false
     private var pinned = false
     private var closing = false
@@ -288,9 +379,27 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
             guard let self, let session = self.session else { return }
             self.controlBar.setStatus("正在切换镜头…")
             self.renderer.reset()
+            self.obsSink.resetDecoder()
             let nextID = self.streamIDBox.rotate()
             self.renderer.begin(streamID: nextID)
             session.switchLens(targetId)
+        }
+        controlBar.onToggleObsDirect = { [weak self] in
+            self?.toggleObsDirectSink()
+        }
+        controlBar.onToggleObsLocalStream = { [weak self] in
+            guard let self, let session = self.session else { return }
+            let enable = self.localStreamURL == nil
+            _ = session.setLocalStream(enable)
+        }
+        controlBar.onCopyLocalStreamURL = { [weak self] in
+            guard let self, let url = self.localStreamURL else { return }
+            self.copyLocalStreamURL(url)
+        }
+        controlBar.onOpenCameraExtensionSettings = {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
         }
         controlBar.onToggleMirror = { [weak self] in
             guard let self else { return }
@@ -306,7 +415,7 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    public func start(options: MirrorStartOptions, cameraId: UInt32) {
+    public func start(options: MirrorStartOptions, cameraId: UInt32? = nil) {
         activeLensId = cameraId
         let initialStream = streamIDBox.rotate()
         renderer.begin(streamID: initialStream)
@@ -314,6 +423,7 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
 
         let renderer = self.renderer
+        let obsSink = self.obsSink
         let idBox = self.streamIDBox
         do {
             session = try ManagedCameraSession(
@@ -327,6 +437,9 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
                         isKeyframe: isKeyframe,
                         streamID: idBox.current
                     )
+                    if obsSink.isRunning {
+                        obsSink.enqueue(annexB: data, codec: codec)
+                    }
                 },
                 onState: { [weak self] event in
                     Task { @MainActor [weak self] in
@@ -339,10 +452,46 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func toggleObsDirectSink() {
+        if obsSink.isRunning {
+            obsSink.stop()
+            controlBar.updateObsState(directActive: false, localStreamURL: localStreamURL)
+            refreshStatusSummary()
+            return
+        }
+        do {
+            try obsSink.start()
+            controlBar.updateObsState(directActive: true, localStreamURL: localStreamURL)
+            refreshStatusSummary()
+        } catch {
+            controlBar.updateObsState(directActive: false, localStreamURL: localStreamURL)
+            controlBar.setStatus(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func copyLocalStreamURL(_ url: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(url, forType: .string)
+        controlBar.setStatus("已复制 OBS 媒体源地址：\(url)")
+    }
+
+    private func refreshStatusSummary() {
+        var parts = [lastBaseStatus]
+        if obsSink.isRunning {
+            parts.append("OBS 虚拟相机直推中")
+        }
+        if let url = localStreamURL {
+            parts.append("本地流 \(url)")
+        }
+        controlBar.setStatus(parts.joined(separator: " · "))
+    }
+
     private func handleState(_ event: CameraStreamEvent) {
         switch event {
         case .connecting:
-            controlBar.setStatus("正在连接并授权手机相机…")
+            lastBaseStatus = "正在连接并授权手机相机…"
+            controlBar.setStatus(lastBaseStatus)
         case .streaming(let cameraId, let facing, let width, let height, let lenses):
             let lensChanged = activeLensId != cameraId || self.lenses.isEmpty
             activeLensId = cameraId
@@ -355,8 +504,17 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
             let title = lenses.first(where: { $0.cameraId == cameraId })?.title
                 ?? (facing == "front" ? "前置镜头" : "后置镜头")
             controlBar.updateLenses(lenses, activeId: cameraId, switching: false)
-            controlBar.setStatus("\(title) · \(width)×\(height)")
+            lastBaseStatus = "\(title) · \(width)×\(height)"
+            refreshStatusSummary()
             window.title = "手机相机 · \(peerLabel)（\(title)）"
+        case .localStreamChanged(let url):
+            localStreamURL = url
+            controlBar.updateObsState(directActive: obsSink.isRunning, localStreamURL: url)
+            if let url {
+                copyLocalStreamURL(url)
+            } else {
+                refreshStatusSummary()
+            }
         case .orientationChanged:
             break
         case .stopped(let reason):
@@ -374,6 +532,7 @@ public final class CameraWindowController: NSObject, NSWindowDelegate {
         closing = true
         let activeSession = session
         session = nil
+        obsSink.stop()
         renderer.reset()
         window.orderOut(nil)
         if let activeSession {
