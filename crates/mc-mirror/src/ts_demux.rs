@@ -179,18 +179,6 @@ impl TsDemuxer {
         Self::default()
     }
 
-    /// Feeds raw RTP payload (or raw TS bytes) into the demuxer and returns any
-    /// newly completed video access units.
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<VideoAccessUnit> {
-        self.push_media_bytes(bytes)
-            .into_iter()
-            .filter_map(|unit| match unit {
-                MediaAccessUnit::Video(video) => Some(video),
-                MediaAccessUnit::Audio(_) => None,
-            })
-            .collect()
-    }
-
     fn push_media_bytes(&mut self, bytes: &[u8]) -> Vec<MediaAccessUnit> {
         self.buffer.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -227,15 +215,6 @@ impl TsDemuxer {
         }
         self.buffer.drain(..consumed);
         out
-    }
-
-    /// Parses a complete RTP packet (or raw TS payload if non-RTP) and returns completed access units.
-    pub fn push_rtp_or_ts(&mut self, packet: &[u8]) -> Vec<VideoAccessUnit> {
-        if let Some(rtp) = parse_rtp_packet(packet) {
-            self.push_bytes(rtp.payload)
-        } else {
-            self.push_bytes(packet)
-        }
     }
 
     /// Parses an RTP packet or raw TS bytes and returns both video and audio units.
@@ -637,12 +616,14 @@ mod tests {
         stream.extend_from_slice(&vid1);
         stream.extend_from_slice(&vid2);
 
-        let units = demux.push_bytes(&stream);
-        assert_eq!(units.len(), 1);
-        assert_eq!(units[0].codec, VideoCodec::H264);
-        assert!(units[0].is_keyframe);
-        assert!(units[0].pts_90khz.is_some());
-        let nalus = split_annex_b_nalus(&units[0].annex_b);
+        let units = demux.push_media_packet(&stream);
+        let [MediaAccessUnit::Video(video)] = units.as_slice() else {
+            panic!("expected a single video unit");
+        };
+        assert_eq!(video.codec, VideoCodec::H264);
+        assert!(video.is_keyframe);
+        assert!(video.pts_90khz.is_some());
+        let nalus = split_annex_b_nalus(&video.annex_b);
         assert_eq!(nalus.len(), 3);
         assert_eq!(nalus[0][0] & 0x1f, 7);
         assert_eq!(nalus[2][0] & 0x1f, 5);
@@ -662,17 +643,17 @@ mod tests {
         );
         start[3] |= 15;
         let mut fragment = ts_packet(0x101, false, &[0x88; 184]);
-        assert_eq!(demux.push_bytes(&start), []);
-        assert_eq!(demux.push_bytes(&fragment), []);
-        assert_eq!(demux.push_bytes(&fragment), []);
+        assert_eq!(demux.push_media_packet(&start), []);
+        assert_eq!(demux.push_media_packet(&fragment), []);
+        assert_eq!(demux.push_media_packet(&fragment), []);
         assert_eq!(demux.pes_buf.len(), 368);
         assert!(!demux.take_video_gap());
         fragment[3] |= 2;
-        assert_eq!(demux.push_bytes(&fragment), []);
+        assert_eq!(demux.push_media_packet(&fragment), []);
         assert!(demux.take_video_gap());
         assert!(!demux.take_video_gap());
         start[3] = 0x13;
-        assert_eq!(demux.push_bytes(&start), []);
+        assert_eq!(demux.push_media_packet(&start), []);
         assert!(demux.flush().unwrap().is_keyframe);
     }
 
@@ -687,10 +668,12 @@ mod tests {
         let first = ts_packet(0x0101, true, &pes[..184]);
         let mut second = ts_packet(0x0101, false, &pes[184..]);
         second[3] |= 1;
-        assert_eq!(demux.push_bytes(&first), []);
-        let units = demux.push_bytes(&second);
-        assert_eq!(units.len(), 1);
-        assert_eq!(units[0].annex_b, annex_b);
+        assert_eq!(demux.push_media_packet(&first), []);
+        let units = demux.push_media_packet(&second);
+        let [MediaAccessUnit::Video(video)] = units.as_slice() else {
+            panic!("expected a single video unit");
+        };
+        assert_eq!(video.annex_b, annex_b);
         assert!(demux.flush().is_none());
     }
 
@@ -715,15 +698,15 @@ mod tests {
         ] {
             let mut demux = TsDemuxer::new();
             let pmt = build_pmt(0x1000, stream_type, 0x0110);
-            assert_eq!(demux.push_media_bytes(&pat), []);
-            assert_eq!(demux.push_media_bytes(&pmt), []);
+            assert_eq!(demux.push_media_packet(&pat), []);
+            assert_eq!(demux.push_media_packet(&pmt), []);
 
             let length = u8::try_from(8 + payload.len()).unwrap();
             let mut pes = vec![
                 0, 0, 1, stream_id, 0, length, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21,
             ];
             pes.extend_from_slice(payload);
-            let units = demux.push_media_bytes(&ts_packet(0x0110, true, &pes));
+            let units = demux.push_media_packet(&ts_packet(0x0110, true, &pes));
             let [MediaAccessUnit::Audio(audio)] = units.as_slice() else {
                 panic!("expected one audio unit, got {units:?}");
             };
