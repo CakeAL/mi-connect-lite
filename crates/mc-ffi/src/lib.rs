@@ -342,6 +342,64 @@ fn resolve_local_identity(
     Ok((did, bundle))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum PeerRequest {
+    Remembered {
+        existing: Vec<mc_core::peers::DiscoveredPeer>,
+        fresh: Vec<mc_core::peers::DiscoveredPeer>,
+        limit: Option<usize>,
+    },
+    Refresh {
+        snapshot: mc_core::peers::PeerSnapshot,
+        discovered: Vec<mc_core::peers::DiscoveredPeer>,
+        now: f64,
+        ttl: Option<f64>,
+    },
+    Plan {
+        mdns: Vec<mc_core::peers::DiscoveredPeer>,
+        hints: Vec<mc_ble::BleHint>,
+        cached: Vec<mc_core::peers::DiscoveredPeer>,
+        local_did: Option<String>,
+        local_hash: Option<String>,
+    },
+}
+
+fn peer_request_value(input: &str) -> Result<Value, String> {
+    use mc_core::peers::{plan_probes, remembered};
+    let request: PeerRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        PeerRequest::Remembered {
+            existing,
+            fresh,
+            limit,
+        } => serde_json::to_value(remembered(existing, fresh, limit)),
+        PeerRequest::Refresh {
+            mut snapshot,
+            discovered,
+            now,
+            ttl,
+        } => {
+            snapshot.refresh(discovered, now, ttl);
+            serde_json::to_value(snapshot)
+        }
+        PeerRequest::Plan {
+            mdns,
+            hints,
+            cached,
+            local_did,
+            local_hash,
+        } => serde_json::to_value(plan_probes(
+            &mdns,
+            hints,
+            &cached,
+            local_did.as_deref(),
+            local_hash.as_deref(),
+        )),
+    }
+    .map_err(|e| e.to_string())
+}
+
 fn discover_peers_value(timeout_ms: u32) -> Result<Value, String> {
     let (did, bundle) = resolve_local_identity(true)?;
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
@@ -1056,6 +1114,18 @@ mod capi {
     #[unsafe(no_mangle)]
     pub extern "C" fn mc_account_logout(remove_cert: bool) -> *mut c_char {
         into_c_char(run_json(|| account_logout_value(remove_cert)))
+    }
+
+    /// Applies shared discovery policy to a JSON request.
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_peer_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::peer_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
     }
 
     /// Decodes FC66 service bytes into a discovery hint. Invalid adverts return null.

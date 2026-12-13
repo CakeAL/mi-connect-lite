@@ -713,6 +713,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-core"
+version = "0.1.0"
+dependencies = [
+ "mc-ble",
+ "serde",
+]
+
+[[package]]
 name = "mc-daemon"
 version = "0.1.0"
 dependencies = [
@@ -720,6 +728,7 @@ dependencies = [
  "mc-ble",
  "mc-channel",
  "mc-clipboard",
+ "mc-core",
  "mc-discovery",
  "mc-express",
  "mc-identity",
@@ -761,6 +770,7 @@ name = "mc-ffi"
 version = "0.1.0"
 dependencies = [
  "mc-ble",
+ "mc-core",
  "mc-daemon",
  "mc-identity",
  "mc-mirror",

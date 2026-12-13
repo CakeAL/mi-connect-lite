@@ -52,29 +52,13 @@ public func mergeDiscoveredPeers(
     lastSeen: inout [String: Date],
     discovered: [DiscoveredPeer],
     now: Date = Date(),
-    ttl: TimeInterval = 1800
+    ttl: TimeInterval? = nil
 ) -> [DiscoveredPeer] {
-    var byDid: [String: DiscoveredPeer] = [:]
-    for peer in existing {
-        if let seen = lastSeen[peer.did], now.timeIntervalSince(seen) <= ttl {
-            byDid[peer.did] = peer
-        } else {
-            lastSeen.removeValue(forKey: peer.did)
-        }
-    }
-    for peer in discovered {
-        byDid[peer.did] = peer
-        lastSeen[peer.did] = now
-    }
-    return byDid.values.sorted { lhs, rhs in
-        if lhs.sameAccount != rhs.sameAccount {
-            return lhs.sameAccount && !rhs.sameAccount
-        }
-        if lhs.name != rhs.name {
-            return lhs.name < rhs.name
-        }
-        return lhs.did < rhs.did
-    }
+    guard let result = try? RustCore.refreshPeers(
+        snapshot: .init(peers: existing, lastSeen: lastSeen), discovered: discovered, now: now, ttl: ttl
+    ) else { return existing }
+    lastSeen = result.lastSeen
+    return result.peers
 }
 
 public enum RememberedPeerStore {
@@ -96,7 +80,7 @@ public enum RememberedPeerStore {
         else {
             return []
         }
-        return normalize(decoded)
+        return merge(existing: decoded, fresh: [])
     }
 
     public static func save(
@@ -104,7 +88,7 @@ public enum RememberedPeerStore {
         to defaults: UserDefaults = .standard,
         key: String = defaultKey
     ) {
-        let normalized = normalize(peers)
+        guard let normalized = try? RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil) else { return }
         guard let data = try? JSONEncoder().encode(normalized) else { return }
         defaults.set(data, forKey: key)
     }
@@ -115,11 +99,11 @@ public enum RememberedPeerStore {
         else {
             return []
         }
-        return normalize(decoded)
+        return merge(existing: decoded, fresh: [])
     }
 
     public static func saveFile(_ peers: [DiscoveredPeer], to url: URL = sharedCacheURL) {
-        let normalized = normalize(peers)
+        guard let normalized = try? RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil) else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(normalized) else { return }
@@ -150,23 +134,9 @@ public enum RememberedPeerStore {
     public static func merge(
         existing: [DiscoveredPeer],
         fresh: [DiscoveredPeer],
-        limit: Int = 8
+        limit: Int? = nil
     ) -> [DiscoveredPeer] {
-        normalize(fresh + existing, limit: limit)
-    }
-
-    private static func normalize(_ peers: [DiscoveredPeer], limit: Int = 8) -> [DiscoveredPeer] {
-        var seenDid = Set<String>()
-        var result: [DiscoveredPeer] = []
-        for peer in peers where !peer.did.isEmpty && !peer.ip.isEmpty && peer.port > 0 {
-            if seenDid.insert(peer.did).inserted {
-                result.append(peer)
-            }
-            if result.count >= limit {
-                break
-            }
-        }
-        return result
+        (try? RustCore.rememberedPeers(existing: existing, fresh: fresh, limit: limit)) ?? existing
     }
 }
 
@@ -494,36 +464,22 @@ public final class AppModel: ObservableObject {
 
             let (mdnsResult, bleHints) = await (mdnsTask, bleTask)
             let mdnsPeers = (try? mdnsResult.get()) ?? []
-            var seenAddresses = Set(mdnsPeers.map(\.socketAddress))
-            var probeTargets: [String] = []
-
-            let sortedBleHints = bleHints
-                .filter { hint in
-                    guard let localDid else { return true }
-                    return hint.did.caseInsensitiveCompare(localDid) != .orderedSame
+            let plan: RustCore.ProbePlan
+            do {
+                plan = try RustCore.probePlan(
+                    mdns: mdnsPeers, hints: bleHints, cached: fallbackCandidates,
+                    localDid: localDid, localHash: localHash
+                )
+            } catch {
+                await MainActor.run {
+                    self.isDiscovering = false
+                    self.showBanner("设备发现计划生成失败", isError: true)
                 }
-                .sorted { lhs, rhs in
-                    let lhsMatch = localHash.map { lhs.uidHashHex.caseInsensitiveCompare($0) == .orderedSame } ?? false
-                    let rhsMatch = localHash.map { rhs.uidHashHex.caseInsensitiveCompare($0) == .orderedSame } ?? false
-                    if lhsMatch != rhsMatch {
-                        return lhsMatch && !rhsMatch
-                    }
-                    return lhs.did < rhs.did
-                }
-
-            for hint in sortedBleHints where seenAddresses.insert(hint.socketAddress).inserted {
-                probeTargets.append(hint.socketAddress)
-            }
-
-            let mdnsDids = Set(mdnsPeers.map { $0.did.uppercased() })
-            for candidate in fallbackCandidates where !mdnsDids.contains(candidate.did.uppercased()) {
-                if seenAddresses.insert(candidate.socketAddress).inserted {
-                    probeTargets.append(candidate.socketAddress)
-                }
+                return
             }
 
             let probedPeers: [DiscoveredPeer] = await withTaskGroup(of: DiscoveredPeer?.self) { group in
-                for address in probeTargets {
+                for address in plan.targets {
                     group.addTask {
                         try? RustCore.probePeer(
                             address: address,
@@ -544,16 +500,11 @@ public final class AppModel: ObservableObject {
             let finalResult: Result<[DiscoveredPeer], Error>
             if case let .failure(error) = mdnsResult,
                probedPeers.isEmpty,
-               sortedBleHints.isEmpty,
-               fallbackCandidates.isEmpty
+               !plan.hasFallback
             {
                 finalResult = .failure(error)
             } else {
-                var byDid: [String: DiscoveredPeer] = [:]
-                for peer in mdnsPeers + probedPeers {
-                    byDid[peer.did.uppercased()] = peer
-                }
-                finalResult = .success(Array(byDid.values))
+                finalResult = .success(mdnsPeers + probedPeers)
             }
 
             await MainActor.run {

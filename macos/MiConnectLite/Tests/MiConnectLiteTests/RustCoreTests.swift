@@ -64,6 +64,21 @@ func expandsDroppedFilesAndSkipsHiddenEntries() throws {
 }
 
 @Test
+func rustProbePlanFiltersLocalAndDuplicateEndpoints() throws {
+    let hint = BleLyraHint(did: "ABCD0123", uidHashHex: "AB12", ip: "192.0.2.1", port: 8080, deviceType: 1)
+    let plan = try RustCore.probePlan(
+        mdns: [], hints: [hint, hint], cached: [], localDid: nil, localHash: "ab12"
+    )
+    #expect(plan.targets == ["192.0.2.1:8080"])
+    #expect(plan.hasFallback)
+    let local = try RustCore.probePlan(
+        mdns: [], hints: [hint], cached: [], localDid: "abcd0123", localHash: nil
+    )
+    #expect(local.targets.isEmpty)
+    #expect(!local.hasFallback)
+}
+
+@Test
 func mergeDiscoveredPeersKeepsRecentPeersAndPrunesExpired() {
     let now = Date()
     let stalePeer = DiscoveredPeer(
