@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgb,
+    StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgb,
 };
 
 use crate::login::{self, LoginEvent, QrMatrix};
@@ -172,7 +172,12 @@ pub struct RootView {
     discovering: bool,
     /// While files from Explorer are being dragged over the send box.
     drag_hover: bool,
+    /// Hover flags for Fluent fade transitions, keyed by element name.
+    hovered: std::cell::RefCell<std::collections::HashMap<String, ui::HoverFlag>>,
 
+    /// The tab that was selected before the current one; the Pivot
+    /// indicator slides from here to `tab`.
+    tab_previous: Tab,
     /// Bumped on every tab switch so the page transition replays.
     tab_epoch: usize,
     /// Whether the log drawer at the bottom is expanded.
@@ -224,6 +229,8 @@ impl RootView {
             pending_send_name: String::new(),
             discovering: false,
             drag_hover: false,
+            hovered: std::cell::RefCell::new(std::collections::HashMap::new()),
+            tab_previous: Tab::Share,
             tab_epoch: 0,
             log_open: false,
         };
@@ -739,12 +746,18 @@ impl RootView {
                         this.send_to(target.clone(), cx);
                     });
                     ui::peer_card(
-                        &peer.did,
-                        &peer.name,
-                        &format!("{}:{}", peer.ip, peer.port),
-                        peer.same_account,
-                        has_files && !busy,
+                        ui::PeerCardInfo {
+                            did: &peer.did,
+                            name: &peer.name,
+                            addr: &format!("{}:{}", peer.ip, peer.port),
+                            same_account: peer.same_account,
+                            enabled: has_files && !busy,
+                        },
                         p,
+                        (
+                            &self.hover_flag_by(&peer.did),
+                            self.on_hover_by(&peer.did, cx),
+                        ),
                         send,
                     )
                 })
@@ -802,14 +815,23 @@ impl RootView {
                 p,
             ))
             .child(peer_list)
-            .child(ui::section_header("发送文件", None, p))
+            .child(ui::section_header(
+                "发送文件",
+                // The pick action lives in the section header, where the macOS
+                // app keeps 选择文件… ; once files are staged it flips to 清除.
+                if has_files {
+                    Some(("清除", Box::new(clear_picked) as ui::SectionAction))
+                } else {
+                    Some(("选择文件…", Box::new(pick_files) as ui::SectionAction))
+                },
+                p,
+            ))
             .child(
-                // Native OLE drop target: gpui registers IDropTarget on the
-                // window and forwards Explorer drags here. `drag_hover` lights
-                // the box up with an accent border while a drag is in flight.
                 div()
                     .id("drop-target")
                     .w_full()
+                    // Drop only. Picking is the 选择文件… link in the section
+                    // header, so the box does not need to be a second target.
                     // Hover doubles as the drag-over signal: while Explorer drags
                     // across the panel the pointer is over this element, and
                     // gpui delivers no per-move event for external drags.
@@ -828,31 +850,6 @@ impl RootView {
                         }),
                     )
                     .child(ui::send_box(&picked, busy, self.drag_hover, p)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(ui::accent_button(
-                        "pick-files",
-                        "▤",
-                        "选择文件…",
-                        !busy,
-                        p,
-                        pick_files,
-                    ))
-                    .children(if has_files {
-                        vec![ui::hyperlink(
-                            SharedString::from("clear-picked"),
-                            "清除",
-                            p,
-                            clear_picked,
-                        )]
-                    } else {
-                        Vec::new()
-                    }),
             )
             .child(ui::section_header(
                 "传输记录",
@@ -873,6 +870,33 @@ impl RootView {
             }
             FILES_DONE.store(true, Ordering::SeqCst);
         });
+    }
+
+    /// Returns the hover flag for `key`, creating it on first use.
+    ///
+    /// `RefCell` so render methods, which only get `&self`, can register new
+    /// flags lazily instead of pre-declaring every key.
+    fn hover_flag_by(&self, key: &str) -> ui::HoverFlag {
+        self.hovered
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(ui::hover_flag)
+            .clone()
+    }
+
+    /// A listener that mirrors the pointer state into `key`'s hover flag.
+    fn on_hover_by(
+        &self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&bool, &mut Window, &mut gpui::App) + 'static {
+        let flag = self.hover_flag_by(key);
+        cx.listener(move |_, state: &bool, _window, cx| {
+            if flag.get() != *state {
+                flag.set(*state);
+                cx.notify();
+            }
+        })
     }
 
     /// Starts an outbound transfer right away.
@@ -1214,12 +1238,19 @@ impl Render for RootView {
             Tab::Settings => 3,
         };
         let on_select = cx.listener(|this, index: &u8, _window, cx| {
-            this.tab = match index {
+            let next = match index {
                 1 => Tab::Clipboard,
                 2 => Tab::Account,
                 3 => Tab::Settings,
                 _ => Tab::Share,
             };
+            if next != this.tab {
+                // Remember where the indicator slides from, and bump the
+                // epoch so the page fade restarts for the new tab.
+                this.tab_previous = this.tab;
+                this.tab = next;
+                this.tab_epoch = this.tab_epoch.wrapping_add(1);
+            }
             cx.notify();
         });
         let toggle_log = cx.listener(|this, _, _window, cx| {
@@ -1269,6 +1300,12 @@ impl Render for RootView {
             )
             .child(div().px(px(14.)).pt(px(12.)).child(ui::segmented(
                 selected,
+                match self.tab_previous {
+                    Tab::Share => 0u8,
+                    Tab::Clipboard => 1,
+                    Tab::Account => 2,
+                    Tab::Settings => 3,
+                },
                 p,
                 move |index, window, cx| on_select(&index, window, cx),
             )))
