@@ -49,6 +49,10 @@
 
 ### 原生相机验收记录
 
-2026-12-13 在 Xiaomi 16 上实测，同账号硬件查询返回前后镜头，命令服务支持 v1。两颗镜头均列出 1920×1080 和最高 30 fps。关联通知未收到成功回调，两个镜头的 `rpcCamera.open` 都返回 `-20006 no association`。用户观察到手机灵动岛在测试期间显示正在调用相机，测试结束后提示消失。仅凭提示无法确定具体触发步骤，也无法确认取流成功。尚未收到视频帧，未验证系统虚拟摄像头输出。
+2026-12-13 在 Xiaomi 16 上实测：
 
-硬件查询使用带序号的 REQUEST，关联与释放使用 MESSAGE。仅收到空 RESPONSE 不能确认关联。Rust 负责处理硬件回调、测试镜头和释放，macOS 按手机返回的镜头 ID 发起测试。CLI 可用 `mcl camera-probe --to <地址:端口>` 只读查询，显式添加 `--lens front` 或 `--lens back` 才会请求打开镜头。
+- **同账号设备在线同步与硬件关联**：通过 `00150323` Mesh 完成 `SyncFrame` 后，手机将本机标记为在线（`isRemoteDeviceOnline=true`）；`distributedHardware` 查询返回前后两颗镜头（均支持 `1920×1080`、最高 30 fps），`ASSOCIATE` 返回完成回调，`rpcCamera.open` 返回 `code=0`。
+- **反向 `cameraP2P` 通道与实时视频流**：手机在 `rpcCamera.configure` 阶段复用已有物理 KCP 连接反向发起 `com.milink.service:cameraP2P` 通道；本机通过 `MirrorPrimaryBridge` 承接并完成同账号认证与二级通道协商后，`configure` 返回 `ip`、WFD RTSP 端口（如 `8236`）与 `outputStreams`。WFD RTSP 按镜头能力对齐 `1920×1080` 协商后，前后两颗镜头均实测收到 1080p ~30fps HEVC 实时视频帧，并在结束时干净完成 `TEARDOWN`、`rpcCamera.close` 与 `RELEASE`（`releaseConfirmed=true`）。
+- **macOS 实时预览与未完成项**：macOS 客户端已通过 `mc_camera_start` / `mc_camera_switch_lens` / `mc_camera_stop` 接入独立相机预览窗口（复用 `MirrorVideoRenderer` 硬件解码，支持切镜头、镜像翻转、置顶与优雅释放），并在 Xiaomi 16 上实测拉起、编码出流与 `SIGTERM` 释放闭环。**镜头切换按钮的真机连续切换交互尚未现场点击验收，系统级虚拟摄像头（供会议软件选用）仍未实现。**
+
+硬件查询使用带序号的 REQUEST，关联与释放使用 MESSAGE。Rust 负责设备同步、硬件关联/释放、`cameraP2P` 承接、WFD RTSP 取流与镜头切换状态机；macOS 负责镜头列表、窗口渲染与交互。CLI 可用 `mcl camera-probe --to <地址:端口>` 只读查询，显式添加 `--lens front` 或 `--lens back` 会完整测试关联、收帧并释放。
