@@ -101,9 +101,7 @@ struct Camera {
 fn check_camera_result(method: &str, result: &Value) -> Result<()> {
     match result["code"].as_i64() {
         Some(0) => Ok(()),
-        Some(-20006) if method == "open" => {
-            Err("手机未建立相机硬件关联（-20006），镜头未打开。".into())
-        }
+        Some(-20006) if method == "open" => Err("相机服务未确认硬件关联（-20006）。".into()),
         Some(code) => Err(format!("手机拒绝相机 {method} 请求（{code}）").into()),
         None => Err(format!("相机 {method} 未返回状态码").into()),
     }
@@ -181,9 +179,18 @@ impl Camera {
     }
 
     fn call(&mut self, method: &str, params: &Value) -> Result<Value> {
+        self.send_rpc(method, params)?;
+        self.wait_reply(method)
+    }
+
+    fn send_rpc(&mut self, method: &str, params: &Value) -> Result<()> {
         self.id += 1;
         let msg = json!({"jsonrpc":"2.0","id":self.id,"method":format!("rpcCamera.{method}"),"params":params});
         self.channel.send_express(&serde_json::to_vec(&msg)?)?;
+        Ok(())
+    }
+
+    fn wait_reply(&mut self, method: &str) -> Result<Value> {
         let limit = if method == "open" { 30 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(limit);
         while Instant::now() < deadline {
@@ -209,17 +216,19 @@ impl Camera {
     }
 
     fn close(&mut self) -> Result<()> {
-        if let Some(lens) = self.lens {
+        if let Some(lens) = self.lens.take() {
             self.call("close", &json!([1, lens]))?;
-            self.lens = None;
         }
         Ok(())
     }
 
     fn open(&mut self, hw: &str, lens: u32) -> Result<()> {
         let cb = json!({"packageName":"com.milink.service","name":"cameraCommand","handleName":format!("CameraCallback@{}",crate::now_millis())});
-        self.call("open", &json!([1, lens, hw, 1, cb]))?;
+        self.send_rpc("open", &json!([1, lens, hw, 1, cb]))?;
+        // The phone can indicate camera use before the RPC result arrives.
+        // Track the close obligation even on timeout or rejection.
         self.lens = Some(lens);
+        self.wait_reply("open")?;
         Ok(())
     }
 }
@@ -350,16 +359,48 @@ pub fn probe(
         // SETDEFAULT is a one-way message. A missing callback is inconclusive;
         // only a successful, authenticated open followed by close passes the test.
         let association = hw.hardware(identity, ASSOCIATE, Some(&info))?;
-        let opened = cam.open(&id, index).and_then(|()| cam.close());
+        let opened = cam.open(&id, index);
+        let closed = cam.close();
         drop(cam);
         let released = hw.hardware(identity, RELEASE, Some(&info));
-        opened?;
-        let release = released?;
+        let release_confirmed = finish_test(opened, closed, released)?;
         report["testedCameraId"] = json!(index);
         report["associationConfirmed"] = json!(association == HardwareReply::Completed);
-        report["releaseConfirmed"] = json!(release == HardwareReply::Completed);
+        report["releaseConfirmed"] = json!(release_confirmed);
     }
     Ok(report)
+}
+
+fn finish_test(
+    opened: Result<()>,
+    closed: Result<()>,
+    released: Result<HardwareReply>,
+) -> Result<bool> {
+    let confirmed = matches!(released, Ok(HardwareReply::Completed));
+    let mut errors = Vec::new();
+    if let Err(error) = opened {
+        errors.push(error.to_string());
+    }
+    if let Err(error) = closed {
+        errors.push(format!("关闭未确认（{error}）。"));
+    }
+    if let Err(error) = released {
+        errors.push(format!("硬件释放失败（{error}）。"));
+    } else if !errors.is_empty() {
+        errors.push(
+            if confirmed {
+                "手机已确认硬件释放。"
+            } else {
+                "手机未确认硬件释放。"
+            }
+            .to_owned(),
+        );
+    }
+    if errors.is_empty() {
+        Ok(confirmed)
+    } else {
+        Err(errors.concat().into())
+    }
 }
 
 #[cfg(test)]
@@ -394,6 +435,24 @@ mod tests {
             assert_eq!(pb::varint(&command, 2), Some(action));
             assert_eq!(pb::bytes(&command, 7).is_some(), action != QUERY);
         }
+    }
+
+    #[test]
+    fn cleanup_status_survives_an_open_error() {
+        let opened = check_camera_result("open", &json!({"code": -20006}));
+        let error = finish_test(
+            opened,
+            Err("timeout".into()),
+            Ok(HardwareReply::Unconfirmed),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("-20006"));
+        assert!(!error.contains("镜头未打开"));
+        assert!(error.contains("关闭未确认"));
+        assert!(error.contains("未确认硬件释放"));
+        assert!(!finish_test(Ok(()), Ok(()), Ok(HardwareReply::Unconfirmed)).unwrap());
+        assert!(finish_test(Ok(()), Ok(()), Ok(HardwareReply::Completed)).unwrap());
     }
 
     #[test]
