@@ -184,7 +184,7 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        "native-mirror" => {
+        "native-mirror" | "camera-probe" => {
             if let Err(error) = native_mirror_command(args) {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
@@ -379,7 +379,7 @@ fn print_help() {
     println!("    kcp <hex>   decode a captured link datagram");
     println!("    pcap <file> summarise and decode a capture");
     println!(
-        "    native-serve [--dir PATH] [--did ID] [--name NAME] [--port N] [--peer IP] [--no-clipboard]"
+        "    native-serve [--dir PATH] [--did ID] [--name NAME] [--port N] [--peer IP] [--no-clipboard] [--notify] [--connect IP:PORT]"
     );
     println!(
         "                run the independent native Lyra receiver + clipboard bridge (no Xiaomi app needed)"
@@ -392,6 +392,8 @@ fn print_help() {
         "    native-clipboard [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]"
     );
     println!("                run independent native bidirectional clipboard sync with a peer");
+    println!("    camera-probe --to <did|name|ip:port> [--lens front|back] [--hardware <id>]");
+    println!("                query camera versions or briefly test an associated lens");
     println!("    native-mirror [--to <did|name|ip:port>] [--did ID] [--name NAME] [--seconds N]");
     println!("                run independent native PhoneMirror (LiveScreen) probe with a peer");
     println!("                run bidirectional native clipboard sync with a Lyra peer");
@@ -2137,6 +2139,7 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         auto_accept,
         clipboard,
         external_clipboard: false,
+        notification_sync: false,
         identity_bundle: None,
     })
 }
@@ -2178,7 +2181,14 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .map_or_else(|| config.receive_directory(), std::path::PathBuf::from);
     let auto_accept = !args.iter().any(|arg| arg == "--no-auto-accept");
     let clipboard = !args.iter().any(|arg| arg == "--no-clipboard");
-    receive_probe::run_with_options(&receive_probe::ReceiveOptions {
+    let notification_sync = args.iter().any(|arg| arg == "--notify");
+    if notification_sync && identity_bundle.is_none() {
+        return Err("通知同步需要先登录小米账号并签发证书".into());
+    }
+    let connect_peer = flag_value(args, "--connect")
+        .map(|raw| raw.parse::<std::net::SocketAddr>())
+        .transpose()?;
+    let options = receive_probe::ReceiveOptions {
         template: None,
         identity: did,
         name: &name,
@@ -2190,8 +2200,18 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         auto_accept,
         clipboard,
         external_clipboard: false,
+        notification_sync,
         identity_bundle,
-    })
+    };
+    if let Some(target) = connect_peer {
+        let stop = mc_daemon::install_signal_flag().map_err(std::io::Error::other)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(receive_probe::ServiceCommand::ConnectMesh(target));
+        receive_probe::run_with_stop_and_commands(&options, &stop, Some(&rx), None)?;
+        Ok(())
+    } else {
+        receive_probe::run_with_options(&options)
+    }
 }
 
 /// Resolves `--to <did|name|ip:port>` either directly or via `_lyra-mdns._udp` discovery.
@@ -2328,7 +2348,26 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         .map(|raw| raw.parse::<u64>())
         .transpose()?
         .map(Duration::from_secs);
+    let camera = args.first().is_some_and(|s| s == "camera-probe");
+    if camera && target.is_none() {
+        return Err("camera-probe requires --to".into());
+    }
     let peer = resolve_native_peer(identity, target.as_deref(), Duration::from_secs(5))?;
+    if camera {
+        let bundle = identity_bundle.as_ref().ok_or("需要同账号登录")?;
+        let result = mc_daemon::native_camera::probe(
+            identity,
+            &name,
+            peer,
+            bundle,
+            flag_value(args, "--hardware").as_deref(),
+            flag_value(args, "--lens")
+                .as_deref()
+                .map(mc_daemon::native_camera::Lens::Facing),
+        )?;
+        println!("camera capabilities: {result}");
+        return Ok(());
+    }
     let stop = mc_daemon::install_signal_flag().map_err(std::io::Error::other)?;
     println!("Connecting native mirror to {peer} (Ctrl-C to stop)...");
     native_mirror::run_mirror_blocking(

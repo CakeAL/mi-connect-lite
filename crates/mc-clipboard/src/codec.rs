@@ -4,6 +4,11 @@
 //! `BroadcastCodec::Decode`, `BroadcastCodec::DecodeShortText`, and
 //! `MimeMapper` table at `0x1d63b8`) and live `PublishToTopic` logs.
 
+use mc_proto::message_center::{
+    MODULE_ID_MESSAGE_CENTER as PROTO_MODULE_ID_MESSAGE_CENTER,
+    STATIC_TOPIC_ID_CLIPBOARD as PROTO_STATIC_TOPIC_ID_CLIPBOARD, decode_topics,
+    encode_dynamic_topic,
+};
 use mc_proto::pb::{self, Encoder, PbError};
 
 /// Lyra service name for cross-device clipboard channels.
@@ -365,35 +370,10 @@ impl ClipPacket {
 }
 
 /// `lyra-net-payload` module ID for `MessageCenter` topic broadcasts over `00150323`.
-pub const MODULE_ID_MESSAGE_CENTER: u8 = 1;
+pub const MODULE_ID_MESSAGE_CENTER: u8 = PROTO_MODULE_ID_MESSAGE_CENTER;
 
 /// Static topic ID assigned by `HyperOS` `lyra-msg-proto` to `topic.name:universalClipboard`.
-pub const STATIC_TOPIC_ID_CLIPBOARD: u8 = 2;
-
-const HEADER_TOPIC_ID: u8 = 0xff;
-const DYNAMIC_TOPIC_ID: u8 = 0xfe;
-const SYNC_FRAME_TYPE_MESSAGE_CENTER: u64 = 4;
-
-fn encode_topic_len(len: usize, out: &mut Vec<u8>) {
-    if len < 0x7f {
-        out.push(u8::try_from(len).unwrap_or(0x7e));
-    } else {
-        let clamped = len.min(0x3fff);
-        out.push(u8::try_from((clamped & 0x7f) | 0x80).unwrap_or(0xff));
-        out.push(u8::try_from((clamped >> 7) & 0x7f).unwrap_or(0x7f));
-    }
-}
-
-fn decode_topic_len(bytes: &[u8]) -> Option<(usize, usize)> {
-    let first = *bytes.first()?;
-    if first < 0x80 {
-        Some((usize::from(first), 1))
-    } else {
-        let second = *bytes.get(1)?;
-        let len = usize::from(first & 0x7f) | (usize::from(second & 0x7f) << 7);
-        Some((len, 2))
-    }
-}
+pub const STATIC_TOPIC_ID_CLIPBOARD: u8 = PROTO_STATIC_TOPIC_ID_CLIPBOARD;
 
 /// Encodes a [`BroadcastMessage`] as a `00150323` `MessageCenter` kind-41 payload
 /// (`module_id = 1` + `SyncNetworkingFrame { 1: 4, 8: MessageCenterFrame { 1: TopicProtocol } }`)
@@ -401,58 +381,7 @@ fn decode_topic_len(bytes: &[u8]) -> Option<(usize, usize)> {
 #[must_use]
 pub fn encode_message_center_clipboard(seq: u8, msg: &BroadcastMessage) -> Vec<u8> {
     let (base, extend) = msg.encode();
-    let seq_nibble = seq & 0x0f;
-
-    // HeaderTopicConfig binary format (MarshalHeaderTopic @ 0x4bda00):
-    // [0x00, 0x02, topic_len, topic_name..., extra_len=0, filter_count=0]
-    let topic_bytes = TOPIC_NAME.as_bytes();
-    let mut header_cfg = Vec::with_capacity(5 + topic_bytes.len());
-    header_cfg.push(0x00);
-    header_cfg.push(0x02);
-    header_cfg.push(u8::try_from(topic_bytes.len()).unwrap_or(u8::MAX));
-    header_cfg.extend_from_slice(topic_bytes);
-    header_cfg.push(0x00); // optional extra string length
-    header_cfg.push(0x00); // optional filter list count
-
-    let mut topic_protocol = Vec::with_capacity(8 + header_cfg.len() + base.len() + extend.len());
-    topic_protocol.push(0x00); // protocol_flag = 0 (connect topic list)
-    // PrependHeaderTopic (0xff)
-    topic_protocol.push(HEADER_TOPIC_ID);
-    topic_protocol.push(seq_nibble);
-    encode_topic_len(header_cfg.len(), &mut topic_protocol);
-    topic_protocol.extend_from_slice(&header_cfg);
-    // Dynamic topic item (0xfe)
-    topic_protocol.push(DYNAMIC_TOPIC_ID);
-    let base_len_nibble = u8::try_from(base.len().min(0x0f)).unwrap_or(0x0f);
-    topic_protocol.push((base_len_nibble << 4) | seq_nibble);
-    topic_protocol.extend_from_slice(&base);
-    encode_topic_len(extend.len(), &mut topic_protocol);
-    topic_protocol.extend_from_slice(&extend);
-
-    let mut mc_frame = Encoder::new();
-    mc_frame.bytes(1, &topic_protocol);
-
-    let mut outer = Encoder::new();
-    outer
-        .varint(1, SYNC_FRAME_TYPE_MESSAGE_CENTER)
-        .bytes(8, mc_frame.as_slice());
-
-    let mut payload = Vec::with_capacity(1 + outer.as_slice().len());
-    payload.push(MODULE_ID_MESSAGE_CENTER);
-    payload.extend_from_slice(outer.as_slice());
-    payload
-}
-
-fn decode_header_topic_name(hdr: &[u8]) -> Option<String> {
-    if hdr.len() >= 3 && hdr[0] == 0x00 && (hdr[1] == 0x01 || hdr[1] == 0x02) {
-        let topic_len = usize::from(hdr[2]);
-        let name = hdr.get(3..3 + topic_len)?;
-        return Some(String::from_utf8_lossy(name).into_owned());
-    }
-    // Fallback for protobuf-encoded MessageHeaderFrame { 1: topic_name }
-    pb::decode(hdr)
-        .ok()
-        .and_then(|fields| pb::bytes(&fields, 1).map(|b| String::from_utf8_lossy(b).into_owned()))
+    encode_dynamic_topic(TOPIC_NAME, seq, &base, &extend)
 }
 
 /// Decodes a `00150323` `MessageCenter` kind-41 payload (`module_id = 1`) and returns
@@ -460,87 +389,14 @@ fn decode_header_topic_name(hdr: &[u8]) -> Option<String> {
 pub fn decode_message_center_clipboard(
     payload: &[u8],
 ) -> Result<Option<(u8, BroadcastMessage)>, CodecError> {
-    if payload.first().copied() != Some(MODULE_ID_MESSAGE_CENTER) {
-        return Ok(None);
-    }
-    let outer = pb::decode(&payload[1..])?;
-    if pb::varint(&outer, 1) != Some(SYNC_FRAME_TYPE_MESSAGE_CENTER) {
-        return Ok(None);
-    }
-    let Some(mc_bytes) = pb::bytes(&outer, 8) else {
-        return Ok(None);
-    };
-    let mc_frame = pb::decode(mc_bytes)?;
-    let Some(topic_protocol) = pb::bytes(&mc_frame, 1) else {
-        return Ok(None);
-    };
-    if topic_protocol.len() < 2 {
-        return Ok(None);
-    }
-
-    let mut cursor = 1_usize; // skip protocol_flag byte
-    let mut current_topic = String::new();
-    while cursor + 2 <= topic_protocol.len() {
-        let topic_id = topic_protocol[cursor];
-        let flag = topic_protocol[cursor + 1];
-        cursor += 2;
-        if topic_id == HEADER_TOPIC_ID {
-            let Some((hdr_len, len_bytes)) = decode_topic_len(&topic_protocol[cursor..]) else {
-                return Err(CodecError::MalformedExtend);
-            };
-            cursor += len_bytes;
-            let Some(hdr_slice) = topic_protocol.get(cursor..cursor + hdr_len) else {
-                return Err(CodecError::MalformedExtend);
-            };
-            cursor += hdr_len;
-            if let Some(name) = decode_header_topic_name(hdr_slice) {
-                current_topic = name;
-            }
-        } else if topic_id == DYNAMIC_TOPIC_ID {
-            let base_len = usize::from(flag >> 4);
-            let seq = flag & 0x0f;
-            let Some(base) = topic_protocol.get(cursor..cursor + base_len) else {
-                return Err(CodecError::MalformedExtend);
-            };
-            cursor += base_len;
-            let Some((ext_len, len_bytes)) = decode_topic_len(&topic_protocol[cursor..]) else {
-                return Err(CodecError::MalformedExtend);
-            };
-            cursor += len_bytes;
-            let Some(extend) = topic_protocol.get(cursor..cursor + ext_len) else {
-                return Err(CodecError::MalformedExtend);
-            };
-            cursor += ext_len;
-            if current_topic == TOPIC_NAME {
-                return Ok(Some((seq, BroadcastMessage::decode(base, extend)?)));
-            }
-        } else {
-            let base_len = usize::from(flag >> 4);
-            let seq = flag & 0x0f;
-            let Some(base) = topic_protocol.get(cursor..cursor + base_len) else {
-                if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
-                    return Err(CodecError::MalformedExtend);
-                }
-                break;
-            };
-            cursor += base_len;
-            let Some((ext_len, len_bytes)) = decode_topic_len(&topic_protocol[cursor..]) else {
-                if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
-                    return Err(CodecError::MalformedExtend);
-                }
-                break;
-            };
-            cursor += len_bytes;
-            let Some(extend) = topic_protocol.get(cursor..cursor + ext_len) else {
-                if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
-                    return Err(CodecError::MalformedExtend);
-                }
-                break;
-            };
-            cursor += ext_len;
-            if topic_id == STATIC_TOPIC_ID_CLIPBOARD {
-                return Ok(Some((seq, BroadcastMessage::decode(base, extend)?)));
-            }
+    let items = decode_topics(payload).map_err(|_| CodecError::MalformedExtend)?;
+    for item in items {
+        if item.static_topic_id == Some(STATIC_TOPIC_ID_CLIPBOARD) || item.topic_name == TOPIC_NAME
+        {
+            return Ok(Some((
+                item.seq,
+                BroadcastMessage::decode(&item.base, &item.extend)?,
+            )));
         }
     }
     Ok(None)
@@ -649,7 +505,7 @@ mod tests {
 
         let mut outer = Encoder::new();
         outer
-            .varint(1, SYNC_FRAME_TYPE_MESSAGE_CENTER)
+            .varint(1, mc_proto::message_center::SYNC_FRAME_TYPE_MESSAGE_CENTER)
             .bytes(8, mc_frame.as_slice());
 
         let mut payload = Vec::with_capacity(1 + outer.as_slice().len());

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.1.0)"
+        description: "Release version (e.g. 0.2.0)"
         required: false
-        default: "0.1.0"
+        default: "0.2.0"
         type: string
 
 permissions:
@@ -25,14 +25,25 @@ jobs:
         include:
           - arch: arm64
             runner: xcode-27
+            macos_major: 27
             rust_target: aarch64-apple-darwin
           - arch: x86_64
             runner: macos-26-intel
+            macos_major: 26
             rust_target: x86_64-apple-darwin
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify macOS and SDK versions
+        run: |
+          host_version="$(sw_vers -productVersion)"
+          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS ${host_version}, SDK ${sdk_version}, $(uname -m)"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "${host_version%%.*}" = "${{ matrix.macos_major }}"
+          test "${sdk_version%%.*}" = "${{ matrix.macos_major }}"
 
       - name: Resolve version
         id: meta
@@ -41,7 +52,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RAW_VERSION="${GITHUB_REF_NAME}"
           else
-            RAW_VERSION="${{ inputs.version || '0.1.0' }}"
+            RAW_VERSION="${{ inputs.version || '0.2.0' }}"
           fi
           VERSION="${RAW_VERSION#v}"
           VERSION="${VERSION#V}"

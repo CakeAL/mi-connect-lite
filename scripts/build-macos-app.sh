@@ -4,8 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="MiConnectLite"
 BUNDLE_ID="com.cakeal.miconnectlite"
-APP_VERSION="0.1.0"
-OUT_DIR="${ROOT_DIR}/target/macos"
+APP_VERSION="0.2.0"
+BUILD_CONFIGURATION="release"
+OUT_DIR=""
+SDK_PATH=""
 
 raw_host_arch="$(uname -m)"
 case "${raw_host_arch}" in
@@ -59,8 +61,20 @@ while [[ $# -gt 0 ]]; do
             OUT_DIR="$2"
             shift 2
             ;;
+        --debug)
+            BUILD_CONFIGURATION="debug"
+            shift
+            ;;
+        --sdk)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --sdk requires a path to a macOS SDK" >&2
+                exit 1
+            fi
+            SDK_PATH="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--arch arm64|x86_64] [--version 0.1.0] [--out-dir <dir>]"
+            echo "Usage: $0 [--debug] [--arch arm64|x86_64] [--sdk <path>] [--version 0.2.0] [--out-dir <dir>]"
             exit 0
             ;;
         *)
@@ -72,8 +86,34 @@ done
 
 if [[ "${TARGET_ARCH}" == "arm64" ]]; then
     RUST_TARGET="aarch64-apple-darwin"
+    SDK_MAJOR=27
 else
     RUST_TARGET="x86_64-apple-darwin"
+    SDK_MAJOR=26
+fi
+
+if [[ -z "${SDK_PATH}" ]]; then
+    SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+else
+    SDK_PATH="$(cd "${SDK_PATH}" && pwd)"
+fi
+SDK_VER="$(/usr/libexec/PlistBuddy -c 'Print :Version' "${SDK_PATH}/SDKSettings.plist")"
+SDK_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CanonicalName' "${SDK_PATH}/SDKSettings.plist")"
+if [[ "${SDK_VER%%.*}" != "${SDK_MAJOR}" ]]; then
+    echo "error: ${TARGET_ARCH} requires macOS SDK ${SDK_MAJOR} (found ${SDK_VER})" >&2
+    exit 1
+fi
+export SDKROOT="${SDK_PATH}"
+
+DISPLAY_NAME="${APP_NAME}"
+if [[ "${BUILD_CONFIGURATION}" == "debug" ]]; then
+    CARGO_PROFILE="dev"
+    OUT_DIR="${OUT_DIR:-${ROOT_DIR}/target/macos/debug}"
+    BUNDLE_ID="${BUNDLE_ID}.debug"
+    DISPLAY_NAME="${APP_NAME} Debug"
+else
+    CARGO_PROFILE="release"
+    OUT_DIR="${OUT_DIR:-${ROOT_DIR}/target/macos}"
 fi
 
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
@@ -88,19 +128,22 @@ export MACOSX_DEPLOYMENT_TARGET="14.0"
 cp "${ROOT_DIR}/crates/mc-ffi/include/mc_ffi.h" \
    "${ROOT_DIR}/macos/MiConnectLite/Sources/CMiConnectFFI/include/mc_ffi.h"
 
-echo "==> Building Rust static library (mc-ffi release, ${RUST_TARGET})..."
-cargo build --release --locked --target "${RUST_TARGET}" -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
+echo "==> Building Rust static library (mc-ffi ${BUILD_CONFIGURATION}, ${RUST_TARGET})..."
+cargo build --profile "${CARGO_PROFILE}" --locked --target "${RUST_TARGET}" -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
 
-RUST_LIB_DIR="${ROOT_DIR}/target/${RUST_TARGET}/release"
+RUST_LIB_DIR="${ROOT_DIR}/target/${RUST_TARGET}/${BUILD_CONFIGURATION}"
 if [[ ! -f "${RUST_LIB_DIR}/libmc_ffi.a" ]]; then
     echo "error: built static library not found at ${RUST_LIB_DIR}/libmc_ffi.a" >&2
     exit 1
 fi
 
-echo "==> Building Swift menu bar app (${APP_NAME} release, arch=${TARGET_ARCH})..."
-MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite"
+echo "==> Building Swift menu bar app (${APP_NAME} ${BUILD_CONFIGURATION}, arch=${TARGET_ARCH})..."
+# Swift Build in Xcode 27 records the deployment target as the linked SDK.
+SWIFT_BUILD=(swift build --build-system native -c "${BUILD_CONFIGURATION}" --arch "${TARGET_ARCH}" --sdk "${SDK_PATH}" --package-path "${ROOT_DIR}/macos/MiConnectLite")
+export MC_FFI_LIB_DIR="${RUST_LIB_DIR}"
+"${SWIFT_BUILD[@]}"
 
-BIN_DIR="$(MC_FFI_LIB_DIR="${RUST_LIB_DIR}" swift build -c release --arch "${TARGET_ARCH}" --package-path "${ROOT_DIR}/macos/MiConnectLite" --show-bin-path)"
+BIN_DIR="$("${SWIFT_BUILD[@]}" --show-bin-path)"
 SWIFT_BIN="${BIN_DIR}/${APP_NAME}"
 MIRROR_BIN="${BIN_DIR}/MiConnectMirror"
 if [[ ! -x "${SWIFT_BIN}" ]]; then
@@ -113,29 +156,25 @@ if [[ ! -x "${MIRROR_BIN}" ]]; then
 fi
 
 echo "==> Assembling ${APP_BUNDLE} (version=${APP_VERSION}, bundle_id=${BUNDLE_ID})..."
-rm -rf "${APP_BUNDLE}" "${STALE_BUNDLE}"
+rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
 cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
-strip -x "${MACOS_DIR}/${APP_NAME}" || true
-strip -x "${MACOS_DIR}/MiConnectMirror" || true
-
-SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || true)"
-SDK_NAME="$(xcrun --show-sdk-name 2>/dev/null || true)"
-if command -v vtool >/dev/null 2>&1 && [[ -n "${SDK_VER}" ]]; then
-    echo "==> Stamping LC_BUILD_VERSION sdk=${SDK_VER} (minos=14.0) for native Liquid Glass chrome..."
-    vtool -set-build-version macos 14.0 "${SDK_VER}" -replace \
-        -output "${MACOS_DIR}/${APP_NAME}" "${MACOS_DIR}/${APP_NAME}"
-    vtool -set-build-version macos 14.0 "${SDK_VER}" -replace \
-        -output "${MACOS_DIR}/MiConnectMirror" "${MACOS_DIR}/MiConnectMirror"
+if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then
+    rm -rf "${STALE_BUNDLE}"
+    strip -x "${MACOS_DIR}/${APP_NAME}" || true
+    strip -x "${MACOS_DIR}/MiConnectMirror" || true
 fi
 
-ICONSET_DIR="${OUT_DIR}/AppIcon.iconset"
-rm -rf "${ICONSET_DIR}"
-echo "==> Generating AppIcon.icns..."
-swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICONSET_DIR}"
-iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
-rm -rf "${ICONSET_DIR}"
+echo "==> Compiling application icon assets..."
+ICON_WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "${ICON_WORK_DIR}"' EXIT
+swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICON_WORK_DIR}/AppIcons.xcassets"
+xcrun actool --compile "${RESOURCES_DIR}" --platform macosx \
+    --minimum-deployment-target "${MACOSX_DEPLOYMENT_TARGET}" --app-icon AppIcon \
+    --output-partial-info-plist "${ICON_WORK_DIR}/IconInfo.plist" "${ICON_WORK_DIR}/AppIcons.xcassets"
+ICON_FILE="$(plutil -extract CFBundleIconFile raw -o - "${ICON_WORK_DIR}/IconInfo.plist")"
+ICON_NAME="$(plutil -extract CFBundleIconName raw -o - "${ICON_WORK_DIR}/IconInfo.plist")"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -147,7 +186,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
+    <string>${ICON_FILE}</string>
+    <key>CFBundleIconName</key>
+    <string>${ICON_NAME}</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -155,7 +196,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundleName</key>
     <string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>${APP_NAME}</string>
+    <string>${DISPLAY_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -163,9 +204,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>DTPlatformVersion</key>
-    <string>${SDK_VER:-14.0}</string>
+    <string>${SDK_VER}</string>
     <key>DTSDKName</key>
-    <string>${SDK_NAME:-macosx}</string>
+    <string>${SDK_NAME}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -187,11 +228,15 @@ PLIST
 echo "==> Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
 
-BUILT_ARCHS="$(lipo -archs "${MACOS_DIR}/${APP_NAME}")"
-if [[ "${BUILT_ARCHS}" != "${TARGET_ARCH}" ]]; then
-    echo "error: expected architecture ${TARGET_ARCH}, got ${BUILT_ARCHS}" >&2
-    exit 1
-fi
+for executable in "${APP_NAME}" MiConnectMirror; do
+    binary="${MACOS_DIR}/${executable}"
+    built_arch="$(lipo -archs "${binary}")"
+    linked_sdk="$(xcrun vtool -show-build "${binary}" | awk '$1 == "sdk" { print $2; exit }')"
+    if [[ "${built_arch}" != "${TARGET_ARCH}" || "${linked_sdk}" != "${SDK_VER}" ]]; then
+        echo "error: ${executable} built for ${built_arch} with SDK ${linked_sdk}; expected ${TARGET_ARCH} with SDK ${SDK_VER}" >&2
+        exit 1
+    fi
+done
 
-echo "==> Built ${APP_BUNDLE} (${BUILT_ARCHS}, v${APP_VERSION}, ${BUNDLE_ID})"
+echo "==> Built ${APP_BUNDLE} (${TARGET_ARCH}, SDK ${SDK_VER}, v${APP_VERSION}, ${BUNDLE_ID})"
 echo "    Launch with: open \"${APP_BUNDLE}\""

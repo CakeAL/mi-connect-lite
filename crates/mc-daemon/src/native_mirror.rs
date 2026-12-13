@@ -5,16 +5,20 @@
 //! phone advertises its RTSP `port`, and forwards touch/mouse/keyboard/navigation commands back to
 //! the phone.
 
+mod subscreen;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subscreen::Subscreen;
+pub use subscreen::{PhoneApp, query_recent};
 
 use mc_identity::cloud_cert::IdentityCertBundle;
+use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
-use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client};
+use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client_with_refresh};
 use mc_mirror::wire::{
     self, CommandType, DuoScreenTrust, MSG_COMMAND, MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD,
     MSG_MOUSE, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION,
@@ -30,6 +34,7 @@ use crate::native_send::{ChannelClient, negotiate_service_channel};
 use crate::receive_probe::MirrorPrimaryBridge;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Options to start a `PhoneMirror` (`LiveScreen`) session with a phone peer.
 #[derive(Clone)]
@@ -120,6 +125,13 @@ pub enum MirrorStateEvent {
 /// Input event forwarded from Mac mirror window to the phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorInputCommand {
+    /// Resize the application display to a new pixel viewport.
+    ResizeApplication {
+        /// Requested width.
+        width: u32,
+        /// Requested height.
+        height: u32,
+    },
     /// Mouse click / move / wheel event.
     Mouse {
         /// Mouse action code matching [`MouseAction`].
@@ -140,6 +152,8 @@ pub enum MirrorInputCommand {
         /// Phone Y pixel coordinate.
         y: i32,
     },
+    /// One Android touch event with every current pointer.
+    TouchFrame(ProtoFinger),
     /// Android navigation command (`Home`, `Back`, `Menu`).
     Command {
         /// Navigation button command.
@@ -190,6 +204,8 @@ pub enum MirrorInputCommand {
 
 /// Asynchronous mirror controller used by macOS UI (`mc-ffi`).
 pub struct MirrorController {
+    windows: Option<mpsc::Sender<Subscreen>>,
+    peer: SocketAddr,
     stop: Arc<AtomicBool>,
     input_tx: mpsc::Sender<MirrorInputCommand>,
     join: Option<JoinHandle<()>>,
@@ -202,7 +218,19 @@ impl MirrorController {
         on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
         on_state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_audio(options, on_video, |_| {}, on_state)
+    }
+
+    /// Launches a mirror session with separate video, audio and state callbacks.
+    pub fn start_with_audio(
+        options: MirrorOptions,
+        on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+        on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
+        on_state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let peer = options.peer;
+        let (windows, requests) = mpsc::channel();
         let (input_tx, input_rx) = mpsc::channel();
         let stop_bg = Arc::clone(&stop);
         let on_video = Arc::new(on_video);
@@ -212,11 +240,13 @@ impl MirrorController {
             .spawn(move || {
                 let video_cb = Arc::clone(&on_video);
                 let state_cb = Arc::clone(&on_state);
-                match run_mirror_blocking(
+                match run_mirror_with_audio(
                     &options,
                     &stop_bg,
                     Some(&input_rx),
+                    &requests,
                     move |au| video_cb(au),
+                    on_audio,
                     move |st| state_cb(st),
                 ) {
                     Ok(()) => on_state(MirrorStateEvent::Stopped {
@@ -231,6 +261,8 @@ impl MirrorController {
 
         Self {
             stop,
+            windows: Some(windows),
+            peer,
             input_tx,
             join,
         }
@@ -258,12 +290,32 @@ impl Drop for MirrorController {
 }
 
 /// Runs a blocking mirror session until `stop` becomes `true` or `options.duration` elapses.
-#[allow(clippy::too_many_lines)]
 pub fn run_mirror_blocking(
     options: &MirrorOptions,
     stop: &AtomicBool,
     input_rx: Option<&mpsc::Receiver<MirrorInputCommand>>,
     on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+    on_state: impl FnMut(MirrorStateEvent),
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_mirror_with_audio(
+        options,
+        stop,
+        input_rx,
+        &mpsc::channel().1,
+        on_video,
+        |_| {},
+        on_state,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_mirror_with_audio(
+    options: &MirrorOptions,
+    stop: &AtomicBool,
+    input_rx: Option<&mpsc::Receiver<MirrorInputCommand>>,
+    requests: &mpsc::Receiver<Subscreen>,
+    on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+    on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
     mut on_state: impl FnMut(MirrorStateEvent),
 ) -> Result<(), Box<dyn std::error::Error>> {
     on_state(MirrorStateEvent::Connecting);
@@ -317,6 +369,11 @@ pub fn run_mirror_blocking(
     let trust_query = DuoScreenTrust::status_query(fresh_session_id());
     let _ = send_control(&mut channel, MSG_TRUST, &trust_query.encode());
 
+    let mut input_rx = input_rx;
+    if input_rx.is_some() {
+        channel.socket.set_nonblocking(true)?;
+    }
+
     let mut active_session_id = initial_session_id;
     let mut active_screen_id = 0_u32;
     let mut active_width = options.width;
@@ -328,17 +385,19 @@ pub fn run_mirror_blocking(
     let mut trust_tracker = TrustUiTracker::new(options.trust_rsa_pub_pkcs1.is_some());
 
     let video_cb = Arc::new(on_video);
-    let mut rtsp_stop: Option<Arc<AtomicBool>> = None;
-    let mut rtsp_handle: Option<JoinHandle<()>> = None;
-    let (rtsp_ev_tx, rtsp_ev_rx) = mpsc::channel::<Result<(u32, u32, &'static str), String>>();
-    let mut streaming_notified = false;
+    let audio_cb = Arc::new(on_audio);
+    let request_keyframe = Arc::new(AtomicBool::new(false));
+    let mut rtsp: Option<VideoWorker> = None;
+    let (rtsp_ev_tx, rtsp_ev_rx) = mpsc::channel::<Result<&'static str, String>>();
     let mut active_codec: Option<&'static str> = None;
 
+    let mut child = None;
     while !stop.load(Ordering::Relaxed)
         && options
             .duration
             .is_none_or(|limit| started.elapsed() < limit)
     {
+        Subscreen::poll(&mut child, requests, &mut channel, options)?;
         let bridge_events = std::cell::RefCell::new(Vec::new());
         primary_bridge.poll(options.identity_bundle.as_ref(), &|ev| {
             bridge_events.borrow_mut().push(ev);
@@ -372,6 +431,7 @@ pub fn run_mirror_blocking(
                 "-> mirror retrying OpenMirrorScreen after clearing stale session (attempt {reopen_attempts})"
             );
             if reopen_attempts >= 2 {
+                set_keyboard_connected(&mut channel, active_screen_id, false);
                 let close_action = ProtoScreenAction {
                     session_id: active_session_id,
                     screen_id: active_screen_id,
@@ -397,8 +457,7 @@ pub fn run_mirror_blocking(
 
         if let Ok(ev) = rtsp_ev_rx.try_recv() {
             match ev {
-                Ok((_, _, codec)) if !streaming_notified => {
-                    streaming_notified = true;
+                Ok(codec) => {
                     active_codec = Some(codec);
                     on_state(MirrorStateEvent::Streaming {
                         width: active_width,
@@ -406,7 +465,6 @@ pub fn run_mirror_blocking(
                         codec: codec.to_owned(),
                     });
                 }
-                Ok(_) => {}
                 Err(err) => {
                     eprintln!("<- mirror WFD RTSP error: {err}");
                 }
@@ -426,6 +484,23 @@ pub fn run_mirror_blocking(
             match msg_type {
                 MSG_SCREEN_CONFIG_CHANGED => {
                     if let Ok(cfg) = ProtoScreenConfigurationChanged::decode(body) {
+                        if let Some(window) =
+                            child.as_mut().filter(|w| w.accepts(&cfg, active_screen_id))
+                        {
+                            eprintln!(
+                                "<- mirror application screen={} config={} port={} size={}x{}",
+                                cfg.screen_id, cfg.configuration, cfg.port, cfg.width, cfg.height
+                            );
+                            window.configure(&mut channel, cfg, options)?;
+                            continue;
+                        }
+                        // Late replies to closed virtual displays must never redirect main input.
+                        if active_mirror_port != 0
+                            && cfg.screen_id != 0
+                            && cfg.screen_id != active_screen_id
+                        {
+                            continue;
+                        }
                         got_config = true;
                         eprintln!(
                             "<- mirror config screen={} cfg={} {}x{} port={} landscape={}",
@@ -471,14 +546,12 @@ pub fn run_mirror_blocking(
                             };
                             send_control(&mut channel, MSG_SCREEN_CONFIG_CHANGED, &ack.encode())?;
                         }
-                        if streaming_notified && cfg.port == 0 {
-                            if let Some(codec) = active_codec {
-                                on_state(MirrorStateEvent::Streaming {
-                                    width: active_width,
-                                    height: active_height,
-                                    codec: codec.to_owned(),
-                                });
-                            }
+                        if let Some(codec) = active_codec.filter(|_| cfg.port == 0) {
+                            on_state(MirrorStateEvent::Streaming {
+                                width: active_width,
+                                height: active_height,
+                                codec: codec.to_owned(),
+                            });
                         } else {
                             on_state(MirrorStateEvent::Configured {
                                 session_id: active_session_id,
@@ -490,6 +563,7 @@ pub fn run_mirror_blocking(
                             });
                         }
                         if cfg.port > 0 && cfg.port != active_mirror_port {
+                            set_keyboard_connected(&mut channel, active_screen_id, true);
                             active_mirror_port = cfg.port;
                             if (!trust_tracker.status_received
                                 || trust_tracker.enable_status == 0
@@ -500,12 +574,7 @@ pub fn run_mirror_blocking(
                                 let q = DuoScreenTrust::status_query(fresh_session_id());
                                 let _ = send_control(&mut channel, MSG_TRUST, &q.encode());
                             }
-                            if let Some(prev_stop) = rtsp_stop.take() {
-                                prev_stop.store(true, Ordering::Relaxed);
-                            }
-                            if let Some(prev) = rtsp_handle.take() {
-                                let _ = prev.join();
-                            }
+                            drop(rtsp.take());
                             let Ok(port_u16) = u16::try_from(cfg.port) else {
                                 continue;
                             };
@@ -513,9 +582,9 @@ pub fn run_mirror_blocking(
                             let child_stop = Arc::new(AtomicBool::new(false));
                             let child_stop_bg = Arc::clone(&child_stop);
                             let vcb = Arc::clone(&video_cb);
+                            let acb = Arc::clone(&audio_cb);
+                            let refresh = Arc::clone(&request_keyframe);
                             let ev_tx = rtsp_ev_tx.clone();
-                            let w = active_width;
-                            let h = active_height;
                             let handle = std::thread::Builder::new()
                                 .name("mcl-wfd-rtsp".to_owned())
                                 .spawn(move || {
@@ -524,16 +593,43 @@ pub fn run_mirror_blocking(
                                         connect_timeout: Duration::from_secs(5),
                                         prefer_tcp_interleaved: false,
                                         auth_key: None,
+                                        preferred_video_size: None,
+                                        emit_raw_ts: false,
                                     };
-                                    let res = run_wfd_client(&cfg, &child_stop_bg, |ev| match ev {
+                                    let mut last_codec = None;
+                                    let mut measured_since = Instant::now();
+                                    let mut video_bytes = 0_u64;
+                                    let mut video_frames = 0_u64;
+                                    let res = run_wfd_client_with_refresh(&cfg, &child_stop_bg, &refresh, |ev| match ev {
                                         WfdEvent::Video(au) => {
                                             let codec_name = match au.codec {
                                                 mc_mirror::ts_demux::VideoCodec::H264 => "h264",
                                                 mc_mirror::ts_demux::VideoCodec::Hevc => "hevc",
                                             };
-                                            let _ = ev_tx.send(Ok((w, h, codec_name)));
+                                            if last_codec != Some(codec_name) {
+                                                last_codec = Some(codec_name);
+                                                let _ = ev_tx.send(Ok(codec_name));
+                                                measured_since = Instant::now();
+                                                video_bytes = 0;
+                                                video_frames = 0;
+                                            }
+                                            video_bytes += au.annex_b.len() as u64;
+                                            video_frames += 1;
                                             vcb(au);
+                                            let elapsed_ms = measured_since.elapsed().as_millis();
+                                            if elapsed_ms >= 5_000 {
+                                                let kbit_per_sec = u128::from(video_bytes) * 8 / elapsed_ms;
+                                                let fps_tenths = u128::from(video_frames) * 10_000 / elapsed_ms;
+                                                eprintln!(
+                                                    "<- WFD video rx {codec_name}: {kbit_per_sec} kbit/s, {}.{} fps",
+                                                    fps_tenths / 10, fps_tenths % 10
+                                                );
+                                                measured_since = Instant::now();
+                                                video_bytes = 0;
+                                                video_frames = 0;
+                                            }
                                         }
+                                        WfdEvent::Audio(au) => acb(au),
                                         WfdEvent::Playing {
                                             transport,
                                             presentation_url,
@@ -545,6 +641,7 @@ pub fn run_mirror_blocking(
                                         WfdEvent::EncryptionParams { enc_type } => {
                                             eprintln!("<- WFD encryption params: {enc_type}");
                                         }
+                                        WfdEvent::TransportStream(_) => {}
                                     });
                                     match res {
                                         Ok(()) => eprintln!("<- mirror WFD RTSP exited cleanly"),
@@ -553,9 +650,11 @@ pub fn run_mirror_blocking(
                                         }
                                     }
                                 })
-                                .ok();
-                            rtsp_stop = Some(child_stop);
-                            rtsp_handle = handle;
+                                ?;
+                            rtsp = Some(VideoWorker {
+                                stop: child_stop,
+                                join: Some(handle),
+                            });
                         }
                     }
                 }
@@ -592,7 +691,11 @@ pub fn run_mirror_blocking(
                                 "<- mirror KEYGUARD_LOCK={} (screen={})",
                                 vc.v_bool, vc.screen_id
                             );
+                            let just_unlocked = trust_tracker.locked && !vc.v_bool;
                             trust_tracker.on_keyguard_lock(vc.v_bool, &mut channel, &mut on_state);
+                            if just_unlocked {
+                                request_keyframe.store(true, Ordering::Relaxed);
+                            }
                         } else if vc.value_type == value_changed_type::SECURITY_WINDOWS {
                             println!("<- mirror SECURITY_WINDOWS={}", vc.v_bool);
                         }
@@ -613,7 +716,18 @@ pub fn run_mirror_blocking(
         }
 
         if let Some(rx) = input_rx {
-            while let Ok(cmd) = rx.try_recv() {
+            // Wait on local input instead of a socket read so a click or drag wakes
+            // the worker as soon as it is queued. Continue polling peer traffic on timeout.
+            let first = match rx.recv_timeout(INTERACTIVE_POLL_INTERVAL) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    input_rx = None;
+                    channel.socket.set_nonblocking(false)?;
+                    None
+                }
+            };
+            for cmd in first.into_iter().chain(rx.try_iter().take(63)) {
                 match cmd {
                     MirrorInputCommand::SubmitTrustResponse {
                         request_id,
@@ -653,6 +767,7 @@ pub fn run_mirror_blocking(
 
     // Signal CloseScreen + WFD TEARDOWN + Kind-17 LOGI_CONN_DISCONNECT so the phone tears down
     // both the mirror control stream and Wi-Fi Display server before the next connection.
+    set_keyboard_connected(&mut channel, active_screen_id, false);
     let close_action = ProtoScreenAction {
         session_id: fresh_session_id(),
         screen_id: active_screen_id,
@@ -660,8 +775,8 @@ pub fn run_mirror_blocking(
         ..ProtoScreenAction::default()
     };
     let _ = send_control(&mut channel, MSG_SCREEN_ACTION, &close_action.encode());
-    if let Some(s) = rtsp_stop {
-        s.store(true, Ordering::Relaxed);
+    if let Some(worker) = &rtsp {
+        worker.stop.store(true, Ordering::Relaxed);
     }
     'drain_close: for _ in 0..16 {
         let _ = primary_bridge.poll(options.identity_bundle.as_ref(), &|_| {});
@@ -685,10 +800,23 @@ pub fn run_mirror_blocking(
         let _ = primary_bridge.poll(options.identity_bundle.as_ref(), &|_| {});
         std::thread::sleep(Duration::from_millis(15));
     }
-    if let Some(h) = rtsp_handle {
-        let _ = h.join();
-    }
+    drop(rtsp);
     Ok(())
+}
+
+// Keep FFI callback storage alive through the last WFD callback even on control errors.
+struct VideoWorker {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for VideoWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn fresh_session_id() -> u64 {
@@ -705,6 +833,14 @@ fn send_control(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = wire::encode_envelope(msg_type, protobuf);
     channel.send_express(&env)
+}
+
+fn set_keyboard_connected(channel: &mut ChannelClient, screen: u32, connected: bool) {
+    let _ = send_control(
+        channel,
+        MSG_VALUE_CHANGED,
+        &ProtoValueChanged::input_device(screen, connected),
+    );
 }
 
 fn dispatch_input(
@@ -734,6 +870,14 @@ fn dispatch_input(
         }
         MirrorInputCommand::Touch { action, x, y } => {
             let msg = ProtoFinger::single(session_id, screen_id, *action, *x, *y);
+            send_control(channel, MSG_FINGER, &msg.encode())
+        }
+        MirrorInputCommand::TouchFrame(frame) => {
+            let msg = ProtoFinger {
+                session_id,
+                screen_id,
+                ..frame.clone()
+            };
             send_control(channel, MSG_FINGER, &msg.encode())
         }
         MirrorInputCommand::Command { command_type, down } => {
@@ -771,7 +915,8 @@ fn dispatch_input(
             let msg = DuoScreenTrust::auth_request(fresh_session_id(), *unlock_ui);
             send_control(channel, MSG_TRUST, &msg.encode())
         }
-        MirrorInputCommand::SubmitTrustResponse { .. }
+        MirrorInputCommand::ResizeApplication { .. }
+        | MirrorInputCommand::SubmitTrustResponse { .. }
         | MirrorInputCommand::UpdateTrustCapability { .. } => Ok(()),
     }
 }

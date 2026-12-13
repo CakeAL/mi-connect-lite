@@ -7,13 +7,17 @@
 use std::time::Instant;
 
 use mc_proto::did::DidShort;
+use mc_proto::discovery::TYPE_COMPUTER;
 use mc_proto::discovery::{
     ComputerAdvert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
 };
+use mc_proto::hello::{DeviceInfo, Hello};
+use mc_proto::pb::Field;
 use serde::Serialize;
 
 pub mod config;
 pub mod control;
+pub mod native_camera;
 pub mod native_mirror;
 pub mod native_send;
 pub mod receive_probe;
@@ -52,6 +56,11 @@ pub enum NativeEvent {
     MeshSynced {
         /// Peer short device ID.
         peer_did: String,
+    },
+    /// Clipboard negotiation or its service channel failed.
+    ClipboardFailed {
+        /// Human-readable failure description for the clipboard caller.
+        error: String,
     },
     /// A file sent by a peer completed verification and was published to disk.
     FileReceived {
@@ -102,10 +111,89 @@ pub enum NativeEvent {
         /// Empty for `"bind"`; lowercase hex TLV prefix to sign via RSA PKCS#1 v1.5 SHA-256 for `"auth"`.
         payload_hex: String,
     },
+    /// Lock-screen notification pushed by a synced phone over `00150323` `notifi_trans`.
+    PhoneNotificationReceived {
+        /// Requesting phone short device ID.
+        peer_did: String,
+        /// Phone socket address (`ip:port`) when known.
+        peer_addr: String,
+        /// Phone market / display name (e.g. `"Xiaomi 16"`).
+        device_name: String,
+        /// Source Android package name (e.g. `"com.tencent.mm"`).
+        package_name: String,
+        /// Human-readable app label (e.g. `"微信"`).
+        app_name: String,
+        /// Android notification ID.
+        notification_id: i32,
+        /// Android `StatusBarNotification.getKey()`.
+        notification_key: String,
+        /// Optional Android notification category (e.g. `"msg"`).
+        category: Option<String>,
+        /// Notification title.
+        title: String,
+        /// Notification body text.
+        content: String,
+        /// Post timestamp in milliseconds since Unix epoch.
+        timestamp: i64,
+        /// Optional extracted verification code.
+        verify_code: Option<String>,
+    },
+    /// Cross-device notification subscription state changed.
+    NotificationSyncStateChanged {
+        /// Peer short device ID (empty if not yet connected).
+        peer_did: String,
+        /// Lifecycle state (`"disabled"`, `"waiting_mesh"`, `"subscribing"`,
+        /// `"awaiting_phone_permission"`, `"switch_off"`, `"active"`, `"error"`).
+        state: String,
+        /// Number of subscribed phone apps when active.
+        subscribed_count: usize,
+        /// Optional detail / error message.
+        message: String,
+    },
 }
 
-/// Callback type receiving [`NativeEvent`] updates from long-running loops.
-pub type EventCallback = dyn Fn(NativeEvent) + Send + Sync;
+enum HelloRole {
+    Initiator,
+    Responder,
+}
+
+impl HelloRole {
+    fn build(self, identity: DidShort, name: &str, account_hash: &str) -> Hello {
+        let (role, body_field) = match self {
+            Self::Initiator => (1, 3),
+            Self::Responder => (2, 4),
+        };
+        let now = now_millis();
+        Hello {
+            message_id: now & u64::from(u32::MAX),
+            role,
+            body_field,
+            sent_at_ms: now,
+            device: DeviceInfo {
+                device_id: identity.to_text(),
+                marker: 1,
+                account_hash: account_hash.to_owned(),
+                device_type: u64::from(TYPE_COMPUTER),
+                name: name.to_owned(),
+                app_version: VERSION.to_owned(),
+                extras: vec![
+                    (9, Field::Varint(262_274)),
+                    (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                    (12, Field::Bytes(vec![0x08, 0x01])),
+                    (13, Field::Varint(256)),
+                ],
+                ..DeviceInfo::default()
+            },
+            advert: Vec::new(),
+            extras: vec![
+                (3, Field::Varint(256)),
+                (6, Field::Bytes(vec![0x08, 0x80, 0x02, 0x2a, 0x00])),
+                (6, Field::Bytes(vec![0x08, 0x80, 0x40, 0x2a, 0x00])),
+                (7, Field::Bytes(Vec::new())),
+            ],
+        }
+    }
+}
 
 /// Builds a computer TXT record from a captured template and local identity/port.
 pub fn computer_txt(

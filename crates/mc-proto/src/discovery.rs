@@ -99,6 +99,9 @@ pub const LINK_PORT_OFFSET: usize = 0x16;
 /// Framing the phone uses at the head of its advert.
 pub const PHONE_MAGIC: [u8; 3] = [0x02, 0x41, 0x01];
 
+/// Devices of this type describe themselves as tablets (`TYPE_PAD`).
+pub const TYPE_PAD: u8 = 2;
+
 /// Devices of this type describe themselves as computers.
 pub const TYPE_COMPUTER: u8 = 14;
 

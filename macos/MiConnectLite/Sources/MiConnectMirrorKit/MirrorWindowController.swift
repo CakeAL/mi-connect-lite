@@ -1,321 +1,19 @@
 import AppKit
 import AVFoundation
-import CoreMedia
-import CoreVideo
 import Foundation
 import MiConnectCore
-
-public struct ParsedAccessUnit: Sendable, Equatable {
-    public let vpsList: [Data]
-    public let spsList: [Data]
-    public let ppsList: [Data]
-    public let samplePayload: Data
-    public let containsMediaSlice: Bool
-}
-
-public enum MirrorVideoParser {
-    /// Splits an Annex-B byte stream (`00 00 01` / `00 00 00 01`) into individual NAL units.
-    public static func splitAnnexBNALUs(_ data: Data) -> [Data] {
-        var ranges: [(start: Int, naluStart: Int)] = []
-        let count = data.count
-        guard count >= 4 else { return [] }
-
-        data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var i = 0
-            while i + 3 <= count {
-                if i + 4 <= count,
-                   bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 0, bytes[i + 3] == 1
-                {
-                    ranges.append((i, i + 4))
-                    i += 4
-                } else if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
-                    ranges.append((i, i + 3))
-                    i += 3
-                } else {
-                    i += 1
-                }
-            }
-        }
-
-        var nalus: [Data] = []
-        nalus.reserveCapacity(ranges.count)
-        for idx in 0..<ranges.count {
-            let start = ranges[idx].naluStart
-            let end = (idx + 1 < ranges.count) ? ranges[idx + 1].start : count
-            if start < end {
-                nalus.append(data.subdata(in: start..<end))
-            }
-        }
-        return nalus
-    }
-
-    /// Separates H.264/HEVC parameter sets (VPS/SPS/PPS) from frame slices and builds a
-    /// 4-byte big-endian length-prefixed AVCC/HVCC sample payload for VideoToolbox.
-    public static func parseAccessUnit(_ annexB: Data, codec: MirrorCodec) -> ParsedAccessUnit {
-        let nalus = splitAnnexBNALUs(annexB)
-        var vpsList: [Data] = []
-        var spsList: [Data] = []
-        var ppsList: [Data] = []
-        var payload = Data()
-
-        for nalu in nalus {
-            guard let b0 = nalu.first else { continue }
-            switch codec {
-            case .h264:
-                let naluType = b0 & 0x1F
-                if naluType == 7 {
-                    spsList.append(nalu)
-                    continue
-                }
-                if naluType == 8 {
-                    ppsList.append(nalu)
-                    continue
-                }
-                if naluType == 9 { // AUD
-                    continue
-                }
-            case .hevc:
-                let naluType = (b0 >> 1) & 0x3F
-                if naluType == 32 {
-                    vpsList.append(nalu)
-                    continue
-                }
-                if naluType == 33 {
-                    spsList.append(nalu)
-                    continue
-                }
-                if naluType == 34 {
-                    ppsList.append(nalu)
-                    continue
-                }
-                if naluType == 35 { // AUD
-                    continue
-                }
-            }
-
-            var lengthBE = UInt32(nalu.count).bigEndian
-            withUnsafeBytes(of: &lengthBE) { payload.append(contentsOf: $0) }
-            payload.append(nalu)
-        }
-
-        return ParsedAccessUnit(
-            vpsList: vpsList,
-            spsList: spsList,
-            ppsList: ppsList,
-            samplePayload: payload,
-            containsMediaSlice: !payload.isEmpty
-        )
-    }
-}
-
-@MainActor
-private final class MirrorVideoRenderer {
-    private let displayLayer: AVSampleBufferDisplayLayer
-    private var formatDescription: CMVideoFormatDescription?
-    private var activeCodec: MirrorCodec?
-    private var cachedVps: [Data] = []
-    private var cachedSps: [Data] = []
-    private var cachedPps: [Data] = []
-    private var fallbackFrameIndex: Int64 = 0
-
-    init(displayLayer: AVSampleBufferDisplayLayer) {
-        self.displayLayer = displayLayer
-    }
-
-    func enqueue(annexB: Data, codec: MirrorCodec, pts90kHz: UInt64?) {
-        let parsed = MirrorVideoParser.parseAccessUnit(annexB, codec: codec)
-        if activeCodec != codec {
-            activeCodec = codec
-            formatDescription = nil
-            cachedVps = []
-            cachedSps = []
-            cachedPps = []
-        }
-
-        var paramsChanged = false
-        if !parsed.vpsList.isEmpty && parsed.vpsList != cachedVps {
-            cachedVps = parsed.vpsList
-            paramsChanged = true
-        }
-        if !parsed.spsList.isEmpty && parsed.spsList != cachedSps {
-            cachedSps = parsed.spsList
-            paramsChanged = true
-        }
-        if !parsed.ppsList.isEmpty && parsed.ppsList != cachedPps {
-            cachedPps = parsed.ppsList
-            paramsChanged = true
-        }
-
-        if paramsChanged || formatDescription == nil {
-            formatDescription = makeFormatDescription(codec: codec)
-        }
-
-        guard parsed.containsMediaSlice, let formatDescription else { return }
-        guard let sampleBuffer = makeSampleBuffer(
-            payload: parsed.samplePayload,
-            formatDescription: formatDescription,
-            pts90kHz: pts90kHz
-        ) else {
-            return
-        }
-
-        let renderer = displayLayer.sampleBufferRenderer
-        if renderer.status == .failed {
-            renderer.flush(removingDisplayedImage: false)
-        }
-        renderer.enqueue(sampleBuffer)
-    }
-
-    func reset() {
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
-        formatDescription = nil
-        cachedVps = []
-        cachedSps = []
-        cachedPps = []
-        fallbackFrameIndex = 0
-    }
-
-    private func makeFormatDescription(codec: MirrorCodec) -> CMVideoFormatDescription? {
-        switch codec {
-        case .h264:
-            guard !cachedSps.isEmpty, !cachedPps.isEmpty else { return nil }
-            let paramSets = cachedSps + cachedPps
-            return createFormatDescription(paramSets: paramSets) { count, ptrs, sizes, out in
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault,
-                    parameterSetCount: count,
-                    parameterSetPointers: ptrs,
-                    parameterSetSizes: sizes,
-                    nalUnitHeaderLength: 4,
-                    formatDescriptionOut: out
-                )
-            }
-        case .hevc:
-            guard !cachedVps.isEmpty, !cachedSps.isEmpty, !cachedPps.isEmpty else { return nil }
-            let paramSets = cachedVps + cachedSps + cachedPps
-            return createFormatDescription(paramSets: paramSets) { count, ptrs, sizes, out in
-                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    allocator: kCFAllocatorDefault,
-                    parameterSetCount: count,
-                    parameterSetPointers: ptrs,
-                    parameterSetSizes: sizes,
-                    nalUnitHeaderLength: 4,
-                    extensions: nil,
-                    formatDescriptionOut: out
-                )
-            }
-        }
-    }
-
-    private func createFormatDescription(
-        paramSets: [Data],
-        creator: (Int, UnsafePointer<UnsafePointer<UInt8>>, UnsafePointer<Int>, UnsafeMutablePointer<CMVideoFormatDescription?>) -> OSStatus
-    ) -> CMVideoFormatDescription? {
-        let sizes = paramSets.map(\.count)
-        var outDesc: CMVideoFormatDescription?
-        var pointers: [UnsafePointer<UInt8>] = []
-        pointers.reserveCapacity(paramSets.count)
-
-        func recurse(_ index: Int) -> OSStatus {
-            if index == paramSets.count {
-                return sizes.withUnsafeBufferPointer { sizesBuf in
-                    pointers.withUnsafeBufferPointer { ptrsBuf in
-                        guard let basePtr = ptrsBuf.baseAddress, let sizePtr = sizesBuf.baseAddress else {
-                            return -1
-                        }
-                        return creator(paramSets.count, basePtr, sizePtr, &outDesc)
-                    }
-                }
-            }
-            return paramSets[index].withUnsafeBytes { raw in
-                guard let typed = raw.bindMemory(to: UInt8.self).baseAddress else {
-                    return -1
-                }
-                pointers.append(typed)
-                return recurse(index + 1)
-            }
-        }
-
-        let status = recurse(0)
-        return status == noErr ? outDesc : nil
-    }
-
-    private func makeSampleBuffer(
-        payload: Data,
-        formatDescription: CMVideoFormatDescription,
-        pts90kHz: UInt64?
-    ) -> CMSampleBuffer? {
-        let count = payload.count
-        var blockBuffer: CMBlockBuffer?
-        let createStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: count,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: count,
-            flags: 0,
-            blockBufferOut: &blockBuffer
-        )
-        guard createStatus == noErr, let blockBuffer else { return nil }
-
-        let replaceStatus = payload.withUnsafeBytes { raw in
-            guard let ptr = raw.baseAddress else { return OSStatus(-1) }
-            return CMBlockBufferReplaceDataBytes(
-                with: ptr,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: count
-            )
-        }
-        guard replaceStatus == noErr else { return nil }
-
-        let pts: CMTime
-        if let pts90kHz {
-            pts = CMTime(value: Int64(pts90kHz & 0x7FFF_FFFF_FFFF_FFFF), timescale: 90_000)
-        } else {
-            fallbackFrameIndex += 1
-            pts = CMTime(value: fallbackFrameIndex, timescale: 60)
-        }
-        var timing = CMSampleTimingInfo(
-            duration: .invalid,
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
-        var sampleSize = count
-        var sampleBuffer: CMSampleBuffer?
-        let sampleStatus = CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault,
-            dataBuffer: blockBuffer,
-            formatDescription: formatDescription,
-            sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1,
-            sampleSizeArray: &sampleSize,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard sampleStatus == noErr, let sampleBuffer else { return nil }
-
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-        return sampleBuffer
-    }
-}
+import SwiftUI
 
 @MainActor
 private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     let displayLayer = AVSampleBufferDisplayLayer()
-    var phoneSize = CGSize(width: 1080, height: 2400)
+    var phoneSize = CGSize(width: 1080, height: 2400) {
+        didSet {
+            if phoneSize != oldValue { cancelPointerInput() }
+        }
+    }
     var onTouch: ((MirrorTouchAction, Int32, Int32) -> Void)?
+    var onTouchFrame: ((UInt32, [MirrorTouchPoint]) -> Void)?
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
     var onCommand: ((MirrorCommandType, Bool) -> Void)?
     var onKey: ((Int32, Int32, Bool, String?) -> Void)?
@@ -325,6 +23,18 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
     private var selectedRangeStorage = NSRange(location: 0, length: 0)
     private var lastClickPointInView: NSPoint?
+    private var mousePoint: MirrorTouchPoint?
+    private var trackpadPoint: NSPoint?
+    private var lastTrackpadTouch: MirrorTouchPoint?
+    private var trackpadScrollStart = MirrorTrackpadScrollStart()
+    private var trackpadNavigation = MirrorTrackpadNavigation()
+    private var indirectTouchCount = 0
+    private var capturesDockSwipe = false
+    private weak var activeTransformRecognizer: NSGestureRecognizer?
+    private var trackpadTransform: MirrorTrackpadTransform?
+    private var lastTransformPoints: [MirrorTouchPoint] = []
+    private var wheelRemainder = NSPoint.zero
+    private var directTouches: [(touch: NSTouch, point: MirrorTouchPoint)] = []
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -332,6 +42,14 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        allowedTouchTypes = [.direct, .indirect]
+        let magnification = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnification(_:)))
+        let rotation = NSRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
+        for recognizer in [magnification, rotation] as [NSGestureRecognizer] {
+            // Forward direct touchscreen contacts through touchesBegan/Moved/Ended.
+            recognizer.allowedTouchTypes = []
+            addGestureRecognizer(recognizer)
+        }
         wantsLayer = true
         layerContentsPlacement = .scaleProportionallyToFit
         layerContentsRedrawPolicy = .never
@@ -372,46 +90,59 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         syncDisplayLayerFrame(bounds)
     }
 
-    private func mapPointToPhone(_ event: NSEvent) -> (Int32, Int32)? {
+    var videoRect: NSRect {
         guard phoneSize.width > 0, phoneSize.height > 0, bounds.width > 0, bounds.height > 0 else {
-            return nil
+            return .zero
         }
-        let pt = convert(event.locationInWindow, from: nil)
         let videoAspect = phoneSize.width / phoneSize.height
         let viewAspect = bounds.width / bounds.height
-        let contentRect: CGRect
         if viewAspect > videoAspect {
             let h = bounds.height
             let w = h * videoAspect
-            contentRect = CGRect(x: (bounds.width - w) * 0.5, y: 0, width: w, height: h)
+            return NSRect(x: bounds.midX - w / 2, y: bounds.minY, width: w, height: h)
         } else {
             let w = bounds.width
             let h = w / videoAspect
-            contentRect = CGRect(x: 0, y: (bounds.height - h) * 0.5, width: w, height: h)
+            return NSRect(x: bounds.minX, y: bounds.midY - h / 2, width: w, height: h)
         }
+    }
+
+    private func phonePoint(_ pt: NSPoint, id: Int32 = 0) -> MirrorTouchPoint? {
+        let contentRect = videoRect
+        guard !contentRect.isEmpty else { return nil }
         let normX = min(max((pt.x - contentRect.minX) / contentRect.width, 0), 1)
         // AppKit Y=0 is bottom; Android Y=0 is top.
         let normY = min(max(1.0 - (pt.y - contentRect.minY) / contentRect.height, 0), 1)
-        let px = Int32((normX * phoneSize.width).rounded())
-        let py = Int32((normY * phoneSize.height).rounded())
-        return (px, py)
+        return MirrorTouchPoint(
+            id: id,
+            x: Int32(min((normX * phoneSize.width).rounded(), phoneSize.width - 1)),
+            y: Int32(min((normY * phoneSize.height).rounded(), phoneSize.height - 1))
+        )
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard directTouches.isEmpty, mousePoint == nil else { return }
+        finishTrackpadTouch(.cancel)
+        finishTrackpadTransform(cancelled: true)
         window?.makeFirstResponder(self)
-        lastClickPointInView = convert(event.locationInWindow, from: nil)
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        onTouch?(.down, x, y)
+        let location = convert(event.locationInWindow, from: nil)
+        guard let point = phonePoint(location) else { return }
+        lastClickPointInView = location
+        mousePoint = point
+        onTouch?(.down, point.x, point.y)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        onTouch?(.move, x, y)
+        guard mousePoint != nil, let point = phonePoint(convert(event.locationInWindow, from: nil)) else { return }
+        mousePoint = point
+        onTouch?(.move, point.x, point.y)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        onTouch?(.up, x, y)
+        guard let previous = mousePoint else { return }
+        let point = phonePoint(convert(event.locationInWindow, from: nil)) ?? previous
+        mousePoint = nil
+        onTouch?(.up, point.x, point.y)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -423,11 +154,264 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard let (x, y) = mapPointToPhone(event) else { return }
-        let dy = Int32(event.scrollingDeltaY.rounded())
-        guard dy != 0 else { return }
-        let action: MirrorMouseAction = dy > 0 ? .wheelForward : .wheelBackward
-        onMouse?(action, x, y, dy)
+        guard mousePoint == nil, directTouches.isEmpty else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        if event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
+            guard trackpadTransform == nil, !capturesDockSwipe, !trackpadNavigation.isTracking else { return }
+            handleTrackpadScroll(event, location: location)
+            return
+        }
+        guard let point = phonePoint(location) else { return }
+        wheelRemainder.x += event.scrollingDeltaX
+        wheelRemainder.y += event.scrollingDeltaY
+        let dx = Int32(wheelRemainder.x.rounded(.towardZero))
+        let dy = Int32(wheelRemainder.y.rounded(.towardZero))
+        wheelRemainder.x -= CGFloat(dx)
+        wheelRemainder.y -= CGFloat(dy)
+        if dx != 0 {
+            onMouse?(dx > 0 ? .wheelLeft : .wheelRight, point.x, point.y, dx)
+        }
+        if dy != 0 {
+            onMouse?(dy > 0 ? .wheelForward : .wheelBackward, point.x, point.y, dy)
+        }
+    }
+
+    private func handleTrackpadScroll(_ event: NSEvent, location: NSPoint) {
+        guard event.momentumPhase.isEmpty, !event.phase.contains(.mayBegin) else { return }
+        if event.phase.contains(.cancelled) {
+            finishTrackpadTouch(.cancel)
+            return
+        }
+        if event.phase.contains(.began) {
+            finishTrackpadTouch(.cancel)
+        }
+        let direction: CGFloat = event.isDirectionInvertedFromDevice ? -1 : 1
+        var delta = CGPoint(x: -event.scrollingDeltaX * direction, y: event.scrollingDeltaY * direction)
+        if delta != .zero {
+            let rect = videoRect
+            if lastTrackpadTouch == nil, !event.phase.contains(.ended),
+               let start = trackpadScrollStart.accumulate(delta, at: location, in: rect),
+               let point = phonePoint(start.position)
+            {
+                lastTrackpadTouch = point
+                trackpadPoint = start.position
+                delta = start.delta
+                onTouch?(.down, point.x, point.y)
+            }
+            if let previous = lastTrackpadTouch, var position = trackpadPoint {
+                position.x = min(max(position.x + delta.x, rect.minX), rect.maxX)
+                position.y = min(max(position.y + delta.y, rect.minY), rect.maxY)
+                trackpadPoint = position
+                if let point = phonePoint(position), point != previous {
+                    lastTrackpadTouch = point
+                    onTouch?(.move, point.x, point.y)
+                }
+            }
+        }
+        if event.phase.contains(.ended) {
+            finishTrackpadTouch(.up)
+        }
+    }
+
+    private func finishTrackpadTouch(_ action: MirrorTouchAction) {
+        if let point = lastTrackpadTouch {
+            onTouch?(action, point.x, point.y)
+        }
+        lastTrackpadTouch = nil
+        trackpadPoint = nil
+        trackpadScrollStart = MirrorTrackpadScrollStart()
+    }
+
+    @objc private func handleMagnification(_ recognizer: NSMagnificationGestureRecognizer) {
+        handleTrackpadTransform(
+            recognizer, kind: .pinch,
+            scale: MirrorTrackpadTransform.scale(forMagnification: recognizer.magnification), rotation: 0
+        )
+    }
+
+    @objc private func handleRotation(_ recognizer: NSRotationGestureRecognizer) {
+        handleTrackpadTransform(recognizer, kind: .rotation, scale: 1, rotation: recognizer.rotation)
+    }
+
+    private func handleTrackpadTransform(
+        _ recognizer: NSGestureRecognizer, kind: MirrorTrackpadTransform.Kind, scale: CGFloat, rotation: CGFloat
+    ) {
+        if recognizer.state == .began {
+            let location = recognizer.location(in: self)
+            guard activeTransformRecognizer == nil, onTouchFrame != nil, mousePoint == nil,
+                  !capturesDockSwipe, !trackpadNavigation.isTracking,
+                  directTouches.isEmpty, videoRect.contains(location), let anchor = phonePoint(location)
+            else { return }
+
+            finishTrackpadTouch(.cancel)
+            let transform = MirrorTrackpadTransform(anchor: anchor, phoneSize: phoneSize, kind: kind)
+            let points = transform.points()
+            activeTransformRecognizer = recognizer
+            trackpadTransform = transform
+            lastTransformPoints = points
+            onTouchFrame?(0, [points[0]])
+            onTouchFrame?(5 | (1 << 8), points)
+        }
+
+        guard activeTransformRecognizer === recognizer, let transform = trackpadTransform else { return }
+        if recognizer.state == .cancelled || recognizer.state == .failed {
+            finishTrackpadTransform(cancelled: true)
+            return
+        }
+        if recognizer.state == .ended {
+            // AppKit can reset the recognizer's values when the fingers lift.
+            finishTrackpadTransform(cancelled: false)
+        } else if scale.isFinite, rotation.isFinite {
+            let points = transform.points(scale: scale, rotation: rotation)
+            if points != lastTransformPoints {
+                lastTransformPoints = points
+                onTouchFrame?(2, points)
+            }
+        }
+    }
+
+    private func finishTrackpadTransform(cancelled: Bool) {
+        guard trackpadTransform != nil else { return }
+        if cancelled {
+            onTouchFrame?(3, lastTransformPoints)
+        } else {
+            onTouchFrame?(6 | (1 << 8), lastTransformPoints)
+            onTouchFrame?(1, [lastTransformPoints[0]])
+        }
+        activeTransformRecognizer = nil
+        trackpadTransform = nil
+        lastTransformPoints = []
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        updateTrackpadNavigation(event)
+        updateDirectTouchLocations(event)
+        for touch in event.touches(matching: .began, in: self) where touch.type == .direct {
+            let location = touch.location(in: self)
+            guard videoRect.contains(location), directTouchIndex(touch) == nil,
+                  let id = (0..<32).first(where: { candidate in
+                      !directTouches.contains(where: { $0.point.id == candidate })
+                  }),
+                  let point = phonePoint(location, id: id)
+            else { continue }
+
+            if directTouches.isEmpty {
+                cancelPointerInput()
+                window?.makeFirstResponder(self)
+                lastClickPointInView = location
+            }
+            let index = UInt32(directTouches.count)
+            directTouches.append((touch, point))
+            sendDirectTouchAction(index == 0 ? 0 : 5 | (index << 8))
+        }
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        updateTrackpadNavigation(event)
+        guard !directTouches.isEmpty, updateDirectTouchLocations(event) else { return }
+        sendDirectTouchAction(2)
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        updateTrackpadNavigation(event)
+        updateDirectTouchLocations(event)
+        for touch in event.touches(matching: .ended, in: self) where touch.type == .direct {
+            guard let index = directTouchIndex(touch) else { continue }
+            sendDirectTouchAction(directTouches.count == 1 ? 1 : 6 | (UInt32(index) << 8))
+            directTouches.remove(at: index)
+        }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        updateTrackpadNavigation(event)
+        guard !directTouches.isEmpty else { return }
+        updateDirectTouchLocations(event)
+        sendDirectTouchAction(3)
+        directTouches.removeAll()
+    }
+
+    private func updateTrackpadNavigation(_ event: NSEvent) {
+        guard event.touches(matching: .any, in: self).contains(where: { $0.type == .indirect }) else { return }
+        let wasTracking = trackpadNavigation.isTracking
+        let points = event.touches(matching: .touching, in: self)
+            .filter { $0.type == .indirect }
+            .map(\.normalizedPosition)
+        indirectTouchCount = points.count
+        guard !capturesDockSwipe else { return }
+        let command = trackpadNavigation.update(points)
+        if trackpadNavigation.isTracking && !wasTracking {
+            finishTrackpadTouch(.cancel)
+            finishTrackpadTransform(cancelled: true)
+        }
+        if let command { sendNavigation(command) }
+    }
+
+    private func directTouchIndex(_ touch: NSTouch) -> Int? {
+        directTouches.firstIndex { $0.touch.identity.isEqual(touch.identity) }
+    }
+
+    @discardableResult
+    private func updateDirectTouchLocations(_ event: NSEvent) -> Bool {
+        var moved = false
+        for touch in event.touches(matching: .any, in: self) where touch.type == .direct {
+            guard let index = directTouchIndex(touch),
+                  let point = phonePoint(touch.location(in: self), id: directTouches[index].point.id)
+            else { continue }
+            let previous = directTouches[index].point
+            moved = moved || previous.x != point.x || previous.y != point.y
+            directTouches[index].point = point
+        }
+        return moved
+    }
+
+    private func sendDirectTouchAction(_ action: UInt32) {
+        onTouchFrame?(action, directTouches.map(\.point))
+    }
+
+    func beginDockSwipe(fingerCount: Int?) -> Bool {
+        guard onCommand != nil, (fingerCount ?? indirectTouchCount) == 3,
+              NSApp.isActive, let window, window.isKeyWindow else {
+            return false
+        }
+        let cursor = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        guard videoRect.contains(cursor) else { return false }
+        capturesDockSwipe = true
+        finishTrackpadTouch(.cancel)
+        finishTrackpadTransform(cancelled: true)
+        return true
+    }
+
+    func sendDockSwipeNavigation(_ command: MirrorCommandType) {
+        guard capturesDockSwipe, !trackpadNavigation.hasTriggered, NSApp.isActive, window?.isKeyWindow == true else {
+            return
+        }
+        sendNavigation(command)
+    }
+
+    func endDockSwipe() {
+        capturesDockSwipe = false
+        trackpadNavigation = MirrorTrackpadNavigation()
+        indirectTouchCount = 0
+    }
+
+    private func sendNavigation(_ command: MirrorCommandType) {
+        onCommand?(command, true)
+        onCommand?(command, false)
+    }
+
+    func cancelPointerInput() {
+        endDockSwipe()
+        if let point = mousePoint {
+            onTouch?(.cancel, point.x, point.y)
+            mousePoint = nil
+        }
+        finishTrackpadTouch(.cancel)
+        finishTrackpadTransform(cancelled: true)
+        if !directTouches.isEmpty {
+            sendDirectTouchAction(3)
+            directTouches.removeAll()
+        }
+        wheelRemainder = .zero
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -592,15 +576,24 @@ public enum MirrorWindowLayout {
         topBarHeight + bottomDockAreaHeight
     }
 
+    /// Keep the requested display within the phone's video budget and align both axes.
+    static func applicationViewport(_ size: CGSize) -> (UInt32, UInt32) {
+        let scale = min(2, 3048 / max(1, size.width, size.height))
+        func pixels(_ value: CGFloat) -> UInt32 {
+            UInt32(max(360, (value * scale / 2).rounded() * 2))
+        }
+        return (pixels(size.width), pixels(size.height))
+    }
+
     public static func fittedContentSize(
         forPhoneSize phoneSize: CGSize,
         currentContentHeight: CGFloat? = nil,
         visibleFrame: NSRect
     ) -> NSSize {
         let aspect = max(0.25, min(4.0, phoneSize.width / max(1, phoneSize.height)))
-        let maxCanvasH = max(360, (visibleFrame.height * 0.86) - chromeVerticalHeight)
+        let maxCanvasH = max(360, (visibleFrame.height) - chromeVerticalHeight)
         let maxCanvasW = max(240, visibleFrame.width * 0.86)
-        let preferredCanvasH = currentContentHeight.map { max(360, $0 - chromeVerticalHeight) } ?? 720
+        let preferredCanvasH = currentContentHeight.map { max(360, $0 - chromeVerticalHeight) } ?? maxCanvasH
         var canvasH = min(maxCanvasH, max(360, preferredCanvasH))
         var canvasW = canvasH * aspect
         if canvasW > maxCanvasW {
@@ -632,25 +625,90 @@ public enum MirrorWindowLayout {
     }
 }
 
+@MainActor
+private final class MirrorWindowDragView: NSView {
+    private var dragStart: (cursor: NSPoint, origin: NSPoint)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        dragStart = (window.convertPoint(toScreen: event.locationInWindow), window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, let dragStart else { return }
+        let cursor = window.convertPoint(toScreen: event.locationInWindow)
+        window.setFrameOrigin(NSPoint(
+            x: dragStart.origin.x + cursor.x - dragStart.cursor.x,
+            y: dragStart.origin.y + cursor.y - dragStart.cursor.y
+        ))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+    }
+}
+
 /// Phone mirror window powered by Rust `mc_mirror` + VideoToolbox, hosted inside
 /// the on-demand `MiConnectMirror` helper executable so closing releases 100% of resources.
 @MainActor
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let peerLabel: String
+    private let appTitle: String?
+    private var pendingAction: MirrorAction?
+    private var mainOptions: MirrorStartOptions?
+    private var applicationOnly = false {
+        didSet {
+            guard oldValue != applicationOnly else { return }
+            if applicationOnly {
+                window?.orderOut(nil)
+                audioPlayer.reset()
+            } else if let streamID {
+                audioPlayer.begin(streamID: streamID)
+            }
+        }
+    }
+    private var picker: NSWindow?
+    private var connectionPanel: NSPanel?
+    private let connectionLabel = NSTextField(labelWithString: "正在连接手机…")
+    private var userSized = false
+    private var requestedLandscape = false
+    private var appWindow: MirrorWindowController?
+    private let appsButton = MirrorDockButton()
     private let canvasView = MirrorCanvasNSView()
+    private lazy var dockSwipeTap = MirrorDockSwipeTap(
+        beginCapture: { [weak self] fingerCount in self?.canvasView.beginDockSwipe(fingerCount: fingerCount) == true },
+        onNavigation: { [weak self] command in self?.canvasView.sendDockSwipeNavigation(command) },
+        endCapture: { [weak self] in self?.canvasView.endDockSwipe() }
+    )
     private let renderer: MirrorVideoRenderer
+    private let audioPlayer = MirrorAudioPlayer()
     private let titleLabel = NSTextField(labelWithString: "")
     private let statusIconView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
     private let trustActionButton = NSButton()
     private var statusPill = NSView()
-    private let trustButton = NSButton()
-    private let pinButton = NSButton()
+    private let trustButton = MirrorDockButton()
+    private let pinButton = MirrorDockButton()
     private var session: ManagedMirrorSession?
+    private var streamID: UUID?
     private var isPinned = false
     private var isClosing = false
     private var isStoppingSession = false
-    private var isStreaming = false
+    private var isStreaming = false {
+        didSet {
+            appsButton.isEnabled = isStreaming
+            if appTitle != nil {
+                canvasView.isHidden = !isStreaming
+                if isStreaming, window?.isKeyWindow == true { focusCanvas() }
+            }
+        }
+    }
     private var trustLocked = false
     private var trustBound = false
     private var trustEnableStatus: UInt32 = 0
@@ -660,14 +718,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var statusAutoHideWorkItem: DispatchWorkItem?
     private let onClose: () -> Void
 
-    public init(peerLabel: String, onClose: @escaping () -> Void) {
+    public init(peerLabel: String, appTitle: String? = nil, onClose: @escaping () -> Void) {
         self.peerLabel = peerLabel
+        self.appTitle = appTitle
         self.renderer = MirrorVideoRenderer(displayLayer: canvasView.displayLayer)
         self.onClose = onClose
 
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let initialSize = MirrorWindowLayout.fittedContentSize(
             forPhoneSize: CGSize(width: 9, height: 20),
+            currentContentHeight: appTitle == nil ? nil : 802,
             visibleFrame: visible
         )
         let window = NSWindow(
@@ -676,14 +736,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             backing: .buffered,
             defer: false
         )
-        window.title = "妙享桌面 · \(peerLabel)"
+        window.title = "\(appTitle ?? "妙享桌面") · \(peerLabel)"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
+        // Move via the title bar view so AppKit's edge-tiling drag never starts.
+        window.isMovable = false
         window.isOpaque = true
         window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 240, height: 420 + MirrorWindowLayout.chromeVerticalHeight)
+        window.minSize = NSSize(width: 240, height: (appTitle == nil ? 420 : 200) + MirrorWindowLayout.chromeVerticalHeight)
         window.center()
 
         super.init(window: window)
@@ -708,7 +769,27 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func bringToFront() {
         guard let window, !isClosing else { return }
+        if applicationOnly {
+            if let appWindow {
+                appWindow.bringToFront()
+            }
+            if let picker {
+                if picker.isMiniaturized {
+                    picker.deminiaturize(nil)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                picker.makeKeyAndOrderFront(nil)
+            }
+            if let connectionPanel {
+                NSApp.activate(ignoringOtherApps: true)
+                connectionPanel.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         if !isPinned {
             window.level = .floating
         }
@@ -724,18 +805,56 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
         focusCanvas()
+        refreshWindowGestures()
+    }
+
+    public func refreshWindowGestures() {
+        guard !isClosing else { return }
+        guard MirrorGesturePreference.isEnabled else {
+            dockSwipeTap.stop()
+            return
+        }
+        let focused = NSApp.isActive && window?.isKeyWindow == true
+        if focused, AXIsProcessTrusted() || CGPreflightListenEventAccess() {
+            dockSwipeTap.start()
+        }
+        dockSwipeTap.setContactTracking(focused)
     }
 
     public func windowWillStartLiveResize(_ notification: Notification) {
         liveResizePreferWidth = nil
     }
 
+    private var lastResizeTime: TimeInterval = 0
+    private var lastViewport: (UInt32, UInt32)?
+
+    public func windowDidResize(_ notification: Notification) {
+        guard window?.inLiveResize == true,
+              ProcessInfo.processInfo.systemUptime - lastResizeTime >= 0.18 else { return }
+        resizeApplication(notification)
+    }
+
     public func windowDidEndLiveResize(_ notification: Notification) {
         liveResizePreferWidth = nil
+        resizeApplication(notification)
+    }
+
+    private func resizeApplication(_ notification: Notification) {
+        guard let window, notification.object as? NSWindow === window,
+              appTitle != nil, isStreaming else { return }
+        userSized = true
+        window.contentView?.layoutSubtreeIfNeeded()
+        let (width, height) = MirrorWindowLayout.applicationViewport(canvasView.bounds.size)
+        if let lastViewport, lastViewport == (width, height) { return }
+        lastViewport = (width, height)
+        lastResizeTime = ProcessInfo.processInfo.systemUptime
+        session?.resizeApplication(width: width, height: height)
     }
 
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        if sender !== window || appTitle != nil { return frameSize }
         let proposedContent = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
         let currentFrame = sender.frame
         let preferWidth: Bool
@@ -761,13 +880,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func fitWindowToPhoneSize(_ size: CGSize, animated: Bool) {
-        guard size.width > 0, size.height > 0, size != lastFittedPhoneSize else { return }
+        guard !userSized, size.width > 0, size.height > 0, size != lastFittedPhoneSize else { return }
         guard let window, !window.inLiveResize else { return }
         lastFittedPhoneSize = size
 
         let visible = (window.screen ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let currentContentHeight = window.contentLayoutRect.height > 0 ? window.contentLayoutRect.height : nil
+        let currentContentHeight = appTitle == nil ? nil : window.frame.height
         let targetContentSize = MirrorWindowLayout.fittedContentSize(
             forPhoneSize: size,
             currentContentHeight: currentContentHeight,
@@ -792,21 +911,70 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         window.setFrame(newFrame, display: true, animate: animated)
     }
 
-    public func start(options: MirrorStartOptions) {
+    private var selectedApp: (package: String, title: String)?
+
+    public func start(options: MirrorStartOptions, initialCommand: MirrorCommand = MirrorCommand(action: .desktop)) {
+        mainOptions = options
+        perform(initialCommand)
+    }
+
+    private var openPackage: String?
+
+    public func perform(_ command: MirrorCommand) {
+        if let target = command.application, command.action == .application {
+            if openPackage == target.package, let appWindow {
+                appWindow.bringToFront()
+                return
+            }
+            if appWindow == nil {
+                let panel = picker
+                picker = nil
+                panel?.delegate = nil
+                panel?.close()
+                selectedApp = (target.package, target.name)
+            }
+        }
+        performDeviceAction(command.action)
+    }
+
+    private func connectIfNeeded() {
+        guard session == nil, let options = mainOptions else { return }
+        let capability = TrustKeyStore.default.currentCapability()
+        start(display: .main(MirrorStartOptions(
+            target: options.target, deviceName: options.deviceName,
+            width: options.width, height: options.height, useAccount: options.useAccount,
+            trustRsaPubPKCS1Hex: capability.publicKeyPKCS1Hex,
+            touchIdAvailable: capability.touchIdAvailable
+        )))
+    }
+
+    private func start(display: ManagedMirrorSession.Display) {
         stopSession()
-        updateStatus("正在连接控制通道…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
+        updateStatus(appTitle == nil ? "正在连接控制通道…" : "正在等待手机创建应用窗口…", hidden: false, symbol: "antenna.radiowaves.left.and.right")
+        let streamID = UUID()
+        self.streamID = streamID
+        renderer.begin(streamID: streamID)
+        if !applicationOnly { audioPlayer.begin(streamID: streamID) }
 
         do {
             let newSession = try ManagedMirrorSession(
-                options: options,
-                onVideo: { [weak self] data, codec, pts, _ in
-                    Task { @MainActor [weak self] in
-                        self?.renderer.enqueue(annexB: data, codec: codec, pts90kHz: pts)
-                    }
+                display: display,
+                onVideo: { [renderer] data, codec, pts, isKeyframe in
+                    renderer.enqueue(
+                        annexB: data,
+                        codec: codec,
+                        pts90kHz: pts,
+                        isKeyframe: isKeyframe,
+                        streamID: streamID
+                    )
+                },
+                onAudio: { [audioPlayer] packet in
+                    audioPlayer.enqueue(packet, streamID: streamID)
                 },
                 onState: { [weak self] state in
                     Task { @MainActor [weak self] in
-                        self?.handleState(state)
+                        guard let self, self.streamID == streamID else { return }
+                        self.handleState(state)
                     }
                 }
             )
@@ -814,6 +982,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             refreshTrustDockButton()
             canvasView.onTouch = { [weak newSession] action, x, y in
                 newSession?.sendTouch(action: action, x: x, y: y)
+            }
+            canvasView.onTouchFrame = { [weak newSession] action, points in
+                newSession?.sendTouchFrame(action: action, points: points)
             }
             canvasView.onMouse = { [weak newSession] action, x, y, delta in
                 newSession?.sendMouse(action: action, x: x, y: y, scrollDelta: delta)
@@ -825,22 +996,33 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 newSession?.sendKey(code: code, meta: meta, down: down, text: text)
             }
         } catch {
+            self.streamID = nil
+            renderer.reset()
+            audioPlayer.reset()
+            if applicationOnly { showConnectionFailure(error.localizedDescription) }
             updateStatus("连接失败: \(error.localizedDescription)", hidden: false, symbol: "exclamationmark.triangle")
         }
     }
 
     public func stopSession(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        dismissConnectionPanel()
+        picker?.close()
+        appWindow?.close()
         let active = session
         session = nil
+        streamID = nil
         isStreaming = false
         trustLocked = false
         trustAuthenticating = false
         refreshTrustDockButton()
+        canvasView.cancelPointerInput()
         canvasView.onTouch = nil
+        canvasView.onTouchFrame = nil
         canvasView.onMouse = nil
         canvasView.onCommand = nil
         canvasView.onKey = nil
         renderer.reset()
+        audioPlayer.reset()
         guard let active else {
             completion?()
             return
@@ -856,8 +1038,19 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     public func windowWillClose(_ notification: Notification) {
+        if let connectionPanel, notification.object as? NSWindow === connectionPanel {
+            self.connectionPanel = nil
+            close()
+            return
+        }
+        if let picker, notification.object as? NSWindow === picker {
+            self.picker = nil
+            if applicationOnly && appWindow == nil { close() }
+            return
+        }
         guard !isClosing else { return }
         isClosing = true
+        dockSwipeTap.stop()
         stopSession { [weak self] in
             self?.onClose()
         }
@@ -869,6 +1062,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             super.close()
         } else {
             isClosing = true
+            dockSwipeTap.stop()
             stopSession { [weak self] in
                 self?.onClose()
             }
@@ -904,6 +1098,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 statusAutoHideWorkItem?.cancel()
                 updateStatus("\(codec.uppercased()) · \(width)×\(height)", hidden: true)
             }
+            if appTitle != nil && !userSized && !requestedLandscape && width < height {
+                requestedLandscape = true
+                session?.resizeApplication(width: height, height: width)
+            }
+            runPendingAction()
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
             let wasLocked = trustLocked
             let wasAuthenticating = trustAuthenticating
@@ -913,6 +1112,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             trustAuthenticating = authenticating
             refreshTrustDockButton()
             statusAutoHideWorkItem?.cancel()
+            if wasLocked && !locked {
+                renderer.refreshAfterUnlock()
+            }
             if (wasLocked && !locked) || (wasAuthenticating && !authenticating) {
                 bringToFront()
             }
@@ -933,6 +1135,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             } else if isStreaming {
                 updateStatus("", hidden: true)
             }
+            runPendingAction()
         case let .trustAuthRequest(requestId, operation, _, payloadHex):
             handleTrustAuthRequest(
                 requestId: requestId,
@@ -940,10 +1143,18 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 payloadHex: payloadHex
             )
         case let .stopped(reason):
+            if applicationOnly && !isClosing { showConnectionFailure(reason) }
             isStreaming = false
+            audioPlayer.reset()
+            canvasView.cancelPointerInput()
             statusAutoHideWorkItem?.cancel()
             updateStatus(reason == "stopped" ? "投屏已断开" : "连接结束: \(reason)", hidden: false, symbol: "xmark.circle")
         }
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        dockSwipeTap.setContactTracking(false)
+        canvasView.cancelPointerInput()
     }
 
     private func handleTrustAuthRequest(
@@ -1062,6 +1273,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         actionTitle: String? = nil,
         symbol: String? = nil
     ) {
+        if !hidden && !text.isEmpty { connectionLabel.stringValue = text }
         statusLabel.stringValue = text
         if let symbol {
             statusIconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
@@ -1107,9 +1319,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         let contentHost = NSView()
         contentHost.wantsLayer = true
 
-        let topBar = NSView()
+        let topBar = MirrorWindowDragView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.stringValue = "妙享桌面 · \(peerLabel)"
+        titleLabel.stringValue = window.title
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLabel.textColor = .secondaryLabelColor
         titleLabel.alignment = .center
@@ -1135,11 +1347,20 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             self?.window?.close()
         }
 
-        let stack = NSStackView(views: [backBtn, homeBtn, menuBtn, trustButton, pinButton, closeBtn])
+        appsButton.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "应用窗口与接力")
+        appsButton.toolTip = "独立应用窗口与应用接力"
+        appsButton.target = self
+        appsButton.action = #selector(showApplications)
+        appsButton.isEnabled = false
+        let controls = appTitle == nil
+            ? [backBtn, homeBtn, menuBtn, appsButton, volumeButton, trustButton, pinButton, closeBtn]
+            : [backBtn, volumeButton, pinButton, closeBtn]
+        let stack = NSStackView(views: controls)
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate(stack.arrangedSubviews.map { $0.heightAnchor.constraint(equalTo: stack.heightAnchor) })
         let toolbar = makeGlassContainer(with: stack, cornerRadius: 19)
         toolbar.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1231,7 +1452,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
             stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 10),
             stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
-            stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            stack.topAnchor.constraint(equalTo: toolbar.topAnchor, constant: 3),
+            stack.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: -3),
 
             statusPill.centerXAnchor.constraint(equalTo: canvasView.centerXAnchor),
             statusPill.centerYAnchor.constraint(equalTo: canvasView.centerYAnchor),
@@ -1247,8 +1469,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func configureTrustButton() {
-        trustButton.bezelStyle = .accessoryBarAction
-        trustButton.isBordered = false
         trustButton.image = NSImage(systemSymbolName: "touchid", accessibilityDescription: "触控 ID 解锁")
         trustButton.target = self
         trustButton.action = #selector(triggerTrustAction)
@@ -1271,9 +1491,213 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         session?.sendTrustAction(bind: !trustBound, unlockUI: true)
     }
 
+    private func showConnectionPanelIfNeeded() {
+        guard applicationOnly, pendingAction != nil, !isClosing, connectionPanel == nil else { return }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 92),
+                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.title = peerLabel
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.startAnimation(nil)
+        connectionLabel.maximumNumberOfLines = 2
+        connectionLabel.lineBreakMode = .byWordWrapping
+        let stack = NSStackView(views: [spinner, connectionLabel])
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        panel.contentView = stack
+        panel.center()
+        connectionPanel = panel
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func dismissConnectionPanel() {
+        connectionPanel?.delegate = nil
+        connectionPanel?.close()
+        connectionPanel = nil
+    }
+
+    private func showConnectionFailure(_ reason: String) {
+        dismissConnectionPanel()
+        let alert = NSAlert()
+        alert.messageText = "无法连接到手机应用"
+        alert.informativeText = reason
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        close()
+    }
+
+    private func runPendingAction() {
+        guard isStreaming, !trustLocked, !trustAuthenticating, let action = pendingAction else { return }
+        pendingAction = nil
+        performDeviceAction(action)
+    }
+
+    public func performDeviceAction(_ action: MirrorAction) {
+        if action == .desktop {
+            if !hasOpenedDesktop {
+                hasOpenedDesktop = true
+                volumeSlider.integerValue = MirrorVolumePreference.percent()
+                changeVolume(volumeSlider)
+            }
+            applicationOnly = false
+            selectedApp = nil
+            pendingAction = nil
+            connectIfNeeded()
+            dismissConnectionPanel()
+            bringToFront()
+            return
+        }
+        if let picker {
+            picker.makeKeyAndOrderFront(nil)
+            return
+        }
+        if action == .handoff || action == .application || window?.isVisible != true {
+            applicationOnly = true
+        }
+        guard isStreaming, !trustLocked, !trustAuthenticating else {
+            if action == .application && selectedApp == nil && appWindow == nil {
+                choosePackage()
+                return
+            }
+            pendingAction = action
+            connectIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.showConnectionPanelIfNeeded()
+            }
+            return
+        }
+        dismissConnectionPanel()
+        if let appWindow {
+            appWindow.bringToFront()
+            if action == .handoff && appWindow.appTitle == "应用接力" { return }
+            if let window = appWindow.window, window.attachedSheet == nil {
+                let alert = NSAlert()
+                alert.messageText = "已有独立窗口"
+                alert.informativeText = "每台手机同时支持一个独立窗口。请先关闭现有窗口再打开其他应用。"
+                alert.beginSheetModal(for: window)
+            }
+            return
+        }
+        guard window?.attachedSheet == nil else { return }
+        switch action {
+        case .desktop: break
+        case .application:
+            if let selectedApp {
+                self.selectedApp = nil
+                openApplication(package: selectedApp.package, title: selectedApp.title)
+            } else {
+                choosePackage()
+            }
+        case .handoff: continueTask()
+        }
+    }
+
+    @objc private func showApplications() {
+        let menu = NSMenu()
+        if appTitle == nil {
+            if appWindow != nil {
+                menu.addItem(withTitle: "显示独立窗口", action: #selector(showChild), keyEquivalent: "").target = self
+            } else {
+                menu.addItem(withTitle: "接力手机当前应用", action: #selector(continueTask), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "最近使用的手机应用…", action: #selector(choosePackage), keyEquivalent: "").target = self
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: appsButton.bounds.maxY), in: appsButton)
+    }
+
+    @objc private func showChild() { appWindow?.bringToFront() }
+
+    @objc private func continueTask() {
+        applicationOnly = true
+        openApplication(package: "", title: "应用接力")
+    }
+
+    @objc private func choosePackage() {
+        guard let options = mainOptions else { return }
+        if let picker { picker.makeKeyAndOrderFront(nil); return }
+        let view = RecentAppsView(options: options) { [weak self] package, name in
+            guard let self else { return }
+            self.picker?.delegate = nil
+            self.picker?.close()
+            self.picker = nil
+            if self.applicationOnly {
+                self.selectedApp = (package, name)
+                self.performDeviceAction(.application)
+            } else {
+                self.openApplication(package: package, title: name)
+            }
+        }
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: view))
+        panel.title = "独立窗口 · \(peerLabel)"
+        panel.styleMask = [.titled, .closable]
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        panel.center()
+        picker = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func openApplication(package: String, title: String) {
+        guard isStreaming, let session, appWindow == nil else { return }
+        let child = MirrorWindowController(peerLabel: peerLabel, appTitle: title) { [weak self] in
+            self?.openPackage = nil
+            self?.appWindow = nil
+            if self?.applicationOnly == true { self?.close() }
+        }
+        openPackage = package
+        appWindow = child
+        if !applicationOnly, let frame = window?.frame {
+            child.window?.setFrameTopLeftPoint(NSPoint(x: frame.maxX + 12, y: frame.maxY))
+        }
+        child.fitWindowToPhoneSize(CGSize(width: 3, height: 2), animated: false)
+        if applicationOnly { child.window?.center() }
+        child.showWindow(nil)
+        child.bringToFront()
+        child.start(display: .application(parent: session, package: package))
+    }
+
+    private var hasOpenedDesktop = false
+    private lazy var volumeSlider = NSSlider(
+        value: 0, minValue: 0, maxValue: 100, target: self, action: #selector(changeVolume)
+    )
+    private lazy var volumeButton = makeNavButton(
+        symbol: "speaker.slash.fill", tooltip: "本机投屏音量（静音）"
+    ) { [weak self] in self?.showVolume() }
+    private let volumePopover = NSPopover()
+    private let volumeLabel = NSTextField(labelWithString: "0%")
+
+    private func showVolume() {
+        if volumePopover.isShown { volumePopover.performClose(nil); return }
+        if volumePopover.contentViewController == nil {
+            let slider = volumeSlider
+            slider.setAccessibilityLabel("本机投屏音量")
+            slider.isContinuous = true
+            slider.frame = NSRect(x: 12, y: 10, width: 152, height: 24)
+            volumeLabel.frame = NSRect(x: 170, y: 12, width: 48, height: 20)
+            let controller = NSViewController()
+            controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 222, height: 44))
+            controller.view.addSubview(slider)
+            controller.view.addSubview(volumeLabel)
+            volumePopover.behavior = .transient
+            volumePopover.contentViewController = controller
+        }
+        volumePopover.show(relativeTo: volumeButton.bounds, of: volumeButton, preferredEdge: .maxY)
+    }
+
+    @objc private func changeVolume(_ sender: NSSlider) {
+        let percent = Int(sender.doubleValue.rounded())
+        audioPlayer.setVolume(Float(percent) / 100)
+        volumeLabel.stringValue = "\(percent)%"
+        let symbol = percent == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        volumeButton.toolTip = "本机投屏音量 \(percent)%"
+        volumeButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: volumeButton.toolTip)
+    }
+
     private func configurePinButton() {
-        pinButton.bezelStyle = .accessoryBarAction
-        pinButton.isBordered = false
         pinButton.image = NSImage(systemSymbolName: "pin", accessibilityDescription: "置顶")
         pinButton.contentTintColor = .secondaryLabelColor
         pinButton.toolTip = "窗口置顶"
@@ -1297,8 +1721,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         action: @escaping @MainActor () -> Void
     ) -> NSButton {
         let btn = ActionButton(actionBlock: action)
-        btn.bezelStyle = .accessoryBarAction
-        btn.isBordered = false
         btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
         btn.contentTintColor = .labelColor
         btn.toolTip = tooltip
@@ -1307,7 +1729,35 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 }
 
 @MainActor
-private final class ActionButton: NSButton {
+private class MirrorDockButton: NSButton {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        cell = MirrorDockButtonCell(textCell: "")
+        setButtonType(.momentaryLight)
+        isBordered = false
+        bezelStyle = .accessoryBarAction
+        imagePosition = .imageOnly
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+@MainActor
+private final class MirrorDockButtonCell: NSButtonCell {
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
+        if isHighlighted && isEnabled {
+            let highlight = cellFrame.insetBy(dx: 1, dy: 1)
+            NSColor.labelColor.withAlphaComponent(0.18).setFill()
+            NSBezierPath(roundedRect: highlight, xRadius: 10, yRadius: 10).fill()
+        }
+        super.draw(withFrame: cellFrame, in: controlView)
+    }
+}
+
+@MainActor
+private final class ActionButton: MirrorDockButton {
     private let actionBlock: @MainActor () -> Void
 
     init(actionBlock: @escaping @MainActor () -> Void) {
