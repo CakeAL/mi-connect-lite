@@ -332,7 +332,7 @@ fn stream(
 #[derive(serde::Serialize)]
 pub struct PhoneApp {
     name: String,
-    package: String,
+    pub(crate) package: String,
     icon: String,
 }
 

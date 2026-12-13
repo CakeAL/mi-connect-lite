@@ -18,7 +18,7 @@
 //! topic lists), followed by one or more topic records:
 //!
 //! * `0xff` (`HEADER_TOPIC_ID`): dynamic topic header carrying `HeaderTopicConfig`
-//!   `[0x00, 0x01|0x02, topic_len, topic_name..., extra_len, filter_count]`
+//!   `[0x00, 0x01|0x02, topic_len, topic_name..., source_len, source..., destination_count, destinations...]`
 //!   (or protobuf `MessageHeaderFrame { 1: topic_name }`).
 //! * `0xfe` (`DYNAMIC_TOPIC_ID`): payload item for the immediately preceding
 //!   `0xff` dynamic topic name.
@@ -130,19 +130,37 @@ fn decode_header_topic_name(hdr: &[u8]) -> Option<String> {
 /// `extend` to 16,383 bytes if larger than the wire encoding permits.
 #[must_use]
 pub fn encode_dynamic_topic(topic_name: &str, seq: u8, base: &[u8], extend: &[u8]) -> Vec<u8> {
+    encode_addressed_topic(topic_name, seq, base, extend, None)
+}
+
+/// Encodes an optional source and destination short DID for directed topics.
+#[must_use]
+pub fn encode_addressed_topic(
+    topic_name: &str,
+    seq: u8,
+    base: &[u8],
+    extend: &[u8],
+    route: Option<(crate::did::DidShort, crate::did::DidShort)>,
+) -> Vec<u8> {
     let seq_nibble = seq & 0x0f;
     let topic_bytes = topic_name.as_bytes();
     let topic_len = topic_bytes.len().min(usize::from(u8::MAX));
 
     // HeaderTopicConfig binary format:
-    // [0x00, 0x02, topic_len, topic_name..., extra_len=0, filter_count=0]
+    // [0x00, 0x02, topic_len, topic_name..., source_len, source..., destination_count, destinations...]
     let mut header_cfg = Vec::with_capacity(5 + topic_len);
     header_cfg.push(0x00);
     header_cfg.push(0x02);
     header_cfg.push(u8::try_from(topic_len).unwrap_or(u8::MAX));
     header_cfg.extend_from_slice(&topic_bytes[..topic_len]);
-    header_cfg.push(0x00); // optional extra string length
-    header_cfg.push(0x00); // optional filter list count
+    if let Some((source, target)) = route {
+        header_cfg.push(8);
+        header_cfg.extend_from_slice(source.to_text().as_bytes());
+        header_cfg.extend_from_slice(&[1, 8]);
+        header_cfg.extend_from_slice(target.to_text().as_bytes());
+    } else {
+        header_cfg.extend_from_slice(&[0, 0]);
+    }
 
     let base_slice = &base[..base.len().min(0x0f)];
     let extend_slice = &extend[..extend.len().min(0x3fff)];

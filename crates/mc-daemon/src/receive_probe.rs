@@ -50,7 +50,7 @@ use mc_proto::file_send::{
 use mc_proto::hello::Hello;
 use mc_proto::kcp::{CONV, Command, Segment};
 use mc_proto::logical::{self, ConnectionRequest};
-use mc_proto::message_center::{STATIC_TOPIC_ID_CLIPBOARD, decode_topics, encode_dynamic_topic};
+use mc_proto::message_center::{STATIC_TOPIC_ID_CLIPBOARD, decode_topics};
 use mc_transport::endpoint::{Endpoint, Message, keepalive_request_counter};
 use mc_transport::link::{Envelope, KIND_ENCRYPTED};
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -614,20 +614,17 @@ fn process_command<P: Pasteboard>(
                     notif_state.emit_state("", on_event);
                 }
             } else {
-                let unsub = encode_unsubscribe_request();
                 for session in links.values_mut() {
                     if session
                         .mesh
                         .as_ref()
                         .is_some_and(|m| m.synced && m.account_peer.is_some())
                     {
-                        let _ = session.send_mesh_topic(
-                            socket,
-                            now,
-                            TOPIC_NOTIFI_TRANS,
-                            &[0x00],
-                            &unsub,
-                        );
+                        let mesh = session.mesh.as_mut().unwrap();
+                        mesh.app_query = None;
+                        let unsub = encode_unsubscribe_request(&std::mem::take(&mut mesh.packages));
+                        let _ =
+                            session.send_notification_topic(socket, now, options.identity, &unsub);
                         if let Some(bundle) = options.identity_bundle.as_ref() {
                             let _ = session.send_mesh_sync_update(
                                 socket,
@@ -747,9 +744,56 @@ fn apply_submit_trust_response<'a>(
     true
 }
 
+// RecentApps opens a separate service channel. Never block KCP or clipboard polling on it.
+fn query_notification_apps(
+    options: &ReceiveOptions<'_>,
+    peer: SocketAddr,
+) -> Receiver<Vec<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opts = crate::native_mirror::MirrorOptions {
+        identity: options.identity,
+        name: options.name.to_owned(),
+        peer,
+        identity_bundle: options.identity_bundle.clone(),
+        width: 0,
+        height: 0,
+        duration: None,
+        trust_rsa_pub_pkcs1: None,
+        touch_id_available: false,
+    };
+    std::thread::spawn(move || match crate::native_mirror::query_recent(&opts) {
+        Ok(apps) => {
+            let _ = tx.send(apps.into_iter().map(|app| app.package).collect());
+        }
+        Err(err) => eprintln!("notification recent apps query failed: {err}"),
+    });
+    rx
+}
+
 /// Core UDP receive loop shared by `run_with_stop`, `native-serve`, and loopback tests.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
+    socket: &UdpSocket,
+    responder: Option<&mut Responder>,
+    options: &ReceiveOptions<'_>,
+    clipboard: Option<&mut ClipboardBridge<P>>,
+    stop: &std::sync::atomic::AtomicBool,
+    commands: Option<&Receiver<ServiceCommand>>,
+    on_event: Option<&dyn Fn(crate::NativeEvent)>,
+) -> Result<LoopSummary, Box<dyn std::error::Error>> {
+    run_receiver(
+        socket,
+        responder,
+        options,
+        clipboard,
+        stop,
+        commands,
+        on_event,
+        query_notification_apps,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn run_receiver<P: Pasteboard>(
     socket: &UdpSocket,
     mut responder: Option<&mut Responder>,
     options: &ReceiveOptions<'_>,
@@ -757,6 +801,7 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
     stop: &std::sync::atomic::AtomicBool,
     commands: Option<&Receiver<ServiceCommand>>,
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
+    app_query: fn(&ReceiveOptions<'_>, SocketAddr) -> Receiver<Vec<String>>,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
     const MAX_CONCURRENT_LINKS: usize = 16;
 
@@ -843,16 +888,40 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                 notif_state.emit_state("", on_event);
                 continue;
             }
-            let sub_payload = encode_subscribe_request();
             let mut sent_peer = None;
+            let mut pending = false;
+            let mut missing_apps = false;
             for session in links.values_mut() {
-                if session
+                let Some(mesh) = session
                     .mesh
-                    .as_ref()
-                    .is_some_and(|m| m.synced && m.account_peer.is_some())
-                    && session
-                        .send_mesh_topic(socket, now, TOPIC_NOTIFI_TRANS, &[0x00], &sub_payload)
-                        .is_ok()
+                    .as_mut()
+                    .filter(|m| m.synced && m.account_peer.is_some())
+                else {
+                    continue;
+                };
+                if mesh.packages.is_empty() {
+                    let rx = mesh
+                        .app_query
+                        .get_or_insert_with(|| app_query(options, session.remote));
+                    match rx.try_recv() {
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            pending = true;
+                            continue;
+                        }
+                        result => {
+                            mesh.app_query = None;
+                            mesh.packages = result.unwrap_or_default();
+                            if mesh.packages.is_empty() {
+                                missing_apps = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let sub_payload = encode_subscribe_request(&mesh.packages);
+                if session
+                    .send_notification_topic(socket, now, options.identity, &sub_payload)
+                    .is_ok()
                 {
                     sent_peer = Some(session.peer_did.clone());
                     println!(
@@ -873,7 +942,14 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
                 }
                 notif_state.next_subscribe_at = Some(Instant::now() + NOTIFY_RETRY_INTERVAL);
             } else {
-                notif_state.next_subscribe_at = None;
+                notif_state.next_subscribe_at =
+                    pending.then(|| Instant::now() + Duration::from_millis(100));
+                if missing_apps && !pending {
+                    notif_state.state = NotificationSyncState::Error {
+                        message: "未读取到最近应用，请在手机上打开应用后重新开启同步".to_owned(),
+                    };
+                    notif_state.emit_state("", on_event);
+                }
             }
         }
 
@@ -1068,6 +1144,8 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
 }
 
 struct MeshChannel {
+    app_query: Option<Receiver<Vec<String>>>,
+    packages: Vec<String>,
     notifications_denied: bool,
     account_peer: Option<DidShort>,
     peer_seq: u8,
@@ -1748,12 +1826,11 @@ enum OfferStage {
 }
 
 impl Link {
-    fn send_mesh_topic(
+    fn send_notification_topic(
         &mut self,
         socket: &UdpSocket,
         now: u32,
-        topic_name: &str,
-        base: &[u8],
+        source: DidShort,
         extend: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(mesh) = &mut self.mesh else {
@@ -1762,7 +1839,14 @@ impl Link {
         if !mesh.synced {
             return Ok(());
         }
-        let payload = encode_dynamic_topic(topic_name, mesh.mc_seq, base, extend);
+        let target = mesh.account_peer.ok_or("missing account peer")?;
+        let payload = mc_proto::message_center::encode_addressed_topic(
+            TOPIC_NOTIFI_TRANS,
+            mesh.mc_seq,
+            &[0],
+            extend,
+            Some((source, target)),
+        );
         mesh.mc_seq = mesh.mc_seq.wrapping_add(1) & 0x0f;
         let mut body = vec![mesh.peer_seq, 1];
         body.extend_from_slice(&mesh.key.seal(&payload)?);
@@ -2034,6 +2118,8 @@ impl Link {
                         );
                     }
                     self.mesh = Some(MeshChannel {
+                        app_query: None,
+                        packages: Vec::new(),
                         notifications_denied: false,
                         peer_seq,
                         mc_seq: 1,
@@ -2241,6 +2327,10 @@ impl Link {
                                                 );
                                                 continue;
                                             };
+                                            println!(
+                                                "<= notifi_trans accepted (has_package={})",
+                                                !msg.package_name.is_empty()
+                                            );
                                             let app_name = msg.app_display_name();
                                             cb(crate::NativeEvent::PhoneNotificationReceived {
                                                 peer_did: account_peer.to_text(),
@@ -2623,6 +2713,8 @@ impl Link {
                     ProtectedFrame::Accepted if service == ServiceKind::Mesh => {
                         println!("<- mesh 00150323 logical channel ready (peer_seq={peer_seq})");
                         self.mesh = Some(MeshChannel {
+                            app_query: None,
+                            packages: Vec::new(),
                             notifications_denied: false,
                             peer_seq,
                             mc_seq: 1,
@@ -4138,7 +4230,7 @@ mod tests {
             let cb = move |ev: crate::NativeEvent| {
                 events_mac.lock().unwrap().push(ev);
             };
-            run_udp_loop_with_clipboard_and_events(
+            run_receiver(
                 &mac_sock,
                 None,
                 &options,
@@ -4146,6 +4238,11 @@ mod tests {
                 &stop_mac,
                 Some(&cmd_rx),
                 Some(&cb),
+                |_, _| {
+                    let (tx, rx) = mpsc::channel();
+                    tx.send(vec!["com.tencent.mm".to_owned()]).unwrap();
+                    rx
+                },
             )
             .unwrap()
         });
@@ -4328,7 +4425,16 @@ mod tests {
         let sub_json: serde_json::Value = serde_json::from_slice(&items[0].extend).unwrap();
         assert_eq!(sub_json["className"], "noti_trans");
         assert_eq!(sub_json["methodName"], "sub");
-        assert_eq!(sub_json["data"]["app_list"], serde_json::json!([]));
+        assert_eq!(
+            sub_json["data"]["app_list"][0]["packageName"],
+            "com.tencent.mm"
+        );
+        let route = format!("\x08{}\x01\x08{}", mac_did.to_text(), phone_did.to_text());
+        assert!(
+            sub_plain
+                .windows(route.len())
+                .any(|w| w == route.as_bytes())
+        );
 
         let sub_cb = br#"{"className":"sub_callback","methodName":"sub_callback","data":{"code":1,"result":[{"appInfo":{"packageName":"com.tencent.mm"},"resultCode":1,"reason":""}]}}"#;
         let pending =
@@ -4369,7 +4475,12 @@ mod tests {
             (6, valid.clone()),
             (7, valid),
         ] {
-            let post_payload = encode_dynamic_topic(TOPIC_NOTIFI_TRANS, seq, &[0x00], &post);
+            let post_payload = mc_proto::message_center::encode_dynamic_topic(
+                TOPIC_NOTIFI_TRANS,
+                seq,
+                &[0x00],
+                &post,
+            );
             let mut post_body = vec![1, 1];
             post_body.extend_from_slice(&record_key.seal(&post_payload).unwrap());
             send(
