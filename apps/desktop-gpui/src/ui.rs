@@ -1605,4 +1605,78 @@ mod tests {
             }
         }
     }
+
+    /// WCAG relative luminance of a token, after `argb` resolves its alpha.
+    ///
+    /// Compositing matters: a 70%-opaque white layer over the dark background
+    /// is a different colour from solid white, so the contrast maths has to
+    /// blend first. This is the check that would have caught the byte-order bug
+    /// immediately, since invisible text has no contrast at all.
+    /// Flattens a possibly semi-transparent colour over an opaque one.
+    fn over(fg: (f32, f32, f32, f32), bg: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        let (fr, fg_, fb, fa) = fg;
+        let (br, bg_, bb, _) = bg;
+        (
+            fr * fa + br * (1.0 - fa),
+            fg_ * fa + bg_ * (1.0 - fa),
+            fb * fa + bb * (1.0 - fa),
+            1.0,
+        )
+    }
+
+    fn channels(colour: u32) -> (f32, f32, f32, f32) {
+        let c = argb(colour);
+        (c.r, c.g, c.b, c.a)
+    }
+
+    fn relative_luminance(c: (f32, f32, f32, f32)) -> f32 {
+        let linear = |v: f32| {
+            if v <= 0.039_28 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.0) + 0.7152 * linear(c.1) + 0.0722 * linear(c.2)
+    }
+
+    /// Contrast of `fg` on `surface`, where `surface` may itself be a
+    /// semi-transparent layer over `base`.
+    ///
+    /// Both steps matter: a field's `ControlFillColorDefault` is only ~6%
+    /// white, so treating it as an opaque colour would compare white text
+    /// against white. Flattening it onto the window background first is what
+    /// makes the number match what the screen shows.
+    fn contrast(fg: u32, surface: u32, base: u32) -> f32 {
+        let backdrop = over(channels(surface), channels(base));
+        let front = over(channels(fg), backdrop);
+        let (a, b) = (relative_luminance(front), relative_luminance(backdrop));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Every text token must stay readable on the surface it sits on.
+    ///
+    /// Without this, a channel-order mistake can make text fully transparent
+    /// while every unit test still passes — which is exactly what happened.
+    #[test]
+    fn text_stays_readable_on_every_background() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let p = palette(appearance);
+            for (label, fg, surface, base) in [
+                ("text on background", p.text, p.bg, p.bg),
+                ("secondary text on background", p.text_secondary, p.bg, p.bg),
+                ("text on a card", p.text, p.layer, p.bg),
+                ("secondary text on a card", p.text_secondary, p.layer, p.bg),
+                ("label on an accent fill", p.on_accent, p.accent, p.bg),
+                ("accent text on background", p.accent_text, p.bg, p.bg),
+                ("text in a field", p.text, p.control, p.bg),
+            ] {
+                let ratio = contrast(fg, surface, base);
+                assert!(
+                    ratio >= 3.0,
+                    "{appearance:?}: {label} has contrast {ratio:.2}:1"
+                );
+            }
+        }
+    }
 }
