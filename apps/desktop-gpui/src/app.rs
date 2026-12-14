@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px, rgba,
+    StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px,
 };
 
 use crate::login::{self, LoginEvent, QrMatrix};
 use crate::service::{Service, ServiceEvent};
 use crate::settings::Settings;
-use crate::ui;
+use crate::ui::{self, argb};
 
 /// Which tab of the main window is showing.
 ///
@@ -584,7 +584,7 @@ impl RootView {
                             .w(cell)
                             .h(cell)
                             .flex_shrink_0()
-                            .bg(rgba(if matrix.row(y)[x] { 0x000000 } else { 0xffffff }))
+                            .bg(argb(if matrix.row(y)[x] { 0x000000 } else { 0xffffff }))
                     })
                     .collect();
                 div().flex().flex_row().children(row)
@@ -599,8 +599,8 @@ impl RootView {
 
         div()
             .size_full()
-            .bg(rgba(p.bg))
-            .text_color(rgba(p.text))
+            .bg(argb(p.bg))
+            .text_color(argb(p.text))
             .flex()
             .flex_col()
             .child(self.render_titlebar(p, cx))
@@ -616,7 +616,7 @@ impl RootView {
                         div()
                             .p(px(6.))
                             .rounded(px(8.))
-                            .bg(rgba(p.layer_alt))
+                            .bg(argb(p.layer_alt))
                             .flex()
                             .flex_col()
                             .children(rows)
@@ -630,7 +630,7 @@ impl RootView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(p.text_secondary))
+                            .text_color(argb(p.text_secondary))
                             .max_w(px(300.))
                             .child(tips.to_owned()),
                     )
@@ -730,7 +730,7 @@ impl RootView {
             div()
                 .py(px(10.))
                 .text_xs()
-                .text_color(rgba(p.text_secondary))
+                .text_color(argb(p.text_secondary))
                 .child(if self.discovering {
                     "正在查找附近的小米设备…"
                 } else {
@@ -775,7 +775,7 @@ impl RootView {
             div()
                 .py(px(6.))
                 .text_xs()
-                .text_color(rgba(p.text_secondary))
+                .text_color(argb(p.text_secondary))
                 .child("本次启动暂无收发记录")
                 .into_any_element()
         } else {
@@ -1014,7 +1014,7 @@ impl RootView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(p.text_secondary))
+                    .text_color(argb(p.text_secondary))
                     .child("密码管理器与标记为敏感的内容不会被同步。"),
             )
             .child(div().flex_1())
@@ -1049,11 +1049,11 @@ impl RootView {
                             .w(px(64.))
                             .h(px(64.))
                             .rounded_full()
-                            .bg(rgba(p.accent))
+                            .bg(argb(p.accent))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgba(p.on_accent))
+                            .text_color(argb(p.on_accent))
                             .text_size(px(26.))
                             .child(initial),
                     )
@@ -1061,7 +1061,7 @@ impl RootView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(p.text_secondary))
+                            .text_color(argb(p.text_secondary))
                             .child("已登录 · 凭据与设备证书保存在本机"),
                     )
                     .child(div().flex_1())
@@ -1088,13 +1088,13 @@ impl RootView {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgba(p.text))
+                        .text_color(argb(p.text))
                         .child("未登录小米账号"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(p.text_secondary))
+                        .text_color(argb(p.text_secondary))
                         .child("登录后可与同账号手机免确认互传，并同步跨设备剪贴板。"),
                 )
                 .child(div().flex_1())
@@ -1206,7 +1206,7 @@ impl RootView {
             .px(px(12.))
             .py(px(8.))
             .border_t_1()
-            .border_color(rgba(p.divider))
+            .border_color(argb(p.divider))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -1295,10 +1295,10 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgba(p.bg))
-            .text_color(rgba(p.text))
+            .bg(argb(p.bg))
+            .text_color(argb(p.text))
             .child(self.render_titlebar(p, cx))
-            .child(div().h(px(1.)).w_full().bg(rgba(p.divider)))
+            .child(div().h(px(1.)).w_full().bg(argb(p.divider)))
             .child(
                 div()
                     .px(px(14.))
