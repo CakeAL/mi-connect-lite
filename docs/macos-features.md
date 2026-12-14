@@ -79,6 +79,8 @@
 | 投屏音频播放与本机默认音量 | 「设置 → 妙享桌面 → 默认音量」；投屏窗口扬声器按钮 | `mc-mirror`、`mc-ffi` | `MirrorAudioPlayer`、`MirrorVolumePreference` | 无 | **真机实测 + 单测**：支持 AAC-LC / S16LE PCM 播放，默认静音，仅调节 Mac 端音量不改变手机媒体音量 |
 | 窗口置顶（Pin） | 投屏窗口标题栏图钉按钮 | — | `MirrorWindowController` | 无 | **已实现**：切换窗口浮置顶层 |
 
+> 手机端互传卡片的「我的 MacBook」名称与苹果电脑图标由 `device_type=14` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。完整规则、以及 Windows 端计划使用的 `device_type=21`（OtherPc → `ic_windows_pc`）见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+
 ---
 
 ## 六、原生手机相机与 OBS 虚拟摄像头桥接
@@ -98,7 +100,7 @@
 | 功能项 | 界面入口 / 触发方式 | Rust 核心 | macOS 端实现 | 权限 / 前提 | 当前状态与说明 |
 | --- | --- | --- | --- | --- | --- |
 | 菜单栏状态图标与悬浮主面板 | 顶部菜单栏图标（左键开面板、右键快捷菜单） | — | `AppMain`、`AppIconFactory`、`PopoverRootView`、`GlassStyle` | 无 | **已实现**：4 大分页（互传 / 剪贴板 / 账号 / 设置），面板关闭即释放视图内存；支持 macOS 26+ Liquid Glass |
-| 本机广播名称与后台服务启停 | 面板顶栏「启动/停止」；「设置 → 本机广播名称」 | `mc_service_start` / `stop` | `AppModel` / `PopoverRootView` | 无 | **已实现**：可自定义手机端显示的 Mac 名称并即时重启服务 |
+| 本机广播名称与后台服务启停 | 面板顶栏「启动/停止」；「设置 → 本机广播名称」 | `mc_service_start` / `stop` | `AppModel` / `PopoverRootView` | 无 | **已实现**：可自定义本机广播名称并即时重启服务，用于广播与本机展示名称（如投屏虚拟屏标题）；**不影响**手机互传卡片上由 `device_type` 映射的「我的 MacBook」，见 [设备名称、图标与设备类型](mishare-device-identity.md) |
 | 登录时自动启动 | 「设置 → 登录时自动启动」 | — | `SMAppService.mainApp` | 需以 `.app` 打包运行 | **已实现**：自动检测系统设置审批状态并提供跳转链接 |
 | GitHub Release 更新检查 | 自动每 7 天检查；「设置 → 关于 → 检查更新」 | — | `UpdateChecker`、`AppMetadata` | 联网（GitHub API） | **单测通过**：支持语义化版本比较、新版本通知与一键跳转下载页 |
 | 运行日志收集与快捷查看 | 面板底栏「日志」按钮 | Rust stdout/stderr | `AppMain.redirectLogsIfBundled` / `AppModel.openLogFile` | 无 | **已实现**：输出至 `~/Library/Logs/mcl/miconnectlite.log`（超 2MB 自动轮转截断），一键在访达定位 |
@@ -127,3 +129,4 @@
 2. **独立应用子屏兼容**：部分手机系统状态或第三方应用可能不响应子屏创建或自由缩放，取决于 HyperOS 与应用本身的分屏支持；在 Xiaomi 16 上实测 `RequestAppScreen`（`type=62`）仅提供内置横屏（`3048×2032`）与竖屏（`1352×2032`）两档，且手机忽略 `density` 字段，因此同方向缩放统一通过 `ProtoScreenAction::Resize`（`type=12`）按 16 像素对齐的虚拟分辨率档位调节（实测稳定输出至 `3840×2560` HEVC）。手机版 QQ/小红书/微信等应用是否开启双栏或多列平板布局仍取决于应用自身在手机 ROM 上的适配策略。
 3. **系统级虚拟相机扩展**：独立 macOS CoreMediaIO Camera Extension 需要 Apple 付费开发者签名（临时签名在开启 SIP 时无法加载），当前通过 OBS Virtual Camera 直推与本地回环 HTTP MPEG-TS 流实现免签名桥接。
 4. **多平台状态**：跨平台协议与核心规则已按[跨平台职责表](cross-platform.md)下沉至 Rust crate，Windows 客户端界面与系统适配（蓝牙/剪贴板/托盘/音视频渲染/Windows Hello）尚未落地。
+5. **手机端机型名称与图标不可自定义**：同账号互传卡片的主标题由 HyperOS 按 `lyraDeviceType` 本地映射（本机 `14` → 「我的 MacBook」），图标同样由手机端选择内置资源；广播名称、账号昵称和设置项都不会改变它。Windows 迁移要用 `device_type=21`（OtherPc）才能显示 `ic_windows_pc`，但投屏与拖拽兼容性尚待真机验证，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
