@@ -966,6 +966,20 @@ fn map_command_type(command_type: i32) -> Option<mc_mirror::wire::CommandType> {
     }
 }
 
+fn map_drag_action(action: i32) -> Option<mc_mirror::wire::DragAction> {
+    u32::try_from(action)
+        .ok()
+        .and_then(mc_mirror::wire::DragAction::from_u32)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MirrorDragPayloadDto {
+    #[serde(default)]
+    files: Vec<mc_daemon::native_mirror::DragFileEntry>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
 fn wrap_ok(value: &Value) -> String {
     json!({ "ok": value }).to_string()
 }
@@ -999,14 +1013,14 @@ mod capi {
     use std::sync::atomic::Ordering;
 
     use super::{
-        McMirrorHandle, McServiceHandle, MirrorController, MirrorInputCommand,
-        account_logout_value, account_status_value, cert_enroll_value, discover_peers_value,
-        map_command_type, map_mouse_action, map_touch_action, notification_config_path_value,
-        nudge_service_socket, parse_mirror_options, probe_peer_value, qr_login_poll_value,
-        qr_login_start_value, run_json, send_files_value, service_connect_clipboard_value,
-        service_poll_events_value, service_push_clipboard_text_value, service_status_value,
-        service_submit_trust_response, service_update_trust_capability, start_service_inner,
-        stop_outbound_clipboard, wrap_err,
+        McMirrorHandle, McServiceHandle, MirrorController, MirrorDragPayloadDto,
+        MirrorInputCommand, account_logout_value, account_status_value, cert_enroll_value,
+        discover_peers_value, map_command_type, map_drag_action, map_mouse_action,
+        map_touch_action, notification_config_path_value, nudge_service_socket,
+        parse_mirror_options, probe_peer_value, qr_login_poll_value, qr_login_start_value,
+        run_json, send_files_value, service_connect_clipboard_value, service_poll_events_value,
+        service_push_clipboard_text_value, service_status_value, service_submit_trust_response,
+        service_update_trust_capability, start_service_inner, stop_outbound_clipboard, wrap_err,
     };
 
     /// Callback receiving Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access units.
@@ -2229,6 +2243,59 @@ mod capi {
             meta,
             down,
             text,
+        }) {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Sends a `duo.screen.ProtoDrag` event (`action`: `0..=9`) over the active mirror channel.
+    ///
+    /// `payload_json` may be null or a JSON object `{ "files": [{ "path", "name", "size" }], "text": "..." }`.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`] or [`mc_mirror_open_window`],
+    /// and `payload_json` must be null or a valid NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_drag(
+        handle: *mut McMirrorHandle,
+        session_id: u64,
+        action: i32,
+        x: i32,
+        y: i32,
+        payload_json: *const c_char,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let Some(action) = map_drag_action(action) else {
+            return -1;
+        };
+        let payload = if payload_json.is_null() {
+            MirrorDragPayloadDto::default()
+        } else {
+            // SAFETY: caller passes a valid NUL-terminated string.
+            let Ok(raw) = (unsafe { read_c_str(payload_json, "payload_json") }) else {
+                return -1;
+            };
+            if raw.trim().is_empty() {
+                MirrorDragPayloadDto::default()
+            } else {
+                let Ok(parsed) = serde_json::from_str::<MirrorDragPayloadDto>(raw) else {
+                    return -1;
+                };
+                parsed
+            }
+        };
+        if handle.controller.send_input(MirrorInputCommand::Drag {
+            session_id,
+            action,
+            x,
+            y,
+            files: payload.files,
+            text: payload.text,
         }) {
             0
         } else {

@@ -886,6 +886,31 @@ public enum MirrorCommandType: Int32, Sendable {
     case menu = 2
 }
 
+public enum MirrorDragAction: Int32, Sendable {
+    case start = 0
+    case enter = 1
+    case leave = 2
+    case move = 3
+    case drop = 4
+    case cancel = 5
+    case finish = 6
+    case shadow = 7
+    case acceptable = 8
+    case clean = 9
+}
+
+public struct MirrorDragFile: Codable, Sendable, Equatable {
+    public let path: String
+    public let name: String
+    public let size: UInt64
+
+    public init(path: String, name: String, size: UInt64) {
+        self.path = path
+        self.name = name
+        self.size = size
+    }
+}
+
 public enum MirrorStateEvent: Decodable, Sendable, Equatable {
     case connecting
     case awaitingPhoneConfirmation
@@ -893,6 +918,10 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
     case streaming(width: UInt32, height: UInt32, codec: String)
     case trustStatus(locked: Bool, bound: Bool, enableStatus: UInt32, authenticating: Bool, message: String)
     case trustAuthRequest(requestId: UInt64, operation: String, peerDid: String, payloadHex: String)
+    case dragAcceptable(sessionId: UInt64, acceptable: Bool)
+    case dragStatus(sessionId: UInt64, phase: String, message: String)
+    case dragFromPhone(sessionId: UInt64, screenId: UInt32, action: String, files: [MirrorDragFile], text: String?, shadowBase64: String?)
+    case dragFileReceived(sessionId: UInt64, filename: String, path: String, bytes: UInt64)
     case stopped(reason: String)
 
     enum CodingKeys: String, CodingKey {
@@ -913,6 +942,15 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
         case operation
         case peerDid = "peer_did"
         case payloadHex = "payload_hex"
+        case acceptable
+        case phase
+        case action
+        case files
+        case text
+        case shadowBase64 = "shadow_base64"
+        case filename
+        case path
+        case bytes
         case reason
     }
 
@@ -953,6 +991,33 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
                 operation: try container.decode(String.self, forKey: .operation),
                 peerDid: try container.decode(String.self, forKey: .peerDid),
                 payloadHex: try container.decode(String.self, forKey: .payloadHex)
+            )
+        case "drag_acceptable":
+            self = .dragAcceptable(
+                sessionId: try container.decode(UInt64.self, forKey: .sessionId),
+                acceptable: try container.decode(Bool.self, forKey: .acceptable)
+            )
+        case "drag_status":
+            self = .dragStatus(
+                sessionId: try container.decode(UInt64.self, forKey: .sessionId),
+                phase: try container.decode(String.self, forKey: .phase),
+                message: try container.decode(String.self, forKey: .message)
+            )
+        case "drag_from_phone":
+            self = .dragFromPhone(
+                sessionId: try container.decode(UInt64.self, forKey: .sessionId),
+                screenId: try container.decode(UInt32.self, forKey: .screenId),
+                action: try container.decode(String.self, forKey: .action),
+                files: try container.decodeIfPresent([MirrorDragFile].self, forKey: .files) ?? [],
+                text: try container.decodeIfPresent(String.self, forKey: .text),
+                shadowBase64: try container.decodeIfPresent(String.self, forKey: .shadowBase64)
+            )
+        case "drag_file_received":
+            self = .dragFileReceived(
+                sessionId: try container.decode(UInt64.self, forKey: .sessionId),
+                filename: try container.decode(String.self, forKey: .filename),
+                path: try container.decode(String.self, forKey: .path),
+                bytes: try container.decode(UInt64.self, forKey: .bytes)
             )
         case "stopped":
             self = .stopped(reason: try container.decode(String.self, forKey: .reason))
@@ -1137,6 +1202,34 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             }
         } else {
             _ = mc_mirror_send_key(ptr, code, meta, down, nil)
+        }
+    }
+
+    @discardableResult
+    public func sendDrag(
+        sessionId: UInt64,
+        action: MirrorDragAction,
+        x: Int32 = 0,
+        y: Int32 = 0,
+        files: [MirrorDragFile] = [],
+        text: String? = nil
+    ) -> Bool {
+        let ptr = lock.withLock { handle }
+        guard let ptr else { return false }
+        if files.isEmpty && (text?.isEmpty ?? true) {
+            return mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, nil) == 0
+        }
+        struct DragPayload: Encodable {
+            let files: [MirrorDragFile]
+            let text: String?
+        }
+        guard let data = try? JSONEncoder().encode(DragPayload(files: files, text: text)),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return false
+        }
+        return json.withCString { cStr in
+            mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, cStr) == 0
         }
     }
 

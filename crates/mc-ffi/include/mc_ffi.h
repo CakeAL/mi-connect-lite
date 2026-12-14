@@ -343,6 +343,19 @@ int32_t mc_mirror_send_key(
     const char *text_utf8);
 
 /**
+ * Sends a `duo.screen.ProtoDrag` event (`action`: 0=Start, 1=Enter, 2=Leave, 3=Move, 4=Drop, 5=Cancel, 6=Finish, 7=Shadow, 8=Acceptable, 9=Clean).
+ * `payload_json` may be NULL or a JSON object `{ "files": [{ "path", "name", "size" }], "text": "..." }`.
+ * Returns 0 on success or -1 on invalid handle/action/payload.
+ */
+int32_t mc_mirror_send_drag(
+    McMirrorHandle *handle,
+    uint64_t session_id,
+    int32_t action,
+    int32_t x,
+    int32_t y,
+    const char *payload_json);
+
+/**
  * Sends a `Duo_Screen_Trust` action (`1 = bind`, `2 = unlock`) over the mirror control channel.
  */
 bool mc_mirror_send_trust_action(McMirrorHandle *handle, uint32_t action, bool unlock_ui);

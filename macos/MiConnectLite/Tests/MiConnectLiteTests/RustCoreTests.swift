@@ -726,3 +726,39 @@ func phoneNotificationAndMirrorRouting() throws {
     let status = #"{"kind":"notification_sync_state_changed","state":"active","subscribed_count":2,"message":""}"#
     #expect(try decoder.decode(NativeEvent.self, from: Data(status.utf8)) == .notificationSyncState(state: "active", count: 2, message: ""))
 }
+
+@Test
+func mirrorDragStateEventsDecodeCleanly() throws {
+    let decoder = JSONDecoder()
+
+    let acceptableJSON = #"{"kind":"drag_acceptable","session_id":77,"acceptable":true}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(acceptableJSON.utf8))
+            == .dragAcceptable(sessionId: 77, acceptable: true)
+    )
+
+    let statusJSON = #"{"kind":"drag_status","session_id":77,"phase":"sent","message":"已投放 pic.png"}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(statusJSON.utf8))
+            == .dragStatus(sessionId: 77, phase: "sent", message: "已投放 pic.png")
+    )
+
+    let fromPhoneJSON = #"{"kind":"drag_from_phone","session_id":88,"screen_id":2,"action":"start","files":[{"path":"content://media/1","name":"photo.jpg","size":4096}],"text":null,"shadow_base64":"AQID"}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(fromPhoneJSON.utf8))
+            == .dragFromPhone(
+                sessionId: 88,
+                screenId: 2,
+                action: "start",
+                files: [MirrorDragFile(path: "content://media/1", name: "photo.jpg", size: 4096)],
+                text: nil,
+                shadowBase64: "AQID"
+            )
+    )
+
+    let receivedJSON = #"{"kind":"drag_file_received","session_id":88,"filename":"photo.jpg","path":"/tmp/photo.jpg","bytes":4096}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(receivedJSON.utf8))
+            == .dragFileReceived(sessionId: 88, filename: "photo.jpg", path: "/tmp/photo.jpg", bytes: 4096)
+    )
+}

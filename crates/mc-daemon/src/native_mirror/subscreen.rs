@@ -1,10 +1,11 @@
 //! One application display shares the main control channel, but owns its WFD worker.
 use super::{
-    Arc, AtomicBool, AudioAccessUnit, ChannelClient, Duration, HANDSHAKE_TIMEOUT, Instant,
-    MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MirrorController, MirrorInputCommand,
+    Arc, AtomicBool, AudioAccessUnit, ChannelClient, DragBridgeOp, Duration, HANDSHAKE_TIMEOUT,
+    Instant, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MirrorController, MirrorInputCommand,
     MirrorOptions, MirrorStateEvent, Ordering, ProtoScreenAction, ProtoScreenConfigurationChanged,
     ScreenActionKind, ScreenConfiguration, SocketAddr, VideoAccessUnit, WfdConfig, WfdEvent,
-    dispatch_input, fresh_session_id, mpsc, run_wfd_client_with_refresh, send_control,
+    dispatch_input, drag_bridge_op_for, fresh_session_id, mpsc, run_wfd_client_with_refresh,
+    send_control,
 };
 use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport, normalize_app_viewport};
 use mc_mirror::wire::{MSG_REQUEST_APP_SCREEN, RequestAppScreen};
@@ -19,6 +20,7 @@ pub(super) struct Subscreen {
     stop: Arc<AtomicBool>,
     input: mpsc::Receiver<MirrorInputCommand>,
     config: mpsc::Sender<ProtoScreenConfigurationChanged>,
+    state: Arc<dyn Fn(MirrorStateEvent) + Send + Sync>,
 }
 
 impl Drop for Subscreen {
@@ -57,11 +59,20 @@ fn open_request(session: u64, package: &str, viewport: AppViewport) -> (u8, Vec<
 }
 
 impl Subscreen {
+    pub(super) fn owns_screen(&self, screen_id: u32) -> bool {
+        screen_id != 0 && self.screen == Some(screen_id)
+    }
+
+    pub(super) fn emit_state(&self, event: MirrorStateEvent) {
+        (self.state)(event);
+    }
+
     pub(super) fn poll(
         slot: &mut Option<Self>,
         requests: &mpsc::Receiver<Self>,
         channel: &mut ChannelClient,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Vec<DragBridgeOp>, Box<dyn std::error::Error>> {
+        let mut drag_ops = Vec::new();
         if let Some(child) = slot {
             if child.stop.load(Ordering::Relaxed) {
                 if let Some(id) = child.screen {
@@ -93,6 +104,16 @@ impl Subscreen {
                         );
                         send_control(channel, kind, &data)?;
                     } else {
+                        if let MirrorInputCommand::Drag {
+                            session_id,
+                            action,
+                            files,
+                            ..
+                        } = &cmd
+                            && let Some(op) = drag_bridge_op_for(id, *session_id, *action, files)
+                        {
+                            drag_ops.push(op);
+                        }
                         dispatch_input(channel, child.session, id, &cmd)?;
                     }
                 }
@@ -109,7 +130,7 @@ impl Subscreen {
             child.retry_at = Some(Instant::now() + Duration::from_secs(3));
             *slot = Some(child);
         }
-        Ok(())
+        Ok(drag_ops)
     }
 
     fn resize_request(&mut self, id: u32, width: u32, height: u32, density: u32) -> (u8, Vec<u8>) {
@@ -268,6 +289,7 @@ impl MirrorController {
         let stop = Arc::new(AtomicBool::new(false));
         let session = fresh_session_id();
         let viewport = normalize_app_viewport(viewport.width, viewport.height, viewport.density);
+        let state: Arc<dyn Fn(MirrorStateEvent) + Send + Sync> = Arc::new(state);
         let child = Subscreen {
             session,
             screen: None,
@@ -278,6 +300,7 @@ impl MirrorController {
             stop: stop.clone(),
             input,
             config,
+            state: Arc::clone(&state),
         };
         requests.send(child).map_err(|_| "主投屏已断开")?;
         let peer = self.peer;
@@ -285,7 +308,7 @@ impl MirrorController {
         let join = std::thread::Builder::new()
             .name("mcl-app-window".into())
             .spawn(move || {
-                let result = stream(peer, &rx, &flag, video, audio, &state);
+                let result = stream(peer, &rx, &flag, video, audio, &|ev| state(ev));
                 eprintln!("<- mirror application ended: {result:?}");
                 flag.store(true, Ordering::Relaxed);
                 state(MirrorStateEvent::Stopped {
@@ -469,6 +492,7 @@ mod tests {
             stop: Arc::default(),
             input: mpsc::channel().1,
             config: mpsc::channel().0,
+            state: Arc::new(|_| {}),
         };
         // Same orientation & same density => smooth ProtoScreenAction::Resize preserving density.
         let (kind, bytes) = child.resize_request(9, 2512, 1568, 240);
