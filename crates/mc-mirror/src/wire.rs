@@ -66,8 +66,14 @@ pub fn recent_apps(body: &[u8]) -> Result<Vec<RecentApp>, PbError> {
 /// Lyra service name for Xiaomi `PhoneMirror` / `LiveScreen`.
 pub const SERVICE_MIRROR_CAST: &str = "com.xiaomi.mirror:cast";
 
+/// Primary Lyra synergy channel service name used by `LiveScreen` drag-and-drop file transfer.
+pub const SERVICE_MIRROR_SYNERGY: &str = "com.xiaomi.mirror:synergy";
+
 /// Alternate synergy service name observed alongside `com.xiaomi.mirror:cast`.
 pub const SERVICE_PC_SYNERGY: &str = "pcmanager:synergy";
+
+/// Capability bitmask (`GenServiceDdata`) advertised on mirror/synergy services in `00150323`.
+pub const SYNERGY_SERVICE_DATA: [u8; 4] = [0x09, 0x5d, 0xa0, 0x45];
 
 /// Lyra service name for Xiaomi `MiTrustService` cross-device biometric unlock.
 pub const SERVICE_TRUST_SERVICE: &str = "com.xiaomi.trustservice:mitrustservice";

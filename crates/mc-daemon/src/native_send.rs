@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +29,9 @@ use mc_identity::logical_crypto::RecordKey;
 use mc_identity::socket_crypto::{self, FragmentReassembler};
 use mc_proto::announce::{self, AccountPairMessage, Announcement, FileAuthResponse};
 use mc_proto::channel::{
-    ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, PortResponse, SocketNegotiation,
-    SocketNegotiationResponse,
+    ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, PortResponse, STREAM_DATA_CHUNK_LEN,
+    SocketNegotiation, SocketNegotiationResponse, StreamEventType, StreamSendMeta,
+    USER_INFO_PLATFORM_MACOS, USER_INFO_SYSTEM_DATA,
 };
 use mc_proto::did::DidShort;
 use mc_proto::discovery::TYPE_COMPUTER;
@@ -52,11 +53,11 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 const SERVICE_FILE_TRANSFER_MAC: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
 const SERVICE_FILE_TRANSFER_PHONE: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
 /// Desktop `UserInfo.platform_type` accepted by `HyperOS` `MiShare` (`checkConfirmValid`).
-const USER_INFO_PLATFORM_DESKTOP: u32 = 2;
+pub(crate) const USER_INFO_PLATFORM_DESKTOP: u32 = 2;
 /// App identifier reported in `UserInfo.appId`.
-const USER_INFO_APP_ID: &str = "com.xiaomi.hyperConnect";
+pub(crate) const USER_INFO_APP_ID: &str = "com.xiaomi.hyperConnect";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-const LOCAL_CHANNEL_ID: u32 = 1;
+pub(crate) const LOCAL_CHANNEL_ID: u32 = 1;
 
 /// Configuration for one native Mac -> peer file transfer.
 pub struct SendOptions {
@@ -386,6 +387,8 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         &mut primary,
         &peer_hello,
         tx,
+        1,
+        0,
         options.identity_bundle.as_ref(),
         deadline,
     )?;
@@ -946,7 +949,7 @@ fn open_mesh_initiator(
     })?;
 
     let record_key =
-        authenticate_primary_link(&mut primary, &peer_hello, tx, Some(bundle), deadline)?;
+        authenticate_primary_link(&mut primary, &peer_hello, tx, 1, 0, Some(bundle), deadline)?;
 
     let logi_req = ConnectionRequest {
         service: SERVICE_LYRA_MESH.to_owned(),
@@ -1319,6 +1322,29 @@ pub(crate) fn build_mesh_sync_frame_with_options(
     payload
 }
 
+/// Builds a `00150323` `module_id = 0` `ChangeNotifyFrame` (`cmd = 3`, `field 7`)
+/// with `change_type = 7` (`DEVICE_OFFLINE`) so the peer's `lyra-net-repo` removes
+/// any cached `TrustedDeviceInfoInner` (whose `device_type` is immutable while online)
+/// before a subsequent `SyncFrame` re-registers the device with an updated `device_type`.
+pub(crate) fn build_mesh_offline_notify_frame(
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+) -> Vec<u8> {
+    let dev = encode_trusted_device_info(local_name, bundle, false);
+    let mut notify = mc_proto::pb::Encoder::new();
+    notify
+        .varint(1, 7) // change_type = DEVICE_OFFLINE
+        .text(3, &bundle.did_short)
+        .bytes(4, &dev);
+
+    let mut frame = mc_proto::pb::Encoder::new();
+    frame.varint(1, 3).bytes(7, notify.as_slice());
+    let mut out = Vec::with_capacity(1 + frame.as_slice().len());
+    out.push(0); // module_id = 0 (lyra networking sync)
+    out.extend_from_slice(frame.as_slice());
+    out
+}
+
 /// Builds a `00150323` `module_id = 0` `ReplySyncFrame` (`type = 2`, `field 6 = ReplySyncFrame`)
 /// advertising this Mac as an online same-account device in the peer's `lyra-net-sync` `DevRepo`.
 pub(crate) fn build_mesh_reply_sync_frame(
@@ -1401,9 +1427,38 @@ fn encode_trusted_device_info(
             &encode_service_info("com.milink.service", "universalClipboard"),
         )
         .bytes(14, &encode_service_info("pcmanager", "universalClipboard"))
-        .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast"))
-        .bytes(14, &encode_service_info("com.xiaomi.mirror", "cast-remote"))
-        .bytes(14, &encode_service_info("pcmanager", "synergy"))
+        .bytes(
+            14,
+            &encode_service_info_with_data(
+                "com.xiaomi.mirror",
+                "cast",
+                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+            ),
+        )
+        .bytes(
+            14,
+            &encode_service_info_with_data(
+                "com.xiaomi.mirror",
+                "cast-remote",
+                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+            ),
+        )
+        .bytes(
+            14,
+            &encode_service_info_with_data(
+                "com.xiaomi.mirror",
+                "synergy",
+                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+            ),
+        )
+        .bytes(
+            14,
+            &encode_service_info_with_data(
+                "pcmanager",
+                "synergy",
+                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+            ),
+        )
         .bytes(
             14,
             &encode_service_info("com.milink.service", "distributedHardware"),
@@ -1450,6 +1505,8 @@ fn authenticate_primary_link(
     primary: &mut PrimaryClient,
     peer_hello: &Hello,
     tx: u64,
+    local_seq: u64,
+    peer_seq: u64,
     identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
 ) -> Result<RecordKey, Box<dyn std::error::Error>> {
@@ -1472,10 +1529,12 @@ fn authenticate_primary_link(
             .eq_ignore_ascii_case(&bundle.uid_hash_hex)
     {
         let (mut initiator, client_km) = AccountPairInitiator::start(bundle)?;
-        primary.send(&announce::build_account_client_notify(
+        primary.send(&announce::build_account_client_notify_with_seq(
             &client_km.random,
             &client_km.point,
             tx,
+            local_seq,
+            peer_seq,
         ))?;
         println!(
             "-> account pair client notify (uid_hash {})",
@@ -1512,9 +1571,11 @@ fn authenticate_primary_link(
                 encrypted_cred,
             } => {
                 let enc_client_cred = initiator.handle_server_notify(&key, &encrypted_cred)?;
-                primary.send(&announce::build_account_client_finished(
+                primary.send(&announce::build_account_client_finished_with_seq(
                     &enc_client_cred,
                     tx,
+                    local_seq,
+                    peer_seq,
                 ))?;
                 println!("-> account pair client finished");
 
@@ -1629,28 +1690,60 @@ pub(crate) fn negotiate_service_channel(
                 .eq_ignore_ascii_case(&b.uid_hash_hex)
         })
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
+
+    // Before opening `com.xiaomi.mirror:cast`, publish a same-account `00150323`
+    // SyncFrame with `device_type = TYPE_COMPUTER (14)` so the phone's DevRepo
+    // classifies this Mac as a PC/Mac (not `TYPE_PAD` left over from notification
+    // sync), which `com.xiaomi.mirror:synergy` requires.
+    let mut local_seq = 1_u64;
+    if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
+        && let Some(bundle) = identity_bundle
+        && let Some(feature) = uid_feature.as_deref()
+    {
+        if let Err(err) = sync_computer_device_info_on_primary(
+            &mut primary,
+            &peer_hello,
+            name,
+            bundle,
+            feature,
+            local_seq,
+            deadline,
+        ) {
+            eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
+        }
+        local_seq = 2;
+    }
+
     let trust_level = if uid_feature.is_some() {
         announce::TRUST_LEVEL_SAME_ACCOUNT
     } else {
         announce::TRUST_LEVEL_EVERY_ONE
     };
     let tx = random_tx_id()?;
-    primary.send(&announce::build_service_offer_with_trust(
+    primary.send(&announce::build_service_offer_with_seq(
         service_name,
         trust_level,
         uid_feature.as_deref(),
         tx,
+        local_seq,
     ))?;
-    primary.wait_until(deadline, |msg| {
+    let peer_seq = primary.wait_until(deadline, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
         }
         let ann = Announcement::parse(&msg.bytes).ok()?;
-        (ann.sent_at == tx && ann.category == 5).then_some(())
+        (ann.sent_at == tx && ann.category == 5).then_some(ann.sequence)
     })?;
 
-    let record_key =
-        authenticate_primary_link(&mut primary, &peer_hello, tx, identity_bundle, deadline)?;
+    let record_key = authenticate_primary_link(
+        &mut primary,
+        &peer_hello,
+        tx,
+        local_seq,
+        peer_seq,
+        identity_bundle,
+        deadline,
+    )?;
 
     let mut transport_key_bytes = [0_u8; 32];
     let mut channel_random = [0_u8; 32];
@@ -1661,18 +1754,26 @@ pub(crate) fn negotiate_service_channel(
         transport_key: transport_key_bytes,
         initiator_random: channel_random.to_vec(),
     };
+    let private_data = if service_name.starts_with("com.xiaomi.mirror:") {
+        port_request.to_user_info_with_system_data(
+            0,
+            USER_INFO_PLATFORM_MACOS,
+            USER_INFO_APP_ID,
+            &USER_INFO_SYSTEM_DATA,
+        )
+    } else {
+        port_request.to_user_info_with_app(0, USER_INFO_PLATFORM_DESKTOP, USER_INFO_APP_ID)
+    };
     let logi_req = ConnectionRequest {
         service: service_name.to_owned(),
-        private_data: port_request.to_user_info_with_app(
-            0,
-            USER_INFO_PLATFORM_DESKTOP,
-            USER_INFO_APP_ID,
-        ),
+        private_data,
     }
     .encode();
-    primary.send(&announce::wrap_protected_initiator(
+    primary.send(&announce::wrap_protected_with_seq(
         tx,
         &record_key.seal(&logi_req)?,
+        local_seq,
+        peer_seq,
     ))?;
 
     let logi_status = primary.wait_until(deadline, |msg| {
@@ -1694,9 +1795,11 @@ pub(crate) fn negotiate_service_channel(
         );
     }
 
-    primary.send(&announce::wrap_protected_initiator(
+    primary.send(&announce::wrap_protected_with_seq(
         tx,
         &record_key.seal(&logical::response_ack(0))?,
+        local_seq,
+        peer_seq,
     ))?;
     let port_response = primary.wait_until(deadline, |msg| {
         if msg.kind != Some(KIND_ENCRYPTED) {
@@ -1728,6 +1831,314 @@ pub(crate) fn negotiate_service_channel(
         }
     }
     Err("timed out waiting for secondary channel negotiation response".into())
+}
+
+fn sync_computer_device_info_on_primary(
+    primary: &mut PrimaryClient,
+    peer_hello: &Hello,
+    local_name: &str,
+    bundle: &IdentityCertBundle,
+    uid_feature: &[u8],
+    local_seq: u64,
+    deadline: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tx = random_tx_id()?;
+    primary.send(&announce::build_service_offer_with_seq(
+        SERVICE_LYRA_MESH,
+        announce::TRUST_LEVEL_SAME_ACCOUNT,
+        Some(uid_feature),
+        tx,
+        local_seq,
+    ))?;
+    let peer_seq = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        (ann.sent_at == tx && ann.category == 5).then_some(ann.sequence)
+    })?;
+    let record_key = authenticate_primary_link(
+        primary,
+        peer_hello,
+        tx,
+        local_seq,
+        peer_seq,
+        Some(bundle),
+        deadline,
+    )?;
+    let logi_req = ConnectionRequest {
+        service: SERVICE_LYRA_MESH.to_owned(),
+        private_data: Vec::new(),
+    }
+    .encode_with_confirm(false);
+    primary.send(&announce::wrap_protected_with_seq(
+        tx,
+        &record_key.seal(&logi_req)?,
+        local_seq,
+        peer_seq,
+    ))?;
+    let status = primary.wait_until(deadline, |msg| {
+        if msg.kind != Some(announce::KIND) {
+            return None;
+        }
+        let ann = Announcement::parse(&msg.bytes).ok()?;
+        if ann.sent_at != tx {
+            return None;
+        }
+        let body = ann.protected_body.as_deref()?;
+        let plain = record_key.open(body).ok()?;
+        let (status, _) = logical::connection_response_status(&plain).ok()?;
+        Some(status)
+    })?;
+    if status != 0 {
+        return Err(format!("00150323 rejected with status {status}").into());
+    }
+    primary.send(&announce::wrap_protected_with_seq(
+        tx,
+        &record_key.seal(&logical::response_ack(0))?,
+        local_seq,
+        peer_seq,
+    ))?;
+    let peer_seq_byte = u8::try_from(peer_seq).unwrap_or(1);
+    let offline = build_mesh_offline_notify_frame(local_name, bundle);
+    let mut off_body = vec![peer_seq_byte, 1];
+    off_body.extend_from_slice(&record_key.seal(&offline)?);
+    let off_packet = Envelope::new(KIND_ENCRYPTED, off_body).to_vec();
+    primary.send(&off_packet)?;
+    println!(
+        "-> mirror pre-cast 00150323 sent OfflineNotify (peer_seq={peer_seq_byte}, {} bytes)",
+        offline.len()
+    );
+    let off_wait = deadline.min(Instant::now() + Duration::from_millis(80));
+    while Instant::now() < off_wait {
+        let _ = primary.tick_and_queue();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let sync = build_mesh_sync_frame_with_options(local_name, bundle, false);
+    let mut body = vec![peer_seq_byte, 1];
+    body.extend_from_slice(&record_key.seal(&sync)?);
+    let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+    primary.send(&packet)?;
+    println!(
+        "-> mirror pre-cast 00150323 sent SyncFrame (device_type=14, peer_seq={peer_seq_byte}, {} bytes)",
+        sync.len()
+    );
+    let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
+    let _ = primary.wait_until(reply_deadline, |msg| {
+        if msg.kind != Some(KIND_ENCRYPTED) {
+            return None;
+        }
+        let (env, _) = Envelope::parse(&msg.bytes).ok()?;
+        let plain = decode_kind41_payload(&record_key, &env.body).ok()?;
+        (plain.first().copied() == Some(0)).then_some(())
+    });
+    Ok(())
+}
+
+/// Streams files dropped onto a `LiveScreen` mirror window over a secondary UDP/KCP
+/// `com.xiaomi.mirror:synergy` channel already negotiated on the mirror primary link.
+///
+/// Uses `micont::channel` `ChannelPayload::StreamEvent` (selector 2) and
+/// `ChannelPayload::StreamData` (selector 3), matching `HyperConnectSDK::SendTask::sendFile`
+/// and `micontinuity_sdk::ChannelImplBySocket::SendFile`.
+pub(crate) fn stream_synergy_files_on_channel(
+    peer_ip: std::net::IpAddr,
+    local_port: u16,
+    local_channel: u32,
+    transport_key_bytes: [u8; 32],
+    session_id: u64,
+    paths: &[PathBuf],
+    on_event: impl Fn(crate::receive_probe::SynergyEvent),
+) {
+    let mut prepared = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => continue,
+            Err(err) => {
+                on_event(crate::receive_probe::SynergyEvent::SendFailed {
+                    session_id,
+                    filename: path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_owned(),
+                    error: format!("无法读取文件: {err}"),
+                });
+                return;
+            }
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("file")
+            .to_owned();
+        prepared.push((path.clone(), filename, meta.len()));
+    }
+    if prepared.is_empty() {
+        return;
+    }
+
+    let first_name = prepared[0].1.clone();
+    if let Err(err) = stream_synergy_files_on_channel_inner(
+        peer_ip,
+        local_port,
+        local_channel,
+        transport_key_bytes,
+        session_id,
+        &prepared,
+        &on_event,
+    ) {
+        eprintln!("-> synergy outbound data transfer failed (session={session_id}): {err}");
+        on_event(crate::receive_probe::SynergyEvent::SendFailed {
+            session_id,
+            filename: first_name,
+            error: err.to_string(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn stream_synergy_files_on_channel_inner(
+    peer_ip: std::net::IpAddr,
+    local_port: u16,
+    local_channel: u32,
+    transport_key_bytes: [u8; 32],
+    session_id: u64,
+    files: &[(PathBuf, String, u64)],
+    on_event: &impl Fn(crate::receive_probe::SynergyEvent),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let handshake_deadline = started + Duration::from_secs(15);
+    let transfer_deadline = started + Duration::from_secs(300);
+
+    let channel_addr = SocketAddr::new(peer_ip, local_port);
+    let transport_key = RecordKey::new(&transport_key_bytes);
+    let mut channel = ChannelClient::open(channel_addr, transport_key, started)?;
+    let negotiation = SocketNegotiation {
+        target_channel: local_channel,
+        sync_send: true,
+        mtu: DEFAULT_CHANNEL_MTU,
+    }
+    .encode();
+    channel.send_plain(&negotiation)?;
+
+    let mut neg_acked = false;
+    while !neg_acked {
+        if Instant::now() >= handshake_deadline {
+            return Err("等待手机协同通道协商响应超时".into());
+        }
+        for raw in channel.poll_raw()? {
+            if let Some(mtu) = decode_negotiation_mtu(&raw) {
+                channel.set_mtu(mtu);
+                neg_acked = true;
+                break;
+            }
+        }
+    }
+    println!(
+        "<- synergy channel {} negotiated on UDP {} (mtu={})",
+        local_channel, local_port, channel.peer_mtu
+    );
+
+    let total_count = files.len();
+    let tag = crate::receive_probe::format_synergy_tag(session_id, total_count);
+    let chunk_cap = channel
+        .peer_mtu
+        .saturating_sub(128)
+        .clamp(1024, STREAM_DATA_CHUNK_LEN);
+    let mut chunk_buf = vec![0_u8; chunk_cap];
+
+    for (index, (path, filename, file_size)) in files.iter().enumerate() {
+        let send_id = i32::try_from(index + 1)?;
+        let total_length = i64::try_from(*file_size)?;
+        let offer = ChannelPayload::StreamEvent {
+            send_id,
+            event_type: StreamEventType::StreamSend,
+            meta: Some(StreamSendMeta {
+                total_length,
+                file_name: filename.clone(),
+                content_type: "application/octet-stream".to_owned(),
+                tag: tag.clone(),
+            }),
+        };
+        channel.send_channel_payload(&offer)?;
+        println!(
+            "-> synergy StreamEvent(StreamSend) id={send_id} ({filename:?}, {file_size} bytes, session={session_id})"
+        );
+
+        let accepted = channel.wait_stream_event(send_id, transfer_deadline)?;
+        match accepted {
+            StreamEventType::Accepted => {}
+            StreamEventType::Failed => {
+                return Err(format!("手机拒绝接收协同文件 {filename}").into());
+            }
+            StreamEventType::Cancel => {
+                return Err(format!("手机已取消接收协同文件 {filename}").into());
+            }
+            other => {
+                return Err(
+                    format!("协同文件 {filename} 收到意外事件 {other:?}（期望 Accepted）").into(),
+                );
+            }
+        }
+        println!("<- synergy StreamEvent(Accepted) id={send_id} ({filename:?})");
+
+        let mut file = File::open(path)?;
+        let mut offset: i64 = 0;
+        loop {
+            let n = file.read(&mut chunk_buf)?;
+            if n == 0 {
+                break;
+            }
+            let length = i32::try_from(n)?;
+            let data = ChannelPayload::StreamData {
+                send_id,
+                offset,
+                length,
+                payload: chunk_buf[..n].to_vec(),
+            };
+            channel.send_channel_payload(&data)?;
+            offset += i64::from(length);
+            channel.drain_synergy_acks(send_id, transfer_deadline)?;
+        }
+
+        let eof = ChannelPayload::StreamData {
+            send_id,
+            offset,
+            length: 0,
+            payload: Vec::new(),
+        };
+        channel.send_channel_payload(&eof)?;
+        println!("-> synergy StreamData EOF id={send_id} ({filename:?}, {offset} bytes sent)");
+
+        let result = channel.wait_stream_event(send_id, transfer_deadline)?;
+        match result {
+            StreamEventType::Succeeded => {
+                println!(
+                    "<- synergy StreamEvent(Succeeded) id={send_id} ({filename:?}, {offset} bytes)"
+                );
+                on_event(crate::receive_probe::SynergyEvent::FileSent {
+                    session_id,
+                    filename: filename.clone(),
+                    bytes: u64::try_from(offset).unwrap_or(*file_size),
+                });
+            }
+            StreamEventType::Failed => {
+                return Err(format!("手机协同接收失败: {filename}").into());
+            }
+            StreamEventType::Cancel => {
+                return Err(format!("手机已取消协同接收: {filename}").into());
+            }
+            other => {
+                return Err(format!("协同文件 {filename} 收到意外完成事件 {other:?}").into());
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn decode_negotiation_mtu(raw: &[u8]) -> Option<u32> {
@@ -1924,6 +2335,14 @@ impl ChannelClient {
         self.send_channel_frame(&cf)
     }
 
+    fn send_channel_payload(
+        &mut self,
+        payload: &ChannelPayload,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cf = payload.encode();
+        self.send_channel_frame(&cf)
+    }
+
     fn send_byte_stream(
         &mut self,
         sn: i32,
@@ -2011,6 +2430,55 @@ impl ChannelClient {
         Err("timed out waiting for Express control frame".into())
     }
 
+    fn wait_stream_event(
+        &mut self,
+        expected_send_id: i32,
+        deadline: Instant,
+    ) -> Result<StreamEventType, Box<dyn std::error::Error>> {
+        while Instant::now() < deadline {
+            for raw in self.poll_raw()? {
+                if let Some(ChannelPayload::StreamEvent {
+                    send_id,
+                    event_type,
+                    ..
+                }) = self.decode_channel_payload(&raw)?
+                    && send_id == expected_send_id
+                {
+                    return Ok(event_type);
+                }
+            }
+        }
+        Err("等待手机协同传输状态响应超时".into())
+    }
+
+    fn drain_synergy_acks(
+        &mut self,
+        expected_send_id: i32,
+        deadline: Instant,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        while self.endpoint.has_pending_work() {
+            if Instant::now() >= deadline {
+                return Err("协同传输等待对端确认超时".into());
+            }
+            for raw in self.poll_raw()? {
+                if let Some(ChannelPayload::StreamEvent {
+                    send_id,
+                    event_type,
+                    ..
+                }) = self.decode_channel_payload(&raw)?
+                    && send_id == expected_send_id
+                    && matches!(
+                        event_type,
+                        StreamEventType::Failed | StreamEventType::Cancel
+                    )
+                {
+                    return Err(format!("手机中止了协同传输 ({event_type:?})").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn wait_file_protocol<T>(
         &mut self,
         primary: &mut PrimaryClient,
@@ -2050,7 +2518,7 @@ pub(crate) fn decode_kind41_payload(
     }
 }
 
-fn fill_random(dest: &mut [u8]) -> io::Result<()> {
+pub(crate) fn fill_random(dest: &mut [u8]) -> io::Result<()> {
     SystemRandom::new()
         .fill(dest)
         .map_err(|_| io::Error::other("system CSPRNG failed"))

@@ -359,8 +359,10 @@ pub struct Announcement {
     /// Wrapper field 3. In the phone-initiated file exchange all replies echo
     /// the same value, so that path treats it as a transaction identifier.
     pub sent_at: u64,
-    /// Field 1 of the inner wrapper.
+    /// Field 1 of the inner wrapper (sender's logical connection net ID).
     pub sequence: u64,
+    /// Field 2 of the inner wrapper (receiver's logical connection net ID, 0 if unset).
+    pub dest_sequence: u64,
     /// Services carried by this message.
     pub services: Vec<Service>,
     /// A recognized file-offer authentication request.
@@ -483,6 +485,7 @@ impl Announcement {
             for inner in &body {
                 match inner.number {
                     1 => announcement.sequence = as_varint(&inner.value),
+                    2 => announcement.dest_sequence = as_varint(&inner.value),
                     3 => announcement.sent_at = as_varint(&inner.value),
                     5 if protected => {
                         announcement.protected_body = pb::bytes(&body, 5).map(<[u8]>::to_vec);
@@ -566,7 +569,7 @@ impl Announcement {
 /// app sends alongside the key, and the 65-byte uncompressed public key itself.
 #[must_use]
 pub fn build_key_reply(digest: &[u8; 32], point: &[u8; EC_POINT_LEN], sent_at: u64) -> Vec<u8> {
-    build_key_message(digest, point, sent_at, 8)
+    build_key_message(digest, point, sent_at, 8, 1, 1)
 }
 
 /// Builds the responder's public-key message in the phone-initiated file exchange.
@@ -576,7 +579,19 @@ pub fn build_file_key_response(
     point: &[u8; EC_POINT_LEN],
     transaction: u64,
 ) -> Vec<u8> {
-    build_key_message(random, point, transaction, 4)
+    build_key_message(random, point, transaction, 4, 1, 1)
+}
+
+/// Builds the responder's public-key message with explicit logical connection net IDs.
+#[must_use]
+pub fn build_file_key_response_with_seq(
+    random: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
+    build_key_message(random, point, transaction, 4, local_seq, peer_seq)
 }
 
 fn build_key_message(
@@ -584,6 +599,8 @@ fn build_key_message(
     point: &[u8; EC_POINT_LEN],
     sent_at: u64,
     key_index: u64,
+    local_seq: u64,
+    peer_seq: u64,
 ) -> Vec<u8> {
     let mut key = pb::Encoder::new();
     key.varint(1, 1).bytes(2, point);
@@ -618,26 +635,7 @@ fn build_key_message(
     five.varint(1, 6).bytes(7, &seven);
     let five = five.into_vec();
 
-    let mut body = pb::Encoder::new();
-    body.varint(1, 1)
-        .varint(2, 1)
-        .varint(3, sent_at)
-        .bytes(5, &five);
-    let body = body.into_vec();
-
-    let mut first = pb::Encoder::new();
-    first.bytes(1, &body);
-    let first = first.into_vec();
-
-    let mut outer = pb::Encoder::new();
-    outer.bytes(2, &first);
-    let outer = outer.into_vec();
-
-    let mut message = vec![KIND, VERSION];
-    let total = 4 + outer.len();
-    message.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
-    message.extend_from_slice(&outer);
-    message
+    encode_envelope_with_seq(sent_at, &five, false, local_seq, peer_seq)
 }
 
 /// Trust level bit for same-account mutual authentication (`0x10 = 16`).
@@ -672,6 +670,18 @@ pub fn build_offer_ack_with_trust(
     trust_level: u64,
     uid_feature: Option<&[u8]>,
 ) -> Vec<u8> {
+    build_offer_ack_with_seq(sent_at, trust_level, uid_feature, 1, 1)
+}
+
+/// Builds the responder's offer acknowledgement with explicit logical connection net IDs.
+#[must_use]
+pub fn build_offer_ack_with_seq(
+    sent_at: u64,
+    trust_level: u64,
+    uid_feature: Option<&[u8]>,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
     let mut slot = pb::Encoder::new();
     slot.varint(1, 10_000)
         .varint(2, trust_level)
@@ -682,7 +692,7 @@ pub fn build_offer_ack_with_trust(
     five.varint(1, 5).bytes(6, &slot);
     let five = five.into_vec();
 
-    wrap(sent_at, &five)
+    encode_envelope_with_seq(sent_at, &five, false, local_seq, peer_seq)
 }
 
 /// Builds the status message the app sends next.
@@ -693,16 +703,32 @@ pub fn build_offer_ack_with_trust(
 /// client that pretends to be signed in when it is not would be lying to the phone.
 #[must_use]
 pub fn build_status_reply(sent_at: u64, logged_in: bool) -> Vec<u8> {
-    build_status_message(sent_at, logged_in, 8)
+    build_status_message(sent_at, logged_in, 8, 1, 1)
 }
 
 /// Builds the signed-out response for a phone-initiated file offer on the native link.
 #[must_use]
 pub fn build_file_signed_out_response(transaction: u64) -> Vec<u8> {
-    build_status_message(transaction, false, 4)
+    build_status_message(transaction, false, 4, 1, 1)
 }
 
-fn build_status_message(sent_at: u64, logged_in: bool, key_index: u64) -> Vec<u8> {
+/// Builds the signed-out response with explicit logical connection net IDs.
+#[must_use]
+pub fn build_file_signed_out_response_with_seq(
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
+    build_status_message(transaction, false, 4, local_seq, peer_seq)
+}
+
+fn build_status_message(
+    sent_at: u64,
+    logged_in: bool,
+    key_index: u64,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
     let mut status = pb::Encoder::new();
     status.varint(1, if logged_in { 1 } else { 203 });
     let text = if logged_in {
@@ -725,7 +751,7 @@ fn build_status_message(sent_at: u64, logged_in: bool, key_index: u64) -> Vec<u8
     five.varint(1, 6).bytes(7, &seven);
     let five = five.into_vec();
 
-    wrap(sent_at, &five)
+    encode_envelope_with_seq(sent_at, &five, false, local_seq, peer_seq)
 }
 
 /// Builds the initiator's file-transfer service offer (category 5) with default
@@ -745,6 +771,19 @@ pub fn build_service_offer_with_trust(
     uid_feature: Option<&[u8]>,
     transaction: u64,
 ) -> Vec<u8> {
+    build_service_offer_with_seq(service_name, trust_level, uid_feature, transaction, 1)
+}
+
+/// Builds the initiator's service offer (category 5) with an explicit `local_seq`
+/// (`LogiConnNetId`) so multiple logical connections can multiplex on one physical link.
+#[must_use]
+pub fn build_service_offer_with_seq(
+    service_name: &str,
+    trust_level: u64,
+    uid_feature: Option<&[u8]>,
+    transaction: u64,
+    local_seq: u64,
+) -> Vec<u8> {
     let mut service = pb::Encoder::new();
     service
         .varint(1, 15_000)
@@ -760,7 +799,7 @@ pub fn build_service_offer_with_trust(
     five.varint(1, 5).bytes(6, &service);
     let five = five.into_vec();
 
-    wrap_initiator(transaction, &five)
+    encode_envelope_with_seq(transaction, &five, false, local_seq, 0)
 }
 
 /// Builds the initiator's status query in the file-offer exchange.
@@ -828,7 +867,12 @@ pub fn build_file_key_request(
     wrap_initiator(transaction, &five)
 }
 
-fn wrap_account_pair(pair_frame: &[u8], transaction: u64, responder: bool) -> Vec<u8> {
+fn wrap_account_pair_with_seq(
+    pair_frame: &[u8],
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
     let mut auth = pb::Encoder::new();
     // HandshakeFrame.field_1 = 2 selects SAME_ACCOUNT (auth_type = 0x04);
     // field_1 = 6 selects SHARED_ACCOUNT (auth_type = 0x20).
@@ -843,7 +887,7 @@ fn wrap_account_pair(pair_frame: &[u8], transaction: u64, responder: bool) -> Ve
     five.varint(1, 6).bytes(7, &seven);
     let five = five.into_vec();
 
-    encode_envelope(transaction, &five, false, responder)
+    encode_envelope_with_seq(transaction, &five, false, local_seq, peer_seq)
 }
 
 fn flag_one_message() -> Vec<u8> {
@@ -858,6 +902,18 @@ pub fn build_account_client_notify(
     random: &[u8; 32],
     point: &[u8; EC_POINT_LEN],
     transaction: u64,
+) -> Vec<u8> {
+    build_account_client_notify_with_seq(random, point, transaction, 1, 0)
+}
+
+/// Builds step 1 of `AccountPairHandshake` with explicit logical connection net IDs.
+#[must_use]
+pub fn build_account_client_notify_with_seq(
+    random: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
 ) -> Vec<u8> {
     let suite = encode_cipher_suite_key_material(
         random,
@@ -876,7 +932,7 @@ pub fn build_account_client_notify(
 
     let mut pair_frame = pb::Encoder::new();
     pair_frame.varint(1, 1).bytes(2, &client_notify);
-    wrap_account_pair(&pair_frame.into_vec(), transaction, false)
+    wrap_account_pair_with_seq(&pair_frame.into_vec(), transaction, local_seq, peer_seq)
 }
 
 /// Builds step 2 of `AccountPairHandshake`: responder `AccountServerNotifyFrame`.
@@ -886,6 +942,19 @@ pub fn build_account_server_notify(
     point: &[u8; EC_POINT_LEN],
     encrypted_cred: &[u8],
     transaction: u64,
+) -> Vec<u8> {
+    build_account_server_notify_with_seq(random, point, encrypted_cred, transaction, 1, 1)
+}
+
+/// Builds step 2 of `AccountPairHandshake` with explicit logical connection net IDs.
+#[must_use]
+pub fn build_account_server_notify_with_seq(
+    random: &[u8; 32],
+    point: &[u8; EC_POINT_LEN],
+    encrypted_cred: &[u8],
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
 ) -> Vec<u8> {
     let suite = encode_cipher_suite_key_material(
         random,
@@ -905,68 +974,114 @@ pub fn build_account_server_notify(
 
     let mut pair_frame = pb::Encoder::new();
     pair_frame.varint(1, 2).bytes(3, &server_notify);
-    wrap_account_pair(&pair_frame.into_vec(), transaction, true)
+    wrap_account_pair_with_seq(&pair_frame.into_vec(), transaction, local_seq, peer_seq)
 }
 
 /// Builds step 3 of `AccountPairHandshake`: initiator `AccountClientFinishedFrame`.
 #[must_use]
 pub fn build_account_client_finished(encrypted_cred: &[u8], transaction: u64) -> Vec<u8> {
+    build_account_client_finished_with_seq(encrypted_cred, transaction, 1, 0)
+}
+
+/// Builds step 3 of `AccountPairHandshake` with explicit logical connection net IDs.
+#[must_use]
+pub fn build_account_client_finished_with_seq(
+    encrypted_cred: &[u8],
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
     let mut client_finished = pb::Encoder::new();
     client_finished.bytes(1, encrypted_cred);
     let client_finished = client_finished.into_vec();
 
     let mut pair_frame = pb::Encoder::new();
     pair_frame.varint(1, 3).bytes(4, &client_finished);
-    wrap_account_pair(&pair_frame.into_vec(), transaction, false)
+    wrap_account_pair_with_seq(&pair_frame.into_vec(), transaction, local_seq, peer_seq)
 }
 
 /// Builds step 4 of `AccountPairHandshake`: responder `AccountServerFinishedFrame`.
 #[must_use]
 pub fn build_account_server_finished(session_proof: &[u8], transaction: u64) -> Vec<u8> {
+    build_account_server_finished_with_seq(session_proof, transaction, 1, 1)
+}
+
+/// Builds step 4 of `AccountPairHandshake` with explicit logical connection net IDs.
+#[must_use]
+pub fn build_account_server_finished_with_seq(
+    session_proof: &[u8],
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
     let mut server_finished = pb::Encoder::new();
     server_finished.bytes(1, session_proof);
     let server_finished = server_finished.into_vec();
 
     let mut pair_frame = pb::Encoder::new();
     pair_frame.varint(1, 4).bytes(5, &server_finished);
-    wrap_account_pair(&pair_frame.into_vec(), transaction, true)
+    wrap_account_pair_with_seq(&pair_frame.into_vec(), transaction, local_seq, peer_seq)
 }
 
 /// Builds a plaintext initiator `LOGI_CONN_DISCONNECT` (`category = 4`) for `transaction`.
 #[must_use]
 pub fn build_disconnect(transaction: u64) -> Vec<u8> {
+    build_disconnect_with_seq(transaction, 1, 0)
+}
+
+/// Builds a plaintext `LOGI_CONN_DISCONNECT` (`category = 4`) with explicit logical net IDs.
+#[must_use]
+pub fn build_disconnect_with_seq(transaction: u64, local_seq: u64, peer_seq: u64) -> Vec<u8> {
     let mut five = pb::Encoder::new();
     five.varint(1, 4).bytes(5, &[]);
-    wrap_initiator(transaction, &five.into_vec())
+    encode_envelope_with_seq(transaction, &five.into_vec(), false, local_seq, peer_seq)
 }
 
 /// Wraps a responder body in the three levels of announcement nesting.
+#[cfg(test)]
 fn wrap(sent_at: u64, five: &[u8]) -> Vec<u8> {
-    encode_envelope(sent_at, five, false, true)
+    encode_envelope_with_seq(sent_at, five, false, 1, 1)
 }
 
 /// Wraps an initiator body in the three levels of announcement nesting.
 fn wrap_initiator(sent_at: u64, five: &[u8]) -> Vec<u8> {
-    encode_envelope(sent_at, five, false, false)
+    encode_envelope_with_seq(sent_at, five, false, 1, 0)
 }
 
 /// Wraps a responder's authenticated-encryption record in its kind-17 envelope.
 #[must_use]
 pub fn wrap_protected(transaction: u64, record: &[u8]) -> Vec<u8> {
-    encode_envelope(transaction, record, true, true)
+    encode_envelope_with_seq(transaction, record, true, 1, 1)
 }
 
 /// Wraps an initiator's authenticated-encryption record in its kind-17 envelope.
 #[must_use]
 pub fn wrap_protected_initiator(transaction: u64, record: &[u8]) -> Vec<u8> {
-    encode_envelope(transaction, record, true, false)
+    encode_envelope_with_seq(transaction, record, true, 1, 0)
 }
 
-fn encode_envelope(sent_at: u64, five: &[u8], protected: bool, responder: bool) -> Vec<u8> {
+/// Wraps an authenticated-encryption record in a kind-17 envelope with explicit logical net IDs.
+#[must_use]
+pub fn wrap_protected_with_seq(
+    transaction: u64,
+    record: &[u8],
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
+    encode_envelope_with_seq(transaction, record, true, local_seq, peer_seq)
+}
+
+fn encode_envelope_with_seq(
+    sent_at: u64,
+    five: &[u8],
+    protected: bool,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
     let mut body = pb::Encoder::new();
-    body.varint(1, 1);
-    if responder {
-        body.varint(2, 1);
+    body.varint(1, local_seq);
+    if peer_seq != 0 {
+        body.varint(2, peer_seq);
     }
     body.varint(3, sent_at);
     if protected {
@@ -1323,5 +1438,36 @@ mod tests {
         assert_eq!(parsed.sent_at, tx);
         assert_eq!(parsed.category, 4);
         assert!(parsed.protected_body.is_none());
+    }
+
+    #[test]
+    fn multiplexed_sequence_fields_round_trip() {
+        let tx = 99_123_456;
+        let offer = build_service_offer_with_seq(
+            "com.xiaomi.mirror:synergy",
+            TRUST_LEVEL_SAME_ACCOUNT,
+            None,
+            tx,
+            4,
+        );
+        let parsed_offer = Announcement::parse(&offer).unwrap();
+        assert_eq!(parsed_offer.sequence, 4);
+        assert_eq!(parsed_offer.dest_sequence, 0);
+        assert_eq!(parsed_offer.sent_at, tx);
+
+        let ack = build_offer_ack_with_seq(tx, TRUST_LEVEL_SAME_ACCOUNT, None, 7, 4);
+        let parsed_ack = Announcement::parse(&ack).unwrap();
+        assert_eq!(parsed_ack.sequence, 7);
+        assert_eq!(parsed_ack.dest_sequence, 4);
+        assert_eq!(parsed_ack.sent_at, tx);
+
+        let prot = wrap_protected_with_seq(tx, b"cipher", 4, 7);
+        let parsed_prot = Announcement::parse(&prot).unwrap();
+        assert_eq!(parsed_prot.sequence, 4);
+        assert_eq!(parsed_prot.dest_sequence, 7);
+        assert_eq!(
+            parsed_prot.protected_body.as_deref(),
+            Some(b"cipher".as_slice())
+        );
     }
 }

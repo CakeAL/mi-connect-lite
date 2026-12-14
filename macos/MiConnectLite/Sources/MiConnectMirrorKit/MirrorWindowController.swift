@@ -8,7 +8,6 @@ import UniformTypeIdentifiers
 @MainActor
 private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient, NSDraggingSource {
     let displayLayer = AVSampleBufferDisplayLayer()
-    private let dragHighlightLayer = CALayer()
     var phoneSize = CGSize(width: 1080, height: 2400) {
         didSet {
             if phoneSize != oldValue { cancelPointerInput() }
@@ -84,18 +83,6 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             "frame": NSNull(),
         ]
         layer?.addSublayer(displayLayer)
-        dragHighlightLayer.borderWidth = 3
-        dragHighlightLayer.cornerRadius = 10
-        dragHighlightLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
-        dragHighlightLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
-        dragHighlightLayer.isHidden = true
-        dragHighlightLayer.actions = [
-            "bounds": NSNull(),
-            "position": NSNull(),
-            "frame": NSNull(),
-            "hidden": NSNull(),
-        ]
-        layer?.addSublayer(dragHighlightLayer)
         registerForDraggedTypes([.fileURL, .png, .tiff, .string])
     }
 
@@ -107,7 +94,6 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.frame = rect
-        dragHighlightLayer.frame = rect.insetBy(dx: 2, dy: 2)
         CATransaction.commit()
     }
 
@@ -181,21 +167,6 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 
     // MARK: - NSDraggingDestination (Mac -> Phone drag-in)
 
-    func setDragAcceptable(_ acceptable: Bool) {
-        guard !dragHighlightLayer.isHidden else { return }
-        let color = acceptable ? NSColor.systemGreen : NSColor.controlAccentColor
-        dragHighlightLayer.borderColor = color.withAlphaComponent(0.9).cgColor
-        dragHighlightLayer.backgroundColor = color.withAlphaComponent(0.1).cgColor
-    }
-
-    private func setDragHighlightVisible(_ visible: Bool) {
-        dragHighlightLayer.isHidden = !visible
-        if visible {
-            dragHighlightLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
-            dragHighlightLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
-        }
-    }
-
     private func dragSessionId(for info: NSDraggingInfo) -> UInt64 {
         if info.draggingSequenceNumber > 0 {
             return UInt64(info.draggingSequenceNumber)
@@ -217,9 +188,8 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         let pt = phonePoint(location) ?? MirrorTouchPoint(id: 0, x: 0, y: 0)
         activeIncomingDragSessionId = sessionId
         lastIncomingDragPoint = (pt.x, pt.y)
-        setDragHighlightVisible(true)
-        onDrag?(sessionId, .start, pt.x, pt.y, extracted.files, extracted.text)
-        onDrag?(sessionId, .enter, pt.x, pt.y, extracted.files, extracted.text)
+        onDrag?(sessionId, .start, 0, 0, extracted.files, extracted.text)
+        onDrag?(sessionId, .enter, 0, 0, extracted.files, extracted.text)
         return .copy
     }
 
@@ -236,7 +206,6 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        setDragHighlightVisible(false)
         guard let sessionId = activeIncomingDragSessionId else { return }
         let pt = lastIncomingDragPoint ?? (0, 0)
         onDrag?(sessionId, .leave, pt.0, pt.1, [], nil)
@@ -245,7 +214,6 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        setDragHighlightVisible(false)
         let sessionId = activeIncomingDragSessionId ?? dragSessionId(for: sender)
         activeIncomingDragSessionId = nil
         lastIncomingDragPoint = nil
@@ -265,7 +233,6 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        setDragHighlightVisible(false)
         if let sessionId = activeIncomingDragSessionId {
             activeIncomingDragSessionId = nil
             lastIncomingDragPoint = nil
@@ -931,7 +898,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let statusIconView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
     private let trustActionButton = NSButton()
-    private var statusPill = NSView()
+    internal var statusPill = NSView()
     private let trustButton = MirrorDockButton()
     private let pinButton = MirrorDockButton()
     private var session: ManagedMirrorSession?
@@ -1124,18 +1091,20 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: hideWork)
     }
 
-    private func showDragToast(phase: String, message: String) {
-        guard !trustLocked && !trustAuthenticating, !message.isEmpty else { return }
+    internal func showDragToast(phase: String, message: String) {
+        guard !trustLocked && !trustAuthenticating else { return }
         statusAutoHideWorkItem?.cancel()
+        if phase == "sent" {
+            updateStatus("", hidden: true)
+            return
+        }
+        guard !message.isEmpty else { return }
         let symbol: String
         let autoHideDelay: TimeInterval?
         switch phase {
         case "sending":
             symbol = "arrow.up.doc"
             autoHideDelay = nil
-        case "sent":
-            symbol = "checkmark.circle.fill"
-            autoHideDelay = 2.2
         case "failed":
             symbol = "exclamationmark.triangle"
             autoHideDelay = 3.5
@@ -1511,8 +1480,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 operation: operation,
                 payloadHex: payloadHex
             )
-        case let .dragAcceptable(_, acceptable):
-            canvasView.setDragAcceptable(acceptable)
+        case .dragAcceptable:
+            // Phone already displays its own native drop indicator; no Mac overlay border needed.
+            break
         case let .dragStatus(_, phase, message):
             showDragToast(phase: phase, message: message)
         case let .dragFromPhone(sessionId, _, action, files, text, shadowBase64):
@@ -1716,6 +1686,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         titleLabel.textColor = .secondaryLabelColor
         titleLabel.alignment = .center
         titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(titleLabel)
 
@@ -1762,19 +1733,26 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         statusIconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         statusIconView.contentTintColor = .white
         statusIconView.isHidden = true
+        statusIconView.setContentHuggingPriority(.required, for: .horizontal)
+        statusIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
         statusIconView.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
         statusLabel.textColor = .white
         statusLabel.alignment = .center
-        statusLabel.lineBreakMode = .byWordWrapping
+        statusLabel.lineBreakMode = .byCharWrapping
         statusLabel.maximumNumberOfLines = 2
+        statusLabel.usesSingleLineMode = false
+        statusLabel.cell?.wraps = true
+        statusLabel.cell?.truncatesLastVisibleLine = true
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let topRow = NSStackView(views: [statusIconView, statusLabel])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
         topRow.spacing = 7
+        topRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         topRow.translatesAutoresizingMaskIntoConstraints = false
 
         trustActionButton.bezelStyle = .rounded
@@ -1791,12 +1769,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         trustActionButton.target = self
         trustActionButton.action = #selector(triggerTrustAction)
         trustActionButton.isHidden = true
+        trustActionButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         trustActionButton.translatesAutoresizingMaskIntoConstraints = false
 
         let statusStack = NSStackView(views: [topRow, trustActionButton])
         statusStack.orientation = .vertical
         statusStack.alignment = .centerX
         statusStack.spacing = 8
+        statusStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusStack.translatesAutoresizingMaskIntoConstraints = false
 
         statusPill = makeGlassContainer(
@@ -1804,6 +1784,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             cornerRadius: 18,
             tint: NSColor.black.withAlphaComponent(0.35)
         )
+        statusPill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusPill.translatesAutoresizingMaskIntoConstraints = false
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false

@@ -102,11 +102,90 @@ impl SocketNegotiationResponse {
     }
 }
 
+/// Maximum `ChannelPayload::StreamData` chunk payload size (`0xfc50`), matching
+/// `micontinuity_sdk`'s `ChannelImplBySocket::ContinueSend`.
+pub const STREAM_DATA_CHUNK_LEN: usize = 64_592;
+
+/// `UserInfo.platform_type` reported by macOS `micontinuity_sdk` (`5`).
+pub const USER_INFO_PLATFORM_MACOS: u32 = 5;
+
+/// 29-byte `UserInfo` field 5 (`system-data`) TLV advertised by macOS `micontinuity_sdk`
+/// (`channel_mtu = 65280`, `support_sync_send = 1`, `support_sync_send_rtm = 1`).
+pub const USER_INFO_SYSTEM_DATA: [u8; 29] = [
+    0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x15, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+    0x00, 0x00, 0xff, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01,
+];
+
+/// Event kind carried in `ChannelPayload::StreamEvent` (selector 2, tag 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum StreamEventType {
+    /// Sender offers a new file stream (carries [`StreamSendMeta`]).
+    StreamSend = 1,
+    /// Receiver accepts the offered stream and is ready for `StreamData` chunks.
+    Accepted = 2,
+    /// Receiver finished writing the stream and confirmed completion.
+    Succeeded = 3,
+    /// Transfer failed on receiver or sender.
+    Failed = 4,
+    /// Transfer cancelled by either peer.
+    Cancel = 5,
+}
+
+impl StreamEventType {
+    /// Converts a raw wire `i32` into a [`StreamEventType`].
+    #[must_use]
+    pub const fn from_i32(raw: i32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::StreamSend),
+            2 => Some(Self::Accepted),
+            3 => Some(Self::Succeeded),
+            4 => Some(Self::Failed),
+            5 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// File metadata nested inside `ChannelPayload::StreamEvent` when
+/// `event_type == StreamEventType::StreamSend` (tag 2, nested `ONE_OF` selector 0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSendMeta {
+    /// Total file length in bytes (`tag 0`, `i64`).
+    pub total_length: i64,
+    /// MIME / content type (`tag 1`, e.g. `"application/octet-stream"`).
+    pub content_type: String,
+    /// File basename (`tag 2`, UTF-8 bytes).
+    pub file_name: String,
+    /// Application-defined tag JSON (`tag 3`, e.g. `{"sessionId": ..., "count": ...}`).
+    pub tag: String,
+}
+
 /// Application payload wrapped in `micont::channel::proto::ChannelFrame`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelPayload {
     /// Selector 1: raw byte packet (carries `TlvExpressFrame` for `miexpress`).
     Bytes(Vec<u8>),
+    /// Selector 2: stream control event (`micont::channel` file streaming used by `synergy`).
+    StreamEvent {
+        /// Sender-assigned stream identifier (`tag 0`, `i32`).
+        send_id: i32,
+        /// Control event type (`tag 1`, `i32`).
+        event_type: StreamEventType,
+        /// Optional stream metadata present on [`StreamEventType::StreamSend`] (`tag 2`).
+        meta: Option<StreamSendMeta>,
+    },
+    /// Selector 3: stream data chunk or EOF marker (`length == 0`, empty payload).
+    StreamData {
+        /// Stream identifier (`tag 0`, `i32`).
+        send_id: i32,
+        /// Byte offset of this chunk (`total_length` for EOF, `-1` cancel, `-2` error).
+        offset: i64,
+        /// Payload length (`0` marks EOF).
+        length: i32,
+        /// Raw chunk bytes (empty for EOF).
+        payload: Vec<u8>,
+    },
     /// Selector 5: typed message packet.
     Message {
         /// Message bytes.
@@ -117,7 +196,7 @@ pub enum ChannelPayload {
 }
 
 impl ChannelPayload {
-    /// Serializes into a `ChannelFrame` TLV ready for `FragmentUtils` (`82 58`).
+    /// Serializes into a `ChannelFrame` TLV ready for `SocketPacket` (`81 04` / `82 58`).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
@@ -125,6 +204,40 @@ impl ChannelPayload {
                 let mut group = GroupBuilder::new();
                 group.bytes(0, bytes);
                 group.finish_one_of(1)
+            }
+            Self::StreamEvent {
+                send_id,
+                event_type,
+                meta,
+            } => {
+                let mut group = GroupBuilder::new();
+                group.i32(0, *send_id).i32(1, *event_type as i32);
+                if let Some(meta) = meta {
+                    let mut inner = GroupBuilder::new();
+                    inner
+                        .i64(0, meta.total_length)
+                        .bytes(1, meta.content_type.as_bytes())
+                        .bytes(2, meta.file_name.as_bytes())
+                        .bytes(3, meta.tag.as_bytes());
+                    group.one_of_group(2, 0, &inner);
+                } else {
+                    group.empty_one_of(2);
+                }
+                group.finish_one_of(2)
+            }
+            Self::StreamData {
+                send_id,
+                offset,
+                length,
+                payload,
+            } => {
+                let mut group = GroupBuilder::new();
+                group
+                    .i32(0, *send_id)
+                    .i64(1, *offset)
+                    .i32(2, *length)
+                    .bytes(3, payload);
+                group.finish_one_of(3)
             }
             Self::Message {
                 payload,
@@ -137,7 +250,7 @@ impl ChannelPayload {
         }
     }
 
-    /// Decodes a selector-1 (`Bytes`) or selector-5 (`Message`) `ChannelFrame`.
+    /// Decodes a `ChannelFrame` (`Bytes`, `StreamEvent`, `StreamData`, or `Message`).
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let frame = Frame::decode(bytes).ok()?;
@@ -152,6 +265,54 @@ impl ChannelPayload {
                     }
                 }
                 Some(Self::Bytes(payload?))
+            }
+            2 => {
+                let mut send_id = None;
+                let mut event_type = None;
+                let mut meta = None;
+                for field in body.fields() {
+                    let field = field.ok()?;
+                    match field.tag {
+                        0 => send_id = Some(field.as_i32()?),
+                        1 => event_type = StreamEventType::from_i32(field.as_i32()?),
+                        2 => {
+                            let (selector, child) = field.as_one_of()?;
+                            if selector == 0
+                                && let Some(group) = child
+                            {
+                                meta = Some(decode_stream_send_meta(group)?);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Self::StreamEvent {
+                    send_id: send_id?,
+                    event_type: event_type?,
+                    meta,
+                })
+            }
+            3 => {
+                let mut send_id = None;
+                let mut offset = None;
+                let mut length = None;
+                let mut payload = Vec::new();
+                for field in body.fields() {
+                    let field = field.ok()?;
+                    match field.tag {
+                        0 => send_id = Some(field.as_i32()?),
+                        1 => offset = Some(field.as_i64()?),
+                        2 => length = Some(field.as_i32()?),
+                        3 => payload = field.as_bytes()?.to_vec(),
+                        _ => {}
+                    }
+                }
+                Some(Self::StreamData {
+                    send_id: send_id?,
+                    offset: offset?,
+                    length: length?,
+                    payload,
+                })
             }
             5 => {
                 let mut payload = None;
@@ -172,6 +333,29 @@ impl ChannelPayload {
             _ => None,
         }
     }
+}
+
+fn decode_stream_send_meta(group: crate::express_frame::Node<'_>) -> Option<StreamSendMeta> {
+    let mut total_length = None;
+    let mut content_type = String::new();
+    let mut file_name = String::new();
+    let mut tag = String::new();
+    for sub in group.fields() {
+        let sub = sub.ok()?;
+        match sub.tag {
+            0 => total_length = Some(sub.as_i64()?),
+            1 => content_type = String::from_utf8_lossy(sub.as_bytes()?).into_owned(),
+            2 => file_name = String::from_utf8_lossy(sub.as_bytes()?).into_owned(),
+            3 => tag = String::from_utf8_lossy(sub.as_bytes()?).into_owned(),
+            _ => {}
+        }
+    }
+    Some(StreamSendMeta {
+        total_length: total_length?,
+        content_type,
+        file_name,
+        tag,
+    })
 }
 
 /// Failure to read the file service's embedded port request or response.
@@ -237,6 +421,20 @@ impl PortRequest {
         platform_type: u32,
         app_id: &str,
     ) -> Vec<u8> {
+        self.to_user_info_with_system_data(local_port, platform_type, app_id, &[])
+    }
+
+    /// Encodes a quick-connect `PortRequest` embedded inside `UserInfo`,
+    /// including `platform_type` (field 1), `app_id` (field 2), optional
+    /// `system-data` TLV (field 5) and sync-send capability flag (field 6 = 1).
+    #[must_use]
+    pub fn to_user_info_with_system_data(
+        &self,
+        local_port: u16,
+        platform_type: u32,
+        app_id: &str,
+        system_data: &[u8],
+    ) -> Vec<u8> {
         let mut request = Encoder::new();
         request
             .varint(1, u64::from(self.peer_channel))
@@ -250,6 +448,10 @@ impl PortRequest {
         }
         if !app_id.is_empty() {
             user_info.text(2, app_id);
+        }
+        if !system_data.is_empty() {
+            user_info.bytes(5, system_data);
+            user_info.varint(6, 1);
         }
         user_info.bytes(10, request.as_slice());
         user_info.into_vec()
@@ -411,5 +613,84 @@ mod tests {
         assert_eq!(decoded.local_channel, 22);
         assert_eq!(decoded.local_port, 12_345);
         assert_eq!(decoded.responder_random, vec![0x42; 32]);
+    }
+
+    #[test]
+    fn round_trips_stream_event_and_stream_data_frames() {
+        let send_ev = ChannelPayload::StreamEvent {
+            send_id: 7,
+            event_type: StreamEventType::StreamSend,
+            meta: Some(StreamSendMeta {
+                total_length: 123_456,
+                file_name: "photo.jpg".to_owned(),
+                content_type: "application/octet-stream".to_owned(),
+                tag: "{\n    \"sessionId\": 99,\n    \"count\": 1\n}".to_owned(),
+            }),
+        };
+        let encoded = send_ev.encode();
+        // Verify tag 1 = content_type and tag 2 = file_name on the wire (matches micont::channel::PacketInfo).
+        let ct_pos = encoded
+            .windows(b"application/octet-stream".len())
+            .position(|w| w == b"application/octet-stream")
+            .unwrap();
+        let name_pos = encoded
+            .windows(b"photo.jpg".len())
+            .position(|w| w == b"photo.jpg")
+            .unwrap();
+        assert!(ct_pos < name_pos);
+        assert_eq!(ChannelPayload::decode(&encoded), Some(send_ev));
+
+        let accepted = ChannelPayload::StreamEvent {
+            send_id: 7,
+            event_type: StreamEventType::Accepted,
+            meta: None,
+        };
+        let acc_bytes = accepted.encode();
+        // Verify trailing unset ONE_OF: 01 01 00 02 00 00 00 02 ff ff
+        assert!(acc_bytes.ends_with(&[0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0xff, 0xff]));
+        assert_eq!(ChannelPayload::decode(&acc_bytes), Some(accepted));
+
+        let chunk = ChannelPayload::StreamData {
+            send_id: 7,
+            offset: 64_592,
+            length: 4,
+            payload: b"test".to_vec(),
+        };
+        assert_eq!(ChannelPayload::decode(&chunk.encode()), Some(chunk));
+
+        let eof = ChannelPayload::StreamData {
+            send_id: 7,
+            offset: 123_456,
+            length: 0,
+            payload: Vec::new(),
+        };
+        assert_eq!(ChannelPayload::decode(&eof.encode()), Some(eof));
+    }
+
+    #[test]
+    fn encodes_macos_user_info_with_system_data() {
+        let request = PortRequest {
+            peer_channel: 2,
+            transport_key: [0x11; 32],
+            initiator_random: vec![0x22; 32],
+        };
+        let raw = request.to_user_info_with_system_data(
+            0,
+            USER_INFO_PLATFORM_MACOS,
+            "com.xiaomi.hyperConnect",
+            &USER_INFO_SYSTEM_DATA,
+        );
+        let parsed = pb::decode(&raw).unwrap();
+        assert_eq!(pb::varint(&parsed, 1), Some(5));
+        assert_eq!(
+            pb::bytes(&parsed, 2),
+            Some(b"com.xiaomi.hyperConnect".as_slice())
+        );
+        assert_eq!(
+            pb::bytes(&parsed, 5),
+            Some(USER_INFO_SYSTEM_DATA.as_slice())
+        );
+        assert_eq!(pb::varint(&parsed, 6), Some(1));
+        assert_eq!(PortRequest::from_user_info(&raw).unwrap(), Some(request));
     }
 }

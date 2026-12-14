@@ -157,6 +157,26 @@ impl<'a> Node<'a> {
     pub fn as_bytes(self) -> Option<&'a [u8]> {
         (self.kind == TYPE_BYTES).then_some(self.value)
     }
+
+    /// Reads a nested `ONE_OF` (`0x0101`) node into `(selector, optional_child)`.
+    ///
+    /// An unset `TlvOneOfNodes` carries selector `0xffff` with no child node.
+    #[must_use]
+    pub fn as_one_of(self) -> Option<(u16, Option<Self>)> {
+        if self.kind != ONE_OF {
+            return None;
+        }
+        let (&[high, low], rest) = self.value.split_first_chunk::<2>()?;
+        let selector = u16::from_be_bytes([high, low]);
+        if rest.is_empty() {
+            return Some((selector, None));
+        }
+        let (child, remainder) = Self::split(rest).ok()?;
+        if child.tag != selector || !remainder.is_empty() {
+            return None;
+        }
+        Some((selector, Some(child)))
+    }
 }
 
 /// Builds the serialized children of one `TlvNodes` group and wraps it in a `TlvOneOfNodes` root.
@@ -205,6 +225,23 @@ impl GroupBuilder {
     /// Appends a byte-string node (`type = 5`).
     pub fn bytes(&mut self, tag: u16, value: &[u8]) -> &mut Self {
         self.node(TYPE_BYTES, tag, value)
+    }
+
+    /// Appends a nested `ONE_OF` node (`type = 0x0101`) wrapping a `GROUP` for `selector`.
+    pub fn one_of_group(&mut self, tag: u16, selector: u16, inner: &Self) -> &mut Self {
+        let group_len = u32::try_from(inner.body.len()).expect("TLV group fits in u32");
+        let mut value = Vec::with_capacity(2 + HEADER_LEN + inner.body.len());
+        value.extend_from_slice(&selector.to_be_bytes());
+        value.extend_from_slice(&GROUP.to_be_bytes());
+        value.extend_from_slice(&selector.to_be_bytes());
+        value.extend_from_slice(&group_len.to_be_bytes());
+        value.extend_from_slice(&inner.body);
+        self.node(ONE_OF, tag, &value)
+    }
+
+    /// Appends an unset nested `ONE_OF` node (`type = 0x0101`, selector `0xffff`, no child).
+    pub fn empty_one_of(&mut self, tag: u16) -> &mut Self {
+        self.node(ONE_OF, tag, &ROOT.to_be_bytes())
     }
 
     /// Wraps this group in a `OneOf` root (`0101:ffff`) with the given `selector`.

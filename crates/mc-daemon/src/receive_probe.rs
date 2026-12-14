@@ -3,7 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{self, ErrorKind};
+use std::fs::File;
+use std::io::{self, ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -25,7 +26,7 @@ use mc_core::notification::{
     is_valid_package_name, load_or_init_config, stale_subscribed_packages,
 };
 use mc_discovery::responder::Responder;
-use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataServer, StreamEvent, generate_transfer_key};
+use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
 use mc_identity::account_pair::{AccountPairInitiator, AccountPairResponder};
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_identity::logical_crypto::RecordKey;
@@ -37,15 +38,15 @@ use mc_identity::trust::{
 use mc_proto::announce::{self, AccountPairMessage, Announcement, FileAuthRequest};
 use mc_proto::channel::{
     self, ChannelPayload, DEFAULT_CHANNEL_MTU, PortRequest, SocketNegotiation,
-    SocketNegotiationResponse,
+    SocketNegotiationResponse, StreamEventType, StreamSendMeta, USER_INFO_PLATFORM_MACOS,
+    USER_INFO_SYSTEM_DATA,
 };
 use mc_proto::did::DidShort;
 use mc_proto::discovery::ComputerAdvert;
 use mc_proto::express::{AppId, FILE_TRANSFER_SERVICE, ServiceName};
 use mc_proto::express_frame::{
     ByteStreamChunk, ByteStreamReassembler, Frame as ExpressFrame, Handshake as ExpressHandshake,
-    SELECTOR_BYTE_STREAM, SELECTOR_STREAM_RCV_BEGIN, SELECTOR_STREAM_RCV_END, SELECTOR_STREAM_SND,
-    StreamRcvBegin, StreamRcvEnd, StreamSend,
+    SELECTOR_BYTE_STREAM, SELECTOR_STREAM_SND, StreamRcvBegin, StreamRcvEnd, StreamSend,
 };
 use mc_proto::file_send::{
     FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
@@ -108,28 +109,13 @@ pub(crate) enum SynergyEvent {
     },
 }
 
-struct PendingSynergyFile {
+struct SynergyIncomingStream {
     session_id: u64,
-    path: PathBuf,
     filename: String,
-    file_size: u64,
-    total_count: usize,
-}
-
-enum SynergyOutgoingState {
-    Queued,
-    AwaitingRcvBegin,
-    Streaming(std::sync::mpsc::Receiver<Result<u64, String>>),
-}
-
-struct SynergyOutgoingStream {
-    stream_id: i32,
-    session_id: u64,
-    path: PathBuf,
-    filename: String,
-    file_size: u64,
-    total_count: usize,
-    state: SynergyOutgoingState,
+    total_length: i64,
+    received: i64,
+    temp_path: PathBuf,
+    file: File,
 }
 
 pub(crate) fn format_synergy_tag(session_id: u64, count: usize) -> String {
@@ -610,6 +596,8 @@ fn process_command<P: Pasteboard>(
                             last_ping: Instant::now(),
                             offer: OfferStage::Idle,
                             outbound_mesh: Some(OutboundMeshStage::Hello),
+                            outbound_synergy: None,
+                            next_local_seq: 1,
                             channel_sockets: Vec::new(),
                             mesh: None,
                         },
@@ -626,6 +614,23 @@ fn process_command<P: Pasteboard>(
         }
         ServiceCommand::DisconnectMesh => {
             if notif_state.enabled {
+                if let Some(bundle) = options.identity_bundle.as_ref() {
+                    for session in links.values_mut() {
+                        if session
+                            .mesh
+                            .as_ref()
+                            .is_some_and(|m| m.synced && m.account_peer.is_some())
+                        {
+                            let _ = session.send_mesh_sync_update(
+                                socket,
+                                now,
+                                options.name,
+                                bundle,
+                                false,
+                            );
+                        }
+                    }
+                }
                 notif_state.state = NotificationSyncState::WaitingMesh;
                 notif_state.next_subscribe_at = None;
                 notif_state.emit_state("", on_event);
@@ -1319,6 +1324,8 @@ fn run_receiver<P: Pasteboard>(
                     last_ping: Instant::now(),
                     offer: OfferStage::Idle,
                     outbound_mesh: None,
+                    outbound_synergy: None,
+                    next_local_seq: 1,
                     channel_sockets: Vec::new(),
                     mesh: None,
                 },
@@ -1425,21 +1432,70 @@ enum OutboundMeshStage {
     Hello,
     OfferAck {
         tx: u64,
+        local_seq: u64,
     },
     ServerNotify {
         tx: u64,
+        local_seq: u64,
         peer_seq: u8,
         initiator: Box<AccountPairInitiator>,
     },
     ServerFinished {
         tx: u64,
+        local_seq: u64,
         peer_seq: u8,
         initiator: Box<AccountPairInitiator>,
     },
     LogiResp {
         tx: u64,
+        local_seq: u64,
         peer_seq: u8,
         key: Box<RecordKey>,
+    },
+}
+
+enum OutboundSynergyStage {
+    OfferAck {
+        tx: u64,
+        local_seq: u64,
+        session_id: u64,
+        paths: Vec<PathBuf>,
+        event_tx: std::sync::mpsc::Sender<SynergyEvent>,
+    },
+    ServerNotify {
+        tx: u64,
+        local_seq: u64,
+        peer_seq: u8,
+        session_id: u64,
+        paths: Vec<PathBuf>,
+        event_tx: std::sync::mpsc::Sender<SynergyEvent>,
+        initiator: Box<AccountPairInitiator>,
+    },
+    ServerFinished {
+        tx: u64,
+        local_seq: u64,
+        peer_seq: u8,
+        session_id: u64,
+        paths: Vec<PathBuf>,
+        event_tx: std::sync::mpsc::Sender<SynergyEvent>,
+        initiator: Box<AccountPairInitiator>,
+    },
+    LogiResp {
+        tx: u64,
+        local_seq: u64,
+        peer_seq: u8,
+        session_id: u64,
+        paths: Vec<PathBuf>,
+        event_tx: std::sync::mpsc::Sender<SynergyEvent>,
+        key: Box<RecordKey>,
+        transport_key_bytes: [u8; 32],
+    },
+    PortResp {
+        session_id: u64,
+        paths: Vec<PathBuf>,
+        event_tx: std::sync::mpsc::Sender<SynergyEvent>,
+        key: Box<RecordKey>,
+        transport_key_bytes: [u8; 32],
     },
 }
 
@@ -1453,6 +1509,8 @@ struct Link {
     last_ping: Instant,
     offer: OfferStage,
     outbound_mesh: Option<OutboundMeshStage>,
+    outbound_synergy: Option<OutboundSynergyStage>,
+    next_local_seq: u64,
     channel_sockets: Vec<ChannelSocket>,
     mesh: Option<MeshChannel>,
 }
@@ -1476,9 +1534,7 @@ struct ChannelSocket {
     completed_tasks: usize,
     trust_session: Option<TrustChannelSession>,
     hardware_inbox: std::collections::VecDeque<Vec<u8>>,
-    synergy_next_stream_id: i32,
-    synergy_outgoing: std::collections::VecDeque<SynergyOutgoingStream>,
-    synergy_incoming_meta: HashMap<i32, (u64, String)>,
+    synergy_incoming: HashMap<i32, SynergyIncomingStream>,
     synergy_events: std::collections::VecDeque<SynergyEvent>,
 }
 
@@ -1542,25 +1598,6 @@ impl ChannelSocket {
                             result: 1,
                         };
                         self.send_express_frame(peer, now, &end.encode())?;
-                        if self.service_kind == ServiceKind::Synergy {
-                            let (session_id, filename) = self
-                                .synergy_incoming_meta
-                                .remove(&stream_id)
-                                .unwrap_or_else(|| {
-                                    let fallback = path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("drag-file")
-                                        .to_owned();
-                                    (0, fallback)
-                                });
-                            self.synergy_events.push_back(SynergyEvent::FileReceived {
-                                session_id,
-                                filename,
-                                path: path.clone(),
-                                bytes,
-                            });
-                        }
                         self.received_files.push(ReceivedFile {
                             stream_id,
                             path,
@@ -1570,9 +1607,6 @@ impl ChannelSocket {
                     }
                     StreamEvent::Failed { stream_id, error } => {
                         eprintln!("<- express stream {stream_id} failed: {error}");
-                        if self.service_kind == ServiceKind::Synergy {
-                            self.synergy_incoming_meta.remove(&stream_id);
-                        }
                         if let Some(cb) = on_event {
                             cb(crate::NativeEvent::FileReceiveFailed { stream_id, error });
                         }
@@ -1583,9 +1617,6 @@ impl ChannelSocket {
                         self.send_express_frame(peer, now, &end.encode())?;
                     }
                 }
-            }
-            if self.service_kind == ServiceKind::Synergy {
-                activity |= self.poll_synergy_outgoing(peer, now)?;
             }
             // Flush KCP timers/retransmissions on every tick.
             send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
@@ -1668,9 +1699,7 @@ impl ChannelSocket {
             )?;
             println!("-> channel negotiation response ({} bytes)", reply.len());
 
-            if (self.receive_files && self.service_kind == ServiceKind::FileTransfer)
-                || self.service_kind == ServiceKind::Synergy
-            {
+            if self.receive_files && self.service_kind == ServiceKind::FileTransfer {
                 // Give the peer's callback thread a brief window to install SetSocketPacket
                 // before sending the first encrypted 81 04 Express handshake.
                 self.pending_handshake_at = Some(Instant::now() + Duration::from_millis(60));
@@ -1733,6 +1762,25 @@ impl ChannelSocket {
                     }
                 } else {
                     self.handle_express_control(peer, now, &express_bytes, on_event)?;
+                }
+            }
+            ChannelPayload::StreamEvent {
+                send_id,
+                event_type,
+                meta,
+            } => {
+                if self.service_kind == ServiceKind::Synergy {
+                    self.handle_synergy_stream_event(peer, now, send_id, event_type, meta)?;
+                }
+            }
+            ChannelPayload::StreamData {
+                send_id,
+                offset,
+                length,
+                payload,
+            } => {
+                if self.service_kind == ServiceKind::Synergy {
+                    self.handle_synergy_stream_data(peer, now, send_id, offset, length, &payload)?;
                 }
             }
             ChannelPayload::Message {
@@ -1941,25 +1989,12 @@ impl ChannelSocket {
                         self.send_express_frame(peer, now, &end.encode())?;
                         return Ok(());
                     }
-                    if self.service_kind == ServiceKind::Synergy {
-                        let session_id = parse_synergy_session_id(&send.extra);
-                        self.synergy_incoming_meta
-                            .insert(send.stream_id, (session_id, filename.to_owned()));
-                    }
                     let begin = StreamRcvBegin {
                         stream_id: send.stream_id,
                         mode: 2,
                     };
                     self.send_express_frame(peer, now, &begin.encode())?;
                 }
-            }
-            SELECTOR_STREAM_RCV_BEGIN if self.service_kind == ServiceKind::Synergy => {
-                let begin = StreamRcvBegin::decode(frame)?;
-                self.handle_synergy_rcv_begin(begin);
-            }
-            SELECTOR_STREAM_RCV_END if self.service_kind == ServiceKind::Synergy => {
-                let end = StreamRcvEnd::decode(frame)?;
-                self.handle_synergy_rcv_end(end);
             }
             other => {
                 println!(
@@ -1971,156 +2006,181 @@ impl ChannelSocket {
         Ok(())
     }
 
-    fn poll_synergy_outgoing(
+    fn handle_synergy_stream_event(
         &mut self,
         peer: SocketAddr,
         now: u32,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        let mut activity = false;
-        let mut failed_idx = None;
-        for (idx, item) in self.synergy_outgoing.iter_mut().enumerate() {
-            if let SynergyOutgoingState::Streaming(rx) = &item.state
-                && let Ok(Err(error)) = rx.try_recv()
-            {
-                failed_idx = Some((idx, error));
-                break;
+        send_id: i32,
+        event_type: StreamEventType,
+        meta: Option<StreamSendMeta>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match event_type {
+            StreamEventType::StreamSend => {
+                let Some(meta) = meta else {
+                    self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+                    return Ok(());
+                };
+                if meta.total_length < 0 {
+                    self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+                    return Ok(());
+                }
+                let session_id = parse_synergy_session_id(&meta.tag);
+                let filename = sanitize_synergy_filename(&meta.file_name);
+                if let Err(err) = std::fs::create_dir_all(&self.inbox_dir) {
+                    eprintln!("<- synergy failed to create inbox dir: {err}");
+                    self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+                    return Ok(());
+                }
+                let temp_path = self.inbox_dir.join(format!(".{filename}.{send_id}.part"));
+                match File::create(&temp_path) {
+                    Ok(file) => {
+                        println!(
+                            "<- synergy inbound StreamSend id={send_id} ({filename:?}, {} bytes, session={session_id})",
+                            meta.total_length
+                        );
+                        self.synergy_incoming.insert(
+                            send_id,
+                            SynergyIncomingStream {
+                                session_id,
+                                filename,
+                                total_length: meta.total_length,
+                                received: 0,
+                                temp_path,
+                                file,
+                            },
+                        );
+                        self.send_synergy_stream_event(
+                            peer,
+                            now,
+                            send_id,
+                            StreamEventType::Accepted,
+                        )?;
+                    }
+                    Err(err) => {
+                        eprintln!("<- synergy failed to create staging file: {err}");
+                        self.send_synergy_stream_event(
+                            peer,
+                            now,
+                            send_id,
+                            StreamEventType::Failed,
+                        )?;
+                    }
+                }
             }
+            StreamEventType::Cancel | StreamEventType::Failed => {
+                if let Some(stream) = self.synergy_incoming.remove(&send_id) {
+                    let _ = std::fs::remove_file(&stream.temp_path);
+                    println!(
+                        "<- synergy inbound stream {send_id} aborted ({event_type:?}, {:?})",
+                        stream.filename
+                    );
+                }
+            }
+            StreamEventType::Accepted | StreamEventType::Succeeded => {}
         }
-        if let Some((idx, error)) = failed_idx
-            && let Some(item) = self.synergy_outgoing.remove(idx)
-        {
-            self.synergy_events.push_back(SynergyEvent::SendFailed {
-                session_id: item.session_id,
-                filename: item.filename,
-                error,
-            });
-            activity = true;
-        }
+        Ok(())
+    }
 
-        let has_in_flight = self
-            .synergy_outgoing
-            .iter()
-            .any(|item| !matches!(item.state, SynergyOutgoingState::Queued));
-        let peers_ready = self
-            .express_server
-            .as_ref()
-            .is_some_and(|server| server.connected_peer_count() > 0);
-        if !has_in_flight
-            && peers_ready
-            && let Some(next) = self
-                .synergy_outgoing
-                .iter_mut()
-                .find(|item| matches!(item.state, SynergyOutgoingState::Queued))
-        {
-            let tag = format_synergy_tag(next.session_id, next.total_count);
-            let content_length = i64::try_from(next.file_size).unwrap_or(i64::MAX);
-            let snd = StreamSend {
-                reserved: 0,
-                stream_id: next.stream_id,
-                content_length,
-                filename: next.filename.clone(),
-                mime_type: "application/octet-stream".to_owned(),
-                extra: tag,
+    fn handle_synergy_stream_data(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        send_id: i32,
+        offset: i64,
+        length: i32,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if offset < 0 {
+            if let Some(stream) = self.synergy_incoming.remove(&send_id) {
+                let _ = std::fs::remove_file(&stream.temp_path);
+            }
+            return Ok(());
+        }
+        if length == 0 {
+            let Some(mut stream) = self.synergy_incoming.remove(&send_id) else {
+                return Ok(());
             };
-            let encoded = snd.encode();
-            let stream_id = next.stream_id;
-            let filename = next.filename.clone();
-            let file_size = next.file_size;
-            next.state = SynergyOutgoingState::AwaitingRcvBegin;
-            self.send_express_frame(peer, now, &encoded)?;
-            println!("-> synergy express stream {stream_id} ({filename:?}, {file_size} bytes)");
-            activity = true;
-        }
-        Ok(activity)
-    }
-
-    fn handle_synergy_rcv_begin(&mut self, begin: StreamRcvBegin) {
-        let Some(pos) = self
-            .synergy_outgoing
-            .iter()
-            .position(|item| item.stream_id == begin.stream_id)
-        else {
-            return;
-        };
-        if begin.mode <= 0 {
-            if let Some(item) = self.synergy_outgoing.remove(pos) {
-                self.synergy_events.push_back(SynergyEvent::SendFailed {
-                    session_id: item.session_id,
-                    filename: item.filename,
-                    error: format!("phone rejected synergy stream (mode={})", begin.mode),
-                });
+            if offset != stream.total_length || stream.received != stream.total_length {
+                let _ = std::fs::remove_file(&stream.temp_path);
+                eprintln!(
+                    "<- synergy inbound stream {send_id} size mismatch (offset={offset}, received={}, expected={})",
+                    stream.received, stream.total_length
+                );
+                self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+                return Ok(());
             }
-            return;
+            if let Err(err) = stream.file.flush() {
+                let _ = std::fs::remove_file(&stream.temp_path);
+                eprintln!("<- synergy inbound stream {send_id} flush failed: {err}");
+                self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+                return Ok(());
+            }
+            drop(stream.file);
+            match publish_staged_file(&stream.temp_path, &self.inbox_dir, &stream.filename) {
+                Ok(final_path) => {
+                    let bytes = u64::try_from(stream.received).unwrap_or(0);
+                    println!(
+                        "<= synergy inbound received {} ({bytes} bytes, session={})",
+                        final_path.display(),
+                        stream.session_id
+                    );
+                    self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Succeeded)?;
+                    self.synergy_events.push_back(SynergyEvent::FileReceived {
+                        session_id: stream.session_id,
+                        filename: stream.filename,
+                        path: final_path,
+                        bytes,
+                    });
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&stream.temp_path);
+                    eprintln!("<- synergy inbound publish failed: {err}");
+                    self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+                }
+            }
+            return Ok(());
         }
-        let Some(sender) = self
-            .express_server
-            .as_ref()
-            .map(ExpressDataServer::sender_handle)
-        else {
-            return;
+
+        let Some(stream) = self.synergy_incoming.get_mut(&send_id) else {
+            return Ok(());
         };
-        let Some(item) = self.synergy_outgoing.get_mut(pos) else {
-            return;
-        };
-        if !matches!(item.state, SynergyOutgoingState::AwaitingRcvBegin) {
-            return;
+        let chunk_len = usize::try_from(length).unwrap_or(usize::MAX);
+        if offset != stream.received
+            || chunk_len != payload.len()
+            || stream.received.saturating_add(i64::from(length)) > stream.total_length
+        {
+            if let Some(removed) = self.synergy_incoming.remove(&send_id) {
+                let _ = std::fs::remove_file(&removed.temp_path);
+            }
+            self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+            return Ok(());
         }
-        let stream_id = item.stream_id;
-        let path = item.path.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        item.state = SynergyOutgoingState::Streaming(rx);
-        let _ = std::thread::Builder::new()
-            .name(format!("mcl-synergy-send-{stream_id}"))
-            .spawn(move || {
-                let res = sender
-                    .send_file(stream_id, &path, DEFAULT_CHUNK_SIZE)
-                    .map_err(|err| err.to_string());
-                let _ = tx.send(res);
-            });
+        if let Err(err) = stream.file.write_all(payload) {
+            eprintln!("<- synergy inbound write failed: {err}");
+            if let Some(removed) = self.synergy_incoming.remove(&send_id) {
+                let _ = std::fs::remove_file(&removed.temp_path);
+            }
+            self.send_synergy_stream_event(peer, now, send_id, StreamEventType::Failed)?;
+            return Ok(());
+        }
+        stream.received += i64::from(length);
+        Ok(())
     }
 
-    fn handle_synergy_rcv_end(&mut self, end: StreamRcvEnd) {
-        let Some(pos) = self
-            .synergy_outgoing
-            .iter()
-            .position(|item| item.stream_id == end.stream_id)
-        else {
-            return;
-        };
-        let Some(item) = self.synergy_outgoing.remove(pos) else {
-            return;
-        };
-        if end.result == 1 {
-            println!(
-                "-> synergy express stream {} completed ({:?}, {} bytes)",
-                item.stream_id, item.filename, item.file_size
-            );
-            self.synergy_events.push_back(SynergyEvent::FileSent {
-                session_id: item.session_id,
-                filename: item.filename,
-                bytes: item.file_size,
-            });
-        } else {
-            self.synergy_events.push_back(SynergyEvent::SendFailed {
-                session_id: item.session_id,
-                filename: item.filename,
-                error: format!("phone finished synergy stream with result={}", end.result),
-            });
+    fn send_synergy_stream_event(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        send_id: i32,
+        event_type: StreamEventType,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cf = ChannelPayload::StreamEvent {
+            send_id,
+            event_type,
+            meta: None,
         }
-    }
-
-    fn enqueue_synergy_file(&mut self, file: PendingSynergyFile) {
-        let stream_id = self.synergy_next_stream_id.max(1);
-        self.synergy_next_stream_id = stream_id.saturating_add(1);
-        self.synergy_outgoing.push_back(SynergyOutgoingStream {
-            stream_id,
-            session_id: file.session_id,
-            path: file.path,
-            filename: file.filename,
-            file_size: file.file_size,
-            total_count: file.total_count,
-            state: SynergyOutgoingState::Queued,
-        });
+        .encode();
+        self.send_channel_frame(peer, now, &cf)
     }
 
     fn handle_file_protocol(
@@ -2263,23 +2323,27 @@ enum OfferStage {
     Idle,
     WaitingStatus {
         transaction: u64,
+        local_seq: u64,
         peer_seq: u8,
         service: ServiceKind,
     },
     WaitingAccountFinished {
         transaction: u64,
+        local_seq: u64,
         peer_seq: u8,
         service: ServiceKind,
         responder: Box<AccountPairResponder>,
     },
     WaitingKey {
         transaction: u64,
+        local_seq: u64,
         peer_seq: u8,
         service: ServiceKind,
     },
     Protected {
         account_peer: Option<DidShort>,
         transaction: u64,
+        local_seq: u64,
         peer_seq: u8,
         service: ServiceKind,
         key: Box<RecordKey>,
@@ -2289,6 +2353,11 @@ enum OfferStage {
 }
 
 impl Link {
+    fn alloc_local_seq(&mut self) -> u64 {
+        let seq = self.next_local_seq.max(1);
+        self.next_local_seq = if seq >= 254 { 1 } else { seq + 1 };
+        seq
+    }
     fn send_notification_topic(
         &mut self,
         socket: &UdpSocket,
@@ -2333,6 +2402,15 @@ impl Link {
         let Some(mesh) = &mut self.mesh else {
             return Ok(());
         };
+        let offline = super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
+        let mut off_body = vec![mesh.peer_seq, 1];
+        off_body.extend_from_slice(&mesh.key.seal(&offline)?);
+        let off_packet = Envelope::new(KIND_ENCRYPTED, off_body).to_vec();
+        send(
+            socket,
+            self.remote,
+            self.endpoint.send_datagrams(&off_packet, now)?,
+        )?;
         let sync = super::native_send::build_mesh_sync_frame_with_options(
             local_name,
             bundle,
@@ -2425,7 +2503,7 @@ impl Link {
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let current_tx = match &self.outbound_mesh {
             Some(
-                OutboundMeshStage::OfferAck { tx }
+                OutboundMeshStage::OfferAck { tx, .. }
                 | OutboundMeshStage::ServerNotify { tx, .. }
                 | OutboundMeshStage::ServerFinished { tx, .. }
                 | OutboundMeshStage::LogiResp { tx, .. },
@@ -2437,14 +2515,19 @@ impl Link {
         }
         let stage = self.outbound_mesh.take().expect("checked Some above");
         match stage {
-            OutboundMeshStage::OfferAck { tx } if frame.category == 5 => {
+            OutboundMeshStage::OfferAck { tx, local_seq } if frame.category == 5 => {
                 let Some(bundle) = identity_bundle else {
                     return Ok(true);
                 };
                 let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
                 let (initiator, client_km) = AccountPairInitiator::start(bundle)?;
-                let notify =
-                    announce::build_account_client_notify(&client_km.random, &client_km.point, tx);
+                let notify = announce::build_account_client_notify_with_seq(
+                    &client_km.random,
+                    &client_km.point,
+                    tx,
+                    local_seq,
+                    u64::from(peer_seq),
+                );
                 send(
                     socket,
                     self.remote,
@@ -2456,12 +2539,14 @@ impl Link {
                 );
                 self.outbound_mesh = Some(OutboundMeshStage::ServerNotify {
                     tx,
+                    local_seq,
                     peer_seq,
                     initiator: Box::new(initiator),
                 });
             }
             OutboundMeshStage::ServerNotify {
                 tx,
+                local_seq,
                 peer_seq,
                 mut initiator,
             } => {
@@ -2471,7 +2556,12 @@ impl Link {
                 }) = &frame.account_pair
                 {
                     let enc_client_cred = initiator.handle_server_notify(key, encrypted_cred)?;
-                    let finished = announce::build_account_client_finished(&enc_client_cred, tx);
+                    let finished = announce::build_account_client_finished_with_seq(
+                        &enc_client_cred,
+                        tx,
+                        local_seq,
+                        u64::from(peer_seq),
+                    );
                     send(
                         socket,
                         self.remote,
@@ -2480,6 +2570,7 @@ impl Link {
                     println!("-> account pair client finished");
                     self.outbound_mesh = Some(OutboundMeshStage::ServerFinished {
                         tx,
+                        local_seq,
                         peer_seq,
                         initiator,
                     });
@@ -2490,6 +2581,7 @@ impl Link {
                 } else {
                     self.outbound_mesh = Some(OutboundMeshStage::ServerNotify {
                         tx,
+                        local_seq,
                         peer_seq,
                         initiator,
                     });
@@ -2497,6 +2589,7 @@ impl Link {
             }
             OutboundMeshStage::ServerFinished {
                 tx,
+                local_seq,
                 peer_seq,
                 initiator,
             } => {
@@ -2514,8 +2607,12 @@ impl Link {
                         private_data: Vec::new(),
                     }
                     .encode_with_confirm(false);
-                    let wrapped =
-                        announce::wrap_protected_initiator(tx, &record_key.seal(&logi_req)?);
+                    let wrapped = announce::wrap_protected_with_seq(
+                        tx,
+                        &record_key.seal(&logi_req)?,
+                        local_seq,
+                        u64::from(peer_seq),
+                    );
                     send(
                         socket,
                         self.remote,
@@ -2523,6 +2620,7 @@ impl Link {
                     )?;
                     self.outbound_mesh = Some(OutboundMeshStage::LogiResp {
                         tx,
+                        local_seq,
                         peer_seq,
                         key: Box::new(record_key),
                     });
@@ -2535,12 +2633,18 @@ impl Link {
                 } else {
                     self.outbound_mesh = Some(OutboundMeshStage::ServerFinished {
                         tx,
+                        local_seq,
                         peer_seq,
                         initiator,
                     });
                 }
             }
-            OutboundMeshStage::LogiResp { tx, peer_seq, key } => {
+            OutboundMeshStage::LogiResp {
+                tx,
+                local_seq,
+                peer_seq,
+                key,
+            } => {
                 if let Some(body) = frame.protected_body.as_deref()
                     && let Ok(plain) = key.open(body)
                     && let Ok((status, _)) = logical::connection_response_status(&plain)
@@ -2551,9 +2655,11 @@ impl Link {
                         )
                         .into());
                     }
-                    let ack = announce::wrap_protected_initiator(
+                    let ack = announce::wrap_protected_with_seq(
                         tx,
                         &key.seal(&logical::response_ack(0))?,
+                        local_seq,
+                        u64::from(peer_seq),
                     );
                     send(
                         socket,
@@ -2600,7 +2706,12 @@ impl Link {
                         notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
                     }
                 } else {
-                    self.outbound_mesh = Some(OutboundMeshStage::LogiResp { tx, peer_seq, key });
+                    self.outbound_mesh = Some(OutboundMeshStage::LogiResp {
+                        tx,
+                        local_seq,
+                        peer_seq,
+                        key,
+                    });
                 }
             }
             other => {
@@ -2609,6 +2720,329 @@ impl Link {
             }
         }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn advance_outbound_synergy(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        frame: &Announcement,
+        identity_bundle: Option<&IdentityCertBundle>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let current_tx = match &self.outbound_synergy {
+            Some(
+                OutboundSynergyStage::OfferAck { tx, .. }
+                | OutboundSynergyStage::ServerNotify { tx, .. }
+                | OutboundSynergyStage::ServerFinished { tx, .. }
+                | OutboundSynergyStage::LogiResp { tx, .. },
+            ) => *tx,
+            _ => return Ok(false),
+        };
+        if frame.sent_at != current_tx {
+            return Ok(false);
+        }
+        let stage = self.outbound_synergy.take().expect("checked Some above");
+        let fail = |session_id: u64,
+                    paths: &[PathBuf],
+                    event_tx: &std::sync::mpsc::Sender<SynergyEvent>,
+                    err: String| {
+            let filename = paths
+                .first()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            eprintln!("-> synergy primary-link upload failed (session={session_id}): {err}");
+            let _ = event_tx.send(SynergyEvent::SendFailed {
+                session_id,
+                filename,
+                error: err,
+            });
+        };
+        match stage {
+            OutboundSynergyStage::OfferAck {
+                tx,
+                local_seq,
+                session_id,
+                paths,
+                event_tx,
+            } if frame.category == 5 => {
+                let Some(bundle) = identity_bundle else {
+                    fail(session_id, &paths, &event_tx, "缺少同账号凭据".to_owned());
+                    return Ok(true);
+                };
+                let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
+                let (initiator, client_km) = AccountPairInitiator::start(bundle)?;
+                let notify = announce::build_account_client_notify_with_seq(
+                    &client_km.random,
+                    &client_km.point,
+                    tx,
+                    local_seq,
+                    u64::from(peer_seq),
+                );
+                send(
+                    socket,
+                    self.remote,
+                    self.endpoint.send_datagrams(&notify, now)?,
+                )?;
+                println!(
+                    "-> synergy account pair client notify (session={session_id}, local_seq={local_seq}, peer_seq={peer_seq}, uid_hash {})",
+                    bundle.uid_hash_hex
+                );
+                self.outbound_synergy = Some(OutboundSynergyStage::ServerNotify {
+                    tx,
+                    local_seq,
+                    peer_seq,
+                    session_id,
+                    paths,
+                    event_tx,
+                    initiator: Box::new(initiator),
+                });
+            }
+            OutboundSynergyStage::ServerNotify {
+                tx,
+                local_seq,
+                peer_seq,
+                session_id,
+                paths,
+                event_tx,
+                mut initiator,
+            } => {
+                if let Some(AccountPairMessage::ServerNotify {
+                    key,
+                    encrypted_cred,
+                }) = &frame.account_pair
+                {
+                    let enc_client_cred = initiator.handle_server_notify(key, encrypted_cred)?;
+                    let finished = announce::build_account_client_finished_with_seq(
+                        &enc_client_cred,
+                        tx,
+                        local_seq,
+                        u64::from(peer_seq),
+                    );
+                    send(
+                        socket,
+                        self.remote,
+                        self.endpoint.send_datagrams(&finished, now)?,
+                    )?;
+                    println!("-> synergy account pair client finished (session={session_id})");
+                    self.outbound_synergy = Some(OutboundSynergyStage::ServerFinished {
+                        tx,
+                        local_seq,
+                        peer_seq,
+                        session_id,
+                        paths,
+                        event_tx,
+                        initiator,
+                    });
+                } else if let Some(announce::FileAuthResponse::Status(code)) =
+                    frame.file_auth_response
+                {
+                    fail(
+                        session_id,
+                        &paths,
+                        &event_tx,
+                        format!("协同通道账号互认被拒 (status {code})"),
+                    );
+                } else {
+                    self.outbound_synergy = Some(OutboundSynergyStage::ServerNotify {
+                        tx,
+                        local_seq,
+                        peer_seq,
+                        session_id,
+                        paths,
+                        event_tx,
+                        initiator,
+                    });
+                }
+            }
+            OutboundSynergyStage::ServerFinished {
+                tx,
+                local_seq,
+                peer_seq,
+                session_id,
+                paths,
+                event_tx,
+                initiator,
+            } => {
+                if let Some(AccountPairMessage::ServerFinished { session_proof, .. }) =
+                    &frame.account_pair
+                {
+                    let (record_key, peer_did) = initiator.finish(session_proof)?;
+                    println!(
+                        "<- synergy mutual auth succeeded (session={session_id}, peer did {peer_did})"
+                    );
+                    let mut transport_key_bytes = [0_u8; 32];
+                    let mut channel_random = [0_u8; 32];
+                    super::native_send::fill_random(&mut transport_key_bytes)?;
+                    super::native_send::fill_random(&mut channel_random)?;
+                    let port_request = PortRequest {
+                        peer_channel: u32::try_from(local_seq).unwrap_or(2),
+                        transport_key: transport_key_bytes,
+                        initiator_random: channel_random.to_vec(),
+                    };
+                    let logi_req = ConnectionRequest {
+                        service: mc_mirror::wire::SERVICE_MIRROR_SYNERGY.to_owned(),
+                        private_data: port_request.to_user_info_with_system_data(
+                            0,
+                            USER_INFO_PLATFORM_MACOS,
+                            super::native_send::USER_INFO_APP_ID,
+                            &USER_INFO_SYSTEM_DATA,
+                        ),
+                    }
+                    .encode();
+                    let wrapped = announce::wrap_protected_with_seq(
+                        tx,
+                        &record_key.seal(&logi_req)?,
+                        local_seq,
+                        u64::from(peer_seq),
+                    );
+                    send(
+                        socket,
+                        self.remote,
+                        self.endpoint.send_datagrams(&wrapped, now)?,
+                    )?;
+                    self.outbound_synergy = Some(OutboundSynergyStage::LogiResp {
+                        tx,
+                        local_seq,
+                        peer_seq,
+                        session_id,
+                        paths,
+                        event_tx,
+                        key: Box::new(record_key),
+                        transport_key_bytes,
+                    });
+                } else if let Some(announce::FileAuthResponse::Status(code)) =
+                    frame.file_auth_response
+                {
+                    fail(
+                        session_id,
+                        &paths,
+                        &event_tx,
+                        format!("协同通道互认完成阶段被拒 (status {code})"),
+                    );
+                } else {
+                    self.outbound_synergy = Some(OutboundSynergyStage::ServerFinished {
+                        tx,
+                        local_seq,
+                        peer_seq,
+                        session_id,
+                        paths,
+                        event_tx,
+                        initiator,
+                    });
+                }
+            }
+            OutboundSynergyStage::LogiResp {
+                tx,
+                local_seq,
+                peer_seq,
+                session_id,
+                paths,
+                event_tx,
+                key,
+                transport_key_bytes,
+            } => {
+                if let Some(body) = frame.protected_body.as_deref()
+                    && let Ok(plain) = key.open(body)
+                    && let Ok((status, _)) = logical::connection_response_status(&plain)
+                {
+                    if status != 0 {
+                        fail(
+                            session_id,
+                            &paths,
+                            &event_tx,
+                            format!("手机拒绝协同通道连接 (status {status})"),
+                        );
+                        return Ok(true);
+                    }
+                    let ack = announce::wrap_protected_with_seq(
+                        tx,
+                        &key.seal(&logical::response_ack(0))?,
+                        local_seq,
+                        u64::from(peer_seq),
+                    );
+                    send(
+                        socket,
+                        self.remote,
+                        self.endpoint.send_datagrams(&ack, now)?,
+                    )?;
+                    println!(
+                        "<- synergy logical response accepted on primary link (session={session_id}); awaiting PortResponse"
+                    );
+                    self.outbound_synergy = Some(OutboundSynergyStage::PortResp {
+                        session_id,
+                        paths,
+                        event_tx,
+                        key,
+                        transport_key_bytes,
+                    });
+                } else {
+                    self.outbound_synergy = Some(OutboundSynergyStage::LogiResp {
+                        tx,
+                        local_seq,
+                        peer_seq,
+                        session_id,
+                        paths,
+                        event_tx,
+                        key,
+                        transport_key_bytes,
+                    });
+                }
+            }
+            other => {
+                self.outbound_synergy = Some(other);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn try_handle_outbound_synergy_port_response(&mut self, message_bytes: &[u8]) -> bool {
+        let Some(OutboundSynergyStage::PortResp { key, .. }) = &self.outbound_synergy else {
+            return false;
+        };
+        let Ok((env, _)) = Envelope::parse(message_bytes) else {
+            return false;
+        };
+        let Ok(payload) = super::native_send::decode_kind41_payload(key, &env.body) else {
+            return false;
+        };
+        let Ok(port_response) = mc_proto::channel::PortResponse::decode(&payload) else {
+            return false;
+        };
+        let Some(OutboundSynergyStage::PortResp {
+            session_id,
+            paths,
+            event_tx,
+            transport_key_bytes,
+            ..
+        }) = self.outbound_synergy.take()
+        else {
+            return false;
+        };
+        let peer_ip = self.remote.ip();
+        println!(
+            "<- synergy negotiated channel {} on UDP {} (session={session_id}); starting Express upload",
+            port_response.local_channel, port_response.local_port
+        );
+        let _ = std::thread::Builder::new()
+            .name(format!("mcl-synergy-data-{session_id}"))
+            .spawn(move || {
+                super::native_send::stream_synergy_files_on_channel(
+                    peer_ip,
+                    port_response.local_port,
+                    port_response.local_channel,
+                    transport_key_bytes,
+                    session_id,
+                    &paths,
+                    |ev| {
+                        let _ = event_tx.send(ev);
+                    },
+                );
+            });
+        true
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2659,18 +3093,20 @@ impl Link {
             }
             let uid_feature = mc_identity::account_pair::build_uid_feature(&bundle.user_id);
             let tx = super::native_send::random_tx_id()?;
-            let offer = announce::build_service_offer_with_trust(
+            let local_seq = self.alloc_local_seq();
+            let offer = announce::build_service_offer_with_seq(
                 super::native_send::SERVICE_LYRA_MESH,
                 announce::TRUST_LEVEL_SAME_ACCOUNT,
                 Some(&uid_feature),
                 tx,
+                local_seq,
             );
             send(
                 socket,
                 self.remote,
                 self.endpoint.send_datagrams(&offer, now)?,
             )?;
-            self.outbound_mesh = Some(OutboundMeshStage::OfferAck { tx });
+            self.outbound_mesh = Some(OutboundMeshStage::OfferAck { tx, local_seq });
             return Ok(true);
         }
         if let Some(keepalive) = message.keepalive_body() {
@@ -2706,6 +3142,9 @@ impl Link {
                         return Ok(true);
                     }
                 }
+                if self.advance_outbound_synergy(socket, now, &frame, identity_bundle)? {
+                    return Ok(true);
+                }
                 if let Some(body) = &frame.protected_body {
                     println!("<- kind 17 protected body, {} bytes", body.len());
                 } else {
@@ -2732,6 +3171,9 @@ impl Link {
             }
             return Ok(true);
         } else if message.kind == Some(KIND_ENCRYPTED) {
+            if self.try_handle_outbound_synergy_port_response(&message.bytes) {
+                return Ok(true);
+            }
             let mut pending_notif_payloads: Vec<Vec<u8>> = Vec::new();
             if let Some(mesh) = &mut self.mesh
                 && let Ok((env, _)) = Envelope::parse(&message.bytes)
@@ -3043,6 +3485,7 @@ impl Link {
         let current = std::mem::replace(&mut self.offer, OfferStage::Idle);
         let (next, label, reply) = match (current, frame.file_auth_request, &frame.account_pair) {
             (_, _, _) if let Some(service) = offered_service(frame) => {
+                let local_seq = self.alloc_local_seq();
                 let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
                 let uid_feature = identity_bundle
                     .filter(|b| self.peer_account_hash.eq_ignore_ascii_case(&b.uid_hash_hex))
@@ -3055,20 +3498,24 @@ impl Link {
                 (
                     OfferStage::WaitingStatus {
                         transaction,
+                        local_seq,
                         peer_seq,
                         service,
                     },
                     "offer acknowledgement",
-                    announce::build_offer_ack_with_trust(
+                    announce::build_offer_ack_with_seq(
                         transaction,
                         trust_level,
                         uid_feature.as_deref(),
+                        local_seq,
+                        u64::from(peer_seq),
                     ),
                 )
             }
             (
                 OfferStage::WaitingStatus {
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                 },
@@ -3082,16 +3529,19 @@ impl Link {
                     Ok((responder, server_km, encrypted_cred)) => (
                         OfferStage::WaitingAccountFinished {
                             transaction,
+                            local_seq,
                             peer_seq,
                             service,
                             responder: Box::new(responder),
                         },
                         "account pair server notify",
-                        announce::build_account_server_notify(
+                        announce::build_account_server_notify_with_seq(
                             &server_km.random,
                             &server_km.point,
                             &encrypted_cred,
                             transaction,
+                            local_seq,
+                            u64::from(peer_seq),
                         ),
                     ),
                     Err(error) => {
@@ -3101,11 +3551,16 @@ impl Link {
                         (
                             OfferStage::WaitingKey {
                                 transaction,
+                                local_seq,
                                 peer_seq,
                                 service,
                             },
                             "signed-out status",
-                            announce::build_file_signed_out_response(transaction),
+                            announce::build_file_signed_out_response_with_seq(
+                                transaction,
+                                local_seq,
+                                u64::from(peer_seq),
+                            ),
                         )
                     }
                 }
@@ -3113,6 +3568,7 @@ impl Link {
             (
                 OfferStage::WaitingAccountFinished {
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                     responder,
@@ -3129,6 +3585,7 @@ impl Link {
                             OfferStage::Protected {
                                 account_peer: DidShort::parse(&self.peer_did).ok(),
                                 transaction,
+                                local_seq,
                                 peer_seq,
                                 service,
                                 key: Box::new(key),
@@ -3136,7 +3593,12 @@ impl Link {
                                 port_request: None,
                             },
                             "account pair server finished",
-                            announce::build_account_server_finished(&session_proof, transaction),
+                            announce::build_account_server_finished_with_seq(
+                                &session_proof,
+                                transaction,
+                                local_seq,
+                                u64::from(peer_seq),
+                            ),
                         )
                     }
                     Err(error) => {
@@ -3149,6 +3611,7 @@ impl Link {
             (
                 OfferStage::WaitingStatus {
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                 },
@@ -3157,15 +3620,21 @@ impl Link {
             ) if expected == transaction && frame.category == 6 => (
                 OfferStage::WaitingStatus {
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                 },
                 "signed-out fallback for cached-session auth",
-                announce::build_file_signed_out_response(transaction),
+                announce::build_file_signed_out_response_with_seq(
+                    transaction,
+                    local_seq,
+                    u64::from(peer_seq),
+                ),
             ),
             (
                 OfferStage::WaitingStatus {
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                 },
@@ -3174,20 +3643,27 @@ impl Link {
             ) if expected == transaction && frame.category == 6 => (
                 OfferStage::WaitingKey {
                     transaction,
+                    local_seq,
                     peer_seq,
                     service,
                 },
                 "signed-out status",
-                announce::build_file_signed_out_response(transaction),
+                announce::build_file_signed_out_response_with_seq(
+                    transaction,
+                    local_seq,
+                    u64::from(peer_seq),
+                ),
             ),
             (
                 OfferStage::WaitingStatus {
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                 }
                 | OfferStage::WaitingKey {
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                 },
@@ -3200,6 +3676,7 @@ impl Link {
                         eprintln!("<- ignored file key exchange: {error}");
                         self.offer = OfferStage::WaitingKey {
                             transaction: expected,
+                            local_seq,
                             peer_seq,
                             service,
                         };
@@ -3210,6 +3687,7 @@ impl Link {
                     OfferStage::Protected {
                         account_peer: None,
                         transaction,
+                        local_seq,
                         peer_seq,
                         service,
                         key: Box::new(key),
@@ -3217,10 +3695,12 @@ impl Link {
                         port_request: None,
                     },
                     "fresh public key",
-                    announce::build_file_key_response(
+                    announce::build_file_key_response_with_seq(
                         &response.random,
                         &response.point,
                         transaction,
+                        local_seq,
+                        u64::from(peer_seq),
                     ),
                 )
             }
@@ -3228,6 +3708,7 @@ impl Link {
                 OfferStage::Protected {
                     account_peer,
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     mut service,
                     key,
@@ -3241,6 +3722,7 @@ impl Link {
                     self.offer = OfferStage::Protected {
                         account_peer,
                         transaction: expected,
+                        local_seq,
                         peer_seq,
                         service,
                         key,
@@ -3256,7 +3738,12 @@ impl Link {
                         service = req_service;
                         port_request = inspect_port_request(&request.private_data);
                         let response = key.seal(&logical::connection_response(0, &[]))?;
-                        let reply = announce::wrap_protected(transaction, &response);
+                        let reply = announce::wrap_protected_with_seq(
+                            transaction,
+                            &response,
+                            local_seq,
+                            u64::from(peer_seq),
+                        );
                         send(
                             socket,
                             self.remote,
@@ -3264,12 +3751,32 @@ impl Link {
                         )?;
                         response_sent = true;
                         println!(
-                            "-> protected logical connection response ({} bytes)",
+                            "-> protected logical connection response ({} bytes, local_seq={local_seq}, peer_seq={peer_seq})",
                             reply.len()
                         );
+                        if service == ServiceKind::Mesh {
+                            println!(
+                                "<- mesh 00150323 logical channel ready (local_seq={local_seq}, peer_seq={peer_seq})"
+                            );
+                            self.mesh = Some(MeshChannel {
+                                app_query: None,
+                                subscription: Subscription::default(),
+                                notifications_denied: false,
+                                reactive_unsub_sent: HashSet::new(),
+                                peer_seq,
+                                mc_seq: 1,
+                                key,
+                                account_peer,
+                                synced: false,
+                            });
+                            self.offer = OfferStage::Idle;
+                            return Ok(());
+                        }
                     }
                     ProtectedFrame::Accepted if service == ServiceKind::Mesh => {
-                        println!("<- mesh 00150323 logical channel ready (peer_seq={peer_seq})");
+                        println!(
+                            "<- mesh 00150323 logical channel ready (local_seq={local_seq}, peer_seq={peer_seq})"
+                        );
                         self.mesh = Some(MeshChannel {
                             app_query: None,
                             subscription: Subscription::default(),
@@ -3314,6 +3821,7 @@ impl Link {
                 self.offer = OfferStage::Protected {
                     account_peer,
                     transaction: expected,
+                    local_seq,
                     peer_seq,
                     service,
                     key,
@@ -3409,7 +3917,6 @@ pub(crate) struct MirrorPrimaryBridge {
     local_name: String,
     pending_messages: Vec<Message>,
     drag_staging_dir: PathBuf,
-    pending_drag_sends: std::collections::VecDeque<PendingSynergyFile>,
 }
 
 impl MirrorPrimaryBridge {
@@ -3436,6 +3943,10 @@ impl MirrorPrimaryBridge {
             last_ping: primary.last_ping,
             offer: OfferStage::Idle,
             outbound_mesh: None,
+            outbound_synergy: None,
+            // Logical connection net IDs 1..=2 may have been used by pre-cast `00150323`
+            // and `com.xiaomi.mirror:cast` on this primary link.
+            next_local_seq: 3,
             channel_sockets: Vec::new(),
             mesh: None,
         };
@@ -3451,7 +3962,6 @@ impl MirrorPrimaryBridge {
             local_name,
             pending_messages,
             drag_staging_dir,
-            pending_drag_sends: std::collections::VecDeque::new(),
         })
     }
 
@@ -3522,21 +4032,6 @@ impl MirrorPrimaryBridge {
             }
         }
 
-        if !self.pending_drag_sends.is_empty()
-            && let Some(ch) = self.session.channel_sockets.iter_mut().rev().find(|ch| {
-                ch.service_kind == ServiceKind::Synergy
-                    && ch.negotiated
-                    && ch
-                        .express_server
-                        .as_ref()
-                        .is_some_and(|server| server.connected_peer_count() > 0)
-            })
-        {
-            while let Some(file) = self.pending_drag_sends.pop_front() {
-                ch.enqueue_synergy_file(file);
-            }
-        }
-
         let _ = self.session.flush(&self.socket, self.started);
         let _ =
             self.session
@@ -3544,51 +4039,71 @@ impl MirrorPrimaryBridge {
         Ok(())
     }
 
-    pub(crate) fn enqueue_drag_files(
+    pub(crate) fn start_outbound_synergy(
         &mut self,
         session_id: u64,
-        paths: &[PathBuf],
-    ) -> Result<usize, String> {
-        let mut prepared = Vec::with_capacity(paths.len());
-        for path in paths {
-            let meta = std::fs::metadata(path)
-                .map_err(|err| format!("无法读取拖入文件 {}: {err}", path.display()))?;
-            if !meta.is_file() {
-                continue;
-            }
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .ok_or_else(|| format!("无效文件名: {}", path.display()))?
-                .to_owned();
-            prepared.push((path.clone(), filename, meta.len()));
-        }
-        let total_count = prepared.len();
-        if total_count == 0 {
-            return Err("没有可发送的常规文件".to_owned());
-        }
-        for (path, filename, file_size) in prepared {
-            self.pending_drag_sends.push_back(PendingSynergyFile {
-                session_id,
-                path,
-                filename,
-                file_size,
-                total_count,
-            });
-        }
-        Ok(total_count)
+        paths: Vec<PathBuf>,
+        identity_bundle: Option<&IdentityCertBundle>,
+        event_tx: std::sync::mpsc::Sender<SynergyEvent>,
+    ) -> Result<(), String> {
+        let now = super::link_tick(self.started);
+        let uid_feature = identity_bundle
+            .filter(|b| {
+                self.session
+                    .peer_account_hash
+                    .eq_ignore_ascii_case(&b.uid_hash_hex)
+            })
+            .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
+        let trust_level = if uid_feature.is_some() {
+            announce::TRUST_LEVEL_SAME_ACCOUNT
+        } else {
+            announce::TRUST_LEVEL_EVERY_ONE
+        };
+        let tx = super::native_send::random_tx_id().map_err(|e| e.to_string())?;
+        let local_seq = self.session.alloc_local_seq();
+        let offer = announce::build_service_offer_with_seq(
+            mc_mirror::wire::SERVICE_MIRROR_SYNERGY,
+            trust_level,
+            uid_feature.as_deref(),
+            tx,
+            local_seq,
+        );
+        send(
+            &self.socket,
+            self.session.remote,
+            self.session
+                .endpoint
+                .send_datagrams(&offer, now)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        println!(
+            "-> synergy outbound offer {} on mirror primary link (session={session_id}, local_seq={local_seq}, files={}, tx={tx})",
+            mc_mirror::wire::SERVICE_MIRROR_SYNERGY,
+            paths.len()
+        );
+        self.session.outbound_synergy = Some(OutboundSynergyStage::OfferAck {
+            tx,
+            local_seq,
+            session_id,
+            paths,
+            event_tx,
+        });
+        Ok(())
     }
 
     pub(crate) fn cancel_drag_session(&mut self, session_id: u64) {
-        self.pending_drag_sends
-            .retain(|item| item.session_id != session_id);
-        for ch in &mut self.session.channel_sockets {
-            if ch.service_kind == ServiceKind::Synergy {
-                ch.synergy_outgoing.retain(|item| {
-                    item.session_id != session_id
-                        || !matches!(item.state, SynergyOutgoingState::Queued)
-                });
+        if let Some(stage) = &self.session.outbound_synergy {
+            let matches = session_id == 0
+                || match stage {
+                    OutboundSynergyStage::OfferAck { session_id: s, .. }
+                    | OutboundSynergyStage::ServerNotify { session_id: s, .. }
+                    | OutboundSynergyStage::ServerFinished { session_id: s, .. }
+                    | OutboundSynergyStage::LogiResp { session_id: s, .. }
+                    | OutboundSynergyStage::PortResp { session_id: s, .. } => *s == session_id,
+                };
+            if matches {
+                self.session.outbound_synergy = None;
             }
         }
     }
@@ -3797,12 +4312,49 @@ fn open_channel_socket(
         completed_tasks: 0,
         trust_session,
         hardware_inbox: std::collections::VecDeque::new(),
-        synergy_next_stream_id: 1,
-        synergy_outgoing: std::collections::VecDeque::new(),
-        synergy_incoming_meta: HashMap::new(),
+        synergy_incoming: HashMap::new(),
         synergy_events: std::collections::VecDeque::new(),
     };
     Ok((channel, packet))
+}
+
+fn sanitize_synergy_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..");
+    base.unwrap_or("drag-file").to_owned()
+}
+
+fn publish_staged_file(temp_path: &Path, inbox_dir: &Path, filename: &str) -> io::Result<PathBuf> {
+    let clean = sanitize_synergy_filename(filename);
+    let stem = Path::new(&clean)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&clean);
+    let ext = Path::new(&clean).extension().and_then(|e| e.to_str());
+    for attempt in 0..1000_u32 {
+        let candidate = if attempt == 0 {
+            inbox_dir.join(&clean)
+        } else if let Some(ext) = ext {
+            inbox_dir.join(format!("{stem}-{attempt}.{ext}"))
+        } else {
+            inbox_dir.join(format!("{stem}-{attempt}"))
+        };
+        match std::fs::hard_link(temp_path, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temp_path);
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "too many conflicting synergy filenames",
+    ))
 }
 
 fn hex_digest(bytes: &[u8; 32]) -> String {
@@ -3846,7 +4398,8 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
     if raw == "com.milink.service:distributedHardware" {
         return Some(ServiceKind::DistributedHardware);
     }
-    if raw == mc_mirror::wire::SERVICE_PC_SYNERGY {
+    if raw == mc_mirror::wire::SERVICE_MIRROR_SYNERGY || raw == mc_mirror::wire::SERVICE_PC_SYNERGY
+    {
         return Some(ServiceKind::Synergy);
     }
     if ServiceName::parse(raw).is_some_and(|name| {
@@ -3974,6 +4527,8 @@ mod tests {
             last_ping: Instant::now(),
             offer: OfferStage::Idle,
             outbound_mesh: None,
+            outbound_synergy: None,
+            next_local_seq: 1,
             channel_sockets: Vec::new(),
             mesh: None,
         };
@@ -4345,6 +4900,8 @@ mod tests {
             last_ping: Instant::now(),
             offer: OfferStage::Idle,
             outbound_mesh: None,
+            outbound_synergy: None,
+            next_local_seq: 1,
             channel_sockets: Vec::new(),
             mesh: None,
         };
@@ -5306,5 +5863,129 @@ mod tests {
                 } if state == "active"
             )
         }));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn synergy_channel_streams_multi_chunk_file_over_loopback_udp() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "mcl-synergy-loopback-{}-{}",
+            std::process::id(),
+            crate::now_millis()
+        ));
+        let inbox_dir = temp_root.join("inbox");
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        let src_path = temp_root.join("sample_photo.jpg");
+        let payload: Vec<u8> = (0..150_000_u32)
+            .map(|i| u8::try_from((i.wrapping_mul(31) ^ (i >> 5)) & 0xff).unwrap())
+            .collect();
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let transport_key_bytes = [0x5a_u8; 32];
+        let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server_sock.set_nonblocking(true).unwrap();
+        let server_port = server_sock.local_addr().unwrap().port();
+        let mut ch = ChannelSocket {
+            socket: server_sock,
+            endpoint: Endpoint::new(),
+            transport_key: RecordKey::new(&transport_key_bytes),
+            remote: None,
+            service_kind: ServiceKind::Synergy,
+            negotiated: false,
+            pending_handshake_at: None,
+            peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
+            receive_files: false,
+            auto_accept: true,
+            inbox_dir: inbox_dir.clone(),
+            reassembler: FragmentReassembler::new(),
+            byte_stream: ByteStreamReassembler::new(),
+            express_server: None,
+            received_files: Vec::new(),
+            completed_tasks: 0,
+            trust_session: None,
+            hardware_inbox: std::collections::VecDeque::new(),
+            synergy_incoming: HashMap::new(),
+            synergy_events: std::collections::VecDeque::new(),
+        };
+
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let src_clone = src_path.clone();
+        let sender = std::thread::spawn(move || {
+            crate::native_send::stream_synergy_files_on_channel(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                server_port,
+                PROBE_CHANNEL_ID,
+                transport_key_bytes,
+                7788,
+                &[src_clone],
+                |ev| {
+                    let _ = sent_tx.send(ev);
+                },
+            );
+        });
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut trust_state = TrustRuntimeState::new("TESTMAC9".to_owned(), String::new());
+        let dummy_remote: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let mut received_event = None;
+        while Instant::now() < deadline {
+            let now = crate::link_tick(started);
+            let _ = ch
+                .poll::<NoopPasteboard>(
+                    dummy_remote,
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    "PEER1234",
+                    now,
+                    &mut trust_state,
+                    None,
+                    None,
+                )
+                .unwrap();
+            if let Some(ev) = ch.synergy_events.pop_front() {
+                received_event = Some(ev);
+                // Pump a few extra ticks so the Succeeded ACK reaches the sender.
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let _ = ch.poll::<NoopPasteboard>(
+                        dummy_remote,
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        "PEER1234",
+                        crate::link_tick(started),
+                        &mut trust_state,
+                        None,
+                        None,
+                    );
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        sender.join().unwrap();
+        let sent_event = sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            sent_event,
+            SynergyEvent::FileSent {
+                session_id: 7788,
+                filename: "sample_photo.jpg".to_owned(),
+                bytes: 150_000,
+            }
+        );
+        match received_event {
+            Some(SynergyEvent::FileReceived {
+                session_id,
+                filename,
+                path,
+                bytes,
+            }) => {
+                assert_eq!(session_id, 7788);
+                assert_eq!(filename, "sample_photo.jpg");
+                assert_eq!(bytes, 150_000);
+                assert_eq!(std::fs::read(&path).unwrap(), payload);
+            }
+            other => panic!("expected FileReceived, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
