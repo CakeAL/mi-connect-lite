@@ -6,7 +6,10 @@
 //! the phone.
 
 mod subscreen;
+use base64::Engine as _;
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -20,18 +23,20 @@ use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
 use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client_with_refresh};
 use mc_mirror::wire::{
-    self, CommandType, DuoScreenTrust, MSG_COMMAND, MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD,
-    MSG_MOUSE, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION,
-    MSG_SIMPLE_EVENT, MSG_TRUST, MSG_VALUE_CHANGED, MouseAction, ProtoCommand, ProtoFinger,
-    ProtoKeyEvent, ProtoKeyboard, ProtoMouse, ProtoScreenAction, ProtoScreenConfigurationChanged,
-    ProtoScreenPermission, ProtoSimpleEvent, ProtoValueChanged, ScreenActionKind,
-    ScreenConfiguration, TouchAction, trust_msg_type, value_changed_type,
+    self, ClipDataFormat, CommandType, DragAction, DuoScreenTrust, MSG_COMMAND, MSG_DRAG,
+    MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD, MSG_MOUSE, MSG_SCREEN_ACTION,
+    MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION, MSG_SIMPLE_EVENT, MSG_TRUST,
+    MSG_VALUE_CHANGED, MouseAction, ProtoClipData, ProtoClipDataFile, ProtoClipDataItem,
+    ProtoCommand, ProtoDrag, ProtoFinger, ProtoKeyEvent, ProtoKeyboard, ProtoMouse,
+    ProtoScreenAction, ProtoScreenConfigurationChanged, ProtoScreenPermission, ProtoSimpleEvent,
+    ProtoValueChanged, ScreenActionKind, ScreenConfiguration, TouchAction, trust_msg_type,
+    value_changed_type,
 };
 use mc_proto::channel::ChannelPayload;
 use mc_proto::did::DidShort;
 
 use crate::native_send::{ChannelClient, negotiate_service_channel};
-use crate::receive_probe::MirrorPrimaryBridge;
+use crate::receive_probe::{MirrorPrimaryBridge, SynergyEvent};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -57,6 +62,17 @@ pub struct MirrorOptions {
     pub trust_rsa_pub_pkcs1: Option<Vec<u8>>,
     /// Whether macOS Touch ID is currently available on this host.
     pub touch_id_available: bool,
+}
+
+/// File descriptor carried by a cross-device drag-and-drop operation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DragFileEntry {
+    /// Local filesystem path (Mac -> phone) or remote URI (phone -> Mac).
+    pub path: String,
+    /// File basename (`lastPathComponent`).
+    pub name: String,
+    /// File size in bytes.
+    pub size: u64,
 }
 
 /// Lifecycle state transitions reported to the UI / CLI.
@@ -115,6 +131,48 @@ pub enum MirrorStateEvent {
         /// Challenge prefix hex for `"auth"`, or empty string for `"bind"`.
         payload_hex: String,
     },
+    /// Phone reported whether the current drag target accepts a drop.
+    DragAcceptable {
+        /// Drag session identifier.
+        session_id: u64,
+        /// Whether drop is currently accepted at the pointer location.
+        acceptable: bool,
+    },
+    /// Outgoing Mac -> phone drag transfer progress or result.
+    DragStatus {
+        /// Drag session identifier.
+        session_id: u64,
+        /// `"sending"`, `"sent"`, `"cancelled"`, or `"failed"`.
+        phase: String,
+        /// Human-readable status text.
+        message: String,
+    },
+    /// Phone initiated or updated a Phone -> Mac drag-out session (`MSG_DRAG`).
+    DragFromPhone {
+        /// Phone-assigned drag session identifier.
+        session_id: u64,
+        /// Source virtual display ID.
+        screen_id: u32,
+        /// `"start"`, `"shadow"`, `"cancel"`, `"finish"`, or `"clean"`.
+        action: String,
+        /// Files offered by the phone on `"start"`.
+        files: Vec<DragFileEntry>,
+        /// Optional inline UTF-8 text offered by the phone on `"start"`.
+        text: Option<String>,
+        /// Optional base64-encoded drag shadow image bytes.
+        shadow_base64: Option<String>,
+    },
+    /// One Phone -> Mac dragged file finished arriving over `pcmanager:synergy`.
+    DragFileReceived {
+        /// Associated drag session identifier (`0` if omitted by peer).
+        session_id: u64,
+        /// Sanitized file name.
+        filename: String,
+        /// Local staged file path ready to move/copy to the drop destination.
+        path: String,
+        /// Total received size in bytes.
+        bytes: u64,
+    },
     /// Mirror session ended cleanly or with an error.
     Stopped {
         /// Human-readable reason (`"stopped"` or error text).
@@ -125,12 +183,14 @@ pub enum MirrorStateEvent {
 /// Input event forwarded from Mac mirror window to the phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorInputCommand {
-    /// Resize the application display to a new pixel viewport.
+    /// Resize the application display to a new pixel viewport and optional density (`0` = native).
     ResizeApplication {
         /// Requested width.
         width: u32,
         /// Requested height.
         height: u32,
+        /// Requested virtual display density in dpi (`0` = phone default).
+        density: u32,
     },
     /// Mouse click / move / wheel event.
     Mouse {
@@ -199,6 +259,21 @@ pub enum MirrorInputCommand {
         rsa_pub_pkcs1_hex: Option<String>,
         /// Whether macOS Touch ID is currently available on this host.
         touch_id_available: bool,
+    },
+    /// Cross-device drag-and-drop control event (`duo.screen.ProtoDrag`).
+    Drag {
+        /// Drag session identifier shared across Start/Enter/Move/Leave/Drop/Cancel/Finish.
+        session_id: u64,
+        /// Drag lifecycle action.
+        action: DragAction,
+        /// Phone display X pixel coordinate.
+        x: i32,
+        /// Phone display Y pixel coordinate.
+        y: i32,
+        /// Files carried on `Start`/`Enter`/`Drop`.
+        files: Vec<DragFileEntry>,
+        /// Optional inline UTF-8 text payload.
+        text: Option<String>,
     },
 }
 
@@ -391,13 +466,21 @@ fn run_mirror_with_audio(
     let (rtsp_ev_tx, rtsp_ev_rx) = mpsc::channel::<Result<&'static str, String>>();
     let mut active_codec: Option<&'static str> = None;
 
-    let mut child = None;
+    let mut child: Option<Subscreen> = None;
+    let mut drag_tracker = DragSessionTracker::default();
     while !stop.load(Ordering::Relaxed)
         && options
             .duration
             .is_none_or(|limit| started.elapsed() < limit)
     {
-        Subscreen::poll(&mut child, requests, &mut channel, options)?;
+        for op in Subscreen::poll(&mut child, requests, &mut channel)? {
+            handle_drag_bridge_op(
+                op,
+                &mut primary_bridge,
+                &mut drag_tracker,
+                &mut |screen_id, ev| emit_to_screen(screen_id, child.as_ref(), &mut on_state, ev),
+            );
+        }
         let bridge_events = std::cell::RefCell::new(Vec::new());
         primary_bridge.poll(options.identity_bundle.as_ref(), &|ev| {
             bridge_events.borrow_mut().push(ev);
@@ -417,6 +500,11 @@ fn run_mirror_with_audio(
                     payload_hex,
                 });
             }
+        }
+        for synergy_ev in primary_bridge.drain_synergy_events() {
+            handle_synergy_event(synergy_ev, &mut drag_tracker, &mut |screen_id, ev| {
+                emit_to_screen(screen_id, child.as_ref(), &mut on_state, ev);
+            });
         }
 
         let retry_wait = if reopen_attempts == 0 {
@@ -491,7 +579,7 @@ fn run_mirror_with_audio(
                                 "<- mirror application screen={} config={} port={} size={}x{}",
                                 cfg.screen_id, cfg.configuration, cfg.port, cfg.width, cfg.height
                             );
-                            window.configure(&mut channel, cfg, options)?;
+                            window.configure(&mut channel, cfg)?;
                             continue;
                         }
                         // Late replies to closed virtual displays must never redirect main input.
@@ -706,6 +794,18 @@ fn run_mirror_with_audio(
                         trust_tracker.on_trust_message(&trust, &mut channel, &mut on_state);
                     }
                 }
+                MSG_DRAG => {
+                    if let Ok(drag) = ProtoDrag::decode(body) {
+                        handle_incoming_drag(
+                            &drag,
+                            &mut primary_bridge,
+                            &mut drag_tracker,
+                            &mut |screen_id, ev| {
+                                emit_to_screen(screen_id, child.as_ref(), &mut on_state, ev);
+                            },
+                        );
+                    }
+                }
                 other => {
                     println!(
                         "<- mirror control message type={other} ({} bytes)",
@@ -755,6 +855,33 @@ fn run_mirror_with_audio(
                             MirrorInputCommand::TrustUnlock { .. } => {
                                 trust_tracker.authenticating = true;
                                 trust_tracker.emit(&mut on_state, "正在拉起 Mac 触控 ID 解锁…");
+                            }
+                            MirrorInputCommand::Drag {
+                                session_id,
+                                action,
+                                files,
+                                ..
+                            } => {
+                                if let Some(op) = drag_bridge_op_for(
+                                    active_screen_id,
+                                    *session_id,
+                                    *action,
+                                    files,
+                                ) {
+                                    handle_drag_bridge_op(
+                                        op,
+                                        &mut primary_bridge,
+                                        &mut drag_tracker,
+                                        &mut |screen_id, ev| {
+                                            emit_to_screen(
+                                                screen_id,
+                                                child.as_ref(),
+                                                &mut on_state,
+                                                ev,
+                                            );
+                                        },
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -915,10 +1042,399 @@ fn dispatch_input(
             let msg = DuoScreenTrust::auth_request(fresh_session_id(), *unlock_ui);
             send_control(channel, MSG_TRUST, &msg.encode())
         }
+        MirrorInputCommand::Drag {
+            session_id,
+            action,
+            x,
+            y,
+            files,
+            text,
+        } => {
+            let msg = build_proto_drag(
+                *session_id,
+                *action,
+                screen_id,
+                *x,
+                *y,
+                files,
+                text.as_deref(),
+            );
+            send_control(channel, MSG_DRAG, &msg.encode())
+        }
         MirrorInputCommand::ResizeApplication { .. }
         | MirrorInputCommand::SubmitTrustResponse { .. }
         | MirrorInputCommand::UpdateTrustCapability { .. } => Ok(()),
     }
+}
+
+pub(super) enum DragBridgeOp {
+    Enqueue {
+        screen_id: u32,
+        session_id: u64,
+        paths: Vec<PathBuf>,
+    },
+    Cancel {
+        session_id: u64,
+    },
+}
+
+pub(super) fn drag_bridge_op_for(
+    screen_id: u32,
+    session_id: u64,
+    action: DragAction,
+    files: &[DragFileEntry],
+) -> Option<DragBridgeOp> {
+    match action {
+        DragAction::Drop if !files.is_empty() => Some(DragBridgeOp::Enqueue {
+            screen_id,
+            session_id,
+            paths: files.iter().map(|f| PathBuf::from(&f.path)).collect(),
+        }),
+        DragAction::Cancel | DragAction::Clean => Some(DragBridgeOp::Cancel { session_id }),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct DragSessionTracker {
+    outgoing: HashMap<u64, (usize, usize, u32)>,
+    incoming_screens: HashMap<u64, u32>,
+    last_incoming_screen: Option<u32>,
+}
+
+fn emit_to_screen(
+    screen_id: u32,
+    child: Option<&Subscreen>,
+    on_main: &mut impl FnMut(MirrorStateEvent),
+    event: MirrorStateEvent,
+) {
+    if let Some(sub) = child.filter(|s| s.owns_screen(screen_id)) {
+        sub.emit_state(event);
+    } else {
+        on_main(event);
+    }
+}
+
+fn handle_drag_bridge_op(
+    op: DragBridgeOp,
+    primary_bridge: &mut MirrorPrimaryBridge,
+    tracker: &mut DragSessionTracker,
+    emit: &mut impl FnMut(u32, MirrorStateEvent),
+) {
+    match op {
+        DragBridgeOp::Enqueue {
+            screen_id,
+            session_id,
+            paths,
+        } => match primary_bridge.enqueue_drag_files(session_id, &paths) {
+            Ok(count) => {
+                tracker
+                    .outgoing
+                    .insert(session_id, (count, count, screen_id));
+                let message = if count == 1 {
+                    "正在投放文件到手机…".to_owned()
+                } else {
+                    format!("正在投放 {count} 个文件到手机…")
+                };
+                emit(
+                    screen_id,
+                    MirrorStateEvent::DragStatus {
+                        session_id,
+                        phase: "sending".to_owned(),
+                        message,
+                    },
+                );
+            }
+            Err(error) => {
+                emit(
+                    screen_id,
+                    MirrorStateEvent::DragStatus {
+                        session_id,
+                        phase: "failed".to_owned(),
+                        message: error,
+                    },
+                );
+            }
+        },
+        DragBridgeOp::Cancel { session_id } => {
+            primary_bridge.cancel_drag_session(session_id);
+            if let Some((_, _, screen_id)) = tracker.outgoing.remove(&session_id) {
+                emit(
+                    screen_id,
+                    MirrorStateEvent::DragStatus {
+                        session_id,
+                        phase: "cancelled".to_owned(),
+                        message: "已取消文件投放".to_owned(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn handle_synergy_event(
+    event: SynergyEvent,
+    tracker: &mut DragSessionTracker,
+    emit: &mut impl FnMut(u32, MirrorStateEvent),
+) {
+    match event {
+        SynergyEvent::FileSent {
+            session_id,
+            filename,
+            ..
+        } => {
+            if let Some((remaining, total, screen_id)) = tracker.outgoing.get_mut(&session_id) {
+                *remaining = remaining.saturating_sub(1);
+                let target_screen = *screen_id;
+                let total_files = *total;
+                if *remaining == 0 {
+                    tracker.outgoing.remove(&session_id);
+                    let message = if total_files <= 1 {
+                        format!("已投放 {filename}")
+                    } else {
+                        format!("已投放 {total_files} 个文件")
+                    };
+                    emit(
+                        target_screen,
+                        MirrorStateEvent::DragStatus {
+                            session_id,
+                            phase: "sent".to_owned(),
+                            message,
+                        },
+                    );
+                }
+            }
+        }
+        SynergyEvent::SendFailed {
+            session_id,
+            filename,
+            error,
+        } => {
+            let screen_id = tracker
+                .outgoing
+                .remove(&session_id)
+                .map_or(0, |(_, _, s)| s);
+            emit(
+                screen_id,
+                MirrorStateEvent::DragStatus {
+                    session_id,
+                    phase: "failed".to_owned(),
+                    message: format!("投放 {filename} 失败: {error}"),
+                },
+            );
+        }
+        SynergyEvent::FileReceived {
+            session_id,
+            filename,
+            path,
+            bytes,
+        } => {
+            let screen_id = tracker
+                .incoming_screens
+                .get(&session_id)
+                .copied()
+                .or(tracker.last_incoming_screen)
+                .unwrap_or(0);
+            emit(
+                screen_id,
+                MirrorStateEvent::DragFileReceived {
+                    session_id,
+                    filename,
+                    path: path.to_string_lossy().into_owned(),
+                    bytes,
+                },
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_incoming_drag(
+    drag: &ProtoDrag,
+    primary_bridge: &mut MirrorPrimaryBridge,
+    tracker: &mut DragSessionTracker,
+    emit: &mut impl FnMut(u32, MirrorStateEvent),
+) {
+    let file_count = drag.data.as_ref().map_or(0, |d| d.files.len());
+    println!(
+        "<- mirror drag action={:?} session={} screen={} acceptable={} files={} shadow={}",
+        drag.action,
+        drag.session_id,
+        drag.screen_id,
+        drag.acceptable,
+        file_count,
+        drag.shadow.len()
+    );
+    match drag.action {
+        DragAction::Acceptable => {
+            let screen_id = tracker
+                .outgoing
+                .get(&drag.session_id)
+                .map_or(drag.screen_id, |(_, _, s)| *s);
+            emit(
+                screen_id,
+                MirrorStateEvent::DragAcceptable {
+                    session_id: drag.session_id,
+                    acceptable: drag.acceptable,
+                },
+            );
+        }
+        DragAction::Start => {
+            tracker
+                .incoming_screens
+                .insert(drag.session_id, drag.screen_id);
+            tracker.last_incoming_screen = Some(drag.screen_id);
+            let mut files = Vec::new();
+            let mut text = None;
+            if let Some(clip) = &drag.data {
+                for f in &clip.files {
+                    files.push(DragFileEntry {
+                        path: f.url.clone(),
+                        name: f.name.clone(),
+                        size: f.size,
+                    });
+                }
+                for item in &clip.items {
+                    if item.format == ClipDataFormat::Text && !item.content.is_empty() {
+                        text = Some(String::from_utf8_lossy(&item.content).into_owned());
+                        break;
+                    }
+                }
+            }
+            let shadow_base64 = (!drag.shadow.is_empty())
+                .then(|| base64::engine::general_purpose::STANDARD.encode(&drag.shadow));
+            emit(
+                drag.screen_id,
+                MirrorStateEvent::DragFromPhone {
+                    session_id: drag.session_id,
+                    screen_id: drag.screen_id,
+                    action: "start".to_owned(),
+                    files,
+                    text,
+                    shadow_base64,
+                },
+            );
+        }
+        DragAction::Shadow => {
+            if !drag.shadow.is_empty() {
+                let screen_id = tracker
+                    .incoming_screens
+                    .get(&drag.session_id)
+                    .copied()
+                    .unwrap_or(drag.screen_id);
+                let shadow_base64 =
+                    Some(base64::engine::general_purpose::STANDARD.encode(&drag.shadow));
+                emit(
+                    screen_id,
+                    MirrorStateEvent::DragFromPhone {
+                        session_id: drag.session_id,
+                        screen_id,
+                        action: "shadow".to_owned(),
+                        files: Vec::new(),
+                        text: None,
+                        shadow_base64,
+                    },
+                );
+            }
+        }
+        DragAction::Cancel | DragAction::Finish | DragAction::Clean => {
+            if matches!(drag.action, DragAction::Cancel | DragAction::Clean) {
+                primary_bridge.cancel_drag_session(drag.session_id);
+                tracker.outgoing.remove(&drag.session_id);
+            }
+            let screen_id = tracker
+                .incoming_screens
+                .remove(&drag.session_id)
+                .unwrap_or(drag.screen_id);
+            let action = match drag.action {
+                DragAction::Finish => "finish",
+                DragAction::Clean => "clean",
+                _ => "cancel",
+            };
+            emit(
+                screen_id,
+                MirrorStateEvent::DragFromPhone {
+                    session_id: drag.session_id,
+                    screen_id,
+                    action: action.to_owned(),
+                    files: Vec::new(),
+                    text: None,
+                    shadow_base64: None,
+                },
+            );
+        }
+        DragAction::Enter | DragAction::Leave | DragAction::Move | DragAction::Drop => {}
+    }
+}
+
+fn build_proto_drag(
+    session_id: u64,
+    action: DragAction,
+    screen_id: u32,
+    x: i32,
+    y: i32,
+    files: &[DragFileEntry],
+    text: Option<&str>,
+) -> ProtoDrag {
+    let include_data = matches!(
+        action,
+        DragAction::Start | DragAction::Enter | DragAction::Drop
+    );
+    let data = if include_data && (!files.is_empty() || text.is_some_and(|t| !t.is_empty())) {
+        let clip_files = files
+            .iter()
+            .map(|entry| ProtoClipDataFile {
+                url: file_path_to_url(&entry.path),
+                name: entry.name.clone(),
+                size: entry.size,
+                icon: Vec::new(),
+            })
+            .collect();
+        let mut items = Vec::new();
+        if let Some(t) = text.filter(|t| !t.is_empty()) {
+            let bytes = t.as_bytes().to_vec();
+            let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            items.push(ProtoClipDataItem {
+                format: ClipDataFormat::Text,
+                content: bytes,
+                url: String::new(),
+                size,
+                text_type: "text/plain".to_owned(),
+            });
+        }
+        Some(ProtoClipData {
+            files: clip_files,
+            items,
+        })
+    } else {
+        None
+    };
+    ProtoDrag {
+        session_id,
+        action,
+        screen_id,
+        x,
+        y,
+        data,
+        shadow: Vec::new(),
+        acceptable: false,
+    }
+}
+
+fn file_path_to_url(path: &str) -> String {
+    if path.starts_with("file://") || path.starts_with("content://") {
+        return path.to_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 16);
+    out.push_str("file://");
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -1152,5 +1668,37 @@ mod tests {
         let auth_action = mc_proto::pb::bytes(&fields, 7).unwrap();
         let action_fields = mc_proto::pb::decode(auth_action).unwrap();
         assert_eq!(mc_proto::pb::varint(&action_fields, 5), Some(1));
+    }
+
+    #[test]
+    fn build_proto_drag_encodes_percent_encoded_file_urls_and_skips_data_on_move() {
+        use super::{DragAction, DragFileEntry, build_proto_drag};
+        let files = vec![DragFileEntry {
+            path: "/Users/demo/我的 图片.png".to_owned(),
+            name: "我的 图片.png".to_owned(),
+            size: 1234,
+        }];
+        let drop = build_proto_drag(99, DragAction::Drop, 2, 300, 800, &files, None);
+        let clip = drop.data.expect("drop includes ProtoClipData");
+        assert_eq!(clip.files.len(), 1);
+        assert!(clip.files[0].url.starts_with("file:///Users/demo/"));
+        assert!(clip.files[0].url.contains("%20"));
+        assert_eq!(clip.files[0].name, "我的 图片.png");
+        assert_eq!(clip.files[0].size, 1234);
+
+        let moved = build_proto_drag(99, DragAction::Move, 2, 310, 810, &files, None);
+        assert!(moved.data.is_none());
+        assert_eq!((moved.x, moved.y), (310, 810));
+    }
+
+    #[test]
+    fn synergy_tag_formats_and_parses_session_id() {
+        let tag = crate::receive_probe::format_synergy_tag(4242, 3);
+        assert_eq!(tag, "{\n    \"sessionId\": 4242,\n    \"count\": 3\n}");
+        assert_eq!(crate::receive_probe::parse_synergy_session_id(&tag), 4242);
+        assert_eq!(
+            crate::receive_probe::parse_synergy_session_id("not-json"),
+            0
+        );
     }
 }

@@ -3,10 +3,12 @@ import AVFoundation
 import Foundation
 import MiConnectCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
-private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient {
+private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient, NSDraggingSource {
     let displayLayer = AVSampleBufferDisplayLayer()
+    private let dragHighlightLayer = CALayer()
     var phoneSize = CGSize(width: 1080, height: 2400) {
         didSet {
             if phoneSize != oldValue { cancelPointerInput() }
@@ -17,13 +19,28 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
     var onCommand: ((MirrorCommandType, Bool) -> Void)?
     var onKey: ((Int32, Int32, Bool, String?) -> Void)?
+    var onDrag: ((UInt64, MirrorDragAction, Int32, Int32, [MirrorDragFile], String?) -> Void)?
+    enum ZoomAction {
+        case smaller
+        case larger
+        case reset
+    }
+
     var onCloseWindow: (() -> Void)?
+    var onZoomCommand: ((ZoomAction) -> Void)?
 
     private var markedText = NSMutableAttributedString()
     private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
     private var selectedRangeStorage = NSRange(location: 0, length: 0)
     private var lastClickPointInView: NSPoint?
+    private var lastMouseEvent: NSEvent?
     private var mousePoint: MirrorTouchPoint?
+    private var activeIncomingDragSessionId: UInt64?
+    private var lastIncomingDragPoint: (Int32, Int32)?
+    private var fallbackDragSessionCounter: UInt64 = 100_000
+    private var activePhoneDragSessionId: UInt64?
+    private var activePhoneDragCoordinator: PhoneDragPromiseCoordinator?
+    private var phoneDragLeftWindow = false
     private var trackpadPoint: NSPoint?
     private var lastTrackpadTouch: MirrorTouchPoint?
     private var trackpadScrollStart = MirrorTrackpadScrollStart()
@@ -67,6 +84,19 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             "frame": NSNull(),
         ]
         layer?.addSublayer(displayLayer)
+        dragHighlightLayer.borderWidth = 3
+        dragHighlightLayer.cornerRadius = 10
+        dragHighlightLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+        dragHighlightLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
+        dragHighlightLayer.isHidden = true
+        dragHighlightLayer.actions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "frame": NSNull(),
+            "hidden": NSNull(),
+        ]
+        layer?.addSublayer(dragHighlightLayer)
+        registerForDraggedTypes([.fileURL, .png, .tiff, .string])
     }
 
     required init?(coder: NSCoder) {
@@ -77,6 +107,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.frame = rect
+        dragHighlightLayer.frame = rect.insetBy(dx: 2, dy: 2)
         CATransaction.commit()
     }
 
@@ -128,21 +159,209 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         let location = convert(event.locationInWindow, from: nil)
         guard let point = phonePoint(location) else { return }
         lastClickPointInView = location
+        lastMouseEvent = event
         mousePoint = point
         onTouch?(.down, point.x, point.y)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        lastMouseEvent = event
         guard mousePoint != nil, let point = phonePoint(convert(event.locationInWindow, from: nil)) else { return }
         mousePoint = point
         onTouch?(.move, point.x, point.y)
     }
 
     override func mouseUp(with event: NSEvent) {
+        lastMouseEvent = event
         guard let previous = mousePoint else { return }
         let point = phonePoint(convert(event.locationInWindow, from: nil)) ?? previous
         mousePoint = nil
         onTouch?(.up, point.x, point.y)
+    }
+
+    // MARK: - NSDraggingDestination (Mac -> Phone drag-in)
+
+    func setDragAcceptable(_ acceptable: Bool) {
+        guard !dragHighlightLayer.isHidden else { return }
+        let color = acceptable ? NSColor.systemGreen : NSColor.controlAccentColor
+        dragHighlightLayer.borderColor = color.withAlphaComponent(0.9).cgColor
+        dragHighlightLayer.backgroundColor = color.withAlphaComponent(0.1).cgColor
+    }
+
+    private func setDragHighlightVisible(_ visible: Bool) {
+        dragHighlightLayer.isHidden = !visible
+        if visible {
+            dragHighlightLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+            dragHighlightLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
+        }
+    }
+
+    private func dragSessionId(for info: NSDraggingInfo) -> UInt64 {
+        if info.draggingSequenceNumber > 0 {
+            return UInt64(info.draggingSequenceNumber)
+        }
+        fallbackDragSessionCounter += 1
+        return fallbackDragSessionCounter
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard onDrag != nil, activePhoneDragSessionId == nil else { return [] }
+        let sessionId = dragSessionId(for: sender)
+        let extracted = MirrorDragPayloadExtractor.extract(
+            from: sender,
+            materializeImages: false,
+            sessionId: sessionId
+        )
+        guard !extracted.isEmpty else { return [] }
+        let location = convert(sender.draggingLocation, from: nil)
+        let pt = phonePoint(location) ?? MirrorTouchPoint(id: 0, x: 0, y: 0)
+        activeIncomingDragSessionId = sessionId
+        lastIncomingDragPoint = (pt.x, pt.y)
+        setDragHighlightVisible(true)
+        onDrag?(sessionId, .start, pt.x, pt.y, extracted.files, extracted.text)
+        onDrag?(sessionId, .enter, pt.x, pt.y, extracted.files, extracted.text)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let sessionId = activeIncomingDragSessionId else { return [] }
+        let location = convert(sender.draggingLocation, from: nil)
+        if let pt = phonePoint(location) {
+            if lastIncomingDragPoint?.0 != pt.x || lastIncomingDragPoint?.1 != pt.y {
+                lastIncomingDragPoint = (pt.x, pt.y)
+                onDrag?(sessionId, .move, pt.x, pt.y, [], nil)
+            }
+        }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setDragHighlightVisible(false)
+        guard let sessionId = activeIncomingDragSessionId else { return }
+        let pt = lastIncomingDragPoint ?? (0, 0)
+        onDrag?(sessionId, .leave, pt.0, pt.1, [], nil)
+        activeIncomingDragSessionId = nil
+        lastIncomingDragPoint = nil
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDragHighlightVisible(false)
+        let sessionId = activeIncomingDragSessionId ?? dragSessionId(for: sender)
+        activeIncomingDragSessionId = nil
+        lastIncomingDragPoint = nil
+        let location = convert(sender.draggingLocation, from: nil)
+        let pt = phonePoint(location) ?? MirrorTouchPoint(id: 0, x: 0, y: 0)
+        let extracted = MirrorDragPayloadExtractor.extract(
+            from: sender,
+            materializeImages: true,
+            sessionId: sessionId
+        )
+        guard !extracted.isEmpty else {
+            onDrag?(sessionId, .cancel, pt.x, pt.y, [], nil)
+            return false
+        }
+        onDrag?(sessionId, .drop, pt.x, pt.y, extracted.files, extracted.text)
+        return true
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        setDragHighlightVisible(false)
+        if let sessionId = activeIncomingDragSessionId {
+            activeIncomingDragSessionId = nil
+            lastIncomingDragPoint = nil
+            onDrag?(sessionId, .cancel, 0, 0, [], nil)
+        }
+    }
+
+    // MARK: - NSDraggingSource (Phone -> Mac drag-out)
+
+    func beginPhoneDragOut(
+        coordinator: PhoneDragPromiseCoordinator,
+        files: [MirrorDragFile],
+        text: String?,
+        shadowImage: NSImage?
+    ) {
+        guard activePhoneDragSessionId == nil else { return }
+        guard let event = lastMouseEvent ?? NSApp.currentEvent else { return }
+        // Stop forwarding raw touch moves while AppKit owns the drag-out session.
+        mousePoint = nil
+        activePhoneDragSessionId = coordinator.sessionId
+        activePhoneDragCoordinator = coordinator
+        phoneDragLeftWindow = false
+
+        let origin = lastClickPointInView ?? NSPoint(x: bounds.midX, y: bounds.midY)
+        var items: [NSDraggingItem] = []
+
+        if !files.isEmpty {
+            for (idx, file) in files.enumerated() {
+                let uti = MirrorDragPayloadExtractor.utiString(forFilename: file.name)
+                let provider = NSFilePromiseProvider(fileType: uti, delegate: coordinator)
+                provider.userInfo = idx
+                let item = NSDraggingItem(pasteboardWriter: provider)
+                let preview = shadowImage ?? NSWorkspace.shared.icon(for: UTType(uti) ?? .data)
+                let previewSize = NSSize(width: 64, height: 64)
+                let frame = NSRect(
+                    x: origin.x - previewSize.width / 2 + CGFloat(idx * 6),
+                    y: origin.y - previewSize.height / 2 - CGFloat(idx * 6),
+                    width: previewSize.width,
+                    height: previewSize.height
+                )
+                item.setDraggingFrame(frame, contents: preview)
+                items.append(item)
+            }
+        } else if let text, !text.isEmpty {
+            let item = NSDraggingItem(pasteboardWriter: text as NSString)
+            let preview = shadowImage ?? NSWorkspace.shared.icon(for: .plainText)
+            let frame = NSRect(x: origin.x - 32, y: origin.y - 32, width: 64, height: 64)
+            item.setDraggingFrame(frame, contents: preview)
+            items.append(item)
+        }
+
+        guard !items.isEmpty else {
+            activePhoneDragSessionId = nil
+            activePhoneDragCoordinator = nil
+            return
+        }
+        beginDraggingSession(with: items, event: event, source: self)
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        guard let sessionId = activePhoneDragSessionId else { return }
+        onDrag?(sessionId, .enter, 0, 0, [], nil)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+        guard let sessionId = activePhoneDragSessionId, let window else { return }
+        let inside = window.frame.contains(screenPoint)
+        if !inside && !phoneDragLeftWindow {
+            phoneDragLeftWindow = true
+            onDrag?(sessionId, .leave, 0, 0, [], nil)
+        }
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        guard let sessionId = activePhoneDragSessionId else { return }
+        let coordinator = activePhoneDragCoordinator
+        activePhoneDragSessionId = nil
+        activePhoneDragCoordinator = nil
+        phoneDragLeftWindow = false
+        if operation.isEmpty {
+            coordinator?.cancel()
+            onDrag?(sessionId, .cancel, 0, 0, [], nil)
+        } else {
+            onDrag?(sessionId, .finish, 0, 0, [], nil)
+        }
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -444,6 +663,24 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         case "w":
             onCloseWindow?()
             return true
+        case "-":
+            if let onZoomCommand {
+                onZoomCommand(.smaller)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        case "=", "+":
+            if let onZoomCommand {
+                onZoomCommand(.larger)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        case "0":
+            if let onZoomCommand {
+                onZoomCommand(.reset)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
         default:
             return super.performKeyEquivalent(with: event)
         }
@@ -576,13 +813,12 @@ public enum MirrorWindowLayout {
         topBarHeight + bottomDockAreaHeight
     }
 
-    /// Keep the requested display within the phone's video budget and align both axes.
-    static func applicationViewport(_ size: CGSize) -> (UInt32, UInt32) {
-        let scale = min(2, 3048 / max(1, size.width, size.height))
-        func pixels(_ value: CGFloat) -> UInt32 {
-            UInt32(max(360, (value * scale / 2).rounded() * 2))
-        }
-        return (pixels(size.width), pixels(size.height))
+    /// Delegates virtual display pixel & density computation to Rust `mc-core::mirror`.
+    public static func applicationViewport(
+        _ size: CGSize,
+        scale: MirrorAppDisplayScale = .defaultScale
+    ) -> MirrorAppViewport {
+        RustCore.applicationViewport(logicalSize: size, scale: scale)
     }
 
     public static func fittedContentSize(
@@ -678,8 +914,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let connectionLabel = NSTextField(labelWithString: "正在连接手机…")
     private var userSized = false
     private var requestedLandscape = false
+    private var appliedInitialDisplayScale = false
+    private var displayScale: MirrorAppDisplayScale = MirrorAppDisplayPreference.scale()
     private var appWindow: MirrorWindowController?
     private let appsButton = MirrorDockButton()
+    private let displayScaleButton = MirrorDockButton()
     private let canvasView = MirrorCanvasNSView()
     private lazy var dockSwipeTap = MirrorDockSwipeTap(
         beginCapture: { [weak self] fingerCount in self?.canvasView.beginDockSwipe(fingerCount: fingerCount) == true },
@@ -716,6 +955,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var lastFittedPhoneSize: CGSize = .zero
     private var liveResizePreferWidth: Bool?
     private var statusAutoHideWorkItem: DispatchWorkItem?
+    private var phoneDragCoordinator: PhoneDragPromiseCoordinator?
+    private var pendingPhoneDragShadow: NSImage?
     private let onClose: () -> Void
 
     public init(peerLabel: String, appTitle: String? = nil, onClose: @escaping () -> Void) {
@@ -751,6 +992,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         window.delegate = self
         canvasView.onCloseWindow = { [weak self] in
             self?.window?.close()
+        }
+        if appTitle != nil {
+            canvasView.onZoomCommand = { [weak self] action in
+                switch action {
+                case .smaller: self?.zoomOutAppDisplay(nil)
+                case .larger: self?.zoomInAppDisplay(nil)
+                case .reset: self?.resetAppDisplayScale(nil)
+                }
+            }
         }
         setupUI(in: window)
     }
@@ -828,7 +1078,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private var lastResizeTime: TimeInterval = 0
-    private var lastViewport: (UInt32, UInt32)?
+    private var lastViewport: (UInt32, UInt32, UInt32)?
 
     public func windowDidResize(_ notification: Notification) {
         guard window?.inLiveResize == true,
@@ -845,12 +1095,105 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         guard let window, notification.object as? NSWindow === window,
               appTitle != nil, isStreaming else { return }
         userSized = true
+        applyApplicationViewport(force: false)
+    }
+
+    private func applyApplicationViewport(force: Bool, showToast: Bool = false) {
+        guard let window, appTitle != nil, isStreaming else { return }
         window.contentView?.layoutSubtreeIfNeeded()
-        let (width, height) = MirrorWindowLayout.applicationViewport(canvasView.bounds.size)
-        if let lastViewport, lastViewport == (width, height) { return }
-        lastViewport = (width, height)
+        let viewport = MirrorWindowLayout.applicationViewport(canvasView.bounds.size, scale: displayScale)
+        let key = (viewport.width, viewport.height, viewport.density)
+        if !force, let lastViewport, lastViewport == key { return }
+        lastViewport = key
         lastResizeTime = ProcessInfo.processInfo.systemUptime
-        session?.resizeApplication(width: width, height: height)
+        session?.resizeApplication(width: viewport.width, height: viewport.height, density: viewport.density)
+        if showToast {
+            showDisplayScaleToast(viewport)
+        }
+    }
+
+    private func showDisplayScaleToast(_ viewport: MirrorAppViewport) {
+        guard !trustLocked && !trustAuthenticating else { return }
+        statusAutoHideWorkItem?.cancel()
+        updateStatus("\(displayScale.shortLabel) · \(viewport.width)×\(viewport.height)", hidden: false, symbol: "textformat.size")
+        let hideWork = DispatchWorkItem { [weak self] in
+            guard let self, !self.trustLocked, !self.trustAuthenticating, self.isStreaming else { return }
+            self.updateStatus("", hidden: true)
+        }
+        statusAutoHideWorkItem = hideWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: hideWork)
+    }
+
+    private func showDragToast(phase: String, message: String) {
+        guard !trustLocked && !trustAuthenticating, !message.isEmpty else { return }
+        statusAutoHideWorkItem?.cancel()
+        let symbol: String
+        let autoHideDelay: TimeInterval?
+        switch phase {
+        case "sending":
+            symbol = "arrow.up.doc"
+            autoHideDelay = nil
+        case "sent":
+            symbol = "checkmark.circle.fill"
+            autoHideDelay = 2.2
+        case "failed":
+            symbol = "exclamationmark.triangle"
+            autoHideDelay = 3.5
+        default:
+            symbol = "doc"
+            autoHideDelay = 2.0
+        }
+        updateStatus(message, hidden: false, symbol: symbol)
+        if let delay = autoHideDelay {
+            let hideWork = DispatchWorkItem { [weak self] in
+                guard let self, !self.trustLocked, !self.trustAuthenticating, self.isStreaming else { return }
+                self.updateStatus("", hidden: true)
+            }
+            statusAutoHideWorkItem = hideWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: hideWork)
+        }
+    }
+
+    private func handleDragFromPhone(
+        sessionId: UInt64,
+        action: String,
+        files: [MirrorDragFile],
+        text: String?,
+        shadowBase64: String?
+    ) {
+        let shadowImage: NSImage? = shadowBase64
+            .flatMap { Data(base64Encoded: $0) }
+            .flatMap { NSImage(data: $0) }
+
+        switch action {
+        case "shadow":
+            if let shadowImage {
+                pendingPhoneDragShadow = shadowImage
+            }
+        case "start":
+            guard !files.isEmpty || !(text?.isEmpty ?? true) else { return }
+            phoneDragCoordinator?.cancel()
+            let coordinator = PhoneDragPromiseCoordinator(sessionId: sessionId, files: files)
+            phoneDragCoordinator = coordinator
+            let preview = shadowImage ?? pendingPhoneDragShadow
+            pendingPhoneDragShadow = nil
+            canvasView.beginPhoneDragOut(
+                coordinator: coordinator,
+                files: files,
+                text: text,
+                shadowImage: preview
+            )
+        case "cancel", "clean":
+            if phoneDragCoordinator?.sessionId == sessionId {
+                phoneDragCoordinator?.cancel()
+                phoneDragCoordinator = nil
+            }
+            pendingPhoneDragShadow = nil
+        case "finish":
+            pendingPhoneDragShadow = nil
+        default:
+            break
+        }
     }
 
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
@@ -995,6 +1338,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             canvasView.onKey = { [weak newSession] code, meta, down, text in
                 newSession?.sendKey(code: code, meta: meta, down: down, text: text)
             }
+            canvasView.onDrag = { [weak newSession] sessionId, action, x, y, files, text in
+                newSession?.sendDrag(
+                    sessionId: sessionId,
+                    action: action,
+                    x: x,
+                    y: y,
+                    files: files,
+                    text: text
+                )
+            }
         } catch {
             self.streamID = nil
             renderer.reset()
@@ -1012,8 +1365,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         session = nil
         streamID = nil
         isStreaming = false
+        appliedInitialDisplayScale = false
         trustLocked = false
         trustAuthenticating = false
+        phoneDragCoordinator?.cancel()
+        phoneDragCoordinator = nil
+        pendingPhoneDragShadow = nil
         refreshTrustDockButton()
         canvasView.cancelPointerInput()
         canvasView.onTouch = nil
@@ -1100,7 +1457,19 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             }
             if appTitle != nil && !userSized && !requestedLandscape && width < height {
                 requestedLandscape = true
-                session?.resizeApplication(width: height, height: width)
+                let bounds = canvasView.bounds.size
+                let landscapeCanvas = bounds.width >= bounds.height
+                    ? bounds
+                    : CGSize(width: bounds.height, height: bounds.width)
+                let viewport = MirrorWindowLayout.applicationViewport(landscapeCanvas, scale: displayScale)
+                lastViewport = (viewport.width, viewport.height, viewport.density)
+                session?.resizeApplication(width: viewport.width, height: viewport.height, density: viewport.density)
+            } else if appTitle != nil && !appliedInitialDisplayScale && width >= height {
+                appliedInitialDisplayScale = true
+                // HyperOS ignores custom viewport sizing on RequestAppScreen(Open) and opens at
+                // 3048x2032; immediately apply the user's saved scale tier via ProtoScreenAction::Resize
+                // (type 12) so every launch restores the last selected tier reliably.
+                applyApplicationViewport(force: true)
             }
             runPendingAction()
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
@@ -1142,7 +1511,28 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 operation: operation,
                 payloadHex: payloadHex
             )
+        case let .dragAcceptable(_, acceptable):
+            canvasView.setDragAcceptable(acceptable)
+        case let .dragStatus(_, phase, message):
+            showDragToast(phase: phase, message: message)
+        case let .dragFromPhone(sessionId, _, action, files, text, shadowBase64):
+            handleDragFromPhone(
+                sessionId: sessionId,
+                action: action,
+                files: files,
+                text: text,
+                shadowBase64: shadowBase64
+            )
+        case let .dragFileReceived(sessionId, filename, path, _):
+            phoneDragCoordinator?.deliverReceivedFile(
+                sessionId: sessionId,
+                filename: filename,
+                path: path
+            )
         case let .stopped(reason):
+            phoneDragCoordinator?.cancel()
+            phoneDragCoordinator = nil
+            pendingPhoneDragShadow = nil
             if applicationOnly && !isClosing { showConnectionFailure(reason) }
             isStreaming = false
             audioPlayer.reset()
@@ -1352,9 +1742,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         appsButton.target = self
         appsButton.action = #selector(showApplications)
         appsButton.isEnabled = false
+        configureDisplayScaleButton()
         let controls = appTitle == nil
             ? [backBtn, homeBtn, menuBtn, appsButton, volumeButton, trustButton, pinButton, closeBtn]
-            : [backBtn, volumeButton, pinButton, closeBtn]
+            : [backBtn, displayScaleButton, volumeButton, pinButton, closeBtn]
         let stack = NSStackView(views: controls)
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
@@ -1655,9 +2046,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         }
         child.fitWindowToPhoneSize(CGSize(width: 3, height: 2), animated: false)
         if applicationOnly { child.window?.center() }
+        child.window?.contentView?.layoutSubtreeIfNeeded()
+        let initialViewport = MirrorWindowLayout.applicationViewport(
+            child.canvasView.bounds.size,
+            scale: child.displayScale
+        )
+        child.lastViewport = (initialViewport.width, initialViewport.height, initialViewport.density)
         child.showWindow(nil)
         child.bringToFront()
-        child.start(display: .application(parent: session, package: package))
+        child.start(display: .application(parent: session, package: package, viewport: initialViewport))
     }
 
     private var hasOpenedDesktop = false
@@ -1695,6 +2092,82 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         let symbol = percent == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
         volumeButton.toolTip = "本机投屏音量 \(percent)%"
         volumeButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: volumeButton.toolTip)
+    }
+
+    private func configureDisplayScaleButton() {
+        displayScaleButton.image = NSImage(systemSymbolName: "textformat.size", accessibilityDescription: "显示缩放与平板密度")
+        displayScaleButton.contentTintColor = .labelColor
+        displayScaleButton.target = self
+        displayScaleButton.action = #selector(showDisplayScaleMenu)
+        refreshDisplayScaleButton()
+    }
+
+    private func refreshDisplayScaleButton() {
+        displayScaleButton.toolTip = "显示密度：\(displayScale.shortLabel)（⌘- 缩小 / ⌘+ 放大）"
+    }
+
+    @objc private func showDisplayScaleMenu() {
+        let menu = NSMenu()
+        let header = NSMenuItem(title: "独立窗口显示密度", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        for preset in MirrorAppDisplayScale.allCases {
+            let item = NSMenuItem(
+                title: preset.title,
+                action: #selector(selectDisplayScaleMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = preset == displayScale ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let smallerItem = NSMenuItem(title: "缩小界面", action: #selector(zoomOutAppDisplay(_:)), keyEquivalent: "-")
+        smallerItem.target = self
+        smallerItem.isEnabled = displayScale.smallerUI != displayScale
+        menu.addItem(smallerItem)
+
+        let largerItem = NSMenuItem(title: "放大界面", action: #selector(zoomInAppDisplay(_:)), keyEquivalent: "+")
+        largerItem.target = self
+        largerItem.isEnabled = displayScale.largerUI != displayScale
+        menu.addItem(largerItem)
+
+        let resetItem = NSMenuItem(title: "恢复高清平板默认", action: #selector(resetAppDisplayScale(_:)), keyEquivalent: "0")
+        resetItem.target = self
+        resetItem.isEnabled = displayScale != .defaultScale
+        menu.addItem(resetItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: displayScaleButton.bounds.maxY), in: displayScaleButton)
+    }
+
+    @objc private func selectDisplayScaleMenuItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let scale = MirrorAppDisplayScale(rawValue: raw)
+        else { return }
+        applyDisplayScale(scale)
+    }
+
+    @objc public func zoomOutAppDisplay(_ sender: Any?) {
+        guard appTitle != nil else { return }
+        applyDisplayScale(displayScale.smallerUI)
+    }
+
+    @objc public func zoomInAppDisplay(_ sender: Any?) {
+        guard appTitle != nil else { return }
+        applyDisplayScale(displayScale.largerUI)
+    }
+
+    @objc public func resetAppDisplayScale(_ sender: Any?) {
+        guard appTitle != nil else { return }
+        applyDisplayScale(.defaultScale)
+    }
+
+    private func applyDisplayScale(_ scale: MirrorAppDisplayScale) {
+        displayScale = scale
+        MirrorAppDisplayPreference.setScale(scale)
+        refreshDisplayScaleButton()
+        applyApplicationViewport(force: true, showToast: true)
     }
 
     private func configurePinButton() {

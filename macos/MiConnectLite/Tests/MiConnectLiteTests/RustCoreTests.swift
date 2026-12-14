@@ -593,13 +593,38 @@ func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
 }
 
 @Test
-func applicationViewportTracksBothWindowAxes() {
-    let wide = MirrorWindowLayout.applicationViewport(CGSize(width: 840, height: 520))
-    #expect(wide.0 == 1680 && wide.1 == 1040)
-    let tall = MirrorWindowLayout.applicationViewport(CGSize(width: 420, height: 720))
-    #expect(tall.0 == 840 && tall.1 == 1440)
-    let large = MirrorWindowLayout.applicationViewport(CGSize(width: 3048, height: 2032))
-    #expect(large.0 == 3048 && large.1 == 2032)
+func applicationViewportTracksBothWindowAxesAndPresetsViaRust() {
+    let native = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .native)
+    #expect(native.width == 2160 && native.height == 1440 && native.density == 0 && native.scale == .native)
+    let tablet = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .tablet)
+    #expect(tablet.width == 3040 && tablet.height == 2032 && tablet.density == 240 && tablet.scale == .tablet)
+    let compact = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .compact)
+    #expect(compact.width == 3840 && compact.height == 2560 && compact.density == 180 && compact.scale == .compact)
+    let highRes = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .highRes)
+    #expect(highRes.width == 4096 && highRes.height == 2736 && highRes.density == 160 && highRes.scale == .highRes)
+    let tall = MirrorWindowLayout.applicationViewport(CGSize(width: 420, height: 720), scale: .native)
+    #expect(tall.width == 848 && tall.height == 1440 && tall.density == 0 && tall.scale == .native)
+}
+
+@Test
+func appDisplayScalePreferenceDefaultsToCompactAndStepsMonotonically() throws {
+    let suite = "test.mirrorDisplayScale.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    #expect(MirrorAppDisplayPreference.scale(in: defaults) == .compact)
+
+    MirrorAppDisplayPreference.setScale(.tablet, in: defaults)
+    #expect(MirrorAppDisplayPreference.scale(in: defaults) == .tablet)
+
+    #expect(MirrorAppDisplayScale.native.smallerUI == .tablet)
+    #expect(MirrorAppDisplayScale.tablet.smallerUI == .compact)
+    #expect(MirrorAppDisplayScale.compact.smallerUI == .highRes)
+    #expect(MirrorAppDisplayScale.highRes.smallerUI == .highRes)
+
+    #expect(MirrorAppDisplayScale.highRes.largerUI == .compact)
+    #expect(MirrorAppDisplayScale.compact.largerUI == .tablet)
+    #expect(MirrorAppDisplayScale.tablet.largerUI == .native)
+    #expect(MirrorAppDisplayScale.native.largerUI == .native)
 }
 
 @Test
@@ -700,4 +725,40 @@ func phoneNotificationAndMirrorRouting() throws {
     #expect(!command.line.contains("Alice") && !command.line.contains("hello"))
     let status = #"{"kind":"notification_sync_state_changed","state":"active","subscribed_count":2,"message":""}"#
     #expect(try decoder.decode(NativeEvent.self, from: Data(status.utf8)) == .notificationSyncState(state: "active", count: 2, message: ""))
+}
+
+@Test
+func mirrorDragStateEventsDecodeCleanly() throws {
+    let decoder = JSONDecoder()
+
+    let acceptableJSON = #"{"kind":"drag_acceptable","session_id":77,"acceptable":true}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(acceptableJSON.utf8))
+            == .dragAcceptable(sessionId: 77, acceptable: true)
+    )
+
+    let statusJSON = #"{"kind":"drag_status","session_id":77,"phase":"sent","message":"已投放 pic.png"}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(statusJSON.utf8))
+            == .dragStatus(sessionId: 77, phase: "sent", message: "已投放 pic.png")
+    )
+
+    let fromPhoneJSON = #"{"kind":"drag_from_phone","session_id":88,"screen_id":2,"action":"start","files":[{"path":"content://media/1","name":"photo.jpg","size":4096}],"text":null,"shadow_base64":"AQID"}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(fromPhoneJSON.utf8))
+            == .dragFromPhone(
+                sessionId: 88,
+                screenId: 2,
+                action: "start",
+                files: [MirrorDragFile(path: "content://media/1", name: "photo.jpg", size: 4096)],
+                text: nil,
+                shadowBase64: "AQID"
+            )
+    )
+
+    let receivedJSON = #"{"kind":"drag_file_received","session_id":88,"filename":"photo.jpg","path":"/tmp/photo.jpg","bytes":4096}"#
+    #expect(
+        try decoder.decode(MirrorStateEvent.self, from: Data(receivedJSON.utf8))
+            == .dragFileReceived(sessionId: 88, filename: "photo.jpg", path: "/tmp/photo.jpg", bytes: 4096)
+    )
 }

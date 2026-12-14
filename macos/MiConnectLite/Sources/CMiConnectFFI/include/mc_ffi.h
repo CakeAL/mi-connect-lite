@@ -230,8 +230,19 @@ McMirrorHandle *mc_mirror_start_with_audio(
     void *user_data,
     char **out_error_json);
 
-/** Resize the phone viewport associated with an application window. */
+/**
+ * Compute the cross-platform pixel viewport and density for an application window
+ * given its logical canvas size and scale mode (`"tablet"`, `"compact"`, `"high_res"`, `"native"`).
+ * Free the returned JSON string with `mc_string_free`.
+ */
+char *mc_mirror_app_viewport_json(double logical_width, double logical_height, const char *scale_mode);
+
+/** Resize the phone viewport associated with an application window using phone-default density. */
 bool mc_mirror_resize_window(const McMirrorHandle *handle, uint32_t width, uint32_t height);
+
+/** Resize the phone viewport and virtual display density (`0` = phone default) for an application window. */
+bool mc_mirror_resize_window_with_density(
+    const McMirrorHandle *handle, uint32_t width, uint32_t height, uint32_t density);
 
 /** Read recent apps using the same target options as mc_mirror_start. */
 char *mc_mirror_recent_apps(const char *options_json);
@@ -281,6 +292,13 @@ McMirrorHandle *mc_mirror_open_window(
     McMirrorVideoCallback video_cb, McMirrorAudioCallback audio_cb,
     McMirrorStateCallback state_cb, void *user_data, char **out_error_json);
 
+/** Open an app display with an explicit initial pixel viewport and density (`0` = phone default). */
+McMirrorHandle *mc_mirror_open_window_with_config(
+    const McMirrorHandle *parent, const char *package,
+    uint32_t width, uint32_t height, uint32_t density,
+    McMirrorVideoCallback video_cb, McMirrorAudioCallback audio_cb,
+    McMirrorStateCallback state_cb, void *user_data, char **out_error_json);
+
 /**
  * Sends a mouse event (`action`: 0=LeftDown, 1=LeftUp, 2=RightDown, 3=RightUp, 4=DoubleClick, 5=Move, 6..9=Wheel).
  * Returns 0 on success or -1 on invalid handle/action.
@@ -323,6 +341,19 @@ int32_t mc_mirror_send_key(
     int32_t meta,
     bool down,
     const char *text_utf8);
+
+/**
+ * Sends a `duo.screen.ProtoDrag` event (`action`: 0=Start, 1=Enter, 2=Leave, 3=Move, 4=Drop, 5=Cancel, 6=Finish, 7=Shadow, 8=Acceptable, 9=Clean).
+ * `payload_json` may be NULL or a JSON object `{ "files": [{ "path", "name", "size" }], "text": "..." }`.
+ * Returns 0 on success or -1 on invalid handle/action/payload.
+ */
+int32_t mc_mirror_send_drag(
+    McMirrorHandle *handle,
+    uint64_t session_id,
+    int32_t action,
+    int32_t x,
+    int32_t y,
+    const char *payload_json);
 
 /**
  * Sends a `Duo_Screen_Trust` action (`1 = bind`, `2 = unlock`) over the mirror control channel.
