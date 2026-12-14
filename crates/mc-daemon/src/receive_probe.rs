@@ -25,7 +25,7 @@ use mc_core::notification::{
     is_valid_package_name, load_or_init_config, stale_subscribed_packages,
 };
 use mc_discovery::responder::Responder;
-use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
+use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataServer, StreamEvent, generate_transfer_key};
 use mc_identity::account_pair::{AccountPairInitiator, AccountPairResponder};
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_identity::logical_crypto::RecordKey;
@@ -44,7 +44,8 @@ use mc_proto::discovery::ComputerAdvert;
 use mc_proto::express::{AppId, FILE_TRANSFER_SERVICE, ServiceName};
 use mc_proto::express_frame::{
     ByteStreamChunk, ByteStreamReassembler, Frame as ExpressFrame, Handshake as ExpressHandshake,
-    SELECTOR_BYTE_STREAM, SELECTOR_STREAM_SND, StreamRcvBegin, StreamRcvEnd, StreamSend,
+    SELECTOR_BYTE_STREAM, SELECTOR_STREAM_RCV_BEGIN, SELECTOR_STREAM_RCV_END, SELECTOR_STREAM_SND,
+    StreamRcvBegin, StreamRcvEnd, StreamSend,
 };
 use mc_proto::file_send::{
     FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
@@ -80,6 +81,66 @@ enum ServiceKind {
     TrustService,
     CameraP2p,
     DistributedHardware,
+    Synergy,
+}
+
+/// File transfer event emitted by a `pcmanager:synergy` mirror drag-and-drop channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SynergyEvent {
+    /// One Mac -> phone dragged file finished sending and was acknowledged by the phone.
+    FileSent {
+        session_id: u64,
+        filename: String,
+        bytes: u64,
+    },
+    /// One Mac -> phone dragged file failed to transfer.
+    SendFailed {
+        session_id: u64,
+        filename: String,
+        error: String,
+    },
+    /// One Phone -> Mac dragged file finished arriving and was staged to `path`.
+    FileReceived {
+        session_id: u64,
+        filename: String,
+        path: PathBuf,
+        bytes: u64,
+    },
+}
+
+struct PendingSynergyFile {
+    session_id: u64,
+    path: PathBuf,
+    filename: String,
+    file_size: u64,
+    total_count: usize,
+}
+
+enum SynergyOutgoingState {
+    Queued,
+    AwaitingRcvBegin,
+    Streaming(std::sync::mpsc::Receiver<Result<u64, String>>),
+}
+
+struct SynergyOutgoingStream {
+    stream_id: i32,
+    session_id: u64,
+    path: PathBuf,
+    filename: String,
+    file_size: u64,
+    total_count: usize,
+    state: SynergyOutgoingState,
+}
+
+pub(crate) fn format_synergy_tag(session_id: u64, count: usize) -> String {
+    format!("{{\n    \"sessionId\": {session_id},\n    \"count\": {count}\n}}")
+}
+
+pub(crate) fn parse_synergy_session_id(extra: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(extra)
+        .ok()
+        .and_then(|val| val.get("sessionId").and_then(serde_json::Value::as_u64))
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy)]
@@ -1415,6 +1476,10 @@ struct ChannelSocket {
     completed_tasks: usize,
     trust_session: Option<TrustChannelSession>,
     hardware_inbox: std::collections::VecDeque<Vec<u8>>,
+    synergy_next_stream_id: i32,
+    synergy_outgoing: std::collections::VecDeque<SynergyOutgoingStream>,
+    synergy_incoming_meta: HashMap<i32, (u64, String)>,
+    synergy_events: std::collections::VecDeque<SynergyEvent>,
 }
 
 impl ChannelSocket {
@@ -1477,6 +1542,25 @@ impl ChannelSocket {
                             result: 1,
                         };
                         self.send_express_frame(peer, now, &end.encode())?;
+                        if self.service_kind == ServiceKind::Synergy {
+                            let (session_id, filename) = self
+                                .synergy_incoming_meta
+                                .remove(&stream_id)
+                                .unwrap_or_else(|| {
+                                    let fallback = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("drag-file")
+                                        .to_owned();
+                                    (0, fallback)
+                                });
+                            self.synergy_events.push_back(SynergyEvent::FileReceived {
+                                session_id,
+                                filename,
+                                path: path.clone(),
+                                bytes,
+                            });
+                        }
                         self.received_files.push(ReceivedFile {
                             stream_id,
                             path,
@@ -1486,6 +1570,9 @@ impl ChannelSocket {
                     }
                     StreamEvent::Failed { stream_id, error } => {
                         eprintln!("<- express stream {stream_id} failed: {error}");
+                        if self.service_kind == ServiceKind::Synergy {
+                            self.synergy_incoming_meta.remove(&stream_id);
+                        }
                         if let Some(cb) = on_event {
                             cb(crate::NativeEvent::FileReceiveFailed { stream_id, error });
                         }
@@ -1496,6 +1583,9 @@ impl ChannelSocket {
                         self.send_express_frame(peer, now, &end.encode())?;
                     }
                 }
+            }
+            if self.service_kind == ServiceKind::Synergy {
+                activity |= self.poll_synergy_outgoing(peer, now)?;
             }
             // Flush KCP timers/retransmissions on every tick.
             send(&self.socket, peer, self.endpoint.flush_datagrams(now)?)?;
@@ -1578,7 +1668,9 @@ impl ChannelSocket {
             )?;
             println!("-> channel negotiation response ({} bytes)", reply.len());
 
-            if self.receive_files && self.service_kind == ServiceKind::FileTransfer {
+            if (self.receive_files && self.service_kind == ServiceKind::FileTransfer)
+                || self.service_kind == ServiceKind::Synergy
+            {
                 // Give the peer's callback thread a brief window to install SetSocketPacket
                 // before sending the first encrypted 81 04 Express handshake.
                 self.pending_handshake_at = Some(Instant::now() + Duration::from_millis(60));
@@ -1849,12 +1941,25 @@ impl ChannelSocket {
                         self.send_express_frame(peer, now, &end.encode())?;
                         return Ok(());
                     }
+                    if self.service_kind == ServiceKind::Synergy {
+                        let session_id = parse_synergy_session_id(&send.extra);
+                        self.synergy_incoming_meta
+                            .insert(send.stream_id, (session_id, filename.to_owned()));
+                    }
                     let begin = StreamRcvBegin {
                         stream_id: send.stream_id,
                         mode: 2,
                     };
                     self.send_express_frame(peer, now, &begin.encode())?;
                 }
+            }
+            SELECTOR_STREAM_RCV_BEGIN if self.service_kind == ServiceKind::Synergy => {
+                let begin = StreamRcvBegin::decode(frame)?;
+                self.handle_synergy_rcv_begin(begin);
+            }
+            SELECTOR_STREAM_RCV_END if self.service_kind == ServiceKind::Synergy => {
+                let end = StreamRcvEnd::decode(frame)?;
+                self.handle_synergy_rcv_end(end);
             }
             other => {
                 println!(
@@ -1864,6 +1969,158 @@ impl ChannelSocket {
             }
         }
         Ok(())
+    }
+
+    fn poll_synergy_outgoing(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut activity = false;
+        let mut failed_idx = None;
+        for (idx, item) in self.synergy_outgoing.iter_mut().enumerate() {
+            if let SynergyOutgoingState::Streaming(rx) = &item.state
+                && let Ok(Err(error)) = rx.try_recv()
+            {
+                failed_idx = Some((idx, error));
+                break;
+            }
+        }
+        if let Some((idx, error)) = failed_idx
+            && let Some(item) = self.synergy_outgoing.remove(idx)
+        {
+            self.synergy_events.push_back(SynergyEvent::SendFailed {
+                session_id: item.session_id,
+                filename: item.filename,
+                error,
+            });
+            activity = true;
+        }
+
+        let has_in_flight = self
+            .synergy_outgoing
+            .iter()
+            .any(|item| !matches!(item.state, SynergyOutgoingState::Queued));
+        let peers_ready = self
+            .express_server
+            .as_ref()
+            .is_some_and(|server| server.connected_peer_count() > 0);
+        if !has_in_flight
+            && peers_ready
+            && let Some(next) = self
+                .synergy_outgoing
+                .iter_mut()
+                .find(|item| matches!(item.state, SynergyOutgoingState::Queued))
+        {
+            let tag = format_synergy_tag(next.session_id, next.total_count);
+            let content_length = i64::try_from(next.file_size).unwrap_or(i64::MAX);
+            let snd = StreamSend {
+                reserved: 0,
+                stream_id: next.stream_id,
+                content_length,
+                filename: next.filename.clone(),
+                mime_type: "application/octet-stream".to_owned(),
+                extra: tag,
+            };
+            let encoded = snd.encode();
+            let stream_id = next.stream_id;
+            let filename = next.filename.clone();
+            let file_size = next.file_size;
+            next.state = SynergyOutgoingState::AwaitingRcvBegin;
+            self.send_express_frame(peer, now, &encoded)?;
+            println!("-> synergy express stream {stream_id} ({filename:?}, {file_size} bytes)");
+            activity = true;
+        }
+        Ok(activity)
+    }
+
+    fn handle_synergy_rcv_begin(&mut self, begin: StreamRcvBegin) {
+        let Some(pos) = self
+            .synergy_outgoing
+            .iter()
+            .position(|item| item.stream_id == begin.stream_id)
+        else {
+            return;
+        };
+        if begin.mode <= 0 {
+            if let Some(item) = self.synergy_outgoing.remove(pos) {
+                self.synergy_events.push_back(SynergyEvent::SendFailed {
+                    session_id: item.session_id,
+                    filename: item.filename,
+                    error: format!("phone rejected synergy stream (mode={})", begin.mode),
+                });
+            }
+            return;
+        }
+        let Some(sender) = self
+            .express_server
+            .as_ref()
+            .map(ExpressDataServer::sender_handle)
+        else {
+            return;
+        };
+        let Some(item) = self.synergy_outgoing.get_mut(pos) else {
+            return;
+        };
+        if !matches!(item.state, SynergyOutgoingState::AwaitingRcvBegin) {
+            return;
+        }
+        let stream_id = item.stream_id;
+        let path = item.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        item.state = SynergyOutgoingState::Streaming(rx);
+        let _ = std::thread::Builder::new()
+            .name(format!("mcl-synergy-send-{stream_id}"))
+            .spawn(move || {
+                let res = sender
+                    .send_file(stream_id, &path, DEFAULT_CHUNK_SIZE)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(res);
+            });
+    }
+
+    fn handle_synergy_rcv_end(&mut self, end: StreamRcvEnd) {
+        let Some(pos) = self
+            .synergy_outgoing
+            .iter()
+            .position(|item| item.stream_id == end.stream_id)
+        else {
+            return;
+        };
+        let Some(item) = self.synergy_outgoing.remove(pos) else {
+            return;
+        };
+        if end.result == 1 {
+            println!(
+                "-> synergy express stream {} completed ({:?}, {} bytes)",
+                item.stream_id, item.filename, item.file_size
+            );
+            self.synergy_events.push_back(SynergyEvent::FileSent {
+                session_id: item.session_id,
+                filename: item.filename,
+                bytes: item.file_size,
+            });
+        } else {
+            self.synergy_events.push_back(SynergyEvent::SendFailed {
+                session_id: item.session_id,
+                filename: item.filename,
+                error: format!("phone finished synergy stream with result={}", end.result),
+            });
+        }
+    }
+
+    fn enqueue_synergy_file(&mut self, file: PendingSynergyFile) {
+        let stream_id = self.synergy_next_stream_id.max(1);
+        self.synergy_next_stream_id = stream_id.saturating_add(1);
+        self.synergy_outgoing.push_back(SynergyOutgoingStream {
+            stream_id,
+            session_id: file.session_id,
+            path: file.path,
+            filename: file.filename,
+            file_size: file.file_size,
+            total_count: file.total_count,
+            state: SynergyOutgoingState::Queued,
+        });
     }
 
     fn handle_file_protocol(
@@ -3133,7 +3390,8 @@ impl Link {
                             }
                             ServiceKind::TrustService
                             | ServiceKind::CameraP2p
-                            | ServiceKind::DistributedHardware => {}
+                            | ServiceKind::DistributedHardware
+                            | ServiceKind::Synergy => {}
                         }
                     }
                 }
@@ -3150,6 +3408,8 @@ pub(crate) struct MirrorPrimaryBridge {
     started: Instant,
     local_name: String,
     pending_messages: Vec<Message>,
+    drag_staging_dir: PathBuf,
+    pending_drag_sends: std::collections::VecDeque<PendingSynergyFile>,
 }
 
 impl MirrorPrimaryBridge {
@@ -3182,6 +3442,7 @@ impl MirrorPrimaryBridge {
         let mut trust_state = TrustRuntimeState::new(identity.to_text(), user_id);
         trust_state.rsa_pub_pkcs1 = rsa_pub_pkcs1;
         trust_state.touch_id_available = touch_id_available;
+        let drag_staging_dir = std::env::temp_dir().join("mi-connect-lite-drag");
         Ok(Self {
             socket,
             session,
@@ -3189,6 +3450,8 @@ impl MirrorPrimaryBridge {
             started,
             local_name,
             pending_messages,
+            drag_staging_dir,
+            pending_drag_sends: std::collections::VecDeque::new(),
         })
     }
 
@@ -3219,7 +3482,7 @@ impl MirrorPrimaryBridge {
                 &message,
                 &self.local_name,
                 OfferMode::ConfirmLink,
-                Path::new(""),
+                &self.drag_staging_dir,
                 false,
                 identity_bundle,
                 &self.trust_state,
@@ -3243,7 +3506,7 @@ impl MirrorPrimaryBridge {
                             &message,
                             &self.local_name,
                             OfferMode::ConfirmLink,
-                            Path::new(""),
+                            &self.drag_staging_dir,
                             false,
                             identity_bundle,
                             &self.trust_state,
@@ -3259,11 +3522,85 @@ impl MirrorPrimaryBridge {
             }
         }
 
+        if !self.pending_drag_sends.is_empty()
+            && let Some(ch) = self.session.channel_sockets.iter_mut().rev().find(|ch| {
+                ch.service_kind == ServiceKind::Synergy
+                    && ch.negotiated
+                    && ch
+                        .express_server
+                        .as_ref()
+                        .is_some_and(|server| server.connected_peer_count() > 0)
+            })
+        {
+            while let Some(file) = self.pending_drag_sends.pop_front() {
+                ch.enqueue_synergy_file(file);
+            }
+        }
+
         let _ = self.session.flush(&self.socket, self.started);
         let _ =
             self.session
                 .poll_channel_socket(now, &mut self.trust_state, clipboard, Some(on_event));
         Ok(())
+    }
+
+    pub(crate) fn enqueue_drag_files(
+        &mut self,
+        session_id: u64,
+        paths: &[PathBuf],
+    ) -> Result<usize, String> {
+        let mut prepared = Vec::with_capacity(paths.len());
+        for path in paths {
+            let meta = std::fs::metadata(path)
+                .map_err(|err| format!("无法读取拖入文件 {}: {err}", path.display()))?;
+            if !meta.is_file() {
+                continue;
+            }
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| format!("无效文件名: {}", path.display()))?
+                .to_owned();
+            prepared.push((path.clone(), filename, meta.len()));
+        }
+        let total_count = prepared.len();
+        if total_count == 0 {
+            return Err("没有可发送的常规文件".to_owned());
+        }
+        for (path, filename, file_size) in prepared {
+            self.pending_drag_sends.push_back(PendingSynergyFile {
+                session_id,
+                path,
+                filename,
+                file_size,
+                total_count,
+            });
+        }
+        Ok(total_count)
+    }
+
+    pub(crate) fn cancel_drag_session(&mut self, session_id: u64) {
+        self.pending_drag_sends
+            .retain(|item| item.session_id != session_id);
+        for ch in &mut self.session.channel_sockets {
+            if ch.service_kind == ServiceKind::Synergy {
+                ch.synergy_outgoing.retain(|item| {
+                    item.session_id != session_id
+                        || !matches!(item.state, SynergyOutgoingState::Queued)
+                });
+            }
+        }
+    }
+
+    pub(crate) fn drain_synergy_events(&mut self) -> Vec<SynergyEvent> {
+        let mut out = Vec::new();
+        for ch in &mut self.session.channel_sockets {
+            if ch.service_kind == ServiceKind::Synergy {
+                out.extend(ch.synergy_events.drain(..));
+            }
+        }
+        out
     }
 
     pub(crate) fn drain_hardware_payloads(&mut self) -> Vec<Vec<u8>> {
@@ -3460,6 +3797,10 @@ fn open_channel_socket(
         completed_tasks: 0,
         trust_session,
         hardware_inbox: std::collections::VecDeque::new(),
+        synergy_next_stream_id: 1,
+        synergy_outgoing: std::collections::VecDeque::new(),
+        synergy_incoming_meta: HashMap::new(),
+        synergy_events: std::collections::VecDeque::new(),
     };
     Ok((channel, packet))
 }
@@ -3504,6 +3845,9 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
     }
     if raw == "com.milink.service:distributedHardware" {
         return Some(ServiceKind::DistributedHardware);
+    }
+    if raw == mc_mirror::wire::SERVICE_PC_SYNERGY {
+        return Some(ServiceKind::Synergy);
     }
     if ServiceName::parse(raw).is_some_and(|name| {
         matches!(name.app(), AppId::HyperConnect | AppId::MiShareConnectivity)

@@ -195,7 +195,6 @@ fn encode_i32(enc: &mut Encoder, field: u32, value: i32) {
     enc.varint(field, i64::from(value) as u64);
 }
 
-#[cfg(test)]
 #[must_use]
 fn varint_i32(fields: &[DecodedField], number: u32) -> Option<i32> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -285,9 +284,24 @@ impl RequestAppScreen {
         }
     }
 
-    /// Open a parallel app display or resize the phone-assigned display.
+    /// Open a parallel app display or resize the phone-assigned display using phone-default density.
     #[must_use]
     pub fn application(package: &str, screen: Option<u32>, width: u32, height: u32) -> Self {
+        Self::application_with_density(package, screen, width, height, 0)
+    }
+
+    /// Open a parallel app display or resize the phone-assigned display with an explicit density hint.
+    ///
+    /// Sets both `screen_density` (field 8) and `screen_density_pad` (field 11) so phone and pad
+    /// code paths on `HyperOS` receive the same density (`0` keeps the phone's native density).
+    #[must_use]
+    pub fn application_with_density(
+        package: &str,
+        screen: Option<u32>,
+        width: u32,
+        height: u32,
+        density: u32,
+    ) -> Self {
         Self {
             window_type: if width > height {
                 WindowType::ParallelScreen
@@ -307,7 +321,8 @@ impl RequestAppScreen {
             package_name: package.to_owned(),
             screen_id: screen.unwrap_or_default(),
             screen_from: if screen.is_some() { 0 } else { 19 },
-            screen_density: 0,
+            screen_density: density,
+            screen_density_pad: density,
             ..Self::main_screen(width, height)
         }
     }
@@ -1263,9 +1278,337 @@ fn decode_trust_auth_event(bytes: &[u8]) -> Result<TrustAuthEvent, PbError> {
     })
 }
 
+/// Action kind carried by `duo.screen.ProtoDrag` (wire message [`MSG_DRAG`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum DragAction {
+    /// Start a drag session (`START = 0`).
+    #[default]
+    Start = 0,
+    /// Pointer entered the mirror viewport (`ENTER = 1`).
+    Enter = 1,
+    /// Pointer left the mirror viewport (`LEAVE = 2`).
+    Leave = 2,
+    /// Pointer moved within the mirror viewport (`MOVE = 3`).
+    Move = 3,
+    /// Payload dropped at `(x, y)` (`DROP = 4`).
+    Drop = 4,
+    /// Drag cancelled (`CANCEL = 5`).
+    Cancel = 5,
+    /// Drag completed cleanly (`FINISH = 6`).
+    Finish = 6,
+    /// Drag preview shadow bitmap update (`SHADOW = 7`).
+    Shadow = 7,
+    /// Drop-target acceptability update (`ACCEPTABLE = 8`).
+    Acceptable = 8,
+    /// Clean up stale drag state (`CLEAN = 9`).
+    Clean = 9,
+}
+
+impl DragAction {
+    /// Converts a wire enum number into [`DragAction`].
+    #[must_use]
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Start),
+            1 => Some(Self::Enter),
+            2 => Some(Self::Leave),
+            3 => Some(Self::Move),
+            4 => Some(Self::Drop),
+            5 => Some(Self::Cancel),
+            6 => Some(Self::Finish),
+            7 => Some(Self::Shadow),
+            8 => Some(Self::Acceptable),
+            9 => Some(Self::Clean),
+            _ => None,
+        }
+    }
+}
+
+/// Payload format carried by `duo.screen.ProtoClipData.Data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ClipDataFormat {
+    /// Plain UTF-8 text (`TEXT = 0`).
+    #[default]
+    Text = 0,
+    /// Encoded bitmap/image bytes (`BITMAP = 1`).
+    Bitmap = 1,
+    /// Rich text format (`RTF = 2`).
+    Rtf = 2,
+}
+
+impl ClipDataFormat {
+    /// Converts a wire enum number into [`ClipDataFormat`].
+    #[must_use]
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Text),
+            1 => Some(Self::Bitmap),
+            2 => Some(Self::Rtf),
+            _ => None,
+        }
+    }
+}
+
+/// One file descriptor inside `duo.screen.ProtoClipData` (`field 2`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtoClipDataFile {
+    /// File URL (`file:///...` or remote URI, field 1).
+    pub url: String,
+    /// File basename (`lastPathComponent`, field 2).
+    pub name: String,
+    /// File size in bytes (field 3).
+    pub size: u64,
+    /// Optional thumbnail/icon bytes (field 4).
+    pub icon: Vec<u8>,
+}
+
+impl ProtoClipDataFile {
+    /// Serializes to protobuf bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        if !self.url.is_empty() {
+            enc.text(1, &self.url);
+        }
+        if !self.name.is_empty() {
+            enc.text(2, &self.name);
+        }
+        if self.size != 0 {
+            enc.varint(3, self.size);
+        }
+        if !self.icon.is_empty() {
+            enc.bytes(4, &self.icon);
+        }
+        enc.into_vec()
+    }
+
+    /// Decodes from protobuf bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
+        let fields = decode_pb_lenient(bytes)?;
+        Ok(Self {
+            url: pb::text(&fields, 1).unwrap_or_default(),
+            name: pb::text(&fields, 2).unwrap_or_default(),
+            size: pb::varint(&fields, 3).unwrap_or(0),
+            icon: pb::bytes(&fields, 4).unwrap_or_default().to_vec(),
+        })
+    }
+}
+
+/// One inline data item inside `duo.screen.ProtoClipData` (`field 3`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtoClipDataItem {
+    /// Content format (field 1).
+    pub format: ClipDataFormat,
+    /// Raw payload bytes (field 2).
+    pub content: Vec<u8>,
+    /// Optional source URL (field 3).
+    pub url: String,
+    /// Declared content size in bytes (field 4).
+    pub size: u32,
+    /// Optional text subtype/MIME hint (field 5).
+    pub text_type: String,
+}
+
+impl ProtoClipDataItem {
+    /// Serializes to protobuf bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        if self.format as u32 != 0 {
+            enc.varint(1, u64::from(self.format as u32));
+        }
+        if !self.content.is_empty() {
+            enc.bytes(2, &self.content);
+        }
+        if !self.url.is_empty() {
+            enc.text(3, &self.url);
+        }
+        if self.size != 0 {
+            enc.varint(4, u64::from(self.size));
+        }
+        if !self.text_type.is_empty() {
+            enc.text(5, &self.text_type);
+        }
+        enc.into_vec()
+    }
+
+    /// Decodes from protobuf bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
+        let fields = decode_pb_lenient(bytes)?;
+        let format = varint_u32(&fields, 1)
+            .and_then(ClipDataFormat::from_u32)
+            .unwrap_or_default();
+        Ok(Self {
+            format,
+            content: pb::bytes(&fields, 2).unwrap_or_default().to_vec(),
+            url: pb::text(&fields, 3).unwrap_or_default(),
+            size: varint_u32(&fields, 4).unwrap_or(0),
+            text_type: pb::text(&fields, 5).unwrap_or_default(),
+        })
+    }
+}
+
+/// `duo.screen.ProtoClipData` container carried by `ProtoDrag` and `ProtoClipboard`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtoClipData {
+    /// File list (`f`, field 2).
+    pub files: Vec<ProtoClipDataFile>,
+    /// Inline data items (`d`, field 3).
+    pub items: Vec<ProtoClipDataItem>,
+}
+
+impl ProtoClipData {
+    /// Serializes to protobuf bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        for file in &self.files {
+            enc.bytes(2, &file.encode());
+        }
+        for item in &self.items {
+            enc.bytes(3, &item.encode());
+        }
+        enc.into_vec()
+    }
+
+    /// Decodes from protobuf bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
+        let fields = decode_pb_lenient(bytes)?;
+        let mut files = Vec::new();
+        let mut items = Vec::new();
+        for field in &fields {
+            if let Field::Bytes(raw) = &field.value {
+                match field.number {
+                    2 => files.push(ProtoClipDataFile::decode(raw)?),
+                    3 => items.push(ProtoClipDataItem::decode(raw)?),
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self { files, items })
+    }
+}
+
+/// `duo.screen.ProtoDrag` (wire message type [`MSG_DRAG`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtoDrag {
+    /// Drag session identifier (field 1).
+    pub session_id: u64,
+    /// Drag lifecycle action (field 2).
+    pub action: DragAction,
+    /// Target virtual display ID (field 3).
+    pub screen_id: u32,
+    /// Phone display X pixel coordinate (field 4).
+    pub x: i32,
+    /// Phone display Y pixel coordinate (field 5).
+    pub y: i32,
+    /// Optional dragged files/text descriptor (field 6).
+    pub data: Option<ProtoClipData>,
+    /// Optional drag shadow PNG/bitmap bytes (field 7).
+    pub shadow: Vec<u8>,
+    /// Whether the remote target can accept the drop (field 8).
+    pub acceptable: bool,
+}
+
+impl ProtoDrag {
+    /// Serializes to protobuf bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        if self.session_id != 0 {
+            enc.varint(1, self.session_id);
+        }
+        if self.action as u32 != 0 {
+            enc.varint(2, u64::from(self.action as u32));
+        }
+        if self.screen_id != 0 {
+            enc.varint(3, u64::from(self.screen_id));
+        }
+        if self.x != 0 {
+            encode_i32(&mut enc, 4, self.x);
+        }
+        if self.y != 0 {
+            encode_i32(&mut enc, 5, self.y);
+        }
+        if let Some(data) = &self.data {
+            enc.bytes(6, &data.encode());
+        }
+        if !self.shadow.is_empty() {
+            enc.bytes(7, &self.shadow);
+        }
+        if self.acceptable {
+            enc.varint(8, 1);
+        }
+        enc.into_vec()
+    }
+
+    /// Decodes from protobuf bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
+        let fields = decode_pb_lenient(bytes)?;
+        let action = varint_u32(&fields, 2)
+            .and_then(DragAction::from_u32)
+            .unwrap_or(DragAction::Start);
+        let data = pb::bytes(&fields, 6)
+            .map(ProtoClipData::decode)
+            .transpose()?;
+        Ok(Self {
+            session_id: pb::varint(&fields, 1).unwrap_or(0),
+            action,
+            screen_id: varint_u32(&fields, 3).unwrap_or(0),
+            x: varint_i32(&fields, 4).unwrap_or(0),
+            y: varint_i32(&fields, 5).unwrap_or(0),
+            data,
+            shadow: pb::bytes(&fields, 7).unwrap_or_default().to_vec(),
+            acceptable: pb::boolean(&fields, 8).unwrap_or(false),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proto_drag_and_clip_data_round_trip() {
+        let msg = ProtoDrag {
+            session_id: 987_654,
+            action: DragAction::Drop,
+            screen_id: 2,
+            x: 540,
+            y: 1920,
+            data: Some(ProtoClipData {
+                files: vec![ProtoClipDataFile {
+                    url: "file:///Users/demo/photo.png".to_owned(),
+                    name: "photo.png".to_owned(),
+                    size: 4096,
+                    icon: vec![0x89, 0x50, 0x4E, 0x47],
+                }],
+                items: vec![ProtoClipDataItem {
+                    format: ClipDataFormat::Text,
+                    content: b"hello".to_vec(),
+                    url: String::new(),
+                    size: 5,
+                    text_type: "text/plain".to_owned(),
+                }],
+            }),
+            shadow: vec![1, 2, 3],
+            acceptable: true,
+        };
+        let encoded = msg.encode();
+        let decoded = ProtoDrag::decode(&encoded).expect("decode ProtoDrag");
+        assert_eq!(decoded, msg);
+
+        let start = ProtoDrag {
+            session_id: 1,
+            action: DragAction::Start,
+            screen_id: 1,
+            ..ProtoDrag::default()
+        };
+        let decoded_start = ProtoDrag::decode(&start.encode()).expect("decode start");
+        assert_eq!(decoded_start, start);
+    }
 
     #[test]
     fn envelope_round_trips() {
@@ -1500,6 +1843,19 @@ mod app_tests {
         assert_eq!(pb::varint(&fields, 2), Some(0));
         assert_eq!(pb::varint(&fields, 3), Some(1));
         assert_eq!(pb::varint(&fields, 7), Some(7));
+        assert_eq!(pb::varint(&fields, 8), Some(0));
+        assert_eq!(pb::varint(&fields, 11), Some(0));
         assert_eq!(pb::text(&fields, 4).unwrap(), "com.test.app");
+
+        let tablet =
+            RequestAppScreen::application_with_density("com.test.app", None, 1920, 1280, 280)
+                .encode();
+        let tablet_fields = pb::decode(&tablet).unwrap();
+        assert_eq!(pb::varint(&tablet_fields, 1), Some(1));
+        assert_eq!(pb::varint(&tablet_fields, 3), Some(0));
+        assert_eq!(pb::varint(&tablet_fields, 5), Some(1920));
+        assert_eq!(pb::varint(&tablet_fields, 6), Some(1280));
+        assert_eq!(pb::varint(&tablet_fields, 8), Some(280));
+        assert_eq!(pb::varint(&tablet_fields, 11), Some(280));
     }
 }

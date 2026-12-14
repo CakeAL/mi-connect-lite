@@ -120,9 +120,32 @@ struct ServerState {
     streams: HashMap<i32, ActiveStream>,
     pending: HashMap<i32, Vec<OwnedStreamlet>>,
     events_tx: mpsc::Sender<StreamEvent>,
+    writers: Vec<(u64, Arc<Mutex<TcpStream>>)>,
+    next_writer_id: u64,
+    next_send_index: usize,
 }
 
 impl ServerState {
+    fn register_writer(&mut self, stream: TcpStream) -> u64 {
+        let id = self.next_writer_id;
+        self.next_writer_id = self.next_writer_id.wrapping_add(1);
+        self.writers.push((id, Arc::new(Mutex::new(stream))));
+        id
+    }
+
+    fn unregister_writer(&mut self, id: u64) {
+        self.writers.retain(|(wid, _)| *wid != id);
+    }
+
+    fn snapshot_writers(&self) -> Vec<Arc<Mutex<TcpStream>>> {
+        self.writers.iter().map(|(_, s)| Arc::clone(s)).collect()
+    }
+
+    fn next_writer_index(&mut self, len: usize) -> usize {
+        let idx = self.next_send_index % len;
+        self.next_send_index = self.next_send_index.wrapping_add(1);
+        idx
+    }
     fn register_stream(
         &mut self,
         stream_id: i32,
@@ -251,6 +274,9 @@ impl ExpressDataServer {
             streams: HashMap::new(),
             pending: HashMap::new(),
             events_tx,
+            writers: Vec::new(),
+            next_writer_id: 1,
+            next_send_index: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -303,6 +329,130 @@ impl ExpressDataServer {
     pub fn recv_event_timeout(&self, timeout: Duration) -> Option<StreamEvent> {
         self.events_rx.recv_timeout(timeout).ok()
     }
+
+    /// Number of peer TCP data sockets currently connected to this server.
+    #[must_use]
+    pub fn connected_peer_count(&self) -> usize {
+        self.state.lock().map_or(0, |g| g.writers.len())
+    }
+
+    /// Creates a cloneable handle that can stream files to connected peers from a background thread.
+    #[must_use]
+    pub fn sender_handle(&self) -> ExpressServerSender {
+        ExpressServerSender {
+            key: self.key.clone(),
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Streams `reader` to the connected peer over accepted TCP sockets as encrypted `TlvStreamlet` records.
+    pub fn send_stream(
+        &self,
+        stream_id: i32,
+        reader: &mut impl Read,
+        chunk_size: usize,
+    ) -> Result<u64, LiveError> {
+        self.sender_handle()
+            .send_stream(stream_id, reader, chunk_size)
+    }
+
+    /// Streams `path` to the connected peer over accepted TCP sockets.
+    pub fn send_file(
+        &self,
+        stream_id: i32,
+        path: &Path,
+        chunk_size: usize,
+    ) -> Result<u64, LiveError> {
+        self.sender_handle().send_file(stream_id, path, chunk_size)
+    }
+}
+
+/// Cloneable sender handle for [`ExpressDataServer`] supporting bidirectional server-to-client transfers.
+#[derive(Clone)]
+pub struct ExpressServerSender {
+    key: Vec<u8>,
+    state: Arc<Mutex<ServerState>>,
+}
+
+impl ExpressServerSender {
+    /// Streams `path` to the connected peer over accepted TCP sockets.
+    pub fn send_file(
+        &self,
+        stream_id: i32,
+        path: &Path,
+        chunk_size: usize,
+    ) -> Result<u64, LiveError> {
+        let mut file = File::open(path)?;
+        self.send_stream(stream_id, &mut file, chunk_size)
+    }
+
+    /// Streams `reader` to the connected peer over accepted TCP sockets as encrypted `TlvStreamlet` records.
+    pub fn send_stream(
+        &self,
+        stream_id: i32,
+        reader: &mut impl Read,
+        chunk_size: usize,
+    ) -> Result<u64, LiveError> {
+        let writers = self
+            .state
+            .lock()
+            .map_err(|_| LiveError::State("server state lock poisoned"))?
+            .snapshot_writers();
+        if writers.is_empty() {
+            return Err(LiveError::State("no connected express data sockets"));
+        }
+        let encoder = PayloadEncoder::new(&self.key)?;
+        let chunk_len = chunk_size.clamp(1024, MAX_CHUNK_SIZE);
+        let mut buffer = vec![0_u8; chunk_len];
+        let mut offset: u64 = 0;
+        let mut touched = vec![false; writers.len()];
+
+        let write_one = |record: &[u8], touched: &mut [bool]| -> Result<(), LiveError> {
+            let idx = self
+                .state
+                .lock()
+                .map_err(|_| LiveError::State("server state lock poisoned"))?
+                .next_writer_index(writers.len());
+            let mut sock = writers[idx]
+                .lock()
+                .map_err(|_| LiveError::State("express socket lock poisoned"))?;
+            sock.write_all(record)?;
+            touched[idx] = true;
+            Ok(())
+        };
+
+        loop {
+            let read = read_full_chunk(reader, &mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let status = i32::try_from(read).map_err(|_| LiveError::State("chunk exceeds i32"))?;
+            let signed_offset =
+                i64::try_from(offset).map_err(|_| LiveError::State("offset exceeds i64"))?;
+            let frame = encode_streamlet_payload(stream_id, signed_offset, status, &buffer[..read]);
+            let record = encoder.encode_record(&frame)?;
+            write_one(&record, &mut touched)?;
+            offset = offset
+                .checked_add(read as u64)
+                .ok_or(LiveError::State("stream size overflow"))?;
+        }
+
+        let signed_end =
+            i64::try_from(offset).map_err(|_| LiveError::State("final offset exceeds i64"))?;
+        let eof_frame = encode_streamlet_payload(stream_id, signed_end, 0, &[]);
+        let eof_record = encoder.encode_record(&eof_frame)?;
+        write_one(&eof_record, &mut touched)?;
+
+        for (idx, used) in touched.into_iter().enumerate() {
+            if used {
+                let mut sock = writers[idx]
+                    .lock()
+                    .map_err(|_| LiveError::State("express socket lock poisoned"))?;
+                sock.flush()?;
+            }
+        }
+        Ok(offset)
+    }
 }
 
 impl Drop for ExpressDataServer {
@@ -352,7 +502,15 @@ fn connection_worker(
     stop: &Arc<AtomicBool>,
 ) {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    let writer_id = stream.try_clone().ok().and_then(|writer| {
+        state
+            .lock()
+            .ok()
+            .map(|mut guard| guard.register_writer(writer))
+    });
     let mut reader = RecordReader::new(stream);
     while !stop.load(Ordering::Relaxed) {
         let record = match reader.next_record() {
@@ -409,6 +567,11 @@ fn connection_worker(
         if let Ok(mut guard) = state.lock() {
             guard.accept_streamlet(&streamlet);
         }
+    }
+    if let Some(id) = writer_id
+        && let Ok(mut guard) = state.lock()
+    {
+        guard.unregister_writer(id);
     }
 }
 
@@ -718,6 +881,62 @@ mod tests {
         ));
 
         client.close();
+        drop(server);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn server_sends_stream_over_accepted_tcp_socket_to_client() {
+        let dir = temp_dir("server-send");
+        let key = generate_transfer_key().unwrap();
+        let server = ExpressDataServer::start("127.0.0.1:0", &key, dir.clone()).unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{}", server.port()).parse().unwrap();
+
+        let client = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for _ in 0..100 {
+            if server.connected_peer_count() >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.connected_peer_count(), 1);
+
+        let payload: Vec<u8> = (0..(96 * 1024))
+            .map(|i| u8::try_from((i * 17 + 3) % 251).unwrap())
+            .collect();
+        let sender = server.sender_handle();
+        let payload_copy = payload.clone();
+        let send_thread = thread::spawn(move || {
+            sender
+                .send_stream(7, &mut payload_copy.as_slice(), 16 * 1024)
+                .unwrap()
+        });
+
+        let decoder = PayloadDecoder::new(&key).unwrap();
+        let mut reader = RecordReader::new(client);
+        let mut assembled = vec![0_u8; payload.len()];
+        let mut eof_offset = None;
+        while let Some(record) = reader.next_record().unwrap() {
+            let plaintext = decoder.decode(&record.payload).unwrap();
+            let streamlet = Streamlet::decode_plaintext(&plaintext).unwrap().unwrap();
+            assert_eq!(streamlet.id, 7);
+            if streamlet.status == 0 {
+                eof_offset = Some(streamlet.offset);
+                break;
+            }
+            let start = usize::try_from(streamlet.offset).unwrap();
+            let end = start + streamlet.bytes.len();
+            assembled[start..end].copy_from_slice(streamlet.bytes);
+        }
+
+        let sent = send_thread.join().unwrap();
+        assert_eq!(sent, payload.len() as u64);
+        assert_eq!(eof_offset, Some(payload.len() as u64));
+        assert_eq!(assembled, payload);
+
         drop(server);
         fs::remove_dir_all(dir).unwrap();
     }

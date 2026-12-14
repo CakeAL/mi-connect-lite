@@ -966,6 +966,20 @@ fn map_command_type(command_type: i32) -> Option<mc_mirror::wire::CommandType> {
     }
 }
 
+fn map_drag_action(action: i32) -> Option<mc_mirror::wire::DragAction> {
+    u32::try_from(action)
+        .ok()
+        .and_then(mc_mirror::wire::DragAction::from_u32)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MirrorDragPayloadDto {
+    #[serde(default)]
+    files: Vec<mc_daemon::native_mirror::DragFileEntry>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
 fn wrap_ok(value: &Value) -> String {
     json!({ "ok": value }).to_string()
 }
@@ -999,14 +1013,14 @@ mod capi {
     use std::sync::atomic::Ordering;
 
     use super::{
-        McMirrorHandle, McServiceHandle, MirrorController, MirrorInputCommand,
-        account_logout_value, account_status_value, cert_enroll_value, discover_peers_value,
-        map_command_type, map_mouse_action, map_touch_action, notification_config_path_value,
-        nudge_service_socket, parse_mirror_options, probe_peer_value, qr_login_poll_value,
-        qr_login_start_value, run_json, send_files_value, service_connect_clipboard_value,
-        service_poll_events_value, service_push_clipboard_text_value, service_status_value,
-        service_submit_trust_response, service_update_trust_capability, start_service_inner,
-        stop_outbound_clipboard, wrap_err,
+        McMirrorHandle, McServiceHandle, MirrorController, MirrorDragPayloadDto,
+        MirrorInputCommand, account_logout_value, account_status_value, cert_enroll_value,
+        discover_peers_value, map_command_type, map_drag_action, map_mouse_action,
+        map_touch_action, notification_config_path_value, nudge_service_socket,
+        parse_mirror_options, probe_peer_value, qr_login_poll_value, qr_login_start_value,
+        run_json, send_files_value, service_connect_clipboard_value, service_poll_events_value,
+        service_push_clipboard_text_value, service_status_value, service_submit_trust_response,
+        service_update_trust_capability, start_service_inner, stop_outbound_clipboard, wrap_err,
     };
 
     /// Callback receiving Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access units.
@@ -1489,7 +1503,37 @@ mod capi {
         }
     }
 
-    /// Requests a new viewport on an application display.
+    /// Computes the cross-platform virtual display viewport and density for an application window.
+    ///
+    /// Returns a JSON envelope `{"ok":{"width":...,"height":...,"density":...,"scale":"..."}}`.
+    /// Free the returned string with [`mc_string_free`].
+    ///
+    /// # Safety
+    /// `scale_mode` may be null (defaults to `"tablet"`) or a valid UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_app_viewport_json(
+        logical_width: f64,
+        logical_height: f64,
+        scale_mode: *const c_char,
+    ) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let scale = if scale_mode.is_null() {
+                mc_core::mirror::AppDisplayScale::default()
+            } else {
+                let raw = unsafe { read_c_str(scale_mode, "scale_mode") }?;
+                mc_core::mirror::AppDisplayScale::parse(raw)
+                    .ok_or_else(|| format!("不支持的应用窗口缩放模式: {raw}"))?
+            };
+            let viewport = mc_core::mirror::app_viewport_for_logical_size(
+                logical_width,
+                logical_height,
+                scale,
+            );
+            serde_json::to_value(viewport).map_err(|e| e.to_string())
+        }))
+    }
+
+    /// Requests a new viewport on an application display using phone-default density (`0`).
     ///
     /// # Safety
     /// Handle must be null or live until this call returns.
@@ -1499,6 +1543,21 @@ mod capi {
         width: u32,
         height: u32,
     ) -> bool {
+        // SAFETY: forwards the handle pointer contract unchanged.
+        unsafe { mc_mirror_resize_window_with_density(handle, width, height, 0) }
+    }
+
+    /// Requests a new pixel viewport and density (`0` = phone default) on an application display.
+    ///
+    /// # Safety
+    /// Handle must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_resize_window_with_density(
+        handle: *const McMirrorHandle,
+        width: u32,
+        height: u32,
+        density: u32,
+    ) -> bool {
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return false;
         };
@@ -1506,7 +1565,11 @@ mod capi {
             && height > 0
             && handle
                 .controller
-                .send_input(MirrorInputCommand::ResizeApplication { width, height })
+                .send_input(MirrorInputCommand::ResizeApplication {
+                    width,
+                    height,
+                    density,
+                })
     }
 
     /// Lists native camera lenses without starting a video session.
@@ -1850,10 +1913,11 @@ mod capi {
 
     enum Display<'a> {
         Main(Box<super::MirrorOptions>),
-        Window(&'a MirrorController, String),
+        Window(&'a MirrorController, String, mc_core::mirror::AppViewport),
     }
 
-    /// Opens a separate application display on an existing authenticated connection.
+    /// Opens a separate application display on an existing authenticated connection using the
+    /// default tablet-like virtual display viewport.
     ///
     /// # Safety
     /// Parent must be live during this call. Package must be a C string, empty for
@@ -1868,12 +1932,63 @@ mod capi {
         user_data: *mut c_void,
         out_error_json: *mut *mut c_char,
     ) -> *mut McMirrorHandle {
+        let default_vp =
+            mc_core::mirror::initial_app_viewport(mc_core::mirror::AppDisplayScale::default());
+        // SAFETY: forwards the exact pointer and callback lifetime contract.
+        unsafe {
+            mc_mirror_open_window_with_config(
+                parent,
+                package,
+                default_vp.width,
+                default_vp.height,
+                default_vp.density,
+                video_cb,
+                audio_cb,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    /// Opens a separate application display with an explicit initial viewport and density.
+    ///
+    /// Passing `width == 0` or `height == 0` falls back to the default tablet viewport.
+    ///
+    /// # Safety
+    /// Parent must be live during this call. Package must be a C string, empty for
+    /// current task. Callbacks follow the same lifetime rules as [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn mc_mirror_open_window_with_config(
+        parent: *const McMirrorHandle,
+        package: *const c_char,
+        width: u32,
+        height: u32,
+        density: u32,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
         // SAFETY: parent and package are borrowed only during this call.
         let request = unsafe { parent.as_ref() }
             .ok_or_else(|| "主投屏已断开".to_owned())
             .and_then(|handle| {
                 let name = unsafe { read_c_str(package, "package") }?;
-                Ok(Display::Window(&handle.controller, name.to_owned()))
+                let viewport = if width == 0 || height == 0 {
+                    mc_core::mirror::initial_app_viewport(
+                        mc_core::mirror::AppDisplayScale::default(),
+                    )
+                } else {
+                    mc_core::mirror::normalize_app_viewport(width, height, density)
+                };
+                Ok(Display::Window(
+                    &handle.controller,
+                    name.to_owned(),
+                    viewport,
+                ))
             });
         // SAFETY: forward the callback lifetime and error pointer contract.
         unsafe {
@@ -1954,8 +2069,8 @@ mod capi {
                 Display::Main(options) => Ok(MirrorController::start_with_audio(
                     *options, video, audio, state,
                 )),
-                Display::Window(parent, package) => {
-                    parent.open_window(package, video, audio, state)
+                Display::Window(parent, package, viewport) => {
+                    parent.open_window_with_viewport(package, viewport, video, audio, state)
                 }
             }
         });
@@ -2128,6 +2243,59 @@ mod capi {
             meta,
             down,
             text,
+        }) {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Sends a `duo.screen.ProtoDrag` event (`action`: `0..=9`) over the active mirror channel.
+    ///
+    /// `payload_json` may be null or a JSON object `{ "files": [{ "path", "name", "size" }], "text": "..." }`.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`] or [`mc_mirror_open_window`],
+    /// and `payload_json` must be null or a valid NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_drag(
+        handle: *mut McMirrorHandle,
+        session_id: u64,
+        action: i32,
+        x: i32,
+        y: i32,
+        payload_json: *const c_char,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let Some(action) = map_drag_action(action) else {
+            return -1;
+        };
+        let payload = if payload_json.is_null() {
+            MirrorDragPayloadDto::default()
+        } else {
+            // SAFETY: caller passes a valid NUL-terminated string.
+            let Ok(raw) = (unsafe { read_c_str(payload_json, "payload_json") }) else {
+                return -1;
+            };
+            if raw.trim().is_empty() {
+                MirrorDragPayloadDto::default()
+            } else {
+                let Ok(parsed) = serde_json::from_str::<MirrorDragPayloadDto>(raw) else {
+                    return -1;
+                };
+                parsed
+            }
+        };
+        if handle.controller.send_input(MirrorInputCommand::Drag {
+            session_id,
+            action,
+            x,
+            y,
+            files: payload.files,
+            text: payload.text,
         }) {
             0
         } else {
@@ -2437,6 +2605,35 @@ mod tests {
         assert!(!unsafe {
             mc_mirror_update_trust_capability(std::ptr::null_mut(), std::ptr::null(), true)
         });
+        assert!(!unsafe {
+            mc_mirror_resize_window_with_density(std::ptr::null(), 1920, 1280, 280)
+        });
+
+        let default_raw = unsafe { mc_mirror_app_viewport_json(1080.0, 720.0, std::ptr::null()) };
+        let default_text = unsafe { CStr::from_ptr(default_raw) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(default_raw) };
+        let vp_json: serde_json::Value = serde_json::from_str(&default_text).unwrap();
+        assert_eq!(vp_json["ok"]["width"], 3840);
+        assert_eq!(vp_json["ok"]["height"], 2560);
+        assert_eq!(vp_json["ok"]["density"], 180);
+        assert_eq!(vp_json["ok"]["scale"], "compact");
+
+        let hi_mode = CString::new("high_res").unwrap();
+        let high_res_raw = unsafe { mc_mirror_app_viewport_json(1080.0, 720.0, hi_mode.as_ptr()) };
+        let high_res_text = unsafe { CStr::from_ptr(high_res_raw) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(high_res_raw) };
+        let hi_json: serde_json::Value = serde_json::from_str(&high_res_text).unwrap();
+        assert_eq!(hi_json["ok"]["width"], 4096);
+        assert_eq!(hi_json["ok"]["height"], 2736);
+        assert_eq!(hi_json["ok"]["density"], 160);
+        assert_eq!(hi_json["ok"]["scale"], "high_res");
+
         unsafe { mc_mirror_stop(std::ptr::null_mut()) };
     }
 }
