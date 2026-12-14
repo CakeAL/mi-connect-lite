@@ -297,11 +297,21 @@ fn brand_logo_source() -> gpui::ImageSource {
 /// The brand mark: the same orange squircle with the bidirectional transfer
 /// arrows that `scripts/generate-app-icon.swift` draws for macOS, rendered
 /// from `assets/logo.png` (see `scripts/generate-windows-icon.py`).
-pub fn brand_logo(size: f32) -> gpui::AnyElement {
-    gpui::img(brand_logo_source())
+pub fn brand_logo(key: &'static str, size: f32) -> gpui::AnyElement {
+    // A div carries the box and the test selector: an `img` whose asset has
+    // not loaded yet never reaches the prepaint step that records selectors.
+    // `key` tells the header logo from the one on the About card in tests.
+    div()
+        .debug_selector(move || key.into())
         .w(px(size))
         .h(px(size))
         .flex_shrink_0()
+        .child(
+            gpui::img(brand_logo_source())
+                .w_full()
+                .h_full()
+                .into_any_element(),
+        )
         .into_any_element()
 }
 
@@ -555,6 +565,7 @@ pub fn switch_row(
             // while the click still lands on the whole row.
             div()
                 .id(SharedString::from(format!("{id}-track")))
+                .debug_selector(move || format!("{id}-track"))
                 .w(px(SWITCH_W))
                 .h(px(SWITCH_H))
                 .flex_shrink_0()
@@ -654,6 +665,7 @@ pub fn button(
     let bg_pressed = variant.pressed(p);
     let mut b = div()
         .id(id)
+        .debug_selector(move || id.into())
         .h(px(BTN_H))
         .px(px(11.))
         .min_w(px(48.))
@@ -697,7 +709,7 @@ pub fn status_header(
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .child(brand_logo(40.0))
+        .child(brand_logo("brand-logo", 40.0))
         .child(
             div()
                 .flex_1()
@@ -751,7 +763,7 @@ pub fn status_header(
 /// This is what Win11 Settings itself uses for page tabs. The previous
 /// revision copied `Pivot` (24px SemiLight), which is a phone-scale control
 /// and read as oversized in a 420px panel.
-const NAV_PANE_H: f32 = 48.0;
+pub const NAV_PANE_H: f32 = 48.0;
 pub const NAV_ITEM_H: f32 = 40.0;
 pub const NAV_INDICATOR_W: f32 = 16.0;
 const NAV_INDICATOR_H: f32 = 3.0;
@@ -799,6 +811,7 @@ pub fn segmented(
             let on_select = std::rc::Rc::clone(&on_select);
             div()
                 .id(SharedString::from(format!("seg-{index}")))
+                .debug_selector(move || format!("seg-{index}"))
                 .w(px(nav_item_width()))
                 .h(px(NAV_ITEM_H))
                 .flex()
@@ -830,6 +843,7 @@ pub fn segmented(
     let to_x = nav_indicator_left(selected);
     let indicator = div()
         .id("seg-indicator")
+        .debug_selector(|| "seg-indicator".into())
         .absolute()
         .bottom(px(NAV_PANE_H - NAV_ITEM_H))
         .w(px(NAV_INDICATOR_W))
@@ -911,7 +925,11 @@ pub fn hyperlink_button(
         p.text_disabled
     };
     let mut link = div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector({
+            let id = id.clone();
+            move || id.to_string()
+        })
         .h(px(28.))
         .flex()
         .flex_row()
@@ -948,7 +966,11 @@ pub fn icon_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector({
+            let id = id.clone();
+            move || id.to_string()
+        })
         .w(px(box_size))
         .h(px(box_size))
         .flex_shrink_0()
@@ -1083,6 +1105,7 @@ pub fn peer_card(
     }
     let mut card = div()
         .id(SharedString::from(format!("peer-{did}")))
+        .debug_selector(move || format!("peer-{did}"))
         .relative()
         .w_full()
         .flex()
@@ -1139,8 +1162,15 @@ pub fn peer_card(
 /// A Fluent empty state, the way Win11 Settings presents "nothing here yet":
 /// a 24px glyph in a 48px `ControlFillColorDefault` circle, a `BodyStrong`
 /// headline and a `Caption` explanation, all centred.
-pub fn empty_state(glyph: Icon, title: &str, body: &str, p: &Palette) -> gpui::AnyElement {
+pub fn empty_state(
+    key: &'static str,
+    glyph: Icon,
+    title: &str,
+    body: &str,
+    p: &Palette,
+) -> gpui::AnyElement {
     div()
+        .debug_selector(move || key.into())
         .w_full()
         .flex()
         .flex_col()
@@ -1266,6 +1296,7 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
             .into_any_element()
     };
     let mut box_el = div()
+        .debug_selector(|| "send-box".into())
         .w_full()
         .min_h(px(84.))
         .py(px(12.))
@@ -1294,11 +1325,13 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
 /// 28px tinted circle with the direction glyph (success tint for a download,
 /// attention tint for an upload), the file name in `BodyStrong`, a `Caption`
 /// detail line, and optionally a trailing subtle button that reveals the
-/// received file in Explorer.
+/// received file in Explorer. `row_key` must be unique per row: it keys the
+/// button's element state, and the same file name can appear twice.
 pub fn transfer_row(
     inbound: bool,
     name: &str,
     detail: &str,
+    row_key: &str,
     reveal: Option<ClickHandler>,
     p: &Palette,
 ) -> gpui::AnyElement {
@@ -1309,7 +1342,7 @@ pub fn transfer_row(
     };
     let trailing = reveal.map(|handler| {
         icon_button(
-            SharedString::from(format!("transfer-open-{}", stable_hash(name))),
+            SharedString::from(format!("transfer-open-{row_key}")),
             Icon::FolderOpen,
             16.0,
             28.0,
@@ -1402,8 +1435,13 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
 /// A Win11 `Card` (`Card.xaml`): `LayerFillColorDefault` fill,
 /// `CardStrokeColorDefault` outline, 4px radius and 16px padding — the
 /// container every settings group on this page is built from.
-pub fn card(p: &Palette, children: impl IntoIterator<Item = gpui::AnyElement>) -> gpui::AnyElement {
+pub fn card(
+    key: &'static str,
+    p: &Palette,
+    children: impl IntoIterator<Item = gpui::AnyElement>,
+) -> gpui::AnyElement {
     div()
+        .debug_selector(move || key.into())
         .w_full()
         .p(px(16.))
         .rounded(px(CARD_RADIUS))
@@ -1476,6 +1514,7 @@ pub fn info_bar(
         .justify_center()
         .child(icon(glyph, 12.0, p.on_accent, filled));
     div()
+        .debug_selector(|| "info-bar".into())
         .w_full()
         .min_h(px(48.))
         .flex()
@@ -1534,6 +1573,7 @@ pub fn status_bar(
     on_quit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     div()
+        .debug_selector(|| "status-bar".into())
         .h(px(36.))
         .flex_shrink_0()
         .flex()
@@ -1596,7 +1636,11 @@ fn status_bar_item(
     };
     let fg = if active { p.text } else { p.text_secondary };
     div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector({
+            let id = id.clone();
+            move || id.to_string()
+        })
         .flex()
         .flex_row()
         .items_center()

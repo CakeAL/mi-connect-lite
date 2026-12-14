@@ -8,6 +8,12 @@ publish = false
 # Independent workspace: the GPUI desktop shell is not part of the protocol CI.
 [workspace]
 
+[features]
+# Headless layout tests: drive the real view through gpui's TestAppContext
+# (no window is ever shown). Opt-in because `gpui/test-support` drags in the
+# Linux backend crates, which would otherwise slow every plain `cargo test`.
+headless-tests = ["gpui/test-support"]
+
 [build-dependencies]
 winresource = "0.1"
 

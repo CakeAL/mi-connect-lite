@@ -81,6 +81,25 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Clean
 powershell -ExecutionPolicy Bypass -File gate.ps1
 ```
 
+### 无头布局测试（不弹窗）
+
+```powershell
+cargo test --locked --features headless-tests
+```
+
+通过 gpui 的 `TestAppContext` 把真实的 `RootView` 画出来（没有任何窗口显示），
+用 `debug_selector` 断言 WinUI 固定几何——logo 40×40、头部按钮 32px 贴右边距、
+标签页 98×40、指示条 16×3、状态栏 36px 贴底、页面正好夹在标签页与状态栏之间——
+并模拟真实输入验证命中：点标签页表头必须切到那一页、点「日志」必须在页面与状态栏
+之间打开抽屉、滚动设置页后点开关必须翻转设置、登录页二维码必须水平居中且取消后回到面板。
+浅/深两主题、四个分页、空状态/横幅/重复文件名的传输记录都画一遍。
+
+为什么需要它：「编译通过」已经两次交付过看不见的面板（文字透明、logo 空白），
+而弹出真实窗口截图会打断用户。测试替身会用近似的字形宽度排版，所以断言只针对
+固定尺寸与命中，不断文字宽度。默认 `cargo test` 不启用它：`gpui/test-support`
+会拖进 Linux 后端 crate，显著拖慢普通测试。测试进程把 `APPDATA` 指到临时目录、
+停用接收服务与原生文件对话框，不会碰用户真实设置。
+
 ## 首次联网放行
 
 以管理员身份运行一次：
