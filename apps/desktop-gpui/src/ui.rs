@@ -12,6 +12,17 @@ use gpui::{
     ease_out_quint, px, rgba,
 };
 
+/// Renders a WinUI `#AARRGGBB` colour value.
+///
+/// WinUI theme resources write alpha first; gpui's `rgba` reads alpha *last*
+/// (`0xRRGGBBAA`). Passing the tokens straight through turned
+/// `ControlFillColorDefault #B3FFFFFF` into opaque cyan and
+/// `TextFillColorPrimary #E4000000` into fully transparent, which is exactly
+/// how the panel lost its text. Every token in [`Palette`] goes through here.
+pub fn argb(argb: u32) -> gpui::Rgba {
+    rgba(argb.rotate_left(8))
+}
+
 /// One colour scheme for every surface the panel paints.
 ///
 /// Every value is a WinUI 3 theme resource, transcribed from
@@ -265,7 +276,7 @@ pub fn titlebar(
                 .items_center()
                 .gap(px(8.))
                 .pl(px(12.))
-                .child(div().w(px(9.)).h(px(9.)).rounded_full().bg(rgba(dot)))
+                .child(div().w(px(9.)).h(px(9.)).rounded_full().bg(argb(dot)))
                 .child(
                     div()
                         .text_sm()
@@ -275,7 +286,7 @@ pub fn titlebar(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(p.text_secondary))
+                        .text_color(argb(p.text_secondary))
                         .child(status.to_owned()),
                 ),
         )
@@ -365,11 +376,11 @@ pub fn log_row(level: LogLevel, message: &str, p: &Palette) -> gpui::AnyElement 
                 .px(px(5.))
                 .py(px(1.))
                 .rounded(px(3.))
-                .bg(rgba(level.pill_bg(p)))
+                .bg(argb(level.pill_bg(p)))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(level.pill_fg(p)))
+                        .text_color(argb(level.pill_fg(p)))
                         .child(level.label()),
                 ),
         )
@@ -377,7 +388,7 @@ pub fn log_row(level: LogLevel, message: &str, p: &Palette) -> gpui::AnyElement 
             div()
                 .flex_1()
                 .text_xs()
-                .text_color(rgba(p.text_secondary))
+                .text_color(argb(p.text_secondary))
                 .child(message.to_owned()),
         )
         .into_any_element()
@@ -399,18 +410,18 @@ pub fn step_list(steps: &[&str], p: &Palette) -> gpui::AnyElement {
                         .w(px(16.))
                         .h(px(16.))
                         .rounded_full()
-                        .bg(rgba(p.accent))
+                        .bg(argb(p.accent))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgba(p.on_accent))
+                        .text_color(argb(p.on_accent))
                         .text_xs()
                         .child((i + 1).to_string()),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(p.text))
+                        .text_color(argb(p.text))
                         .child((*text).to_owned()),
                 )
                 .into_any_element()
@@ -476,14 +487,14 @@ pub fn switch_row(
                     div()
                         .text_sm()
                         .line_height(px(20.))
-                        .text_color(rgba(p.text))
+                        .text_color(argb(p.text))
                         .child(title.to_owned()),
                 )
                 .child(
                     div()
                         .text_xs()
                         .line_height(px(16.))
-                        .text_color(rgba(p.text_secondary))
+                        .text_color(argb(p.text_secondary))
                         .child(subtitle.to_owned()),
                 ),
         )
@@ -496,11 +507,11 @@ pub fn switch_row(
                 .h(px(SWITCH_H))
                 .flex_shrink_0()
                 .rounded(px(SWITCH_H / 2.0))
-                .bg(rgba(track))
+                .bg(argb(track))
                 .border_1()
-                .border_color(rgba(border))
-                .hover(move |s| s.bg(rgba(track_hover)))
-                .active(move |s| s.bg(rgba(track_pressed)))
+                .border_color(argb(border))
+                .hover(move |s| s.bg(argb(track_hover)))
+                .active(move |s| s.bg(argb(track_pressed)))
                 .relative()
                 .child(
                     div()
@@ -509,7 +520,7 @@ pub fn switch_row(
                         .w(px(SWITCH_KNOB))
                         .h(px(SWITCH_KNOB))
                         .rounded_full()
-                        .bg(rgba(knob))
+                        .bg(argb(knob))
                         .with_animation(
                             (id, if on { 1_u32 } else { 0_u32 }),
                             Animation::new(Duration::from_millis(150))
@@ -619,23 +630,23 @@ pub fn button_with(
         .px(px(11.))
         .min_w(px(BTN_H + BTN_H / 2.0))
         .rounded(px(BTN_RADIUS))
-        .bg(rgba(bg))
+        .bg(argb(bg))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(move |s| s.bg(rgba(bg_hover)))
-        .active(move |s| s.bg(rgba(bg_pressed)))
+        .hover(move |s| s.bg(argb(bg_hover)))
+        .active(move |s| s.bg(argb(bg_pressed)))
         .on_click(on_click)
         .child(
             div()
                 .text_sm()
                 .line_height(px(20.))
-                .text_color(rgba(fg))
+                .text_color(argb(fg))
                 .child(text.to_owned()),
         );
     if let Some(outline) = outline {
-        b = b.border_1().border_color(rgba(outline));
+        b = b.border_1().border_color(argb(outline));
     }
     b = match fill {
         ButtonFill::Grow => b.flex_1(),
@@ -652,13 +663,13 @@ fn brand_tile(size: f32, p: &Palette) -> gpui::AnyElement {
         .h(s)
         .flex_shrink_0()
         .rounded(px(size * 0.26))
-        .bg(rgba(p.critical))
+        .bg(argb(p.critical))
         .border_2()
-        .border_color(rgba(p.accent))
+        .border_color(argb(p.accent))
         .flex()
         .items_center()
         .justify_center()
-        .text_color(rgba(0xffffff))
+        .text_color(argb(0xffffff))
         .text_size(px(size * 0.5))
         .child(icon(Icon::ArrowSync, size * 0.52, 0xffffff, true))
         .into_any_element()
@@ -730,13 +741,13 @@ pub fn status_header(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgba(p.success)))
-                                .child(div().text_xs().text_color(rgba(p.success)).child("在线"))
+                                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(argb(p.success)))
+                                .child(div().text_xs().text_color(argb(p.success)).child("在线"))
                                 .into_any_element()
                         } else {
                             div()
                                 .text_xs()
-                                .text_color(rgba(p.text_secondary))
+                                .text_color(argb(p.text_secondary))
                                 .child("未运行")
                                 .into_any_element()
                         }),
@@ -744,7 +755,7 @@ pub fn status_header(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(p.text_secondary))
+                        .text_color(argb(p.text_secondary))
                         .child(line.detail),
                 ),
         )
@@ -754,17 +765,17 @@ pub fn status_header(
                 .h(px(24.))
                 .px(px(12.))
                 .rounded(px(12.))
-                .bg(rgba(stop_bg))
+                .bg(argb(stop_bg))
                 .cursor_pointer()
                 // Tint the fill only: dimming the whole element (the previous
                 // `.opacity`) also faded the label, which Fluent never does.
-                .hover(move |s| s.bg(rgba(stop_hover)))
-                .active(move |s| s.bg(rgba(stop_pressed)))
+                .hover(move |s| s.bg(argb(stop_hover)))
+                .active(move |s| s.bg(argb(stop_pressed)))
                 .on_click(on_action)
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(0xffffff))
+                        .text_color(argb(0xffffff))
                         .child(action_label),
                 ),
         )
@@ -840,7 +851,7 @@ pub fn segmented(
                             ("seg-label", usize::from(index)),
                             Animation::new(Duration::from_millis(220))
                                 .with_easing(ease_out_quint()),
-                            move |el, delta| el.text_color(rgba(mix(from, to, delta))),
+                            move |el, delta| el.text_color(argb(mix(from, to, delta))),
                         ),
                 )
                 .into_any_element()
@@ -857,7 +868,7 @@ pub fn segmented(
         .bottom(px(PIVOT_PIPE_BOTTOM))
         .h(px(PIVOT_PIPE_H))
         .rounded(px(1.5))
-        .bg(rgba(p.accent))
+        .bg(argb(p.accent))
         .with_animation(
             ("seg-indicator", usize::from(selected)),
             Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
@@ -929,8 +940,8 @@ pub fn section_header(title: &str, action: Option<HeaderAction>, p: &Palette) ->
             .px(px(8.))
             .rounded(px(4.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(p.subtle_hover)))
-            .active(|style| style.bg(rgba(p.subtle_pressed)))
+            .hover(|style| style.bg(argb(p.subtle_hover)))
+            .active(|style| style.bg(argb(p.subtle_pressed)))
             .on_click(handler);
         if let Some(glyph) = glyph {
             button = button.child(icon(glyph, 14.0, p.accent_text, false));
@@ -939,7 +950,7 @@ pub fn section_header(title: &str, action: Option<HeaderAction>, p: &Palette) ->
             div()
                 .text_sm()
                 .line_height(px(20.))
-                .text_color(rgba(p.accent_text))
+                .text_color(argb(p.accent_text))
                 .child(label),
         );
         row = row.child(button);
@@ -985,7 +996,7 @@ pub fn hover_fill(key: &str, flag: &HoverFlag, colour: u32, radius: f32) -> gpui
         .absolute()
         .size_full()
         .rounded(px(radius))
-        .bg(rgba(colour))
+        .bg(argb(colour))
         // Encode the hover state into the id: a new id restarts the
         // animation, which is what makes leave play the reverse fade.
         .with_animation(
@@ -1022,14 +1033,14 @@ pub fn info_badge(text: &str, bg: u32, fg: u32) -> gpui::AnyElement {
         .h(px(16.))
         .px(px(6.))
         .rounded(px(8.))
-        .bg(rgba(bg))
+        .bg(argb(bg))
         .flex()
         .items_center()
         .child(
             div()
                 .text_size(px(11.))
                 .line_height(px(16.))
-                .text_color(rgba(fg))
+                .text_color(argb(fg))
                 .child(text.to_owned()),
         )
         .into_any_element()
@@ -1063,7 +1074,7 @@ pub fn peer_card(
         div()
             .text_sm()
             .line_height(px(20.))
-            .text_color(rgba(title_fg))
+            .text_color(argb(title_fg))
             .child(name.to_owned()),
     );
     if same_account {
@@ -1080,9 +1091,9 @@ pub fn peer_card(
         .px(px(12.))
         .py(px(10.))
         .rounded(px(CARD_RADIUS))
-        .bg(rgba(p.layer))
+        .bg(argb(p.layer))
         .border_1()
-        .border_color(rgba(p.card_stroke))
+        .border_color(argb(p.card_stroke))
         // The listener lives on the container so it sees the pointer over any
         // part of the card; the fade layer is painted first so the content
         // above it keeps receiving clicks.
@@ -1105,7 +1116,7 @@ pub fn peer_card(
                     div()
                         .text_xs()
                         .line_height(px(16.))
-                        .text_color(rgba(detail_fg))
+                        .text_color(argb(detail_fg))
                         .child(format!("{did} · {addr}")),
                 ),
         )
@@ -1117,7 +1128,7 @@ pub fn peer_card(
                 .gap(px(4.))
                 .text_sm()
                 .line_height(px(20.))
-                .text_color(rgba(if enabled {
+                .text_color(argb(if enabled {
                     p.accent_text
                 } else {
                     p.text_disabled
@@ -1157,7 +1168,7 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(p.text_secondary))
+                    .text_color(argb(p.text_secondary))
                     .child(if busy {
                         "正在发送…"
                     } else {
@@ -1186,9 +1197,9 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
         .px(px(12.))
         .rounded(px(6.))
         // Accent fill + solid border on hover is the Fluent drop affordance.
-        .bg(rgba(if hover { p.layer_alt } else { p.layer }))
+        .bg(argb(if hover { p.layer_alt } else { p.layer }))
         .border_2()
-        .border_color(rgba(if hover {
+        .border_color(argb(if hover {
             p.accent
         } else {
             p.control_strong_stroke
@@ -1216,7 +1227,7 @@ pub fn transfer_row(
         .child(
             div()
                 .text_xs()
-                .text_color(rgba(p.text_secondary))
+                .text_color(argb(p.text_secondary))
                 .w(px(14.))
                 .flex()
                 .justify_center()
@@ -1226,7 +1237,7 @@ pub fn transfer_row(
         .child(
             div()
                 .text_xs()
-                .text_color(rgba(p.text_secondary))
+                .text_color(argb(p.text_secondary))
                 .child(size.to_owned()),
         )
         .into_any_element()
@@ -1250,16 +1261,16 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
         .h(px(FIELD_H))
         .px(px(11.))
         .rounded(px(FIELD_RADIUS))
-        .bg(rgba(p.control))
+        .bg(argb(p.control))
         .border_1()
-        .border_color(rgba(p.control_stroke))
+        .border_color(argb(p.control_stroke))
         .flex()
         .items_center()
         .child(
             div()
                 .text_sm()
                 .line_height(px(20.))
-                .text_color(rgba(p.text))
+                .text_color(argb(p.text))
                 .child(value.to_owned()),
         )
         // The heavier bottom edge.
@@ -1270,7 +1281,7 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
                 .left(px(1.))
                 .right(px(1.))
                 .h(px(1.))
-                .bg(rgba(p.control_strong_stroke)),
+                .bg(argb(p.control_strong_stroke)),
         )
         .into_any_element()
 }
@@ -1337,7 +1348,7 @@ pub fn icon(icon: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyElemen
         .w(px(size))
         .h(px(size))
         .flex_shrink_0()
-        .text_color(rgba(colour))
+        .text_color(argb(colour))
         .into_any_element()
 }
 
@@ -1389,7 +1400,7 @@ pub fn check_row(
             .path(Icon::Checkmark.path(true))
             .w(px(CHECK_GLYPH))
             .h(px(CHECK_GLYPH))
-            .text_color(rgba(p.on_accent))
+            .text_color(argb(p.on_accent))
             .with_animation(
                 "check",
                 Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
@@ -1414,11 +1425,11 @@ pub fn check_row(
                 .h(px(CHECK_SIZE))
                 .flex_shrink_0()
                 .rounded(px(CHECK_RADIUS))
-                .bg(rgba(fill))
+                .bg(argb(fill))
                 .border_1()
-                .border_color(rgba(outline))
-                .hover(move |s| s.bg(rgba(fill_hover)))
-                .active(move |s| s.bg(rgba(fill_pressed)).border_color(rgba(outline_pressed)))
+                .border_color(argb(outline))
+                .hover(move |s| s.bg(argb(fill_hover)))
+                .active(move |s| s.bg(argb(fill_pressed)).border_color(argb(outline_pressed)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1428,7 +1439,7 @@ pub fn check_row(
             div()
                 .text_sm()
                 .line_height(px(20.))
-                .text_color(rgba(p.text))
+                .text_color(argb(p.text))
                 .child(label.to_owned()),
         )
         .into_any_element()
@@ -1465,9 +1476,9 @@ pub fn status_link(
         .h(px(28.))
         .rounded(px(4.))
         .cursor_pointer()
-        .bg(rgba(rest))
-        .hover(|style| style.bg(rgba(p.subtle_hover)))
-        .active(|style| style.bg(rgba(p.subtle_pressed)))
+        .bg(argb(rest))
+        .hover(|style| style.bg(argb(p.subtle_hover)))
+        .active(|style| style.bg(argb(p.subtle_pressed)))
         .on_click(on_click)
         // An icon asset plus a text run in one row; the icon is a fixed box,
         // so the pair aligns regardless of the caption's font metrics.
@@ -1476,7 +1487,7 @@ pub fn status_link(
             div()
                 .text_xs()
                 .line_height(px(16.))
-                .text_color(rgba(fg))
+                .text_color(argb(fg))
                 .child(caption.to_owned()),
         )
         .into_any_element()
@@ -1499,7 +1510,7 @@ pub fn status_bar(
         .pl(px(6.))
         .pr(px(6.))
         .border_t_1()
-        .border_color(rgba(p.divider))
+        .border_color(argb(p.divider))
         .child(status_link(
             SharedString::from("status-log"),
             Icon::DocumentText,
@@ -1521,7 +1532,7 @@ pub fn status_bar(
                     div()
                         .text_xs()
                         .line_height(px(16.))
-                        .text_color(rgba(p.text_secondary))
+                        .text_color(argb(p.text_secondary))
                         .child(version.to_owned()),
                 )
                 .child(
@@ -1534,8 +1545,8 @@ pub fn status_bar(
                         .justify_center()
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgba(p.subtle_hover)))
-                        .active(|style| style.bg(rgba(p.subtle_pressed)))
+                        .hover(|style| style.bg(argb(p.subtle_hover)))
+                        .active(|style| style.bg(argb(p.subtle_pressed)))
                         .on_click(on_quit)
                         .child(icon(Icon::Power, 14.0, p.text_secondary, false)),
                 ),
@@ -1557,5 +1568,41 @@ mod tests {
             palette(WindowAppearance::Dark).bg,
             palette(WindowAppearance::Light).bg
         );
+    }
+
+    /// WinUI writes alpha first, gpui reads it last. Getting this backwards
+    /// once turned the panel cyan and invisible, so it is pinned by tests.
+    #[test]
+    fn argb_keeps_alpha_in_the_last_byte() {
+        // ControlFillColorDefault (light): 70% white.
+        let c = argb(0xB3FF_FFFF);
+        assert!((c.r - 1.0).abs() < 1e-6);
+        assert!((c.a - 0xB3 as f32 / 255.0).abs() < 1e-6, "alpha {}", c.a);
+    }
+
+    #[test]
+    fn argb_reads_text_primary_as_near_black() {
+        // TextFillColorPrimary (light) is #E4000000.
+        let c = argb(0xE400_0000);
+        assert!(c.r < 1e-6 && c.g < 1e-6 && c.b < 1e-6);
+        assert!((c.a - 0xE4 as f32 / 255.0).abs() < 1e-6, "alpha {}", c.a);
+    }
+
+    #[test]
+    fn accent_hover_and_pressed_step_down_in_alpha() {
+        let p = palette(WindowAppearance::Light);
+        assert_eq!(p.accent & 0x00FF_FFFF, p.accent_hover & 0x00FF_FFFF);
+        assert!((p.accent_hover >> 24) < (p.accent >> 24));
+        assert!((p.accent_pressed >> 24) < (p.accent_hover >> 24));
+    }
+
+    #[test]
+    fn text_tokens_are_visible_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let p = palette(appearance);
+            for colour in [p.text, p.text_secondary, p.accent, p.on_accent] {
+                assert_ne!(colour >> 24, 0, "token {colour:#010X} is fully transparent");
+            }
+        }
     }
 }
