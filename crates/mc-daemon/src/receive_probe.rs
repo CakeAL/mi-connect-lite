@@ -1,7 +1,7 @@
 //! Native-share discovery, phone-initiated physical link, and end-to-end
 //! native `miLyraShareTransfer` / `miexpress` file receiving.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -18,10 +18,11 @@ use mc_clipboard::codec::{
 use mc_clipboard::pasteboard::{MacPasteboard, NoopPasteboard, Pasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_core::notification::{
-    AppSubscriptionResult, InboundNotifTrans, NOTIFICATION_CONFIG_FILENAME,
+    AppSubscriptionResult, CODE_SUCCESS, InboundNotifTrans, NOTIFICATION_CONFIG_FILENAME,
     NotificationDeduplicator, NotificationSubscriptionConfig, NotificationSyncState,
-    TOPIC_NOTIFI_TRANS, decode_inbound as decode_notif_trans, encode_subscribe_request,
-    encode_unsubscribe_request, load_or_init_config,
+    TOPIC_NOTIFI_TRANS, decode_inbound as decode_notif_trans, encode_query_request,
+    encode_subscribe_request, encode_unsubscribe_request, is_package_allowed,
+    is_valid_package_name, load_or_init_config, stale_subscribed_packages,
 };
 use mc_discovery::responder::Responder;
 use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
@@ -630,6 +631,7 @@ fn process_command<P: Pasteboard>(
                         mesh.notifications_denied = false;
                         mesh.app_query = None;
                         mesh.subscription = Subscription::default();
+                        mesh.reactive_unsub_sent.clear();
                     }
                     if session
                         .mesh
@@ -667,8 +669,14 @@ fn process_command<P: Pasteboard>(
                     {
                         let mesh = session.mesh.as_mut().unwrap();
                         mesh.app_query = None;
+                        mesh.reactive_unsub_sent.clear();
                         let subscription = std::mem::take(&mut mesh.subscription);
-                        for batch in subscription.packages.chunks(NOTIFICATION_BATCH) {
+                        let packages_to_unsub = if subscription.packages.is_empty() {
+                            notif_state.config.enabled_packages()
+                        } else {
+                            subscription.packages
+                        };
+                        for batch in packages_to_unsub.chunks(NOTIFICATION_BATCH) {
                             let unsub = encode_unsubscribe_request(batch);
                             let _ = session.send_notification_topic(
                                 socket,
@@ -721,6 +729,7 @@ fn process_command<P: Pasteboard>(
                         let mesh = session.mesh.as_mut().unwrap();
                         mesh.app_query = None;
                         mesh.notifications_denied = false;
+                        mesh.reactive_unsub_sent.clear();
                         let previous = std::mem::take(&mut mesh.subscription);
                         if notif_state.config.include_recent_apps {
                             Vec::new()
@@ -737,10 +746,16 @@ fn process_command<P: Pasteboard>(
                         let _ =
                             session.send_notification_topic(socket, now, options.identity, &unsub);
                     }
+                    if next_enabled.is_empty() && !notif_state.config.include_recent_apps {
+                        let query = encode_query_request();
+                        let _ =
+                            session.send_notification_topic(socket, now, options.identity, &query);
+                    }
                 } else if let Some(mesh) = session.mesh.as_mut() {
                     mesh.app_query = None;
                     mesh.notifications_denied = false;
                     mesh.subscription = Subscription::default();
+                    mesh.reactive_unsub_sent.clear();
                 }
             }
             if any_synced {
@@ -1280,12 +1295,14 @@ fn run_receiver<P: Pasteboard>(
 
 // Keep callbacks inline. HyperOS returned empty extensions for batches of 40.
 const NOTIFICATION_BATCH: usize = 10;
+const MAX_REACTIVE_UNSUB: usize = 256;
 
 #[derive(Default)]
 struct Subscription {
     packages: Vec<String>,
     offset: usize,
     confirmed: usize,
+    query_sent: bool,
 }
 
 impl Subscription {
@@ -1335,6 +1352,7 @@ struct MeshChannel {
     app_query: Option<Receiver<Vec<String>>>,
     subscription: Subscription,
     notifications_denied: bool,
+    reactive_unsub_sent: HashSet<String>,
     account_peer: Option<DidShort>,
     peer_seq: u8,
     mc_seq: u8,
@@ -2309,6 +2327,7 @@ impl Link {
                         app_query: None,
                         subscription: Subscription::default(),
                         notifications_denied: false,
+                        reactive_unsub_sent: HashSet::new(),
                         peer_seq,
                         mc_seq: 1,
                         key,
@@ -2456,6 +2475,7 @@ impl Link {
             }
             return Ok(true);
         } else if message.kind == Some(KIND_ENCRYPTED) {
+            let mut pending_notif_payloads: Vec<Vec<u8>> = Vec::new();
             if let Some(mesh) = &mut self.mesh
                 && let Ok((env, _)) = Envelope::parse(&message.bytes)
                 && let Ok(plain) = super::native_send::decode_kind41_payload(&mesh.key, &env.body)
@@ -2500,15 +2520,44 @@ impl Link {
                             {
                                 match decode_notif_trans(&item.extend) {
                                     Ok(InboundNotifTrans::Notification(msg)) => {
-                                        if !mesh.notifications_denied
+                                        let identity_ok = !mesh.notifications_denied
                                             && (msg.sender_device_id.is_empty()
                                                 || msg.sender_device_id == account_peer.to_text())
                                             && (msg.target_device_id.is_empty()
                                                 || identity_bundle.is_some_and(|id| {
                                                     id.did_short == msg.target_device_id
-                                                }))
-                                            && notif_state.dedup.accept(&msg, crate::now_millis())
-                                        {
+                                                }));
+                                        if !identity_ok {
+                                            continue;
+                                        }
+                                        if !is_package_allowed(
+                                            &msg.package_name,
+                                            &mesh.subscription.packages,
+                                            &notif_state.config,
+                                        ) {
+                                            let pkg = msg.package_name.trim();
+                                            println!(
+                                                "<= notifi_trans dropped unlisted package (has_package={})",
+                                                !pkg.is_empty()
+                                            );
+                                            if (!mesh.subscription.packages.is_empty()
+                                                || !notif_state.config.include_recent_apps)
+                                                && is_valid_package_name(pkg)
+                                                && mesh.reactive_unsub_sent.len()
+                                                    < MAX_REACTIVE_UNSUB
+                                                && mesh.reactive_unsub_sent.insert(pkg.to_owned())
+                                            {
+                                                pending_notif_payloads.push(
+                                                    encode_unsubscribe_request(&[pkg.to_owned()]),
+                                                );
+                                                println!(
+                                                    "-> mesh 00150323 queued reactive notifi_trans un_sub on {}",
+                                                    self.peer_did
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        if notif_state.dedup.accept(&msg, crate::now_millis()) {
                                             let verify_code = notif_state
                                                 .config
                                                 .auto_copy_verify_code
@@ -2559,6 +2608,17 @@ impl Link {
                                         if matches!(next, NotificationSyncState::Subscribing) {
                                             notif_state
                                                 .schedule_subscribe(Duration::from_millis(100));
+                                        } else if matches!(
+                                            next,
+                                            NotificationSyncState::Active { .. }
+                                        ) && !mesh.subscription.query_sent
+                                        {
+                                            mesh.subscription.query_sent = true;
+                                            pending_notif_payloads.push(encode_query_request());
+                                            println!(
+                                                "-> mesh 00150323 queued notifi_trans query for reconciliation on {}",
+                                                self.peer_did
+                                            );
                                         }
                                         println!(
                                             "<= notifi_trans sub_callback from {}: code={code} -> {next:?}",
@@ -2601,6 +2661,26 @@ impl Link {
                                             self.peer_did,
                                             packages.len()
                                         );
+                                        if code == CODE_SUCCESS {
+                                            let desired = if mesh.subscription.packages.is_empty() {
+                                                notif_state.config.enabled_packages()
+                                            } else {
+                                                mesh.subscription.packages.clone()
+                                            };
+                                            let stale =
+                                                stale_subscribed_packages(&packages, &desired);
+                                            if !stale.is_empty() {
+                                                println!(
+                                                    "-> mesh 00150323 unsubscribing {} stale notification app(s) on {}",
+                                                    stale.len(),
+                                                    self.peer_did
+                                                );
+                                                for batch in stale.chunks(NOTIFICATION_BATCH) {
+                                                    pending_notif_payloads
+                                                        .push(encode_unsubscribe_request(batch));
+                                                }
+                                            }
+                                        }
                                     }
                                     Ok(InboundNotifTrans::Unknown {
                                         class_name,
@@ -2669,6 +2749,16 @@ impl Link {
                     "<- kind 41 encrypted control, {} bytes",
                     message.bytes.len()
                 );
+            }
+            if !pending_notif_payloads.is_empty()
+                && let Some(local_did) = identity_bundle.and_then(|b| b.parsed_did_short().ok())
+            {
+                for payload in pending_notif_payloads {
+                    if let Err(err) = self.send_notification_topic(socket, now, local_did, &payload)
+                    {
+                        eprintln!("-> mesh 00150323 send notifi_trans follow-up failed: {err}");
+                    }
+                }
             }
         } else {
             println!(
@@ -2927,6 +3017,7 @@ impl Link {
                             app_query: None,
                             subscription: Subscription::default(),
                             notifications_denied: false,
+                            reactive_unsub_sent: HashSet::new(),
                             peer_seq,
                             mc_seq: 1,
                             key,
@@ -4700,8 +4791,28 @@ mod tests {
         let sub_cb = br#"{"className":"sub_callback","methodName":"sub_callback","data":{"code":1,"result":[{"appInfo":{"packageName":"com.tencent.mm"},"resultCode":1,"reason":""},{"appInfo":{"packageName":"com.android.mms"},"resultCode":1,"reason":""}]}}"#;
         let pending =
             br#"{"className":"sub_callback","methodName":"sub_callback","data":{"code":-2}}"#;
+        let query_cb = br#"{"className":"query_callback","methodName":"query_callback","data":{"code":1,"result":[{"packageName":"com.tencent.mm"},{"packageName":"com.android.mms"},{"packageName":"com.omarea.vtools"}]}}"#;
 
-        // 5. Push a lock-screen notification (twice to verify deduplication) plus an SMS OTP.
+        let send_topic = |phone_ep: &mut Endpoint, seq: u8, payload: &[u8], now: u32| {
+            let post_payload = mc_proto::message_center::encode_dynamic_topic(
+                TOPIC_NOTIFI_TRANS,
+                seq,
+                &[0x00],
+                payload,
+            );
+            let mut post_body = vec![1, 1];
+            post_body.extend_from_slice(&record_key.seal(&post_payload).unwrap());
+            send(
+                &phone_sock,
+                mac_addr,
+                phone_ep
+                    .send_datagrams(&Envelope::new(KIND_ENCRYPTED, post_body).to_vec(), now)
+                    .unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 5. Push a lock-screen notification (twice to verify deduplication), an unlisted app, plus an SMS OTP.
         let mut post = PhoneNotification {
             message_number: 1,
             sender_device_id: phone_bundle.did_short.clone(),
@@ -4732,33 +4843,64 @@ mod tests {
         post.title = "【支付宝】".into();
         post.content = "您的验证码是 654321，5分钟内有效。".into();
         let sms_otp = encode_notification_post(&post);
-        for (seq, post) in [
-            (1, pending.to_vec()),
-            (2, before_approval),
-            (3, sub_cb.to_vec()),
-            (4, wrong_sender),
-            (5, other_package),
-            (6, valid.clone()),
-            (7, valid),
-            (8, sms_otp),
+
+        // First trigger awaiting permission (-2), confirm pre-approval drop, then approve sub.
+        send_topic(&mut phone_ep, 1, pending, now);
+        send_topic(&mut phone_ep, 2, &before_approval, now);
+        send_topic(&mut phone_ep, 3, sub_cb, now);
+
+        // Mac should query current phone subscriptions to reconcile stale entries.
+        let query_msg = next_msg(&mut phone_ep, &mut now);
+        assert_eq!(query_msg.kind, Some(KIND_ENCRYPTED));
+        let (query_env, _) = Envelope::parse(&query_msg.bytes).unwrap();
+        let query_plain =
+            crate::native_send::decode_kind41_payload(&record_key, &query_env.body).unwrap();
+        let query_items = decode_topics(&query_plain).unwrap();
+        assert_eq!(query_items.len(), 1);
+        assert_eq!(query_items[0].topic_name, TOPIC_NOTIFI_TRANS);
+        let query_json: serde_json::Value = serde_json::from_slice(&query_items[0].extend).unwrap();
+        assert_eq!(query_json["className"], "noti_trans");
+        assert_eq!(query_json["methodName"], "query");
+
+        // Phone reports a stale previously-subscribed app (`com.omarea.vtools`).
+        send_topic(&mut phone_ep, 4, query_cb, now);
+        let unsub_stale_msg = next_msg(&mut phone_ep, &mut now);
+        let (unsub_stale_env, _) = Envelope::parse(&unsub_stale_msg.bytes).unwrap();
+        let unsub_stale_plain =
+            crate::native_send::decode_kind41_payload(&record_key, &unsub_stale_env.body).unwrap();
+        let unsub_stale_items = decode_topics(&unsub_stale_plain).unwrap();
+        let unsub_stale_json: serde_json::Value =
+            serde_json::from_slice(&unsub_stale_items[0].extend).unwrap();
+        assert_eq!(unsub_stale_json["methodName"], "un_sub");
+        assert_eq!(
+            unsub_stale_json["data"]["app_list"],
+            serde_json::json!([{"packageName": "com.omarea.vtools"}])
+        );
+
+        // Push wrong-sender, unlisted app, duplicate WeChat, and SMS OTP.
+        for (seq, payload) in [
+            (5, wrong_sender.as_slice()),
+            (6, other_package.as_slice()),
+            (7, valid.as_slice()),
+            (8, valid.as_slice()),
+            (9, sms_otp.as_slice()),
         ] {
-            let post_payload = mc_proto::message_center::encode_dynamic_topic(
-                TOPIC_NOTIFI_TRANS,
-                seq,
-                &[0x00],
-                &post,
-            );
-            let mut post_body = vec![1, 1];
-            post_body.extend_from_slice(&record_key.seal(&post_payload).unwrap());
-            send(
-                &phone_sock,
-                mac_addr,
-                phone_ep
-                    .send_datagrams(&Envelope::new(KIND_ENCRYPTED, post_body).to_vec(), now)
-                    .unwrap(),
-            )
-            .unwrap();
+            send_topic(&mut phone_ep, seq, payload, now);
         }
+
+        // Mac should drop `org.example.unlisted` locally AND send a reactive `un_sub`.
+        let reactive_unsub_msg = next_msg(&mut phone_ep, &mut now);
+        let (reactive_env, _) = Envelope::parse(&reactive_unsub_msg.bytes).unwrap();
+        let reactive_plain =
+            crate::native_send::decode_kind41_payload(&record_key, &reactive_env.body).unwrap();
+        let reactive_items = decode_topics(&reactive_plain).unwrap();
+        let reactive_json: serde_json::Value =
+            serde_json::from_slice(&reactive_items[0].extend).unwrap();
+        assert_eq!(reactive_json["methodName"], "un_sub");
+        assert_eq!(
+            reactive_json["data"]["app_list"],
+            serde_json::json!([{"packageName": "org.example.unlisted"}])
+        );
 
         // Wait until Mac records the SMS verification code notification event.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -4801,17 +4943,14 @@ mod tests {
         )));
         assert_eq!(
             notif_events.len(),
-            3,
-            "expected unlisted, wechat, and sms otp without duplicates"
+            2,
+            "expected only subscribed wechat and sms otp without unlisted or duplicates"
         );
         assert!(
-            matches!(notif_events[0], crate::NativeEvent::PhoneNotificationReceived {package_name, ..} if package_name == "org.example.unlisted")
+            matches!(notif_events[0], crate::NativeEvent::PhoneNotificationReceived {peer_did, app_name, title, ..} if peer_did == &phone_did.to_text() && app_name == "微信" && title == "Alice")
         );
         assert!(
-            matches!(notif_events[1], crate::NativeEvent::PhoneNotificationReceived {peer_did, app_name, title, ..} if peer_did == &phone_did.to_text() && app_name == "微信" && title == "Alice")
-        );
-        assert!(
-            matches!(notif_events[2], crate::NativeEvent::PhoneNotificationReceived {app_name, verify_code, ..} if app_name == "短信" && verify_code.as_deref() == Some("654321"))
+            matches!(notif_events[1], crate::NativeEvent::PhoneNotificationReceived {app_name, verify_code, ..} if app_name == "短信" && verify_code.as_deref() == Some("654321"))
         );
         assert!(captured.iter().any(|ev| {
             matches!(
