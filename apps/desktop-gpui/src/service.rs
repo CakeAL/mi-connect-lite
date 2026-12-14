@@ -5,12 +5,13 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use mc_daemon::NativeEvent;
 use mc_daemon::native_send;
-use mc_daemon::receive_probe::{self, OfferMode, ReceiveOptions};
+use mc_daemon::receive_probe::{self, OfferMode, ReceiveOptions, ServiceCommand};
 use mc_proto::did::DidShort;
 
 /// Default advertised device id.
@@ -65,6 +66,29 @@ pub enum ServiceEvent {
     },
     /// A send to a phone failed.
     SendFailed(String),
+    /// A synced phone forwarded a lock-screen notification (`notifi_trans`).
+    PhoneNotification {
+        /// Human-readable app label (e.g. `微信`).
+        app_name: String,
+        /// Phone model name when known.
+        device_name: String,
+        /// Notification title.
+        title: String,
+        /// Notification body.
+        content: String,
+        /// Verification code extracted from the text, when present.
+        verify_code: Option<String>,
+    },
+    /// The notification subscription state changed.
+    NotificationSync {
+        /// Lifecycle state: `disabled`, `waiting_mesh`, `subscribing`,
+        /// `awaiting_phone_permission`, `switch_off`, `active` or `error`.
+        state: String,
+        /// Number of subscribed phone apps while active.
+        subscribed_count: usize,
+        /// Optional detail / error message.
+        message: String,
+    },
     /// Free-form log line.
     Log(String),
 }
@@ -97,6 +121,9 @@ pub struct Service {
     /// Set while a discovery round or a send is running, so the UI can
     /// refuse to stack a second one on top.
     busy: Arc<AtomicBool>,
+    /// Control channel into the running receiver (runtime toggles that must
+    /// not restart the service, such as notification sync).
+    commands: Option<Sender<ServiceCommand>>,
 }
 
 impl Service {
@@ -111,6 +138,7 @@ impl Service {
             identity: (None, String::new()),
             name: String::new(),
             busy: Arc::new(AtomicBool::new(false)),
+            commands: None,
         }
     }
 
@@ -127,6 +155,7 @@ impl Service {
         inbox: PathBuf,
         clipboard: bool,
         port: u16,
+        notification_sync: bool,
     ) -> Result<(), String> {
         if self.running {
             return Ok(());
@@ -149,6 +178,7 @@ impl Service {
         self.name = name.to_owned();
 
         let inbox_dir = inbox;
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
         let join = thread::Builder::new()
             .name("mcl-native-serve".to_owned())
             .spawn(move || {
@@ -164,10 +194,7 @@ impl Service {
                     auto_accept: true,
                     clipboard,
                     external_clipboard: false,
-                    // Upstream added lock-screen notification sync; the Windows
-                    // shell has no UI for it yet, so keep it off rather than
-                    // advertising a service the panel cannot configure.
-                    notification_sync: false,
+                    notification_sync,
                     identity_bundle: bundle,
                 };
                 let sink = Arc::clone(&events);
@@ -179,7 +206,7 @@ impl Service {
                 let outcome = receive_probe::run_with_stop_and_commands(
                     &options,
                     &worker_stop,
-                    None,
+                    Some(&command_rx),
                     Some(&on_event),
                 );
                 if let Err(error) = outcome
@@ -195,6 +222,7 @@ impl Service {
 
         self.stop = Some(stop);
         self.join = Some(join);
+        self.commands = Some(command_tx);
         self.running = true;
         Ok(())
     }
@@ -218,6 +246,27 @@ impl Service {
             // A stuck worker is left detached; process exit reclaims it.
         }
         self.running = false;
+        self.commands = None;
+    }
+
+    /// Toggles lock-screen notification sync on the running receiver without
+    /// restarting it, the way the macOS app does. Returns `false` when the
+    /// receiver is not running or its command channel is gone.
+    pub fn set_notification_sync(&self, enabled: bool) -> bool {
+        self.send_command(ServiceCommand::SetNotificationSync { enabled })
+    }
+
+    /// Asks the running receiver to re-read `notification-apps.json`
+    /// (unsubscribing removed packages, subscribing new ones).
+    pub fn reload_notification_config(&self) -> bool {
+        self.send_command(ServiceCommand::ReloadNotificationConfig)
+    }
+
+    /// Posts one command to the receiver loop.
+    fn send_command(&self, command: ServiceCommand) -> bool {
+        self.commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok())
     }
 
     /// Asks the receiver which account hash it is advertising with.
@@ -405,6 +454,30 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         NativeEvent::ClipboardSent { channel, .. } => {
             ServiceEvent::Log(format!("剪贴板已同步（{channel}）"))
         }
+        NativeEvent::PhoneNotificationReceived {
+            device_name,
+            app_name,
+            title,
+            content,
+            verify_code,
+            ..
+        } => ServiceEvent::PhoneNotification {
+            app_name,
+            device_name,
+            title,
+            content,
+            verify_code,
+        },
+        NativeEvent::NotificationSyncStateChanged {
+            state,
+            subscribed_count,
+            message,
+            ..
+        } => ServiceEvent::NotificationSync {
+            state,
+            subscribed_count,
+            message,
+        },
         other => ServiceEvent::Log(format!("{other:?}")),
     }
 }

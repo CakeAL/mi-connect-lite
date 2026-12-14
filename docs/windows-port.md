@@ -58,33 +58,59 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 > GPUI，最终选择 **GPUI 纯 Rust 路线**——仓库保持单语言，托盘/面板/登录闭环已在
 > `apps/desktop-gpui` 落地，早期骨架均已删除。
 
-## 五、桌面壳能力（apps/desktop-gpui）
+## 六、桌面壳能力（apps/desktop-gpui）
 
-**形态**：托盘常驻的悬浮面板（PopUp 工具窗口，不进任务栏），380×560 DIP 设计尺寸，
+**形态**：托盘常驻的悬浮面板（PopUp 工具窗口，不进任务栏），420×680 DIP 设计尺寸，
 按系统 DPI 缩放；浅/深色主题跟随系统即时切换。
 
 - **托盘**：Win32 NotifyIcon（左键切换面板、右键菜单显示/退出、关窗收起到托盘）；
   启动时窗口隐藏，呼出前先按工作区右下角定位再显示，无跳变闪烁
-- **标题栏**：自绘 Win11 风格（绿点状态 + 标题 + UDP 端口 + 关闭按钮），拖拽/关闭走
-  `window_control_area` 原生命中；关闭按钮 hover 红底白叉（状态驱动，非样式级联）
-- **组件库** `src/ui.rs`：统一色板（浅/深）、标题栏、开关行（滑块缓动动画）、
-  主/次按钮、编号步骤列表；面板与登录页共用同一套组件
-- **动效**：面板呼出淡入上浮、二维码淡入、等待提示脉冲、开关滑块滑动
+- **标题栏**：自绘 Win11 紧凑标题栏（32px，状态点 + 标题 + UDP 端口 + 关闭按钮），拖拽/关闭走
+  `window_control_area` 原生命中；关闭按钮 hover 只提亮叉叉（状态驱动，非样式级联）
+- **品牌图标**：按 macOS `scripts/generate-app-icon.swift` 的几何，由
+  `scripts/generate-windows-icon.py` 生成 `assets/logo.png`（面板头部）与
+  `assets/icon.ico`（exe / 托盘）——橙色渐变圆角方块 + 白色双向箭头
+- **组件库** `src/ui.rs`（逐组件对齐 WinUI 3 / Fluent 2，规格来源见壳 README）：
+  调色板取 `Common_themeresources_any.xaml` 原值；字阶 Caption 12 / Body 14 /
+  BodyStrong 14 / Subtitle 20；页面标签页按 `NavigationView` 顶栏（14px 文字 +
+  16×3 指示条）；按钮 32px/4px 圆角三变体；卡片 4px 圆角；InfoBar 横幅（48px 高、
+  状态圆 + 标题 + 正文 + 38px 关闭键）；Win11 空状态；底部状态栏（36px 条 + 版本号
+  + 电源键）；开关行（40×20 轨道 + 150ms 滑块）；悬浮淡入 110ms
+- **主题安全**：所有 token 以 `0xAARRGGBB` 存储、经 `argb()` 转换；`#RRGGBB`
+  字面量必须走 `opaque()`——`argb(0xffffff)` 曾把 logo 图形、停止按钮文字和登录
+  二维码全部变成 alpha 0（透明）。单测 `rgb_literals_never_go_through_argb` 与
+  `text_stays_readable_on_every_background` 锁死两类回归
+- **动效**：页面切换淡入、指示条 220ms 滑动、开关滑块滑动、悬浮淡入淡出、
+  拖拽悬停虚线变实线、发现/发送中的 `arrow_clockwise` 旋转指示
 - **进程内接收服务**：`receive_probe` 后台线程驱动，UDP 广播 + 自动收文件 + 剪贴板通道，零子进程
 - **进程内扫码登录**：Passport QR 会话真实网络拉取 → 二维码本地栅格化 → 手机确认后
   自动签发 Cert2/Cert3 存入 identity.json → 服务自动以签发 did + 同账号身份重启广播；
   登录页含分步操作引导（设置→小米账号 / 扫一扫 / 扫描 / 确认）
 - **稳定性**：登录代际标记（取消/重试后旧轮询不抢占界面）、服务重启有界等待线程退出、
   渲染期设计尺寸守卫（Aero Snap 拉伸后自动复位）、单实例互斥锁（SetLastError 归零后判定）
+- **手机锁屏通知同步（v0.2.0 同步自 macOS）**：`mc-core::notification` 同一套 Rust
+  协议（`notifi_trans` 订阅/对账/过滤/去重/验证码提取）；Windows 侧只负责呈现——
+  以 WinRT Toast 显示，验证码经 `mc-clipboard` 的 `write_text_local_only` 写入剪贴板
+  并打 `ExcludeClipboardContentFromMonitorProcessing` 标记（防回环、不进剪贴板历史）。
+  设置页开关通过 `ServiceCommand::SetNotificationSync` 运行时生效，不重启服务
+- **登录时自动启动**：设置页写 `HKCU\...\Run\MiConnectLite`（与 `mcl install` 共用
+  `mc-daemon` 导出的键名/值名常量），读取以注册表为准
+- **关于**：版本号 0.2.0 与上游对齐；GitHub 链接
 - **构建**：`apps/desktop-gpui/build.ps1`（MSVC 环境初始化、产物固定到 ASCII 路径
   `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编、构建前自动停旧实例）
 - **门禁**：仓库根 `gate.ps1` 一键跑主工作区 + 壳的 fmt/clippy/test
 
-## 六、验收层级声明（诚实边界）
+## 七、验收层级声明（诚实边界）
 
 - ✅ 已做：Windows 本机单元测试、真实本地 socket 双端集成测试、release 构建与 CLI 冒烟、
-  GPUI 壳的托盘/面板/主题/DPI/扫码渲染在本机截图验证。
+  GPUI 壳的托盘/面板/主题/DPI/扫码渲染在本机截图验证；2026-12-14 轮：逐组件对齐
+  WinUI 3 规格、修复透明色事故（logo/停止按钮/二维码）、修复 `gpui::img` 相对路径
+  被当成 URI 导致 logo 空白、重绘品牌图标、同步上游强推后的 main（通知白名单过滤与
+  残留订阅对账退订、README 免责声明）并合入手机锁屏通知到 Windows Toast。
+  上述改动通过 `cargo fmt --check`、`clippy -D warnings`、主工作区与壳的全部单元测试
+  （壳 15 项，含颜色/字阶/导航几何/嵌入资源回归）与 release 构建。
 - ⚠️ 部分：扫码登录的**网络链路**已用真实 Passport 会话验证（会话创建、二维码载荷、
   长轮询端点），但**手机端确认到证书签发**的完整闭环尚未在 PR 提交前完成真机验收。
-- ❌ 未做：与真实 Xiaomi 手机在同一局域网的发现/互传/剪贴板/投屏现场验收。
+- ❌ 未做：与真实 Xiaomi 手机在同一局域网的发现/互传/剪贴板/锁屏通知/投屏现场验收；
+  本轮界面改动尚未经用户截图确认。键盘焦点环与可编辑文本框（IME）尚未实现。
   （需真机操作验证后，本报告的互操作结论才可升级为「真机通过」。）

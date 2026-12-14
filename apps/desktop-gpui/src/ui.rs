@@ -1,15 +1,17 @@
 //! Internal WinUI-flavoured component kit for the GPUI shell.
 //!
-//! One palette for both appearances, plus the small reusable set
-//! (titlebar strip, switch row, action buttons) so the panel and any
-//! future windows share exactly one implementation.
+//! One palette for both appearances, the Fluent 2 type ramp, and the small
+//! reusable control set (titlebar strip, buttons, navigation tabs, cards,
+//! InfoBar, status bar) so the panel and any future windows share exactly one
+//! implementation. Every metric is transcribed from WinUI 3's own theme
+//! resources; the source file is named next to each constant.
 
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowAppearance, div,
-    ease_out_quint, px, rgba,
+    Animation, AnimationExt, App, ClickEvent, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, WindowAppearance, div,
+    ease_out_quint, px, radians, rgb, rgba,
 };
 
 /// Renders a WinUI `#AARRGGBB` colour value.
@@ -19,26 +21,75 @@ use gpui::{
 /// `ControlFillColorDefault #B3FFFFFF` into opaque cyan and
 /// `TextFillColorPrimary #E4000000` into fully transparent, which is exactly
 /// how the panel lost its text. Every token in [`Palette`] goes through here.
+/// Plain `#RRGGBB` literals must use [`opaque`] instead: `argb(0xffffff)`
+/// reads as alpha 0, which is how the logo glyph, the stop button label and
+/// the login QR code all once turned invisible.
 pub fn argb(argb: u32) -> gpui::Rgba {
     rgba(argb.rotate_left(8))
+}
+
+/// Renders an opaque `#RRGGBB` literal (alpha forced to 1).
+pub fn opaque(literal: u32) -> gpui::Rgba {
+    rgb(literal)
+}
+
+/// One rung of the Fluent 2 type ramp.
+#[derive(Debug, Clone, Copy)]
+pub struct TextStyle {
+    /// Font size in DIPs.
+    pub size: f32,
+    /// Line height in DIPs.
+    pub line: f32,
+    /// Font weight.
+    pub weight: FontWeight,
+}
+
+/// `CaptionTextBlockStyle`: 12/16 Regular.
+pub const CAPTION: TextStyle = TextStyle {
+    size: 12.0,
+    line: 16.0,
+    weight: FontWeight::NORMAL,
+};
+/// `BodyTextBlockStyle`: 14/20 Regular.
+pub const BODY: TextStyle = TextStyle {
+    size: 14.0,
+    line: 20.0,
+    weight: FontWeight::NORMAL,
+};
+/// `BodyStrongTextBlockStyle`: 14/20 SemiBold.
+pub const BODY_STRONG: TextStyle = TextStyle {
+    size: 14.0,
+    line: 20.0,
+    weight: FontWeight::SEMIBOLD,
+};
+/// `SubtitleTextBlockStyle`: 20/28 SemiLight.
+pub const SUBTITLE: TextStyle = TextStyle {
+    size: 20.0,
+    line: 28.0,
+    weight: FontWeight(350.0),
+};
+
+/// An empty text run styled with one rung of the type ramp.
+fn text(style: TextStyle) -> gpui::Div {
+    div()
+        .text_size(px(style.size))
+        .line_height(px(style.line))
+        .font_weight(style.weight)
 }
 
 /// One colour scheme for every surface the panel paints.
 ///
 /// Every value is a WinUI 3 theme resource, transcribed from
-/// `Common_themeresources_any.xaml` (`Light` and `Default` = Dark dictionaries)
-/// so the shell uses the same colours the real Win11 controls do. Colours are
-/// stored as `0xAARRGGBB` and rendered through `rgba`, because most of them are
-/// semi-transparent overlays on the window background — `rgb` would drop the
-/// alpha and turn e.g. `ControlFillColorDefault` into an opaque block.
+/// `Common_themeresources_any.xaml` (`Light` and `Default` = Dark
+/// dictionaries) so the shell uses the same colours the real Win11 controls
+/// do. Colours are stored as `0xAARRGGBB` and rendered through `argb`,
+/// because most of them are semi-transparent overlays on the window
+/// background.
 ///
 /// The accent is Windows 11's default blue ramp; Fluent fills with Dark1 in
-/// the light theme and Light2 in the dark theme, with hover and pressed as the
-/// same colour at 0.9 and 0.8 opacity.
-///
-/// This is the full token set the Win11 controls reference, kept whole so a
-/// control can take the token the spec names instead of improvising; a few
-/// are not read yet.
+/// the light theme and Light2 in the dark one, with hover and pressed as the
+/// same colour at 0.9 and 0.8 opacity (`AccentFillColorSecondary` /
+/// `Tertiary` are defined exactly that way).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -50,7 +101,7 @@ pub struct Palette {
     pub bg_tertiary: u32,
     /// `LayerFillColorDefault` — a card or flyout surface over the background.
     pub layer: u32,
-    /// `LayerFillColorAlt` — an opaque layer (the QR card needs a true white).
+    /// `LayerFillColorAlt` — the alternate (nearly transparent) layer.
     pub layer_alt: u32,
     /// `CardStrokeColorDefault` — a card's outline.
     pub card_stroke: u32,
@@ -64,7 +115,7 @@ pub struct Palette {
     pub control_pressed: u32,
     /// `ControlFillColorDisabled`.
     pub control_disabled: u32,
-    /// `ControlAltFillColorSecondary` — an empty checkbox at rest.
+    /// `ControlAltFillColorSecondary` — an empty checkbox / switch at rest.
     pub control_alt: u32,
     /// `ControlAltFillColorTertiary` — an empty checkbox under the pointer.
     pub control_alt_hover: u32,
@@ -72,8 +123,6 @@ pub struct Palette {
     pub control_alt_pressed: u32,
     /// `ControlStrokeColorDefault` — a control's outline at rest.
     pub control_stroke: u32,
-    /// `ControlStrokeColorSecondary` — a control's outline under the pointer.
-    pub control_stroke_secondary: u32,
     /// `ControlStrongStrokeColorDefault` — an empty checkbox / unfocused field.
     pub control_strong_stroke: u32,
     /// `SubtleFillColorSecondary` — an icon button / hyperlink under the pointer.
@@ -90,21 +139,11 @@ pub struct Palette {
     pub text_disabled: u32,
     /// `AccentFillColorDefault` — the accent fill at rest.
     pub accent: u32,
-    /// `AccentFillColorHover` — accent at 0.9 opacity.
+    /// `AccentFillColorSecondary` / `Hover` — accent at 0.9 opacity.
     pub accent_hover: u32,
-    /// `AccentFillColorPressed` — accent at 0.8 opacity.
+    /// `AccentFillColorTertiary` / `Pressed` — accent at 0.8 opacity.
     pub accent_pressed: u32,
-    /// `AccentFillColorSecondary` — a checked box under the pointer
-    /// (Dark2 in the light theme, Light3 in the dark one).
-    pub accent_secondary: u32,
-    /// `AccentFillColorTertiary` — a checked box being pressed
-    /// (Dark3 in the light theme, Light1 in the dark one).
-    pub accent_tertiary: u32,
-    /// `AccentFillColorDisabled`.
-    pub accent_disabled: u32,
     /// `AccentTextFillColorPrimary` — accent *text* such as a hyperlink.
-    /// One step darker than the fill accent (Dark2 / Light3) so it stays
-    /// readable on the background rather than inside its own fill.
     pub accent_text: u32,
     /// `AccentTextFillColorSecondary` — accent text under the pointer.
     pub accent_text_hover: u32,
@@ -112,20 +151,22 @@ pub struct Palette {
     pub accent_text_pressed: u32,
     /// `TextOnAccentFillColorPrimary` — text on an accent fill.
     pub on_accent: u32,
-    /// `TextOnAccentFillColorSecondary` — secondary text on an accent fill.
-    pub on_accent_secondary: u32,
     /// `SystemFillColorSuccess`.
     pub success: u32,
     /// `SystemFillColorCritical`.
     pub critical: u32,
     /// `SystemFillColorCaution`.
     pub caution: u32,
-    /// `SystemFillColorSuccessBackground` — tint behind a success badge.
+    /// `SystemFillColorAttention` — the accent in its status role.
+    pub attention: u32,
+    /// `SystemFillColorSuccessBackground` — tint behind a success badge / InfoBar.
     pub success_bg: u32,
-    /// `SystemFillColorCriticalBackground` — tint behind an error badge.
+    /// `SystemFillColorCriticalBackground`.
     pub critical_bg: u32,
-    /// `SystemFillColorCautionBackground` — tint behind a warning badge.
+    /// `SystemFillColorCautionBackground`.
     pub caution_bg: u32,
+    /// `SystemFillColorAttentionBackground`.
+    pub attention_bg: u32,
     /// `FocusStrokeColorOuter` — the outer ring of a focused control.
     pub focus_outer: u32,
     /// `FocusStrokeColorInner` — the inner ring of a focused control.
@@ -134,11 +175,11 @@ pub struct Palette {
 
 /// Windows 11 Fluent dark theme (`Default` dictionary).
 const DARK: Palette = Palette {
-    bg: 0xF3202020,
-    bg_secondary: 0xF31C1C1C,
-    bg_tertiary: 0xF3282828,
+    bg: 0xFF202020,
+    bg_secondary: 0xFF1C1C1C,
+    bg_tertiary: 0xFF282828,
     layer: 0x4C3A3A3A,
-    layer_alt: 0xFF2C2C2C,
+    layer_alt: 0x0DFFFFFF,
     card_stroke: 0x19000000,
     divider: 0x15FFFFFF,
     control: 0x0FFFFFFF,
@@ -149,7 +190,6 @@ const DARK: Palette = Palette {
     control_alt_hover: 0x0BFFFFFF,
     control_alt_pressed: 0x12FFFFFF,
     control_stroke: 0x12FFFFFF,
-    control_stroke_secondary: 0x18FFFFFF,
     control_strong_stroke: 0x8BFFFFFF,
     subtle_hover: 0x0FFFFFFF,
     subtle_pressed: 0x0AFFFFFF,
@@ -160,20 +200,18 @@ const DARK: Palette = Palette {
     accent: 0xFF60CDFF,
     accent_hover: 0xE660CDFF,
     accent_pressed: 0xCC60CDFF,
-    accent_secondary: 0xFF80DDFF,
-    accent_tertiary: 0xFF0093F9,
     accent_text: 0xFF80DDFF,
     accent_text_hover: 0xFF60CDFF,
-    accent_text_pressed: 0xFF0093F9,
-    accent_disabled: 0x28FFFFFF,
+    accent_text_pressed: 0xFF60CDFF,
     on_accent: 0xFF000000,
-    on_accent_secondary: 0x80000000,
     success: 0xFF6CCB5F,
     critical: 0xFFFF99A4,
     caution: 0xFFFCE100,
-    success_bg: 0x1A6CCB5F,
-    critical_bg: 0x1AFF99A4,
-    caution_bg: 0x1AFCE100,
+    attention: 0xFF60CDFF,
+    success_bg: 0xFF393D1B,
+    critical_bg: 0xFF442726,
+    caution_bg: 0xFF433519,
+    attention_bg: 0x08FFFFFF,
     focus_outer: 0xFFFFFFFF,
     focus_inner: 0xB3000000,
 };
@@ -195,7 +233,6 @@ const LIGHT: Palette = Palette {
     control_alt_hover: 0x0F000000,
     control_alt_pressed: 0x18000000,
     control_stroke: 0x0F000000,
-    control_stroke_secondary: 0x29000000,
     control_strong_stroke: 0x72000000,
     subtle_hover: 0x09000000,
     subtle_pressed: 0x06000000,
@@ -206,20 +243,18 @@ const LIGHT: Palette = Palette {
     accent: 0xFF005FB8,
     accent_hover: 0xE6005FB8,
     accent_pressed: 0xCC005FB8,
-    accent_secondary: 0xFF003E92,
-    accent_tertiary: 0xFF001A68,
     accent_text: 0xFF003E92,
     accent_text_hover: 0xFF001A68,
-    accent_text_pressed: 0xFF4A87D8,
-    accent_disabled: 0x37000000,
+    accent_text_pressed: 0xFF005FB8,
     on_accent: 0xFFFFFFFF,
-    on_accent_secondary: 0xB3FFFFFF,
     success: 0xFF0F7B0F,
     critical: 0xFFC42B1C,
     caution: 0xFF9D5D00,
-    success_bg: 0x1A0F7B0F,
-    critical_bg: 0x1AC42B1C,
-    caution_bg: 0x1A9D5D00,
+    attention: 0xFF0078D4,
+    success_bg: 0xFFDFF6DD,
+    critical_bg: 0xFFFDE7E9,
+    caution_bg: 0xFFFFF4CE,
+    attention_bg: 0x80F6F6F6,
     focus_outer: 0xE4000000,
     focus_inner: 0xB3FFFFFF,
 };
@@ -241,6 +276,34 @@ pub const CAPTION_W: f32 = 46.0;
 pub const PANEL_W: f32 = 420.0;
 /// Panel design height in DIPs.
 pub const PANEL_H: f32 = 680.0;
+/// Horizontal padding of the page content, matching Win11 Settings (14px).
+pub const PAGE_PAD: f32 = 14.0;
+
+/// Asset path for the embedded brand mark PNG.
+pub const BRAND_LOGO_PATH: &str = "brand/logo.png";
+
+/// Image source for the embedded brand mark.
+///
+/// Constructed as `Resource::Embedded` explicitly: `gpui::ImageSource::from(&str)`
+/// treats any string accepted by `http::Uri::from_str` — including relative paths
+/// like `"brand/logo.png"` — as `Resource::Uri` and tries to fetch it over HTTP,
+/// which silently leaves the logo blank.
+fn brand_logo_source() -> gpui::ImageSource {
+    gpui::ImageSource::Resource(gpui::Resource::Embedded(SharedString::from(
+        BRAND_LOGO_PATH,
+    )))
+}
+
+/// The brand mark: the same orange squircle with the bidirectional transfer
+/// arrows that `scripts/generate-app-icon.swift` draws for macOS, rendered
+/// from `assets/logo.png` (see `scripts/generate-windows-icon.py`).
+pub fn brand_logo(size: f32) -> gpui::AnyElement {
+    gpui::img(brand_logo_source())
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .into_any_element()
+}
 
 /// The shared titlebar strip: drag zone + close window control.
 ///
@@ -256,7 +319,7 @@ pub fn titlebar(
     close_hovered: bool,
     on_close_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let dot = if running { 0x32d74b } else { p.text_secondary };
+    let dot = if running { p.success } else { p.text_secondary };
     let glyph = if close_hovered {
         p.text
     } else {
@@ -276,24 +339,23 @@ pub fn titlebar(
                 .items_center()
                 .gap(px(8.))
                 .pl(px(12.))
-                .child(div().w(px(9.)).h(px(9.)).rounded_full().bg(argb(dot)))
+                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(argb(dot)))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(CAPTION.size))
+                        .line_height(px(CAPTION.line))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child("MiConnect Lite"),
                 )
                 .child(
-                    div()
-                        .text_xs()
+                    text(CAPTION)
                         .text_color(argb(p.text_secondary))
                         .child(status.to_owned()),
                 ),
         )
         .child(
-            // Notification-style close: no backdrop at all, hovered or not.
-            // Win11 only changes the glyph's own opacity, so we pick the
-            // colour for the current hover state instead of layering a fill.
+            // Win11 caption close: no backdrop while idle, the glyph alone
+            // brightens under the pointer.
             div()
                 .id("caption-close")
                 .window_control_area(gpui::WindowControlArea::Close)
@@ -304,14 +366,9 @@ pub fn titlebar(
                 .justify_center()
                 .cursor_pointer()
                 .on_hover(on_close_hover)
-                .child(close_glyph(glyph)),
+                .child(icon(Icon::Dismiss, 12.0, glyph, false)),
         )
         .into_any_element()
-}
-
-/// The caption close glyph: Microsoft's `dismiss` icon, tinted by the caller.
-fn close_glyph(colour: u32) -> gpui::AnyElement {
-    icon(Icon::Dismiss, 12.0, colour, false)
 }
 
 /// Colour of a log line's level tag.
@@ -342,7 +399,7 @@ impl LogLevel {
     /// Pill background for this level.
     fn pill_bg(self, p: &Palette) -> u32 {
         match self {
-            Self::Info => p.layer_alt,
+            Self::Info => p.control,
             Self::Success => p.success_bg,
             Self::Warn => p.caution_bg,
             Self::Error => p.critical_bg,
@@ -352,7 +409,7 @@ impl LogLevel {
     /// Pill text colour for this level.
     fn pill_fg(self, p: &Palette) -> u32 {
         match self {
-            Self::Info => p.accent,
+            Self::Info => p.text_secondary,
             Self::Success => p.success,
             Self::Warn => p.caution,
             Self::Error => p.critical,
@@ -369,7 +426,7 @@ pub fn log_row(level: LogLevel, message: &str, p: &Palette) -> gpui::AnyElement 
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.))
+        .gap(px(8.))
         .child(
             div()
                 .flex_shrink_0()
@@ -379,15 +436,15 @@ pub fn log_row(level: LogLevel, message: &str, p: &Palette) -> gpui::AnyElement 
                 .bg(argb(level.pill_bg(p)))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
                         .text_color(argb(level.pill_fg(p)))
                         .child(level.label()),
                 ),
         )
         .child(
-            div()
+            text(CAPTION)
                 .flex_1()
-                .text_xs()
                 .text_color(argb(p.text_secondary))
                 .child(message.to_owned()),
         )
@@ -399,7 +456,7 @@ pub fn step_list(steps: &[&str], p: &Palette) -> gpui::AnyElement {
     let items: Vec<gpui::AnyElement> = steps
         .iter()
         .enumerate()
-        .map(|(i, text)| {
+        .map(|(i, text_str)| {
             div()
                 .flex()
                 .flex_row()
@@ -409,20 +466,21 @@ pub fn step_list(steps: &[&str], p: &Palette) -> gpui::AnyElement {
                     div()
                         .w(px(16.))
                         .h(px(16.))
+                        .flex_shrink_0()
                         .rounded_full()
                         .bg(argb(p.accent))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_color(argb(p.on_accent))
-                        .text_xs()
+                        .text_size(px(10.))
+                        .line_height(px(16.))
                         .child((i + 1).to_string()),
                 )
                 .child(
-                    div()
-                        .text_xs()
+                    text(BODY)
                         .text_color(argb(p.text))
-                        .child((*text).to_owned()),
+                        .child((*text_str).to_owned()),
                 )
                 .into_any_element()
         })
@@ -441,14 +499,14 @@ pub fn step_list(steps: &[&str], p: &Palette) -> gpui::AnyElement {
 const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 20.0;
 const SWITCH_KNOB: f32 = 12.0;
-/// Where the knob sits when off / on (track width minus knob, halved).
+/// Where the knob sits when off / on (track height minus knob, halved).
 const SWITCH_INSET: f32 = (SWITCH_H - SWITCH_KNOB) / 2.0;
 
 /// A settings-style row with a Win11 toggle switch on the right.
 ///
 /// Colours follow the spec: off is `ControlAltFillColorSecondary` with a
 /// `ControlStrongStroke` border, on is `AccentFillColorDefault`; both step to
-/// the Secondary/Tertiary accent on hover/press. The knob slides over 150ms.
+/// the hover / pressed fills of the same tokens. The knob slides over 150ms.
 pub fn switch_row(
     id: &'static str,
     title: &str,
@@ -458,7 +516,7 @@ pub fn switch_row(
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let (track, track_hover, track_pressed, border) = if on {
-        (p.accent, p.accent_secondary, p.accent_tertiary, p.accent)
+        (p.accent, p.accent_hover, p.accent_pressed, p.accent)
     } else {
         (
             p.control_alt,
@@ -480,20 +538,14 @@ pub fn switch_row(
         .on_click(on_toggle)
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
+                .child(text(BODY).text_color(argb(p.text)).child(title.to_owned()))
                 .child(
-                    div()
-                        .text_sm()
-                        .line_height(px(20.))
-                        .text_color(argb(p.text))
-                        .child(title.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .line_height(px(16.))
+                    text(CAPTION)
                         .text_color(argb(p.text_secondary))
                         .child(subtitle.to_owned()),
                 ),
@@ -554,18 +606,9 @@ pub enum ButtonVariant {
     Critical,
 }
 
-/// How an action button shares the row it sits in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ButtonFill {
-    /// Stretch to fill the available width (the footer pairs).
-    Grow,
-    /// Size to the label, for buttons that sit beside other content.
-    Fit,
-}
-
 impl ButtonVariant {
     /// `(fill, text, outline)` at rest.
-    fn rest(self, p: &Palette) -> (u32, u32, Option<u32>) {
+    const fn rest(self, p: &Palette) -> (u32, u32, Option<u32>) {
         match self {
             Self::Accent => (p.accent, p.on_accent, None),
             Self::Standard => (p.control, p.text, Some(p.control_stroke)),
@@ -574,50 +617,35 @@ impl ButtonVariant {
     }
 
     /// Fill under the pointer.
-    fn hover(self, p: &Palette) -> u32 {
+    const fn hover(self, p: &Palette) -> u32 {
         match self {
             Self::Accent => p.accent_hover,
             Self::Standard => p.control_hover,
-            // WinUI's critical button lightens its background on hover.
-            Self::Critical => p.critical,
+            Self::Critical => (p.critical & 0x00FF_FFFF) | (0xE6_u32 << 24),
         }
     }
 
     /// Fill while pressed.
-    fn pressed(self, p: &Palette) -> u32 {
+    const fn pressed(self, p: &Palette) -> u32 {
         match self {
             Self::Accent => p.accent_pressed,
             Self::Standard => p.control_pressed,
-            Self::Critical => p.critical,
+            Self::Critical => (p.critical & 0x00FF_FFFF) | (0xCC_u32 << 24),
         }
     }
 }
 
-/// Win11 button metrics: 32px tall, 4px corner radius, 14px text, with the
-/// pointer-over and pressed states taken from the Fluent colour tokens.
+/// Win11 `Button` metrics from `Button_themeresources.xaml`: 32px tall,
+/// 11px horizontal padding, 4px corner radius, 14px text on a 20px line.
 const BTN_H: f32 = 32.0;
 const BTN_RADIUS: f32 = 4.0;
 
-/// A button that stretches to fill its row.
+/// A Win11 button sized to its label, so an action beside a text field or
+/// in a section header never eats half the row.
 pub fn button(
     id: &'static str,
-    text: &str,
+    label: &str,
     variant: ButtonVariant,
-    p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    button_with(id, text, variant, ButtonFill::Grow, p, on_click)
-}
-
-/// A button whose width behaviour is chosen by the caller.
-///
-/// The settings page wants `Fit` for 更改… so the action does not eat half the
-/// row; the footer pair wants `Grow` so the two split evenly.
-pub fn button_with(
-    id: &'static str,
-    text: &str,
-    variant: ButtonVariant,
-    fill: ButtonFill,
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
@@ -628,7 +656,7 @@ pub fn button_with(
         .id(id)
         .h(px(BTN_H))
         .px(px(11.))
-        .min_w(px(BTN_H + BTN_H / 2.0))
+        .min_w(px(48.))
         .rounded(px(BTN_RADIUS))
         .bg(argb(bg))
         .flex()
@@ -638,167 +666,120 @@ pub fn button_with(
         .hover(move |s| s.bg(argb(bg_hover)))
         .active(move |s| s.bg(argb(bg_pressed)))
         .on_click(on_click)
-        .child(
-            div()
-                .text_sm()
-                .line_height(px(20.))
-                .text_color(argb(fg))
-                .child(text.to_owned()),
-        );
+        .child(text(BODY).text_color(argb(fg)).child(label.to_owned()));
     if let Some(outline) = outline {
         b = b.border_1().border_color(argb(outline));
     }
-    b = match fill {
-        ButtonFill::Grow => b.flex_1(),
-        ButtonFill::Fit => b.flex_shrink_0(),
-    };
-    b.into_any_element()
+    b.flex_shrink_0().into_any_element()
 }
 
-/// Brand tile: the orange/red rounded square with the share glyph.
-fn brand_tile(size: f32, p: &Palette) -> gpui::AnyElement {
-    let s = px(size);
-    div()
-        .w(s)
-        .h(s)
-        .flex_shrink_0()
-        .rounded(px(size * 0.26))
-        .bg(argb(p.critical))
-        .border_2()
-        .border_color(argb(p.accent))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(argb(0xffffff))
-        .text_size(px(size * 0.5))
-        .child(icon(Icon::ArrowSync, size * 0.52, 0xffffff, true))
-        .into_any_element()
-}
-
-/// One line of the status header.
-struct HeaderLine {
-    /// Main text.
-    title: String,
-    /// True when the receiver is up (paints the green dot and 在线).
-    online: bool,
-    /// Secondary detail: DID · 端口 · 账号.
-    detail: String,
-    /// Stop/Start button label and fill.
-    action: (&'static str, u32),
-}
-
-/// Header card: brand, name + status, and the start/stop pill.
+/// Header card: brand, name + status, and the start/stop button.
 ///
 /// The macOS app puts the service identity at the very top of every tab; this
-/// is the same block in Fluent clothing.
+/// is the same block in Fluent clothing: the brand mark, a `Subtitle` device
+/// name with the live status, a `Caption` detail line, and a real `Button`
+/// (Critical while running, Accent while stopped) as the one action.
 pub fn status_header(
     title: &str,
     online: bool,
     detail: &str,
-    action: (&'static str, u32),
+    running: bool,
     p: &Palette,
     on_action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let line = HeaderLine {
-        title: title.to_owned(),
-        online,
-        detail: detail.to_owned(),
-        action,
+    let (label, variant) = if running {
+        ("停止", ButtonVariant::Critical)
+    } else {
+        ("启动", ButtonVariant::Accent)
     };
-    let (action_label, action_bg) = line.action;
-    let stop_bg = action_bg;
-    // Accent hover/pressed are the same hue at 0.9 / 0.8 opacity (Fluent rule).
-    let with_alpha = |colour: u32, alpha: u32| (colour & 0x00FF_FFFF) | (alpha << 24);
-    let stop_hover = with_alpha(stop_bg, 0xE6);
-    let stop_pressed = with_alpha(stop_bg, 0xCC);
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .child(brand_tile(40., p))
+        .child(brand_logo(40.0))
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(7.))
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(line.title),
-                        )
-                        .child(if line.online {
+                        .gap(px(8.))
+                        .child(text(BODY_STRONG).text_ellipsis().child(title.to_owned()))
+                        .child(if online {
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(4.))
-                                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(argb(p.success)))
-                                .child(div().text_xs().text_color(argb(p.success)).child("在线"))
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(argb(p.success)))
+                                .child(text(CAPTION).child("在线"))
                                 .into_any_element()
                         } else {
-                            div()
-                                .text_xs()
+                            text(CAPTION)
                                 .text_color(argb(p.text_secondary))
+                                .flex_shrink_0()
                                 .child("未运行")
                                 .into_any_element()
                         }),
                 )
                 .child(
-                    div()
-                        .text_xs()
+                    text(CAPTION)
                         .text_color(argb(p.text_secondary))
-                        .child(line.detail),
+                        .text_ellipsis()
+                        .child(detail.to_owned()),
                 ),
         )
-        .child(
-            div()
-                .id("header-action")
-                .h(px(24.))
-                .px(px(12.))
-                .rounded(px(12.))
-                .bg(argb(stop_bg))
-                .cursor_pointer()
-                // Tint the fill only: dimming the whole element (the previous
-                // `.opacity`) also faded the label, which Fluent never does.
-                .hover(move |s| s.bg(argb(stop_hover)))
-                .active(move |s| s.bg(argb(stop_pressed)))
-                .on_click(on_action)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(argb(0xffffff))
-                        .child(action_label),
-                ),
-        )
+        .child(button("header-action", label, variant, p, on_action))
         .into_any_element()
 }
 
-/// Win11 `Pivot` metrics from `Pivot_themeresources.xaml`.
-const PIVOT_FONT: f32 = 24.0;
-const PIVOT_H: f32 = 48.0;
-/// `SelectedPipe`: 3px tall, stretched across the whole header, 2px up from
-/// the bottom edge.
-const PIVOT_PIPE_H: f32 = 3.0;
-const PIVOT_PIPE_BOTTOM: f32 = 2.0;
+/// Win11 `NavigationView` (top mode) metrics from
+/// `NavigationView_themeresources.xaml`: a 48px pane holding 40px items, a
+/// 14px `ControlContentThemeFontSize` label in the primary text colour
+/// (SemiBold once selected), the `Subtle` fills on hover / press, and a
+/// 16x3 `NavigationViewSelectionIndicator` with a 2px radius centred under
+/// the selected item.
+///
+/// This is what Win11 Settings itself uses for page tabs. The previous
+/// revision copied `Pivot` (24px SemiLight), which is a phone-scale control
+/// and read as oversized in a 420px panel.
+const NAV_PANE_H: f32 = 48.0;
+pub const NAV_ITEM_H: f32 = 40.0;
+pub const NAV_INDICATOR_W: f32 = 16.0;
+const NAV_INDICATOR_H: f32 = 3.0;
+const NAV_INDICATOR_RADIUS: f32 = 2.0;
 
-/// A Win11 `Pivot` header: 24px SemiLight labels in the secondary text colour,
-/// the selected one in the primary colour, and a 3px accent bar that spans the
-/// full width of the selected header and *slides* between headers.
+/// Width of the tab track: the panel minus the page padding on both sides.
+#[must_use]
+pub const fn nav_track_width() -> f32 {
+    PANEL_W - 2.0 * PAGE_PAD
+}
+
+/// Width of one (equal-width) tab.
+#[must_use]
+pub const fn nav_item_width() -> f32 {
+    nav_track_width() / 4.0
+}
+
+/// Left edge of the selection indicator when tab `index` is selected.
+#[must_use]
+pub const fn nav_indicator_left(index: u8) -> f32 {
+    nav_item_width() * index as f32 + (nav_item_width() - NAV_INDICATOR_W) / 2.0
+}
+
+/// The page tabs (互传 / 剪贴板 / 账号 / 设置) as a Win11 top `NavigationView`.
 ///
-/// The pointer-over state only darkens the label (`BaseMediumHigh`); the Pivot
-/// itself paints no hover background, so neither does this.
-///
-/// `previous` is the header selected on the previous render; pass `selected`
-/// on first paint so the bar does not slide in from nowhere.
+/// `previous` is the tab selected on the previous render; the indicator
+/// slides from there to `selected`. Pass `selected` on first paint so the
+/// bar does not slide in from nowhere.
 pub fn segmented(
     selected: u8,
     previous: u8,
@@ -807,8 +788,6 @@ pub fn segmented(
 ) -> gpui::AnyElement {
     const LABELS: [&str; 4] = ["互传", "剪贴板", "账号", "设置"];
     let on_select = std::rc::Rc::new(on_select);
-    let track_w = PANEL_W - 28.0;
-    let seg_w = track_w / LABELS.len() as f32;
 
     let items: Vec<_> = LABELS
         .iter()
@@ -817,145 +796,172 @@ pub fn segmented(
             let Ok(index) = u8::try_from(index) else {
                 return div().into_any_element();
             };
-            let is_selected = index == selected;
-            let was_selected = index == previous;
-            // Label colour cross-fades from the previous state to the new one.
-            let from = if was_selected {
-                p.text
-            } else {
-                p.text_secondary
-            };
-            let to = if is_selected {
-                p.text
-            } else {
-                p.text_secondary
-            };
             let on_select = std::rc::Rc::clone(&on_select);
             div()
                 .id(SharedString::from(format!("seg-{index}")))
-                .w(px(seg_w))
-                .h(px(PIVOT_H))
+                .w(px(nav_item_width()))
+                .h(px(NAV_ITEM_H))
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(px(BTN_RADIUS))
                 .cursor_pointer()
+                .hover(move |style| style.bg(argb(p.subtle_hover)))
+                .active(move |style| style.bg(argb(p.subtle_pressed)))
                 .on_click(move |_, window, cx| on_select(index, window, cx))
                 .child(
                     div()
-                        .text_size(px(PIVOT_FONT))
-                        .line_height(px(PIVOT_H))
-                        .font_weight(gpui::FontWeight::LIGHT)
-                        .child((*label).to_owned())
-                        // The label colour cross-fades over the slide.
-                        .with_animation(
-                            ("seg-label", usize::from(index)),
-                            Animation::new(Duration::from_millis(220))
-                                .with_easing(ease_out_quint()),
-                            move |el, delta| el.text_color(argb(mix(from, to, delta))),
-                        ),
+                        .text_size(px(BODY.size))
+                        .line_height(px(BODY.line))
+                        .font_weight(if index == selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child((*label).to_owned()),
                 )
                 .into_any_element()
         })
         .collect();
 
-    // The bar starts under the previously selected header and slides under the
-    // newly selected one; its width eases across with it.
-    let from_x = seg_w * f32::from(previous);
-    let to_x = seg_w * f32::from(selected);
+    // The bar starts under the previously selected tab and slides under the
+    // newly selected one.
+    let from_x = nav_indicator_left(previous);
+    let to_x = nav_indicator_left(selected);
     let indicator = div()
         .id("seg-indicator")
         .absolute()
-        .bottom(px(PIVOT_PIPE_BOTTOM))
-        .h(px(PIVOT_PIPE_H))
-        .rounded(px(1.5))
+        .bottom(px(NAV_PANE_H - NAV_ITEM_H))
+        .w(px(NAV_INDICATOR_W))
+        .h(px(NAV_INDICATOR_H))
+        .rounded(px(NAV_INDICATOR_RADIUS))
         .bg(argb(p.accent))
         .with_animation(
             ("seg-indicator", usize::from(selected)),
             Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-            move |el, delta| el.left(px(from_x + (to_x - from_x) * delta)).w(px(seg_w)),
+            move |el, delta| el.left(px(from_x + (to_x - from_x) * delta)),
         );
 
     div()
         .relative()
-        .w(px(track_w))
-        .h(px(PIVOT_H))
-        .child(div().w_full().h_full().flex().flex_row().children(items))
+        .w(px(nav_track_width()))
+        .h(px(NAV_PANE_H))
+        .child(
+            div()
+                .w_full()
+                .h(px(NAV_ITEM_H))
+                .flex()
+                .flex_row()
+                .children(items),
+        )
         .child(indicator)
         .into_any_element()
-}
-
-/// Linear blend of two 0xAARRGGBB colours.
-fn mix(from: u32, to: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |shift: u32| {
-        let a = ((from >> shift) & 0xff) as f32;
-        let b = ((to >> shift) & 0xff) as f32;
-        ((a + (b - a) * t).round() as u32) << shift
-    };
-    ch(24) | ch(16) | ch(8) | ch(0)
 }
 
 /// A click handler boxed so it can be stored in a struct.
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// What a section header's trailing action looks like.
-pub struct HeaderAction {
-    /// Optional leading icon.
-    pub icon: Option<Icon>,
-    /// Label text.
-    pub label: &'static str,
-    /// Click handler.
-    pub handler: ClickHandler,
-}
-
-/// Section title with an optional trailing action, Fluent style: an icon plus
-/// a short label, sized to its content rather than stretched.
-pub fn section_header(title: &str, action: Option<HeaderAction>, p: &Palette) -> gpui::AnyElement {
-    let mut row = div()
+/// Section title with optional trailing actions, like a Win11 Settings
+/// group header: a `BodyStrong` title on the left and the actions (hyperlink
+/// buttons, or one Accent button for the group's primary action) on the right.
+pub fn section_header(
+    title: &str,
+    actions: impl IntoIterator<Item = gpui::AnyElement>,
+) -> gpui::AnyElement {
+    div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(8.))
+        .min_h(px(BTN_H))
+        .child(text(BODY_STRONG).child(title.to_owned()))
         .child(
             div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(title.to_owned()),
-        );
-    if let Some(action) = action {
-        let HeaderAction {
-            icon: glyph,
-            label,
-            handler,
-        } = action;
-        // Win11 HyperlinkButton: accent *text* colour, no fill at rest, and the
-        // Subtle fill tokens only while hovered or pressed.
-        let mut button = div()
-            .id("section-action")
-            .h(px(28.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .hover(|style| style.bg(argb(p.subtle_hover)))
-            .active(|style| style.bg(argb(p.subtle_pressed)))
-            .on_click(handler);
-        if let Some(glyph) = glyph {
-            button = button.child(icon(glyph, 14.0, p.accent_text, false));
-        }
-        button = button.child(
-            div()
-                .text_sm()
-                .line_height(px(20.))
-                .text_color(argb(p.accent_text))
-                .child(label),
-        );
-        row = row.child(button);
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .children(actions),
+        )
+        .into_any_element()
+}
+
+/// Win11 `HyperlinkButton`: accent *text* colour, no fill at rest, and the
+/// `Subtle` fills only while hovered or pressed (`HyperlinkButton_themeresources`).
+///
+/// A 16px icon leads the label, per the Fluent icon-and-label convention;
+/// disabled links keep their place but use the disabled accent.
+pub fn hyperlink_button(
+    id: SharedString,
+    glyph: Option<Icon>,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let fg = if enabled {
+        p.accent_text
+    } else {
+        p.text_disabled
+    };
+    let icon_colour = if enabled {
+        p.accent_text
+    } else {
+        p.text_disabled
+    };
+    let mut link = div()
+        .id(id)
+        .h(px(28.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .rounded(px(BTN_RADIUS))
+        .cursor_pointer()
+        .on_click(on_click)
+        // Only the fill responds: a hover refinement cannot cascade a new
+        // colour into the label's own text run.
+        .hover(move |style| style.bg(argb(p.subtle_hover)))
+        .active(move |style| style.bg(argb(p.subtle_pressed)));
+    if let Some(glyph) = glyph {
+        link = link.child(icon(glyph, 16.0, icon_colour, false));
     }
-    row.into_any_element()
+    link.child(text(BODY).text_color(argb(fg)).child(label.to_owned()))
+        .into_any_element()
+}
+
+/// A Win11 subtle icon button (`SubtleButton`): a bare glyph at rest,
+/// `SubtleFillColorSecondary` under the pointer and `Tertiary` while pressed.
+///
+/// `SubtleFillColor` rather than `ControlFillColor` is what distinguishes an
+/// icon button from a filled one in Fluent — a bare glyph must not look like a
+/// box until the pointer is over it.
+pub fn icon_button(
+    id: SharedString,
+    glyph: Icon,
+    glyph_size: f32,
+    box_size: f32,
+    colour: u32,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .w(px(box_size))
+        .h(px(box_size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(BTN_RADIUS))
+        .cursor_pointer()
+        .hover(move |style| style.bg(argb(p.subtle_hover)))
+        .active(move |style| style.bg(argb(p.subtle_pressed)))
+        .on_click(on_click)
+        .child(icon(glyph, glyph_size, colour, false))
+        .into_any_element()
 }
 
 /// Shared hover flag for [`hover_fill`].
@@ -1007,6 +1013,28 @@ pub fn hover_fill(key: &str, flag: &HoverFlag, colour: u32, radius: f32) -> gpui
         .into_any_element()
 }
 
+/// A Win11 `InfoBadge`: a fully rounded 16px pill in a `SystemFillColor*`
+/// background with matching 12px SemiBold text.
+pub fn info_badge(text_str: &str, bg: u32, fg: u32) -> gpui::AnyElement {
+    div()
+        .h(px(16.))
+        .px(px(4.))
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .bg(argb(bg))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .text_size(px(CAPTION.size))
+                .line_height(px(CAPTION.line))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb(fg))
+                .child(text_str.to_owned()),
+        )
+        .into_any_element()
+}
+
 /// What a device card needs to know about its peer.
 pub struct PeerCardInfo<'a> {
     /// Short device id.
@@ -1021,37 +1049,16 @@ pub struct PeerCardInfo<'a> {
     pub enabled: bool,
 }
 
-/// Win11 `Card` metrics: an 8px radius and the `CardStrokeColorDefault` hairline.
-const CARD_RADIUS: f32 = 8.0;
-
-/// A Win11 `InfoBadge`: a pill in one of the system fills with matching text.
-///
-/// Fluent renders badges as `SystemFillColor*Background` behind
-/// `SystemFillColor*` text, 12px tall text in a fully rounded shape.
-pub fn info_badge(text: &str, bg: u32, fg: u32) -> gpui::AnyElement {
-    div()
-        .h(px(16.))
-        .px(px(6.))
-        .rounded(px(8.))
-        .bg(argb(bg))
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .text_size(px(11.))
-                .line_height(px(16.))
-                .text_color(argb(fg))
-                .child(text.to_owned()),
-        )
-        .into_any_element()
-}
+/// Win11 `Card` metrics (`Card.xaml`): the 4px `ControlCornerRadius` and the
+/// `CardStrokeColorDefault` hairline over `LayerFillColorDefault`.
+pub const CARD_RADIUS: f32 = 4.0;
 
 /// One nearby-device card, clickable to send the picked files to it.
 ///
-/// A Win11 `Card` — `LayerFillColorDefault` fill, `CardStrokeColorDefault`
-/// outline, 8px radius — with Microsoft's phone icon, the advertised model
-/// name, and an `InfoBadge` for same-account peers. Disabled cards keep their
-/// structure and use the disabled text colour rather than a blanket opacity.
+/// A Win11 `Card` with Microsoft's phone icon, the advertised model name in
+/// `BodyStrong`, the address in `Caption`, and an `InfoBadge` for
+/// same-account peers. Once files are staged the card shows a `发送` affordance
+/// and the whole card is the click target.
 pub fn peer_card(
     info: PeerCardInfo<'_>,
     p: &Palette,
@@ -1065,16 +1072,10 @@ pub fn peer_card(
         same_account,
         enabled,
     } = info;
-    let (title_fg, detail_fg, icon_fg) = if enabled {
-        (p.text, p.text_secondary, p.accent_text)
-    } else {
-        (p.text_disabled, p.text_disabled, p.text_disabled)
-    };
-    let mut title = div().flex().flex_row().items_center().gap(px(6.)).child(
-        div()
-            .text_sm()
-            .line_height(px(20.))
-            .text_color(argb(title_fg))
+    let mut title = div().flex().flex_row().items_center().gap(px(8.)).child(
+        text(BODY_STRONG)
+            .text_ellipsis()
+            .text_color(argb(p.text))
             .child(name.to_owned()),
     );
     if same_account {
@@ -1101,145 +1102,258 @@ pub fn peer_card(
         .child(hover_fill(
             &format!("peer-{did}"),
             hover.0,
-            p.control_hover,
+            p.subtle_hover,
             CARD_RADIUS,
         ))
-        .child(icon(Icon::Phone, 20.0, icon_fg, false))
+        .child(icon(Icon::Phone, 20.0, p.text, false))
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(title)
                 .child(
-                    div()
-                        .text_xs()
-                        .line_height(px(16.))
-                        .text_color(argb(detail_fg))
+                    text(CAPTION)
+                        .text_ellipsis()
+                        .text_color(argb(p.text_secondary))
                         .child(format!("{did} · {addr}")),
                 ),
-        )
-        .child(
+        );
+    if enabled {
+        card = card.cursor_pointer().child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.))
-                .text_sm()
-                .line_height(px(20.))
-                .text_color(argb(if enabled {
-                    p.accent_text
-                } else {
-                    p.text_disabled
-                }))
-                .child("发送")
-                .child(icon(
-                    Icon::ArrowUpload,
-                    16.0,
-                    if enabled {
-                        p.accent_text
-                    } else {
-                        p.text_disabled
-                    },
-                    false,
-                )),
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(icon(Icon::ArrowUpload, 16.0, p.accent_text, false))
+                .child(text(BODY).text_color(argb(p.accent_text)).child("发送")),
         );
-    if enabled {
-        card = card.cursor_pointer();
     }
     card.on_click(on_click).into_any_element()
+}
+
+/// A Fluent empty state, the way Win11 Settings presents "nothing here yet":
+/// a 24px glyph in a 48px `ControlFillColorDefault` circle, a `BodyStrong`
+/// headline and a `Caption` explanation, all centred.
+pub fn empty_state(glyph: Icon, title: &str, body: &str, p: &Palette) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .py(px(20.))
+        .px(px(16.))
+        .gap(px(4.))
+        .child(
+            div()
+                .w(px(48.))
+                .h(px(48.))
+                .mb(px(4.))
+                .rounded_full()
+                .bg(argb(p.control))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(glyph, 24.0, p.text_secondary, false)),
+        )
+        .child(
+            text(BODY_STRONG)
+                .text_color(argb(p.text))
+                .child(title.to_owned()),
+        )
+        .child(
+            text(CAPTION)
+                .text_color(argb(p.text_secondary))
+                .text_center()
+                .max_w(px(300.))
+                .child(body.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// A Win11 `ProgressRing` stand-in: the `arrow_clockwise` glyph spinning
+/// about its own centre, one turn per 900ms, for short waits (discovery,
+/// sending).
+pub fn spinner(size: f32, colour: u32) -> gpui::AnyElement {
+    gpui::svg()
+        .path(Icon::ArrowClockwise.path(false))
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .text_color(argb(colour))
+        .with_animation(
+            "spinner",
+            // No easing: a progress ring turns at a constant rate.
+            Animation::new(Duration::from_millis(900)).repeat(),
+            |svg, delta| {
+                svg.with_transformation(gpui::Transformation::rotate(radians(
+                    delta * std::f32::consts::TAU,
+                )))
+            },
+        )
+        .into_any_element()
 }
 
 /// The send box: a native drop target that lists what is staged or being
 /// dragged, or explains how to pick files.
 ///
-/// `hover` is true while the pointer is over the box, which during an
-/// Explorer drag means the drop would land here; the box then switches from a
-/// dashed outline to an accent border.
+/// Rest is a 1px dashed `ControlStrongStroke` outline (Win11's drop-target
+/// convention) over `ControlAltFillColorSecondary`; `hover` is true while the
+/// pointer is over the box during an Explorer drag, when the outline turns
+/// solid accent over a faint accent tint.
 pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui::AnyElement {
-    let body = if picked.is_empty() {
+    let accent_tint = (p.accent & 0x00FF_FFFF) | (0x14_u32 << 24);
+    let body: gpui::AnyElement = if busy {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(spinner(16.0, p.text_secondary))
+            .child(
+                text(BODY)
+                    .text_color(argb(p.text_secondary))
+                    .child("正在发送…"),
+            )
+            .into_any_element()
+    } else if picked.is_empty() {
         div()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(4.))
-            .child(icon(Icon::ArrowSync, 18.0, p.text_secondary, false))
+            .gap(px(6.))
+            .child(icon(Icon::ArrowUpload, 20.0, p.text_secondary, false))
             .child(
-                div()
-                    .text_xs()
+                text(BODY)
                     .text_color(argb(p.text_secondary))
-                    .child(if busy {
-                        "正在发送…"
-                    } else {
-                        "拖拽文件到这里，或点击下方「选择文件」"
-                    }),
+                    .child("拖拽文件到这里，或点击「选择文件…」"),
             )
+            .into_any_element()
     } else {
-        let rows: Vec<_> = picked
+        const SHOWN: usize = 4;
+        let mut rows: Vec<gpui::AnyElement> = picked
             .iter()
+            .take(SHOWN)
             .map(|name| {
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.))
-                    .child(icon(Icon::DocumentText, 13.0, p.accent, false))
-                    .child(div().text_sm().child(name.clone()))
+                    .gap(px(8.))
+                    .child(icon(Icon::DocumentText, 16.0, p.accent_text, false))
+                    .child(text(BODY).text_ellipsis().child(name.clone()))
+                    .into_any_element()
             })
             .collect();
-        div().w_full().flex().flex_col().gap(px(3.)).children(rows)
+        if picked.len() > SHOWN {
+            rows.push(
+                text(CAPTION)
+                    .text_color(argb(p.text_secondary))
+                    .child(format!("… 以及另外 {} 个文件", picked.len() - SHOWN))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(rows)
+            .into_any_element()
     };
-    div()
+    let mut box_el = div()
         .w_full()
-        .min_h(px(76.))
-        .py(px(10.))
+        .min_h(px(84.))
+        .py(px(12.))
         .px(px(12.))
-        .rounded(px(6.))
-        // Accent fill + solid border on hover is the Fluent drop affordance.
-        .bg(argb(if hover { p.layer_alt } else { p.layer }))
-        .border_2()
+        .rounded(px(BTN_RADIUS))
+        .bg(argb(if hover { accent_tint } else { p.control_alt }))
+        .border_1()
         .border_color(argb(if hover {
             p.accent
         } else {
             p.control_strong_stroke
-        }))
+        }));
+    if !hover {
+        box_el = box_el.border_dashed();
+    }
+    box_el
         .flex()
         .flex_col()
         .justify_center()
+        .items_center()
         .child(body)
         .into_any_element()
 }
 
-/// One row of the transfer history.
+/// One row of the transfer history, laid out like a Win11 list item: a
+/// 28px tinted circle with the direction glyph (success tint for a download,
+/// attention tint for an upload), the file name in `BodyStrong`, a `Caption`
+/// detail line, and optionally a trailing subtle button that reveals the
+/// received file in Explorer.
 pub fn transfer_row(
-    direction_inbound: bool,
+    inbound: bool,
     name: &str,
-    size: &str,
+    detail: &str,
+    reveal: Option<ClickHandler>,
     p: &Palette,
 ) -> gpui::AnyElement {
+    let (circle_bg, glyph_fg, glyph) = if inbound {
+        (p.success_bg, p.success, Icon::ArrowDownload)
+    } else {
+        (p.attention_bg, p.attention, Icon::ArrowUpload)
+    };
+    let trailing = reveal.map(|handler| {
+        icon_button(
+            SharedString::from(format!("transfer-open-{}", stable_hash(name))),
+            Icon::FolderOpen,
+            16.0,
+            28.0,
+            p.text_secondary,
+            p,
+            handler,
+        )
+    });
     div()
+        .w_full()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.))
-        .py(px(5.))
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(8.))
         .child(
             div()
-                .text_xs()
-                .text_color(argb(p.text_secondary))
-                .w(px(14.))
+                .w(px(28.))
+                .h(px(28.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(argb(circle_bg))
                 .flex()
+                .items_center()
                 .justify_center()
-                .child(if direction_inbound { "↓" } else { "↑" }),
+                .child(icon(glyph, 16.0, glyph_fg, false)),
         )
-        .child(div().flex_1().text_sm().child(name.to_owned()))
         .child(
             div()
-                .text_xs()
-                .text_color(argb(p.text_secondary))
-                .child(size.to_owned()),
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(text(BODY_STRONG).text_ellipsis().child(name.to_owned()))
+                .child(
+                    text(CAPTION)
+                        .text_ellipsis()
+                        .text_color(argb(p.text_secondary))
+                        .child(detail.to_owned()),
+                ),
         )
+        .children(trailing)
         .into_any_element()
 }
 
@@ -1267,9 +1381,8 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
         .flex()
         .items_center()
         .child(
-            div()
-                .text_sm()
-                .line_height(px(20.))
+            text(BODY)
+                .text_ellipsis()
                 .text_color(argb(p.text))
                 .child(value.to_owned()),
         )
@@ -1286,215 +1399,133 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// The set of Fluent System Icons the shell uses.
-///
-/// These are Microsoft's own icons (MIT), vendored under `assets/icons`. The
-/// Regular weight is the resting state and the Filled weight marks an active
-/// or selected control, which is the Fluent convention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Icon {
-    /// A tick, for checked boxes.
-    Checkmark,
-    /// Power, for quitting.
-    Power,
-    /// A page, for the log drawer.
-    DocumentText,
-    /// A circular pair of arrows, for refresh and reconnect.
-    ArrowSync,
-    /// A plus, for add actions.
-    Add,
-    /// An X, for dismissing.
-    Dismiss,
-    /// A phone, for a discovered device.
-    Phone,
-
-    /// An up arrow, for sending.
-    ArrowUpload,
+/// A Win11 `Card` (`Card.xaml`): `LayerFillColorDefault` fill,
+/// `CardStrokeColorDefault` outline, 4px radius and 16px padding — the
+/// container every settings group on this page is built from.
+pub fn card(p: &Palette, children: impl IntoIterator<Item = gpui::AnyElement>) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .p(px(16.))
+        .rounded(px(CARD_RADIUS))
+        .bg(argb(p.layer))
+        .border_1()
+        .border_color(argb(p.card_stroke))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .children(children)
+        .into_any_element()
 }
 
-impl Icon {
-    /// Asset path of this icon in the requested weight.
-    #[must_use]
-    pub const fn path(self, filled: bool) -> &'static str {
-        match (self, filled) {
-            (Self::Checkmark, false) => "icons/checkmark-regular.svg",
-            (Self::Checkmark, true) => "icons/checkmark-filled.svg",
-            (Self::Power, false) => "icons/power-regular.svg",
-            (Self::Power, true) => "icons/power-filled.svg",
-            (Self::DocumentText, false) => "icons/document-text-regular.svg",
-            (Self::DocumentText, true) => "icons/document-text-filled.svg",
-            (Self::ArrowSync, false) => "icons/arrow-sync-regular.svg",
-            (Self::ArrowSync, true) => "icons/arrow-sync-filled.svg",
-            (Self::Add, false) => "icons/add-regular.svg",
-            (Self::Add, true) => "icons/add-filled.svg",
-            (Self::Dismiss, false) => "icons/dismiss-regular.svg",
-            (Self::Dismiss, true) => "icons/dismiss-filled.svg",
-            (Self::Phone, false) => "icons/phone-regular.svg",
-            (Self::Phone, true) => "icons/phone-filled.svg",
+/// Severity of an InfoBar, WinUI's `InfoBarSeverity` (the shell has no
+/// purely informational message, so that level is not modelled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// `Success` — `SystemFillColorSuccess`.
+    Success,
+    /// `Warning` — `SystemFillColorCaution`.
+    Warning,
+    /// `Error` — `SystemFillColorCritical`.
+    Error,
+}
 
-            (Self::ArrowUpload, false) => "icons/arrow-upload-regular.svg",
-            (Self::ArrowUpload, true) => "icons/arrow-upload-filled.svg",
+impl Severity {
+    /// `(background, icon circle)` colours.
+    fn colours(self, p: &Palette) -> (u32, u32) {
+        match self {
+            Self::Success => (p.success_bg, p.success),
+            Self::Warning => (p.caution_bg, p.caution),
+            Self::Error => (p.critical_bg, p.critical),
+        }
+    }
+
+    /// The glyph WinUI's standard icon paints inside the severity circle.
+    const fn glyph(self) -> (Icon, bool) {
+        match self {
+            Self::Success => (Icon::Checkmark, true),
+            Self::Error => (Icon::Dismiss, true),
+            Self::Warning => (Icon::Warning, false),
         }
     }
 }
 
-/// Renders a Fluent icon at `size`, tinted with `colour`.
-///
-/// gpui tints an SVG with the element's `text_color`, so the same asset works
-/// in both themes without shipping per-theme copies.
-pub fn icon(icon: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyElement {
-    gpui::svg()
-        .path(icon.path(filled))
-        .w(px(size))
-        .h(px(size))
+/// A WinUI `InfoBar` (`InfoBar.xaml`): 48px minimum height, the 4px
+/// `ControlCornerRadius`, the `SystemFillColor*Background` tint with a
+/// `CardStrokeColorDefault` outline, a 16px severity circle whose glyph is
+/// the inverse text colour 14px after the 16px left inset, a `BodyStrong`
+/// title and a `Body` message, and a 38px subtle close button.
+pub fn info_bar(
+    severity: Severity,
+    title: Option<&str>,
+    message: &str,
+    p: &Palette,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let (bg, circle) = severity.colours(p);
+    // The standard icon: the severity colour as a circle, the glyph in the
+    // inverse text colour on top of it.
+    let (glyph, filled) = severity.glyph();
+    let badge = div()
+        .w(px(16.))
+        .h(px(16.))
         .flex_shrink_0()
-        .text_color(argb(colour))
-        .into_any_element()
-}
-
-/// Win11 `CheckBox` metrics.
-const CHECK_SIZE: f32 = 20.0;
-const CHECK_RADIUS: f32 = 4.0;
-const CHECK_GLYPH: f32 = 12.0;
-
-/// A Win11 checkbox row, following `CheckBox_themeresources.xaml`:
-///
-/// | state | fill | outline |
-/// | --- | --- | --- |
-/// | unchecked | `ControlAltFillColorSecondary` | `ControlStrongStroke` |
-/// | unchecked, hovered | `ControlAltFillColorTertiary` | `ControlStrongStroke` |
-/// | unchecked, pressed | `ControlAltFillColorQuarternary` | `ControlStrongStrokeDisabled` |
-/// | checked | `AccentFillColorDefault` | `AccentFillColorDefault` |
-/// | checked, hovered | `AccentFillColorSecondary` | same |
-/// | checked, pressed | `AccentFillColorTertiary` | same |
-///
-/// The glyph is Microsoft's `checkmark` icon at the spec's 12px and fades in
-/// over 150ms. The whole row is the hit target, as in WinUI.
-pub fn check_row(
-    id: &'static str,
-    label: &str,
-    checked: bool,
-    p: &Palette,
-    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    let (fill, fill_hover, fill_pressed, outline, outline_pressed) = if checked {
-        (
-            p.accent,
-            p.accent_secondary,
-            p.accent_tertiary,
-            p.accent,
-            p.accent,
-        )
-    } else {
-        (
-            p.control_alt,
-            p.control_alt_hover,
-            p.control_alt_pressed,
-            p.control_strong_stroke,
-            p.text_disabled,
-        )
-    };
-    let glyph = checked.then(|| {
-        // `svg()` is a Styled element, so the fade wraps it directly.
-        gpui::svg()
-            .path(Icon::Checkmark.path(true))
-            .w(px(CHECK_GLYPH))
-            .h(px(CHECK_GLYPH))
-            .text_color(argb(p.on_accent))
-            .with_animation(
-                "check",
-                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta),
-            )
-            .into_any_element()
-    });
+        .rounded_full()
+        .bg(argb(circle))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(glyph, 12.0, p.on_accent, filled));
     div()
-        .id(id)
+        .w_full()
+        .min_h(px(48.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.))
-        .min_h(px(32.))
-        .cursor_pointer()
-        .on_click(on_toggle)
+        .pl(px(16.))
+        .rounded(px(BTN_RADIUS))
+        .bg(argb(bg))
+        .border_1()
+        .border_color(argb(p.card_stroke))
+        .child(badge)
         .child(
-            // `active` needs a stateful element, hence the id.
             div()
-                .id(SharedString::from(format!("{id}-box")))
-                .w(px(CHECK_SIZE))
-                .h(px(CHECK_SIZE))
-                .flex_shrink_0()
-                .rounded(px(CHECK_RADIUS))
-                .bg(argb(fill))
-                .border_1()
-                .border_color(argb(outline))
-                .hover(move |s| s.bg(argb(fill_hover)))
-                .active(move |s| s.bg(argb(fill_pressed)).border_color(argb(outline_pressed)))
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
-                .items_center()
-                .justify_center()
-                .children(glyph),
+                .flex_col()
+                .py(px(8.))
+                .pl(px(14.))
+                .pr(px(16.))
+                .gap(px(2.))
+                .children(title.map(|t| {
+                    text(BODY_STRONG)
+                        .text_color(argb(p.text))
+                        .child(t.to_owned())
+                        .into_any_element()
+                }))
+                .child(
+                    text(BODY)
+                        .text_color(argb(p.text))
+                        .child(message.to_owned()),
+                ),
         )
-        .child(
-            div()
-                .text_sm()
-                .line_height(px(20.))
-                .text_color(argb(p.text))
-                .child(label.to_owned()),
-        )
+        .child(icon_button(
+            SharedString::from("info-bar-close"),
+            Icon::Dismiss,
+            16.0,
+            38.0,
+            p.text,
+            p,
+            on_close,
+        ))
         .into_any_element()
 }
 
-/// A Win11 icon-plus-caption button: no fill at rest, `SubtleFillColorSecondary`
-/// under the pointer and `SubtleFillColorTertiary` while pressed.
-///
-/// `SubtleFillColor` rather than `ControlFillColor` is what distinguishes an
-/// icon button from a filled one in Fluent — a bare glyph must not look like a
-/// box until the pointer is over it.
-pub fn status_link(
-    id: SharedString,
-    glyph: Icon,
-    caption: &str,
-    active: bool,
-    p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    let fg = if active { p.text } else { p.text_secondary };
-    // An open drawer keeps its toggle tinted, like a selected Pivot header.
-    let rest = if active {
-        p.subtle_pressed
-    } else {
-        0x0000_0000
-    };
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .px(px(6.))
-        .h(px(28.))
-        .rounded(px(4.))
-        .cursor_pointer()
-        .bg(argb(rest))
-        .hover(|style| style.bg(argb(p.subtle_hover)))
-        .active(|style| style.bg(argb(p.subtle_pressed)))
-        .on_click(on_click)
-        // An icon asset plus a text run in one row; the icon is a fixed box,
-        // so the pair aligns regardless of the caption's font metrics.
-        .child(icon(glyph, 14.0, fg, active))
-        .child(
-            div()
-                .text_xs()
-                .line_height(px(16.))
-                .text_color(argb(fg))
-                .child(caption.to_owned()),
-        )
-        .into_any_element()
-}
-
-/// Bottom status bar, laid out like the macOS app's: 日志 on the left,
-/// version and the power glyph on the right, all on one text line.
+/// Bottom status bar as a WinUI compact footer / `CommandBar` strip: a 36px
+/// `SolidBackgroundFillColorSecondary` band separated by `DividerStrokeColorDefault`,
+/// holding 28px subtle items (14px icon + 12px `Caption` label, 4px radius)
+/// and a 1x14 `DividerStrokeColorDefault` vertical separator between version
+/// and the quit icon button.
 pub fn status_bar(
     version: &str,
     log_open: bool,
@@ -1504,14 +1535,16 @@ pub fn status_bar(
 ) -> gpui::AnyElement {
     div()
         .h(px(36.))
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .pl(px(6.))
-        .pr(px(6.))
+        .gap(px(4.))
+        .px(px(8.))
+        .bg(argb(p.bg_secondary))
         .border_t_1()
         .border_color(argb(p.divider))
-        .child(status_link(
+        .child(status_bar_item(
             SharedString::from("status-log"),
             Icon::DocumentText,
             "日志",
@@ -1520,37 +1553,136 @@ pub fn status_bar(
             on_log,
         ))
         .child(div().flex_1())
-        // Version and quit are one right-hand group: the version is plain
-        // text on the same 16px line as the glyph, so they cannot drift.
+        .child(
+            div().px(px(8.)).child(
+                text(CAPTION)
+                    .text_color(argb(p.text_secondary))
+                    .child(format!("v{version}")),
+            ),
+        )
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .line_height(px(16.))
-                        .text_color(argb(p.text_secondary))
-                        .child(version.to_owned()),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from("status-quit"))
-                        .w(px(28.))
-                        .h(px(28.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(argb(p.subtle_hover)))
-                        .active(|style| style.bg(argb(p.subtle_pressed)))
-                        .on_click(on_quit)
-                        .child(icon(Icon::Power, 14.0, p.text_secondary, false)),
-                ),
+                .w(px(1.))
+                .h(px(14.))
+                .flex_shrink_0()
+                .bg(argb(p.divider)),
         )
+        .child(icon_button(
+            SharedString::from("status-quit"),
+            Icon::Power,
+            14.0,
+            28.0,
+            p.text_secondary,
+            p,
+            on_quit,
+        ))
+        .into_any_element()
+}
+
+/// One interactive WinUI `StatusBarItem`.
+fn status_bar_item(
+    id: SharedString,
+    glyph: Icon,
+    caption: &str,
+    active: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    // An open drawer keeps its toggle tinted, like a selected tab.
+    let rest = if active {
+        p.subtle_pressed
+    } else {
+        0x0000_0000
+    };
+    let fg = if active { p.text } else { p.text_secondary };
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(8.))
+        .h(px(28.))
+        .rounded(px(BTN_RADIUS))
+        .cursor_pointer()
+        .bg(argb(rest))
+        .hover(move |style| style.bg(argb(p.subtle_hover)))
+        .active(move |style| style.bg(argb(p.subtle_pressed)))
+        .on_click(on_click)
+        .child(icon(glyph, 14.0, fg, active))
+        .child(text(CAPTION).text_color(argb(fg)).child(caption.to_owned()))
+        .into_any_element()
+}
+
+/// The set of Fluent System Icons the shell uses.
+///
+/// These are Microsoft's own icons (MIT), vendored under `assets/icons`. The
+/// Regular weight is the resting state and the Filled weight marks an active
+/// or selected control, which is the Fluent convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    /// A tick, for checked boxes and success states.
+    Checkmark,
+    /// Power, for quitting.
+    Power,
+    /// A page, for the log drawer and staged files.
+    DocumentText,
+    /// A single circular arrow, for refresh and busy states.
+    ArrowClockwise,
+    /// An X, for dismissing.
+    Dismiss,
+    /// A phone, for a discovered device.
+    Phone,
+    /// An up arrow, for sending.
+    ArrowUpload,
+    /// A down arrow, for receiving.
+    ArrowDownload,
+    /// An open folder, for revealing a file.
+    FolderOpen,
+    /// A clock with an arrow, for history.
+    History,
+    /// A warning triangle.
+    Warning,
+}
+
+impl Icon {
+    /// Asset path of this icon in the requested weight. Icons without a
+    /// filled variant are only vendored in the Regular weight.
+    #[must_use]
+    pub const fn path(self, filled: bool) -> &'static str {
+        match (self, filled) {
+            (Self::Checkmark, false) => "icons/checkmark-regular.svg",
+            (Self::Checkmark, true) => "icons/checkmark-filled.svg",
+            (Self::Power, false) => "icons/power-regular.svg",
+            (Self::Power, true) => "icons/power-filled.svg",
+            (Self::DocumentText, false) => "icons/document-text-regular.svg",
+            (Self::DocumentText, true) => "icons/document-text-filled.svg",
+            (Self::ArrowClockwise, _) => "icons/arrow-clockwise-regular.svg",
+            (Self::Dismiss, false) => "icons/dismiss-regular.svg",
+            (Self::Dismiss, true) => "icons/dismiss-filled.svg",
+            (Self::Phone, false) => "icons/phone-regular.svg",
+            (Self::Phone, true) => "icons/phone-filled.svg",
+            (Self::ArrowUpload, false) => "icons/arrow-upload-regular.svg",
+            (Self::ArrowUpload, true) => "icons/arrow-upload-filled.svg",
+            (Self::ArrowDownload, _) => "icons/arrow-download-regular.svg",
+            (Self::FolderOpen, _) => "icons/folder-open-regular.svg",
+            (Self::History, _) => "icons/history-regular.svg",
+            (Self::Warning, _) => "icons/warning-regular.svg",
+        }
+    }
+}
+
+/// Renders a Fluent icon at `size`, tinted with `colour`.
+///
+/// gpui tints an SVG with the element's `text_color`, so the same asset works
+/// in both themes without shipping per-theme copies.
+pub fn icon(glyph: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyElement {
+    gpui::svg()
+        .path(glyph.path(filled))
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .text_color(argb(colour))
         .into_any_element()
 }
 
@@ -1568,6 +1700,18 @@ mod tests {
             palette(WindowAppearance::Dark).bg,
             palette(WindowAppearance::Light).bg
         );
+    }
+
+    /// Passing a relative asset path string straight to `gpui::img` turns it
+    /// into `Resource::Uri` because `http::Uri::from_str` accepts relative
+    /// paths. Pin that `brand_logo_source` stays `Resource::Embedded`.
+    #[test]
+    fn brand_logo_uses_embedded_resource() {
+        assert!(matches!(
+            brand_logo_source(),
+            gpui::ImageSource::Resource(gpui::Resource::Embedded(path))
+                if path.as_ref() == BRAND_LOGO_PATH
+        ));
     }
 
     /// WinUI writes alpha first, gpui reads it last. Getting this backwards
@@ -1588,19 +1732,110 @@ mod tests {
         assert!((c.a - 0xE4 as f32 / 255.0).abs() < 1e-6, "alpha {}", c.a);
     }
 
+    /// `argb(0xffffff)` is alpha 0, which is how the logo glyph, the stop
+    /// button label and the login QR code all once turned invisible. Opaque
+    /// `#RRGGBB` literals must go through `opaque`, and this pins that: no
+    /// call site may hand `argb` fewer than eight hex digits (the fully
+    /// transparent "no fill at rest" value is the one exception).
+    #[test]
+    fn rgb_literals_never_go_through_argb() {
+        let needle = format!("argb({}", "0x");
+        for (file, source) in [
+            ("ui.rs", include_str!("ui.rs")),
+            ("app.rs", include_str!("app.rs")),
+        ] {
+            for (index, line) in source.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                for (at, _) in code.match_indices(&needle) {
+                    let digits: String = code[at + needle.len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit() || *c == '_')
+                        .filter(char::is_ascii_hexdigit)
+                        .collect();
+                    assert!(
+                        digits.len() >= 8 || digits.chars().all(|c| c == '0'),
+                        "{file}:{} hands argb an RGB literal: {}",
+                        index + 1,
+                        line.trim()
+                    );
+                }
+            }
+        }
+        assert!((opaque(0xFF_FF_FF).a - 1.0).abs() < 1e-6);
+    }
+
+    /// Accent hover / pressed (`AccentFillColorSecondary` / `Tertiary`) are
+    /// the same hue at 0.9 / 0.8 opacity — never a different ramp step.
     #[test]
     fn accent_hover_and_pressed_step_down_in_alpha() {
-        let p = palette(WindowAppearance::Light);
-        assert_eq!(p.accent & 0x00FF_FFFF, p.accent_hover & 0x00FF_FFFF);
-        assert!((p.accent_hover >> 24) < (p.accent >> 24));
-        assert!((p.accent_pressed >> 24) < (p.accent_hover >> 24));
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let p = palette(appearance);
+            for step in [p.accent_hover, p.accent_pressed] {
+                assert_eq!(step & 0x00FF_FFFF, p.accent & 0x00FF_FFFF);
+            }
+            assert_eq!(p.accent_hover >> 24, 0xE6);
+            assert_eq!(p.accent_pressed >> 24, 0xCC);
+        }
+    }
+
+    /// The status tints are the opaque WinUI `SystemFillColor*Background`
+    /// values, not alpha-blended guesses.
+    #[test]
+    fn status_tints_are_the_winui_values() {
+        let light = palette(WindowAppearance::Light);
+        assert_eq!(light.success_bg, 0xFFDF_F6DD);
+        assert_eq!(light.critical_bg, 0xFFFD_E7E9);
+        assert_eq!(light.caution_bg, 0xFFFF_F4CE);
+        assert_eq!(light.attention, 0xFF00_78D4);
+        let dark = palette(WindowAppearance::Dark);
+        assert_eq!(dark.success_bg, 0xFF39_3D1B);
+        assert_eq!(dark.critical_bg, 0xFF44_2726);
+        assert_eq!(dark.caution_bg, 0xFF43_3519);
+    }
+
+    /// The type ramp is the Fluent 2 ramp, unaltered: the Pivot-sized 24px
+    /// labels that once made the tabs read as headlines must not come back.
+    #[test]
+    fn type_ramp_matches_fluent() {
+        assert_eq!((CAPTION.size, CAPTION.line), (12.0, 16.0));
+        assert_eq!((BODY.size, BODY.line), (14.0, 20.0));
+        assert_eq!((BODY_STRONG.size, BODY_STRONG.line), (14.0, 20.0));
+        assert_eq!(BODY_STRONG.weight, FontWeight::SEMIBOLD);
+        assert_eq!((SUBTITLE.size, SUBTITLE.line), (20.0, 28.0));
+        assert_eq!(NAV_PANE_H, 48.0);
+        assert_eq!(NAV_ITEM_H, 40.0);
+        assert_eq!((NAV_INDICATOR_W, NAV_INDICATOR_H), (16.0, 3.0));
+    }
+
+    /// The selection indicator is centred under whichever tab is selected
+    /// and never leaves the track.
+    #[test]
+    fn navigation_indicator_stays_under_its_tab() {
+        assert_eq!(nav_track_width(), PANEL_W - 2.0 * PAGE_PAD);
+        let item = nav_item_width();
+        for index in 0_u8..4 {
+            let left = nav_indicator_left(index);
+            assert_eq!(
+                left,
+                item * f32::from(index) + (item - NAV_INDICATOR_W) / 2.0
+            );
+            assert!(left >= 0.0 && left + NAV_INDICATOR_W <= nav_track_width());
+        }
     }
 
     #[test]
     fn text_tokens_are_visible_in_both_themes() {
         for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
             let p = palette(appearance);
-            for colour in [p.text, p.text_secondary, p.accent, p.on_accent] {
+            for colour in [
+                p.text,
+                p.text_secondary,
+                p.accent,
+                p.on_accent,
+                p.success,
+                p.critical,
+                p.attention,
+            ] {
                 assert_ne!(colour >> 24, 0, "token {colour:#010X} is fully transparent");
             }
         }
@@ -1665,11 +1900,71 @@ mod tests {
             for (label, fg, surface, base) in [
                 ("text on background", p.text, p.bg, p.bg),
                 ("secondary text on background", p.text_secondary, p.bg, p.bg),
+                (
+                    "secondary text on footer",
+                    p.text_secondary,
+                    p.bg_secondary,
+                    p.bg,
+                ),
                 ("text on a card", p.text, p.layer, p.bg),
                 ("secondary text on a card", p.text_secondary, p.layer, p.bg),
                 ("label on an accent fill", p.on_accent, p.accent, p.bg),
                 ("accent text on background", p.accent_text, p.bg, p.bg),
                 ("text in a field", p.text, p.control, p.bg),
+                (
+                    "InfoBar text on the success tint",
+                    p.text,
+                    p.success_bg,
+                    p.bg,
+                ),
+                (
+                    "InfoBar text on the error tint",
+                    p.text,
+                    p.critical_bg,
+                    p.bg,
+                ),
+                (
+                    "InfoBar text on the caution tint",
+                    p.text,
+                    p.caution_bg,
+                    p.bg,
+                ),
+                (
+                    "InfoBar glyph on the success circle",
+                    p.on_accent,
+                    p.success,
+                    p.bg,
+                ),
+                (
+                    "InfoBar glyph on the critical circle",
+                    p.on_accent,
+                    p.critical,
+                    p.bg,
+                ),
+                (
+                    "InfoBar glyph on the attention circle",
+                    p.on_accent,
+                    p.attention,
+                    p.bg,
+                ),
+                (
+                    "badge text on the success tint",
+                    p.success,
+                    p.success_bg,
+                    p.bg,
+                ),
+                (
+                    "direction glyph on the success tint",
+                    p.success,
+                    p.success_bg,
+                    p.bg,
+                ),
+                (
+                    "direction glyph on the attention tint",
+                    p.attention,
+                    p.attention_bg,
+                    p.bg,
+                ),
             ] {
                 let ratio = contrast(fg, surface, base);
                 assert!(

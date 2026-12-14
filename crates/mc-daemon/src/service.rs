@@ -12,13 +12,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 pub const LABEL: &str = "dev.mcl.daemon";
 
-/// Registry Run key that launches user processes at logon (Windows).
+// The Run key and its value name live in the library so the GPUI shell can
+// claim the same autostart slot; the CLI keeps using them through here.
 #[cfg(windows)]
-pub const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-
-/// Value name under the Run key (Windows).
-#[cfg(windows)]
-pub const AUTOSTART_VALUE: &str = "MiConnectLite";
+pub use mc_daemon::{AUTOSTART_VALUE, RUN_KEY};
 
 /// The user's home directory (`$HOME`, falling back to `%USERPROFILE%` on
 /// Windows), or the current directory when it is unknown.

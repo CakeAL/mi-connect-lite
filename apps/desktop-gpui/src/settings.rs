@@ -14,6 +14,9 @@ pub struct Settings {
     pub clipboard: bool,
     /// Whether the receiver starts with the shell.
     pub autostart_service: bool,
+    /// Whether Windows launches the shell at login (mirrors the HKCU Run
+    /// value; the registry is the truth, this is what the toggle shows).
+    pub launch_at_login: bool,
     /// Directory received files are published to; `None` uses the default
     /// `%USERPROFILE%\Downloads\MiConnect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +28,10 @@ pub struct Settings {
     /// sharing until the phone forgot the device. 0 means "pick one".
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
+    /// Whether lock-screen phone notifications are forwarded to Windows toasts
+    /// (`notifi_trans`, same-account phones only). Off by default: the phone
+    /// must approve the subscription on first use.
+    pub notification_sync: bool,
 }
 
 impl Default for Settings {
@@ -33,8 +40,10 @@ impl Default for Settings {
             device_name: "MiConnectLite-Windows".to_owned(),
             clipboard: true,
             autostart_service: true,
+            launch_at_login: false,
             inbox_dir: None,
             listen_port: default_listen_port(),
+            notification_sync: false,
         }
     }
 }
