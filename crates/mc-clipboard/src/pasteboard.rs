@@ -30,6 +30,17 @@ pub trait Pasteboard {
     /// Replaces the clipboard content with plain UTF-8 text.
     fn write_text(&self, text: &str) -> io::Result<()>;
 
+    /// Replaces the clipboard content with text that must stay on this
+    /// device: the sync bridge treats the result as sensitive and never
+    /// broadcasts it. Used for a verification code lifted from a phone
+    /// notification, which must not be echoed back to the phone it came from.
+    ///
+    /// The default is a plain write; platforms with a marker format that
+    /// excludes content from clipboard sync override it.
+    fn write_text_local_only(&self, text: &str) -> io::Result<()> {
+        self.write_text(text)
+    }
+
     /// Returns `true` when the current pasteboard carries a concealed,
     /// transient, or remote-origin marker and must not be synced outward.
     fn is_sensitive(&self) -> bool;
@@ -235,6 +246,24 @@ impl Pasteboard for WindowsPasteboard {
             .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))
     }
 
+    fn write_text_local_only(&self, text: &str) -> io::Result<()> {
+        use clipboard_win::{Clipboard, Setter, formats, raw};
+        const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
+        let _clip = Clipboard::new_attempts(10)
+            .map_err(|error| io::Error::other(format!("cannot open the clipboard: {error}")))?;
+        formats::Unicode
+            .write_clipboard(&text)
+            .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))?;
+        // The clipboard is still open, so the marker can be added beside the
+        // text. Windows and clipboard-history-aware apps honour this format by
+        // keeping the content out of history and cloud sync; `is_sensitive`
+        // reads it back as "do not broadcast".
+        if let Some(format) = raw::register_format(EXCLUDE) {
+            let _ = raw::set_without_clear(format.get(), &1_u32.to_le_bytes());
+        }
+        Ok(())
+    }
+
     fn is_sensitive(&self) -> bool {
         use clipboard_win::{Clipboard, Getter, formats, raw};
         const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
@@ -287,5 +316,15 @@ mod windows_tests {
         let read = pasteboard.read_text().expect("read clipboard");
         assert_eq!(read.as_deref(), Some(marker.as_str()));
         assert!(!pasteboard.is_sensitive());
+
+        // Local-only text reads back normally but is flagged as sensitive so
+        // the sync bridge never broadcasts it (a verification code copied from
+        // a phone notification must not be echoed to that phone).
+        pasteboard
+            .write_text_local_only(&marker)
+            .expect("write local-only clipboard");
+        let read = pasteboard.read_text().expect("read clipboard");
+        assert_eq!(read.as_deref(), Some(marker.as_str()));
+        assert!(pasteboard.is_sensitive());
     }
 }

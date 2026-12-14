@@ -11,7 +11,35 @@
 | 菜单栏图标 + 弹出面板 | 托盘图标 + 右下角悬浮面板 |
 | `NSPasteboard` 进程内剪贴板 | `clipboard-win` 剪贴板后端 |
 | `mc-ffi` C-ABI 静态库 | 直接进程内调用（无需 FFI） |
-| launchd 自启 | 注册表 Run 键（`mcl install`） |
+| launchd 自启 | 设置页「登录时自动启动」写 HKCU Run 键（与 `mcl install` 同一值） |
+| SwiftUI 面板 / 系统通知 | 自绘 Win11 Fluent 面板 / WinRT Toast |
+| 手机锁屏通知（`notifi_trans`） | 同一套 Rust 通道，以 WinRT Toast 展示，验证码复制到本机剪贴板 |
+| 手机投屏 / 相机 / 跨端解锁 | 未移植（`mc-mirror` 协议层已就绪，缺渲染与窗口） |
+
+## 界面规范（WinUI 3 / Fluent 2）
+
+所有尺寸、颜色与字阶都抄自 WinUI 3 的 theme resource，而不是凭观感调：
+
+| 元素 | 规格 | 来源 |
+| --- | --- | --- |
+| 字阶 | Caption 12/16 · Body 14/20 · BodyStrong 14/20 · Subtitle 20/28 SemiLight | `TextBlock_themeresources.xaml` |
+| 页面标签页 | 48px 条 + 40px 项、14px 文字（选中 SemiBold）、16×3 强调色指示条 | `NavigationView_themeresources.xaml`（Win11 设置页顶栏同款） |
+| 按钮 | 32px 高、11px 左右内边距、4px 圆角；Accent / Standard / Critical | `Button_themeresources.xaml` |
+| 卡片 | 4px 圆角、`CardStrokeColorDefault` 描边、`LayerFillColorDefault` 底 | `Card.xaml` |
+| InfoBar 横幅 | 48px 最小高、16px 状态圆、`BodyStrong` 标题 + `Body` 正文、38px 关闭键 | `InfoBar.xaml` |
+| 底部状态栏 | 36px `SolidBackgroundFillColorSecondary` 条、28px 条目、Captions 版本号、1×14 分隔线 | 紧凑 `CommandBar` 规格 |
+| 空状态 | 48px 圆底图标 + `BodyStrong` 标题 + `Caption` 说明 | Win11 设置页空状态 |
+| 调色板 | `Common_themeresources_any.xaml` 的 Light / Default 字典原值（`0xAARRGGBB`） | `Common_themeresources_any.xaml` |
+
+颜色一律以 `0xAARRGGBB` 存、经 `ui::argb()` 转成 gpui 的 `0xRRGGBBAA`；
+`#RRGGBB` 字面量必须走 `ui::opaque()`，否则 `argb(0xffffff)` 会变成 alpha 0
+（历史上曾导致 logo 图形、停止按钮文字和登录二维码全部透明）。单测
+`rgb_literals_never_go_through_argb` 与 `text_stays_readable_on_every_background`
+把这两类事故钉死。
+
+品牌图标（橙色渐变圆角方块 + 白色双向箭头 + 右下信号弧）由
+`scripts/generate-windows-icon.py` 按 `scripts/generate-app-icon.swift` 的几何
+生成：`assets/logo.png` 用于面板头部，`assets/icon.ico` 用于 exe 与托盘。
 
 ## 构建与运行
 
@@ -67,4 +95,11 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 - ✕ 关闭按钮把面板收起到托盘；托盘右键菜单「退出」才结束进程
 - 「扫码登录」：面板内直接显示小米 Passport 二维码，扫码确认后自动签发
   Cert2/Cert3 并重启接收服务，手机侧立即显示为同账号可信设备
+- 互传页：选择文件…（或在发送区拖入文件）→ 点设备卡片发送；单台设备时拖入即发
+- 设置页「同步手机锁屏通知」：默认关闭；开启后同账号手机在锁屏时推送的通知以
+  Windows Toast 显示（首次需在手机上点允许），短信验证码自动复制到本机剪贴板且
+  带 `ExcludeClipboardContentFromMonitorProcessing` 标记，不会回传手机；订阅名单在
+  `%APPDATA%\mcl\notification-apps.json`，可打开编辑后「重新加载名单」
+- 设置页「登录时自动启动」写 `HKCU\...\Run\MiConnectLite`，与 `mcl install` 共用同一值
 - 开关状态持久化在 `%APPDATA%\MiConnectLite\settings.json`
+- 地址粘贴/编辑与键盘焦点环尚未实现：本机广播名称目前只读，可在 settings.json 中修改

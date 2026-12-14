@@ -10,6 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod login;
 mod service;
 mod settings;
@@ -34,6 +35,7 @@ impl gpui::AssetSource for Icons {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         // Paths come from `ui::Icon::path`, so the match is exhaustive.
         let bytes: &'static [u8] = match path {
+            ui::BRAND_LOGO_PATH => include_bytes!("../assets/logo.png"),
             "icons/checkmark-regular.svg" => {
                 include_bytes!("../assets/icons/checkmark-regular.svg")
             }
@@ -52,6 +54,9 @@ impl gpui::AssetSource for Icons {
             "icons/arrow-sync-filled.svg" => {
                 include_bytes!("../assets/icons/arrow-sync-filled.svg")
             }
+            "icons/arrow-clockwise-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-clockwise-regular.svg")
+            }
             "icons/add-regular.svg" => include_bytes!("../assets/icons/add-regular.svg"),
             "icons/add-filled.svg" => include_bytes!("../assets/icons/add-filled.svg"),
             "icons/dismiss-regular.svg" => include_bytes!("../assets/icons/dismiss-regular.svg"),
@@ -65,6 +70,14 @@ impl gpui::AssetSource for Icons {
             "icons/arrow-upload-filled.svg" => {
                 include_bytes!("../assets/icons/arrow-upload-filled.svg")
             }
+            "icons/arrow-download-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-download-regular.svg")
+            }
+            "icons/folder-open-regular.svg" => {
+                include_bytes!("../assets/icons/folder-open-regular.svg")
+            }
+            "icons/history-regular.svg" => include_bytes!("../assets/icons/history-regular.svg"),
+            "icons/warning-regular.svg" => include_bytes!("../assets/icons/warning-regular.svg"),
             _ => return Ok(None),
         };
         Ok(Some(std::borrow::Cow::Borrowed(bytes)))
@@ -169,4 +182,50 @@ fn main() {
         // 面板初始隐藏；托盘左键呼出时才定位到托盘上方（隐藏状态下
         // SetWindowPos 的尺寸变更不会触发 gpui 渲染管线跟随）
     });
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use gpui::AssetSource;
+
+    use super::Icons;
+    use crate::ui::{BRAND_LOGO_PATH, Icon};
+
+    #[test]
+    fn embedded_logo_and_every_icon_load() {
+        let logo = Icons
+            .load(BRAND_LOGO_PATH)
+            .expect("load brand logo")
+            .expect("brand logo must be embedded");
+        assert!(
+            logo.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "brand logo must be a valid PNG"
+        );
+        for glyph in [
+            Icon::Checkmark,
+            Icon::Power,
+            Icon::DocumentText,
+            Icon::ArrowClockwise,
+            Icon::Dismiss,
+            Icon::Phone,
+            Icon::ArrowUpload,
+            Icon::ArrowDownload,
+            Icon::FolderOpen,
+            Icon::History,
+            Icon::Warning,
+        ] {
+            for filled in [false, true] {
+                let path = glyph.path(filled);
+                let bytes = Icons
+                    .load(path)
+                    .expect("load icon")
+                    .unwrap_or_else(|| panic!("missing embedded icon: {path}"));
+                let text = std::str::from_utf8(&bytes).expect("icon SVG must be UTF-8");
+                assert!(
+                    text.trim_start().starts_with("<svg") && text.trim_end().ends_with("</svg>"),
+                    "malformed SVG asset: {path}"
+                );
+            }
+        }
+    }
 }

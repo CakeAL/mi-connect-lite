@@ -22,6 +22,17 @@ pub mod native_mirror;
 pub mod native_send;
 pub mod receive_probe;
 
+/// Registry Run key that launches user processes at logon (Windows).
+///
+/// Shared by `mcl install` and the GPUI shell's "start with Windows" switch
+/// so both claim the same value Task Manager lists.
+#[cfg(windows)]
+pub const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// Value name under the Run key (Windows); see [`RUN_KEY`].
+#[cfg(windows)]
+pub const AUTOSTART_VALUE: &str = "MiConnectLite";
+
 /// Workspace version, injected by Cargo at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

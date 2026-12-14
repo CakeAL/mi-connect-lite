@@ -3469,9 +3469,10 @@ dependencies = [
 
 [[package]]
 name = "mcl-desktop-gpui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui",
+ "mc-clipboard",
  "mc-daemon",
  "mc-identity",
  "mc-proto",
