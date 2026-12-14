@@ -125,12 +125,14 @@ pub enum MirrorStateEvent {
 /// Input event forwarded from Mac mirror window to the phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorInputCommand {
-    /// Resize the application display to a new pixel viewport.
+    /// Resize the application display to a new pixel viewport and optional density (`0` = native).
     ResizeApplication {
         /// Requested width.
         width: u32,
         /// Requested height.
         height: u32,
+        /// Requested virtual display density in dpi (`0` = phone default).
+        density: u32,
     },
     /// Mouse click / move / wheel event.
     Mouse {
@@ -397,7 +399,7 @@ fn run_mirror_with_audio(
             .duration
             .is_none_or(|limit| started.elapsed() < limit)
     {
-        Subscreen::poll(&mut child, requests, &mut channel, options)?;
+        Subscreen::poll(&mut child, requests, &mut channel)?;
         let bridge_events = std::cell::RefCell::new(Vec::new());
         primary_bridge.poll(options.identity_bundle.as_ref(), &|ev| {
             bridge_events.borrow_mut().push(ev);
@@ -491,7 +493,7 @@ fn run_mirror_with_audio(
                                 "<- mirror application screen={} config={} port={} size={}x{}",
                                 cfg.screen_id, cfg.configuration, cfg.port, cfg.width, cfg.height
                             );
-                            window.configure(&mut channel, cfg, options)?;
+                            window.configure(&mut channel, cfg)?;
                             continue;
                         }
                         // Late replies to closed virtual displays must never redirect main input.

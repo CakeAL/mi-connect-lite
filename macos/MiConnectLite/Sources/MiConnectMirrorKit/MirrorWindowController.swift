@@ -17,7 +17,14 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
     var onCommand: ((MirrorCommandType, Bool) -> Void)?
     var onKey: ((Int32, Int32, Bool, String?) -> Void)?
+    enum ZoomAction {
+        case smaller
+        case larger
+        case reset
+    }
+
     var onCloseWindow: (() -> Void)?
+    var onZoomCommand: ((ZoomAction) -> Void)?
 
     private var markedText = NSMutableAttributedString()
     private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
@@ -444,6 +451,24 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         case "w":
             onCloseWindow?()
             return true
+        case "-":
+            if let onZoomCommand {
+                onZoomCommand(.smaller)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        case "=", "+":
+            if let onZoomCommand {
+                onZoomCommand(.larger)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        case "0":
+            if let onZoomCommand {
+                onZoomCommand(.reset)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
         default:
             return super.performKeyEquivalent(with: event)
         }
@@ -576,13 +601,12 @@ public enum MirrorWindowLayout {
         topBarHeight + bottomDockAreaHeight
     }
 
-    /// Keep the requested display within the phone's video budget and align both axes.
-    static func applicationViewport(_ size: CGSize) -> (UInt32, UInt32) {
-        let scale = min(2, 3048 / max(1, size.width, size.height))
-        func pixels(_ value: CGFloat) -> UInt32 {
-            UInt32(max(360, (value * scale / 2).rounded() * 2))
-        }
-        return (pixels(size.width), pixels(size.height))
+    /// Delegates virtual display pixel & density computation to Rust `mc-core::mirror`.
+    public static func applicationViewport(
+        _ size: CGSize,
+        scale: MirrorAppDisplayScale = .tablet
+    ) -> MirrorAppViewport {
+        RustCore.applicationViewport(logicalSize: size, scale: scale)
     }
 
     public static func fittedContentSize(
@@ -678,8 +702,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let connectionLabel = NSTextField(labelWithString: "正在连接手机…")
     private var userSized = false
     private var requestedLandscape = false
+    private var displayScale: MirrorAppDisplayScale = MirrorAppDisplayPreference.scale()
     private var appWindow: MirrorWindowController?
     private let appsButton = MirrorDockButton()
+    private let displayScaleButton = MirrorDockButton()
     private let canvasView = MirrorCanvasNSView()
     private lazy var dockSwipeTap = MirrorDockSwipeTap(
         beginCapture: { [weak self] fingerCount in self?.canvasView.beginDockSwipe(fingerCount: fingerCount) == true },
@@ -751,6 +777,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         window.delegate = self
         canvasView.onCloseWindow = { [weak self] in
             self?.window?.close()
+        }
+        if appTitle != nil {
+            canvasView.onZoomCommand = { [weak self] action in
+                switch action {
+                case .smaller: self?.zoomOutAppDisplay(nil)
+                case .larger: self?.zoomInAppDisplay(nil)
+                case .reset: self?.resetAppDisplayScale(nil)
+                }
+            }
         }
         setupUI(in: window)
     }
@@ -828,7 +863,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private var lastResizeTime: TimeInterval = 0
-    private var lastViewport: (UInt32, UInt32)?
+    private var lastViewport: (UInt32, UInt32, UInt32)?
 
     public func windowDidResize(_ notification: Notification) {
         guard window?.inLiveResize == true,
@@ -845,12 +880,34 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         guard let window, notification.object as? NSWindow === window,
               appTitle != nil, isStreaming else { return }
         userSized = true
+        applyApplicationViewport(force: false)
+    }
+
+    private func applyApplicationViewport(force: Bool, showToast: Bool = false) {
+        guard let window, appTitle != nil, isStreaming else { return }
         window.contentView?.layoutSubtreeIfNeeded()
-        let (width, height) = MirrorWindowLayout.applicationViewport(canvasView.bounds.size)
-        if let lastViewport, lastViewport == (width, height) { return }
-        lastViewport = (width, height)
+        let viewport = MirrorWindowLayout.applicationViewport(canvasView.bounds.size, scale: displayScale)
+        let key = (viewport.width, viewport.height, viewport.density)
+        if !force, let lastViewport, lastViewport == key { return }
+        lastViewport = key
         lastResizeTime = ProcessInfo.processInfo.systemUptime
-        session?.resizeApplication(width: width, height: height)
+        session?.resizeApplication(width: viewport.width, height: viewport.height, density: viewport.density)
+        if showToast {
+            showDisplayScaleToast(viewport)
+        }
+    }
+
+    private func showDisplayScaleToast(_ viewport: MirrorAppViewport) {
+        guard !trustLocked && !trustAuthenticating else { return }
+        statusAutoHideWorkItem?.cancel()
+        let dpiText = viewport.density == 0 ? "原生 DPI" : "\(viewport.density) dpi"
+        updateStatus("\(displayScale.shortLabel) · \(viewport.width)×\(viewport.height) · \(dpiText)", hidden: false, symbol: "textformat.size")
+        let hideWork = DispatchWorkItem { [weak self] in
+            guard let self, !self.trustLocked, !self.trustAuthenticating, self.isStreaming else { return }
+            self.updateStatus("", hidden: true)
+        }
+        statusAutoHideWorkItem = hideWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: hideWork)
     }
 
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
@@ -1100,7 +1157,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             }
             if appTitle != nil && !userSized && !requestedLandscape && width < height {
                 requestedLandscape = true
-                session?.resizeApplication(width: height, height: width)
+                let bounds = canvasView.bounds.size
+                let landscapeCanvas = bounds.width >= bounds.height
+                    ? bounds
+                    : CGSize(width: bounds.height, height: bounds.width)
+                let viewport = MirrorWindowLayout.applicationViewport(landscapeCanvas, scale: displayScale)
+                lastViewport = (viewport.width, viewport.height, viewport.density)
+                session?.resizeApplication(width: viewport.width, height: viewport.height, density: viewport.density)
             }
             runPendingAction()
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
@@ -1352,9 +1415,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         appsButton.target = self
         appsButton.action = #selector(showApplications)
         appsButton.isEnabled = false
+        configureDisplayScaleButton()
         let controls = appTitle == nil
             ? [backBtn, homeBtn, menuBtn, appsButton, volumeButton, trustButton, pinButton, closeBtn]
-            : [backBtn, volumeButton, pinButton, closeBtn]
+            : [backBtn, displayScaleButton, volumeButton, pinButton, closeBtn]
         let stack = NSStackView(views: controls)
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
@@ -1655,9 +1719,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         }
         child.fitWindowToPhoneSize(CGSize(width: 3, height: 2), animated: false)
         if applicationOnly { child.window?.center() }
+        child.window?.contentView?.layoutSubtreeIfNeeded()
+        let initialViewport = MirrorWindowLayout.applicationViewport(
+            child.canvasView.bounds.size,
+            scale: child.displayScale
+        )
+        child.lastViewport = (initialViewport.width, initialViewport.height, initialViewport.density)
         child.showWindow(nil)
         child.bringToFront()
-        child.start(display: .application(parent: session, package: package))
+        child.start(display: .application(parent: session, package: package, viewport: initialViewport))
     }
 
     private var hasOpenedDesktop = false
@@ -1695,6 +1765,82 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         let symbol = percent == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
         volumeButton.toolTip = "本机投屏音量 \(percent)%"
         volumeButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: volumeButton.toolTip)
+    }
+
+    private func configureDisplayScaleButton() {
+        displayScaleButton.image = NSImage(systemSymbolName: "textformat.size", accessibilityDescription: "显示缩放与平板密度")
+        displayScaleButton.contentTintColor = .labelColor
+        displayScaleButton.target = self
+        displayScaleButton.action = #selector(showDisplayScaleMenu)
+        refreshDisplayScaleButton()
+    }
+
+    private func refreshDisplayScaleButton() {
+        displayScaleButton.toolTip = "显示密度：\(displayScale.shortLabel)（⌘- 缩小 / ⌘+ 放大）"
+    }
+
+    @objc private func showDisplayScaleMenu() {
+        let menu = NSMenu()
+        let header = NSMenuItem(title: "独立窗口显示密度", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        for preset in MirrorAppDisplayScale.allCases {
+            let item = NSMenuItem(
+                title: preset.title,
+                action: #selector(selectDisplayScaleMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = preset == displayScale ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let smallerItem = NSMenuItem(title: "缩小界面", action: #selector(zoomOutAppDisplay(_:)), keyEquivalent: "-")
+        smallerItem.target = self
+        smallerItem.isEnabled = displayScale.smallerUI != displayScale
+        menu.addItem(smallerItem)
+
+        let largerItem = NSMenuItem(title: "放大界面", action: #selector(zoomInAppDisplay(_:)), keyEquivalent: "+")
+        largerItem.target = self
+        largerItem.isEnabled = displayScale.largerUI != displayScale
+        menu.addItem(largerItem)
+
+        let resetItem = NSMenuItem(title: "恢复平板默认", action: #selector(resetAppDisplayScale(_:)), keyEquivalent: "0")
+        resetItem.target = self
+        resetItem.isEnabled = displayScale != .tablet
+        menu.addItem(resetItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: displayScaleButton.bounds.maxY), in: displayScaleButton)
+    }
+
+    @objc private func selectDisplayScaleMenuItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let scale = MirrorAppDisplayScale(rawValue: raw)
+        else { return }
+        applyDisplayScale(scale)
+    }
+
+    @objc public func zoomOutAppDisplay(_ sender: Any?) {
+        guard appTitle != nil else { return }
+        applyDisplayScale(displayScale.smallerUI)
+    }
+
+    @objc public func zoomInAppDisplay(_ sender: Any?) {
+        guard appTitle != nil else { return }
+        applyDisplayScale(displayScale.largerUI)
+    }
+
+    @objc public func resetAppDisplayScale(_ sender: Any?) {
+        guard appTitle != nil else { return }
+        applyDisplayScale(.tablet)
+    }
+
+    private func applyDisplayScale(_ scale: MirrorAppDisplayScale) {
+        displayScale = scale
+        MirrorAppDisplayPreference.setScale(scale)
+        refreshDisplayScaleButton()
+        applyApplicationViewport(force: true, showToast: true)
     }
 
     private func configurePinButton() {

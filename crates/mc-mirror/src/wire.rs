@@ -285,9 +285,24 @@ impl RequestAppScreen {
         }
     }
 
-    /// Open a parallel app display or resize the phone-assigned display.
+    /// Open a parallel app display or resize the phone-assigned display using phone-default density.
     #[must_use]
     pub fn application(package: &str, screen: Option<u32>, width: u32, height: u32) -> Self {
+        Self::application_with_density(package, screen, width, height, 0)
+    }
+
+    /// Open a parallel app display or resize the phone-assigned display with an explicit density hint.
+    ///
+    /// Sets both `screen_density` (field 8) and `screen_density_pad` (field 11) so phone and pad
+    /// code paths on `HyperOS` receive the same density (`0` keeps the phone's native density).
+    #[must_use]
+    pub fn application_with_density(
+        package: &str,
+        screen: Option<u32>,
+        width: u32,
+        height: u32,
+        density: u32,
+    ) -> Self {
         Self {
             window_type: if width > height {
                 WindowType::ParallelScreen
@@ -307,7 +322,8 @@ impl RequestAppScreen {
             package_name: package.to_owned(),
             screen_id: screen.unwrap_or_default(),
             screen_from: if screen.is_some() { 0 } else { 19 },
-            screen_density: 0,
+            screen_density: density,
+            screen_density_pad: density,
             ..Self::main_screen(width, height)
         }
     }
@@ -1500,6 +1516,19 @@ mod app_tests {
         assert_eq!(pb::varint(&fields, 2), Some(0));
         assert_eq!(pb::varint(&fields, 3), Some(1));
         assert_eq!(pb::varint(&fields, 7), Some(7));
+        assert_eq!(pb::varint(&fields, 8), Some(0));
+        assert_eq!(pb::varint(&fields, 11), Some(0));
         assert_eq!(pb::text(&fields, 4).unwrap(), "com.test.app");
+
+        let tablet =
+            RequestAppScreen::application_with_density("com.test.app", None, 1920, 1280, 280)
+                .encode();
+        let tablet_fields = pb::decode(&tablet).unwrap();
+        assert_eq!(pb::varint(&tablet_fields, 1), Some(1));
+        assert_eq!(pb::varint(&tablet_fields, 3), Some(0));
+        assert_eq!(pb::varint(&tablet_fields, 5), Some(1920));
+        assert_eq!(pb::varint(&tablet_fields, 6), Some(1280));
+        assert_eq!(pb::varint(&tablet_fields, 8), Some(280));
+        assert_eq!(pb::varint(&tablet_fields, 11), Some(280));
     }
 }

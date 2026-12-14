@@ -460,6 +460,19 @@ public enum RustCore {
         return try json.withCString { try decodeResult(mc_mirror_recent_apps($0), as: [RecentPhoneApp].self) }
     }
 
+    public static func applicationViewport(
+        logicalSize: CGSize,
+        scale: MirrorAppDisplayScale = .tablet
+    ) -> MirrorAppViewport {
+        let decoded: MirrorAppViewport? = scale.rawValue.withCString { cMode in
+            try? decodeResult(
+                mc_mirror_app_viewport_json(Double(logicalSize.width), Double(logicalSize.height), cMode),
+                as: MirrorAppViewport.self
+            )
+        }
+        return decoded ?? MirrorAppViewport(width: 1920, height: 1280, density: 280, scale: scale)
+    }
+
     fileprivate static func decodeResult<T: Decodable>(
         _ ptr: UnsafeMutablePointer<CChar>?,
         as type: T.Type
@@ -986,7 +999,7 @@ public final class ManagedMirrorSession: @unchecked Sendable {
 
     public enum Display {
         case main(MirrorStartOptions)
-        case application(parent: ManagedMirrorSession, package: String)
+        case application(parent: ManagedMirrorSession, package: String, viewport: MirrorAppViewport? = nil)
     }
 
     public init(
@@ -999,7 +1012,7 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         switch display {
         case .main(let options):
             argument = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
-        case .application(_, let package):
+        case .application(_, let package, _):
             argument = package
         }
 
@@ -1044,9 +1057,23 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             switch display {
             case .main:
                 return mc_mirror_start_with_audio(cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
-            case .application(let parent, _):
+            case .application(let parent, _, let viewport):
                 return parent.lock.withLock {
-                    mc_mirror_open_window(parent.handle, cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
+                    if let viewport {
+                        return mc_mirror_open_window_with_config(
+                            parent.handle,
+                            cStr,
+                            viewport.width,
+                            viewport.height,
+                            viewport.density,
+                            videoCallback,
+                            audioCallback,
+                            stateCallback,
+                            boxPtr,
+                            &errPtr
+                        )
+                    }
+                    return mc_mirror_open_window(parent.handle, cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
                 }
             }
         }
@@ -1088,10 +1115,10 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         }
     }
 
-    public func resizeApplication(width: UInt32, height: UInt32) {
+    public func resizeApplication(width: UInt32, height: UInt32, density: UInt32 = 0) {
         lock.withLock {
             guard let handle else { return }
-            _ = mc_mirror_resize_window(handle, width, height)
+            _ = mc_mirror_resize_window_with_density(handle, width, height, density)
         }
     }
 

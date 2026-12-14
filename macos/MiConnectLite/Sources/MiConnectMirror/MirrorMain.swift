@@ -153,6 +153,26 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
+        let viewItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "显示")
+        viewMenu.addItem(
+            withTitle: "缩小界面（更紧凑）",
+            action: #selector(MirrorWindowController.zoomOutAppDisplay(_:)),
+            keyEquivalent: "-"
+        )
+        viewMenu.addItem(
+            withTitle: "放大界面",
+            action: #selector(MirrorWindowController.zoomInAppDisplay(_:)),
+            keyEquivalent: "="
+        )
+        viewMenu.addItem(
+            withTitle: "恢复平板默认",
+            action: #selector(MirrorWindowController.resetAppDisplayScale(_:)),
+            keyEquivalent: "0"
+        )
+        viewItem.submenu = viewMenu
+        mainMenu.addItem(viewItem)
+
         let windowItem = NSMenuItem()
         let windowMenu = NSMenu(title: "窗口")
         windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")

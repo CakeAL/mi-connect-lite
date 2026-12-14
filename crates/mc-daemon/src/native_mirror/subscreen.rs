@@ -6,6 +6,7 @@ use super::{
     ScreenActionKind, ScreenConfiguration, SocketAddr, VideoAccessUnit, WfdConfig, WfdEvent,
     dispatch_input, fresh_session_id, mpsc, run_wfd_client_with_refresh, send_control,
 };
+use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport, normalize_app_viewport};
 use mc_mirror::wire::{MSG_REQUEST_APP_SCREEN, RequestAppScreen};
 
 pub(super) struct Subscreen {
@@ -13,6 +14,8 @@ pub(super) struct Subscreen {
     screen: Option<u32>,
     retry_at: Option<Instant>,
     landscape: Option<bool>,
+    viewport: AppViewport,
+    applied_density: Option<u32>,
     package: String,
     stop: Arc<AtomicBool>,
     input: mpsc::Receiver<MirrorInputCommand>,
@@ -25,11 +28,18 @@ impl Drop for Subscreen {
     }
 }
 
-fn open_request(session: u64, package: &str, width: u32, height: u32) -> (u8, Vec<u8>) {
+fn open_request(session: u64, package: &str, viewport: AppViewport) -> (u8, Vec<u8>) {
     if !package.is_empty() {
         return (
             MSG_REQUEST_APP_SCREEN,
-            RequestAppScreen::application(package, None, width, height).encode(),
+            RequestAppScreen::application_with_density(
+                package,
+                None,
+                viewport.width,
+                viewport.height,
+                viewport.density,
+            )
+            .encode(),
         );
     }
     (
@@ -37,8 +47,10 @@ fn open_request(session: u64, package: &str, width: u32, height: u32) -> (u8, Ve
         ProtoScreenAction {
             session_id: session,
             action: ScreenActionKind::SwitchTaskToNewScreen as u32,
-            width,
-            height,
+            width: viewport.width,
+            height: viewport.height,
+            density: viewport.density,
+            is_support_display_adjust: true,
             ..Default::default()
         }
         .encode(),
@@ -50,7 +62,6 @@ impl Subscreen {
         slot: &mut Option<Self>,
         requests: &mpsc::Receiver<Self>,
         channel: &mut ChannelClient,
-        options: &MirrorOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(child) = slot {
             if child.stop.load(Ordering::Relaxed) {
@@ -66,11 +77,20 @@ impl Subscreen {
                 }
                 *slot = None;
             } else if let Some(id) = child.screen {
-                for cmd in child.input.try_iter().take(64) {
-                    if let MirrorInputCommand::ResizeApplication { width, height } = cmd {
-                        let (kind, data) = child.resize_request(id, width, height);
+                for _ in 0..64 {
+                    let Ok(cmd) = child.input.try_recv() else {
+                        break;
+                    };
+                    if let MirrorInputCommand::ResizeApplication {
+                        width,
+                        height,
+                        density,
+                    } = cmd
+                    {
+                        let (kind, data) = child.resize_request(id, width, height, density);
                         eprintln!(
-                            "-> mirror application resize screen={id} {width}x{height} type={kind}"
+                            "-> mirror application resize screen={id} {}x{} dpi={} type={kind}",
+                            child.viewport.width, child.viewport.height, child.viewport.density
                         );
                         send_control(channel, kind, &data)?;
                     } else {
@@ -79,35 +99,49 @@ impl Subscreen {
                 }
             } else if child.retry_at.is_some_and(|time| Instant::now() >= time) {
                 child.retry_at = None;
-                child.request_display(channel, options)?;
+                child.request_display(channel)?;
             }
         }
         if slot.is_none()
             && let Ok(mut child) = requests.try_recv()
             && !child.stop.load(Ordering::Relaxed)
         {
-            child.request_display(channel, options)?;
+            child.request_display(channel)?;
             child.retry_at = Some(Instant::now() + Duration::from_secs(3));
             *slot = Some(child);
         }
         Ok(())
     }
 
-    fn resize_request(&self, id: u32, width: u32, height: u32) -> (u8, Vec<u8>) {
-        // Change Android window mode on rotation. Otherwise update only the display
-        // canvas, leaving density and the running task alone.
-        if self.landscape != Some(width > height) {
+    fn resize_request(&mut self, id: u32, width: u32, height: u32, density: u32) -> (u8, Vec<u8>) {
+        let viewport = normalize_app_viewport(width, height, density);
+        let orientation_changed = self.landscape != Some(viewport.width > viewport.height);
+        let density_changed = self.applied_density != Some(viewport.density);
+        self.viewport = viewport;
+        self.applied_density = Some(viewport.density);
+
+        // Re-negotiate via RequestAppScreen on rotation or density changes (when package is known)
+        // so HyperOS updates both Android window mode and virtual display density.
+        if orientation_changed || (density_changed && !self.package.is_empty()) {
             return (
                 MSG_REQUEST_APP_SCREEN,
-                RequestAppScreen::application(&self.package, Some(id), width, height).encode(),
+                RequestAppScreen::application_with_density(
+                    &self.package,
+                    Some(id),
+                    viewport.width,
+                    viewport.height,
+                    viewport.density,
+                )
+                .encode(),
             );
         }
         let request = ProtoScreenAction {
             session_id: self.session,
             screen_id: id,
             action: ScreenActionKind::Resize as u32,
-            width,
-            height,
+            width: viewport.width,
+            height: viewport.height,
+            density: viewport.density,
             is_support_display_adjust: true,
             ..Default::default()
         };
@@ -115,17 +149,15 @@ impl Subscreen {
     }
 
     fn request_display(
-        &self,
+        &mut self,
         channel: &mut ChannelClient,
-        options: &MirrorOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (kind, body) = open_request(
-            self.session,
-            &self.package,
-            options.height.max(options.width),
-            options.height.min(options.width),
+        self.applied_density = Some(self.viewport.density);
+        let (kind, body) = open_request(self.session, &self.package, self.viewport);
+        eprintln!(
+            "-> mirror application request type={kind} {}x{} dpi={}",
+            self.viewport.width, self.viewport.height, self.viewport.density
         );
-        eprintln!("-> mirror application request type={kind}");
         send_control(channel, kind, &body)
     }
 
@@ -150,7 +182,6 @@ impl Subscreen {
         &mut self,
         channel: &mut ChannelClient,
         cfg: ProtoScreenConfigurationChanged,
-        options: &MirrorOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if cfg.configuration == ScreenConfiguration::OnCreate as u32 && cfg.session_id != 0 {
             self.session = cfg.session_id;
@@ -160,8 +191,9 @@ impl Subscreen {
                 session_id: self.session,
                 screen_id: cfg.screen_id,
                 action: ScreenActionKind::PrepareResult as u32,
-                width: options.width,
-                height: options.height,
+                width: self.viewport.width,
+                height: self.viewport.height,
+                density: self.viewport.density,
                 prepare_result: 1,
                 is_support_display_adjust: true,
                 ..Default::default()
@@ -204,11 +236,31 @@ impl Subscreen {
 }
 
 impl MirrorController {
-    /// Asks the connected phone to move its current task (empty package) or open a package.
+    /// Asks the connected phone to move its current task (empty package) or open a package
+    /// using the default tablet-like virtual display viewport.
     /// The returned controller owns the callback lifetime and only targets the new display.
     pub fn open_window(
         &self,
         package: String,
+        video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+        audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
+        state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        self.open_window_with_viewport(
+            package,
+            initial_app_viewport(AppDisplayScale::Tablet),
+            video,
+            audio,
+            state,
+        )
+    }
+
+    /// Asks the connected phone to move its current task (empty package) or open a package
+    /// with an explicit initial virtual display viewport and density.
+    pub fn open_window_with_viewport(
+        &self,
+        package: String,
+        viewport: AppViewport,
         video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
         audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
         state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
@@ -218,11 +270,14 @@ impl MirrorController {
         let (config, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let session = fresh_session_id();
+        let viewport = normalize_app_viewport(viewport.width, viewport.height, viewport.density);
         let child = Subscreen {
             session,
             screen: None,
             retry_at: None,
             landscape: None,
+            viewport,
+            applied_density: None,
             package,
             stop: stop.clone(),
             input,
@@ -388,36 +443,65 @@ mod tests {
     use super::*;
     #[test]
     fn window_actions_and_routing() {
-        let (kind, data) = open_request(42, "", 1920, 1080);
+        let tablet = initial_app_viewport(AppDisplayScale::Tablet);
+        let (kind, data) = open_request(42, "", tablet);
         assert_eq!(kind, MSG_SCREEN_ACTION);
         let decoded = ProtoScreenAction::decode(&data).unwrap();
         assert_eq!(decoded.action, 1);
         assert_eq!(decoded.session_id, 42);
         assert_eq!(
-            open_request(42, "com.example.app", 1920, 1080).0,
-            MSG_REQUEST_APP_SCREEN
+            (decoded.width, decoded.height, decoded.density),
+            (1920, 1280, 280)
         );
+        assert!(decoded.is_support_display_adjust);
+
+        let (app_kind, app_data) = open_request(42, "com.example.app", tablet);
+        assert_eq!(app_kind, MSG_REQUEST_APP_SCREEN);
+        let app_fields = mc_proto::pb::decode(&app_data).unwrap();
+        assert_eq!(mc_proto::pb::varint(&app_fields, 5), Some(1920));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 6), Some(1280));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 8), Some(280));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 11), Some(280));
+
         let mut child = Subscreen {
             session: 42,
             screen: Some(9),
             retry_at: None,
-            landscape: None,
-            package: String::new(),
+            landscape: Some(true),
+            viewport: tablet,
+            applied_density: Some(280),
+            package: "com.example.app".into(),
             stop: Arc::default(),
             input: mpsc::channel().1,
             config: mpsc::channel().0,
         };
-        child.landscape = Some(true);
-        let (kind, bytes) = child.resize_request(9, 1680, 1040);
+        // Same orientation & same density => smooth ProtoScreenAction::Resize preserving density.
+        let (kind, bytes) = child.resize_request(9, 1680, 1040, 280);
         assert_eq!(kind, MSG_SCREEN_ACTION);
         let resize = ProtoScreenAction::decode(&bytes).unwrap();
         assert_eq!(
-            (resize.screen_id, resize.width, resize.height),
-            (9, 1680, 1040)
+            (
+                resize.screen_id,
+                resize.width,
+                resize.height,
+                resize.density
+            ),
+            (9, 1680, 1040, 280)
         );
         assert_eq!(resize.action, ScreenActionKind::Resize as u32);
-        assert_eq!(resize.density, 0);
-        assert_eq!(child.resize_request(9, 800, 1200).0, MSG_REQUEST_APP_SCREEN);
+
+        // Changing density with known package re-negotiates via RequestAppScreen.
+        let (density_kind, density_bytes) = child.resize_request(9, 2016, 1248, 240);
+        assert_eq!(density_kind, MSG_REQUEST_APP_SCREEN);
+        let density_fields = mc_proto::pb::decode(&density_bytes).unwrap();
+        assert_eq!(mc_proto::pb::varint(&density_fields, 8), Some(240));
+        assert_eq!(mc_proto::pb::varint(&density_fields, 11), Some(240));
+
+        // Rotation switches to RequestAppScreen as well.
+        assert_eq!(
+            child.resize_request(9, 800, 1200, 240).0,
+            MSG_REQUEST_APP_SCREEN
+        );
         for (session_id, screen_id, expected) in [
             (42, 0, true),
             (42, 9, true),

@@ -1489,7 +1489,37 @@ mod capi {
         }
     }
 
-    /// Requests a new viewport on an application display.
+    /// Computes the cross-platform virtual display viewport and density for an application window.
+    ///
+    /// Returns a JSON envelope `{"ok":{"width":...,"height":...,"density":...,"scale":"..."}}`.
+    /// Free the returned string with [`mc_string_free`].
+    ///
+    /// # Safety
+    /// `scale_mode` may be null (defaults to `"tablet"`) or a valid UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_app_viewport_json(
+        logical_width: f64,
+        logical_height: f64,
+        scale_mode: *const c_char,
+    ) -> *mut c_char {
+        into_c_char(run_json(|| {
+            let scale = if scale_mode.is_null() {
+                mc_core::mirror::AppDisplayScale::default()
+            } else {
+                let raw = unsafe { read_c_str(scale_mode, "scale_mode") }?;
+                mc_core::mirror::AppDisplayScale::parse(raw)
+                    .ok_or_else(|| format!("不支持的应用窗口缩放模式: {raw}"))?
+            };
+            let viewport = mc_core::mirror::app_viewport_for_logical_size(
+                logical_width,
+                logical_height,
+                scale,
+            );
+            serde_json::to_value(viewport).map_err(|e| e.to_string())
+        }))
+    }
+
+    /// Requests a new viewport on an application display using phone-default density (`0`).
     ///
     /// # Safety
     /// Handle must be null or live until this call returns.
@@ -1499,6 +1529,21 @@ mod capi {
         width: u32,
         height: u32,
     ) -> bool {
+        // SAFETY: forwards the handle pointer contract unchanged.
+        unsafe { mc_mirror_resize_window_with_density(handle, width, height, 0) }
+    }
+
+    /// Requests a new pixel viewport and density (`0` = phone default) on an application display.
+    ///
+    /// # Safety
+    /// Handle must be null or live until this call returns.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_resize_window_with_density(
+        handle: *const McMirrorHandle,
+        width: u32,
+        height: u32,
+        density: u32,
+    ) -> bool {
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return false;
         };
@@ -1506,7 +1551,11 @@ mod capi {
             && height > 0
             && handle
                 .controller
-                .send_input(MirrorInputCommand::ResizeApplication { width, height })
+                .send_input(MirrorInputCommand::ResizeApplication {
+                    width,
+                    height,
+                    density,
+                })
     }
 
     /// Lists native camera lenses without starting a video session.
@@ -1850,10 +1899,11 @@ mod capi {
 
     enum Display<'a> {
         Main(Box<super::MirrorOptions>),
-        Window(&'a MirrorController, String),
+        Window(&'a MirrorController, String, mc_core::mirror::AppViewport),
     }
 
-    /// Opens a separate application display on an existing authenticated connection.
+    /// Opens a separate application display on an existing authenticated connection using the
+    /// default tablet-like virtual display viewport.
     ///
     /// # Safety
     /// Parent must be live during this call. Package must be a C string, empty for
@@ -1868,12 +1918,63 @@ mod capi {
         user_data: *mut c_void,
         out_error_json: *mut *mut c_char,
     ) -> *mut McMirrorHandle {
+        let default_vp =
+            mc_core::mirror::initial_app_viewport(mc_core::mirror::AppDisplayScale::default());
+        // SAFETY: forwards the exact pointer and callback lifetime contract.
+        unsafe {
+            mc_mirror_open_window_with_config(
+                parent,
+                package,
+                default_vp.width,
+                default_vp.height,
+                default_vp.density,
+                video_cb,
+                audio_cb,
+                state_cb,
+                user_data,
+                out_error_json,
+            )
+        }
+    }
+
+    /// Opens a separate application display with an explicit initial viewport and density.
+    ///
+    /// Passing `width == 0` or `height == 0` falls back to the default tablet viewport.
+    ///
+    /// # Safety
+    /// Parent must be live during this call. Package must be a C string, empty for
+    /// current task. Callbacks follow the same lifetime rules as [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn mc_mirror_open_window_with_config(
+        parent: *const McMirrorHandle,
+        package: *const c_char,
+        width: u32,
+        height: u32,
+        density: u32,
+        video_cb: McMirrorVideoCallback,
+        audio_cb: McMirrorAudioCallback,
+        state_cb: McMirrorStateCallback,
+        user_data: *mut c_void,
+        out_error_json: *mut *mut c_char,
+    ) -> *mut McMirrorHandle {
         // SAFETY: parent and package are borrowed only during this call.
         let request = unsafe { parent.as_ref() }
             .ok_or_else(|| "主投屏已断开".to_owned())
             .and_then(|handle| {
                 let name = unsafe { read_c_str(package, "package") }?;
-                Ok(Display::Window(&handle.controller, name.to_owned()))
+                let viewport = if width == 0 || height == 0 {
+                    mc_core::mirror::initial_app_viewport(
+                        mc_core::mirror::AppDisplayScale::default(),
+                    )
+                } else {
+                    mc_core::mirror::normalize_app_viewport(width, height, density)
+                };
+                Ok(Display::Window(
+                    &handle.controller,
+                    name.to_owned(),
+                    viewport,
+                ))
             });
         // SAFETY: forward the callback lifetime and error pointer contract.
         unsafe {
@@ -1954,8 +2055,8 @@ mod capi {
                 Display::Main(options) => Ok(MirrorController::start_with_audio(
                     *options, video, audio, state,
                 )),
-                Display::Window(parent, package) => {
-                    parent.open_window(package, video, audio, state)
+                Display::Window(parent, package, viewport) => {
+                    parent.open_window_with_viewport(package, viewport, video, audio, state)
                 }
             }
         });
@@ -2437,6 +2538,35 @@ mod tests {
         assert!(!unsafe {
             mc_mirror_update_trust_capability(std::ptr::null_mut(), std::ptr::null(), true)
         });
+        assert!(!unsafe {
+            mc_mirror_resize_window_with_density(std::ptr::null(), 1920, 1280, 280)
+        });
+
+        let default_raw = unsafe { mc_mirror_app_viewport_json(960.0, 640.0, std::ptr::null()) };
+        let default_text = unsafe { CStr::from_ptr(default_raw) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(default_raw) };
+        let vp_json: serde_json::Value = serde_json::from_str(&default_text).unwrap();
+        assert_eq!(vp_json["ok"]["width"], 1920);
+        assert_eq!(vp_json["ok"]["height"], 1280);
+        assert_eq!(vp_json["ok"]["density"], 280);
+        assert_eq!(vp_json["ok"]["scale"], "tablet");
+
+        let hi_mode = CString::new("high_res").unwrap();
+        let high_res_raw = unsafe { mc_mirror_app_viewport_json(960.0, 640.0, hi_mode.as_ptr()) };
+        let high_res_text = unsafe { CStr::from_ptr(high_res_raw) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { mc_string_free(high_res_raw) };
+        let hi_json: serde_json::Value = serde_json::from_str(&high_res_text).unwrap();
+        assert_eq!(hi_json["ok"]["width"], 2880);
+        assert_eq!(hi_json["ok"]["height"], 1920);
+        assert_eq!(hi_json["ok"]["density"], 280);
+        assert_eq!(hi_json["ok"]["scale"], "high_res");
+
         unsafe { mc_mirror_stop(std::ptr::null_mut()) };
     }
 }
