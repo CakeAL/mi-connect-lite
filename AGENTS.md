@@ -53,6 +53,11 @@ crates/
   mc-mirror/        投屏协议与媒体解封装
   mc-ffi/           面向平台客户端的 C ABI 绑定
   mc-daemon/        mcl 唯一可执行文件（CLI、native-serve/send/clipboard、receive-probe、launchd）
+macos/
+  MiConnectLite/    macOS 原生菜单栏应用（SwiftUI）与 MiConnectMirror 投屏窗口进程
+scripts/
+  build-macos-app.sh       一键编译 Rust 静态库、SwiftUI App 与生成 .app Bundle
+  generate-app-icon.swift  生成 macOS 应用图标资产目录（最大 512×512）
 
 ```
 
@@ -109,6 +114,25 @@ cargo build --release --locked -p mc-daemon
 
 > 说明：在 macOS 本地网络隐私受限的测试进程中，向 `224.0.0.251:5353` 发送 mDNS 多播可能返回 `EHOSTUNREACH`（Errno 65）；涉及真实局域网多播的测试需像 `mc-discovery/src/browser.rs` 那样兼容受限宿主环境，而核心协议与双端收发测试应通过本地 `127.0.0.1:0` 真实 Socket 闭环验证。
 
+### macOS App 构建与打包
+
+发布版在 Apple Silicon 上使用 macOS 27 与 Xcode 27 构建，在 Intel 上使用 macOS 26 与 Xcode 26 构建。应用可运行于 macOS 14.0 及以上，原生 Liquid Glass 界面需要 macOS 26 及以上。本地构建另需 Rust 1.85 或更新版本。
+
+```sh
+./scripts/build-macos-app.sh
+open target/macos/MiConnectLite.app
+
+# 本地调试
+./scripts/build-macos-app.sh --debug
+open target/macos/debug/MiConnectLite.app
+
+# 指定架构或版本号打包
+./scripts/build-macos-app.sh --arch arm64 --version 0.2.0
+
+# 在 Apple Silicon 上使用已安装的 macOS 26 SDK 交叉构建 Intel 版
+./scripts/build-macos-app.sh --arch x86_64 --sdk /path/to/MacOSX26.sdk --out-dir target/macos/x86_64
+```
+
 ---
 
 ## 6. 原生 CLI 与真机调试注意
@@ -124,6 +148,28 @@ cargo build --release --locked -p mc-daemon
 # 独立原生双向剪贴板同步
 ./target/release/mcl native-clipboard --to <did|name|ip:port>
 ```
+
+### 常用 CLI 命令速查
+
+| 命令 | 作用 |
+| --- | --- |
+| `mcl login [--open] [--no-enroll] [--force]` | 通过小米 Passport 扫码独立登录并签发设备证书 |
+| `mcl cert-enroll` / `cert-status` / `account` | 签发 / 查看本机小米 CA 证书与账号凭据（脱敏） |
+| `mcl native-serve [--dir PATH] [--name NAME] [--no-clipboard] [--notify] [--connect IP:PORT]` | 启动独立原生后台服务。可选通知订阅与主动连接，命令行不打印消息正文 |
+| `mcl native-send [--to <did\|name\|ip:port>] <文件...>` | 通过纯 Rust 原生协议向小米设备发送文件 |
+| `mcl native-clipboard [--to <did\|name\|ip:port>]` | 运行独立的双向原生剪贴板同步 |
+| `mcl native-mirror [--to <did\|name\|ip:port>]` | 运行独立的 `LiveScreen` 投屏探测 |
+| `mcl discover [--seconds N]` | 浏览局域网内 `_lyra-mdns._udp` 小米设备 |
+| `mcl config [--init]` | 查看或生成默认配置文件（`~/.config/mcl/config.toml`） |
+| `mcl plan` / `crates` / `version` | 查看里程碑、workspace crate 清单与版本 |
+
+### 原生 CLI 使用与排错
+
+- **首次启动**：macOS 应用需要在系统弹窗中授予 **本地网络** 与 **蓝牙** 权限，才能通过 mDNS 与 BLE 发现同一局域网内的小米手机。
+- **退出官方 App**：使用 `MiConnectLite.app` 或 `mcl native-*` 前，请确保官方「小米互联服务.app」已完全退出，避免双方竞争 mDNS 身份与 UDP/TCP 端口。
+- **手机列表看不到 Mac**：确认手机与 Mac 在同一 Wi-Fi 局域网、手机已亮屏，且系统设置中已允许 `MiConnectLite` 使用「本地网络」权限。
+- **`~/Downloads` 写入权限（TCC）**：macOS 的「文件与文件夹」隐私保护可能拦截后台进程写入 `~/Downloads`。如遇 0 字节写入失败，请在 **系统设置 → 隐私与安全性 → 文件与文件夹 / 完全磁盘访问** 中授权，或在设置/参数中改用 `--dir ~/MiConnect`。
+- **长文本 / 图片剪贴板**：当前原生剪贴板已支持短文本（≤ 3072 B）通过 `00150323` `MessageCenter` 实时广播；超长文本与图片懒加载拉取仍在持续完善中。
 
 真机调试提醒：
 - 运行 `native-serve` / `receive-probe` 与真机互通前，先确认官方「小米互联服务.app」已完全退出（避免与本机竞争监听与 mDNS 身份）。
