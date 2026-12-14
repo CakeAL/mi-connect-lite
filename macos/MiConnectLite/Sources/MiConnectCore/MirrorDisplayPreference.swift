@@ -3,21 +3,21 @@ import Foundation
 /// Cross-platform standalone application window display scale preset.
 /// Raw values match `mc_core::mirror::AppDisplayScale` across the Rust C ABI.
 public enum MirrorAppDisplayScale: String, CaseIterable, Codable, Sendable {
-    /// Tablet-like density (280 dpi) at 2× pixel scale.
+    /// Tablet-like density (240 dpi) at up to 3× / 3048 px.
     case tablet = "tablet"
-    /// Denser tablet layout (240 dpi) at 2.4× pixel scale.
+    /// Denser tablet layout (180 dpi) at up to 3× / 3048 px.
     case compact = "compact"
-    /// High-resolution compatibility mode (280 dpi, up to 3× / 3048 px) for ROMs that ignore custom DPI.
+    /// Extended high-resolution mode (160 dpi, up to 3.6× / 3840 px) for maximum density.
     case highRes = "high_res"
     /// Phone-native density (0, letting the phone decide) at 2× pixel scale.
     case native = "native"
 
     public var title: String {
         switch self {
-        case .tablet: return "平板（默认 · 280 dpi）"
-        case .compact: return "紧凑（240 dpi · 2.4×）"
-        case .highRes: return "高分兼容（3× · 最高 3048px）"
-        case .native: return "手机原生（系统默认 DPI）"
+        case .tablet: return "平板（默认 · 240 dpi · 3K）"
+        case .compact: return "紧凑（180 dpi · 3K）"
+        case .highRes: return "超高分（160 dpi · 最高 3840px）"
+        case .native: return "手机原生（系统默认 DPI · 2×）"
         }
     }
 
@@ -25,7 +25,7 @@ public enum MirrorAppDisplayScale: String, CaseIterable, Codable, Sendable {
         switch self {
         case .tablet: return "平板"
         case .compact: return "紧凑"
-        case .highRes: return "高分 3×"
+        case .highRes: return "超高分"
         case .native: return "手机原生"
         }
     }

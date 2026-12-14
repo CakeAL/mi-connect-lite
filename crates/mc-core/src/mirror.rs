@@ -2,9 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Maximum single-axis pixel dimension requested for a virtual application display
-/// (matches Xiaomi Pad 6S Pro's 3048 px ceiling and stays within phone encoder budgets).
+/// Standard maximum single-axis pixel dimension requested for a virtual application display
+/// (matches Xiaomi Pad 6S Pro's 3048 px display ceiling).
 pub const APP_WINDOW_MAX_EDGE: u32 = 3048;
+
+/// Extended maximum single-axis pixel dimension for high-resolution mode (`3840 px`).
+pub const APP_WINDOW_HIGH_RES_MAX_EDGE: u32 = 3840;
 
 /// Minimum single-axis pixel dimension requested for a virtual application display.
 pub const APP_WINDOW_MIN_EDGE: u32 = 360;
@@ -25,13 +28,13 @@ pub const APP_WINDOW_DEFAULT_LOGICAL_HEIGHT: f64 = 640.0;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppDisplayScale {
-    /// Tablet-like density (`280 dpi`) at 2× pixel budget; balances crispness and encoder load.
+    /// Tablet-like density (`240 dpi`) at up to 3× / 3048 px so resizing keeps the full 3K canvas.
     #[default]
     Tablet,
-    /// Denser tablet layout (`240 dpi`) at 2.4× pixel budget for more content per screen.
+    /// Denser tablet layout (`180 dpi`) at up to 3× / 3048 px to test lower virtual DPI directly.
     Compact,
-    /// High-resolution compatibility mode (`280 dpi`, 3× pixel budget up to 3048 px) so Android
-    /// still reaches `sw600dp` tablet density even if a phone ROM ignores custom virtual DPI.
+    /// Extended high-resolution mode (`160 dpi`, up to 3.6× / 3840 px) for maximum information
+    /// density even if a phone ROM ignores custom virtual DPI.
     HighRes,
     /// Phone-native density (`0`, letting the phone decide) at 2× pixel budget.
     Native,
@@ -65,19 +68,29 @@ impl AppDisplayScale {
     #[must_use]
     pub const fn density_dpi(self) -> u32 {
         match self {
-            Self::Tablet | Self::HighRes => 280,
-            Self::Compact => 240,
+            Self::Tablet => 240,
+            Self::Compact => 180,
+            Self::HighRes => 160,
             Self::Native => 0,
         }
     }
 
-    /// Desired pixel-to-point multiplier scaled by 100 (e.g. `200` = `2.0x`).
+    /// Desired pixel-to-point multiplier scaled by 100 (e.g. `300` = `3.0x`).
     #[must_use]
     pub const fn pixel_scale_x100(self) -> u32 {
         match self {
-            Self::Tablet | Self::Native => 200,
-            Self::Compact => 240,
-            Self::HighRes => 300,
+            Self::Native => 200,
+            Self::Tablet | Self::Compact => 300,
+            Self::HighRes => 360,
+        }
+    }
+
+    /// Maximum single-axis pixel budget for this preset.
+    #[must_use]
+    pub const fn max_edge(self) -> u32 {
+        match self {
+            Self::HighRes => APP_WINDOW_HIGH_RES_MAX_EDGE,
+            Self::Native | Self::Tablet | Self::Compact => APP_WINDOW_MAX_EDGE,
         }
     }
 
@@ -144,13 +157,14 @@ pub fn app_viewport_for_logical_size(
         return initial_app_viewport(scale);
     }
 
+    let max_edge = scale.max_edge();
     let max_logical = logical_width.max(logical_height).max(1.0);
     let target_scale = f64::from(scale.pixel_scale_x100()) / 100.0;
-    let effective_scale = target_scale.min(f64::from(APP_WINDOW_MAX_EDGE) / max_logical);
+    let effective_scale = target_scale.min(f64::from(max_edge) / max_logical);
 
     AppViewport {
-        width: align_even_edge(logical_width * effective_scale),
-        height: align_even_edge(logical_height * effective_scale),
+        width: align_even_edge(logical_width * effective_scale, max_edge),
+        height: align_even_edge(logical_height * effective_scale, max_edge),
         density: scale.density_dpi(),
         scale,
     }
@@ -159,8 +173,8 @@ pub fn app_viewport_for_logical_size(
 /// Clamps raw pixel dimensions and density to protocol-safe bounds.
 #[must_use]
 pub fn normalize_app_viewport(width: u32, height: u32, density: u32) -> AppViewport {
-    let clamped_w = align_even_u32(width);
-    let clamped_h = align_even_u32(height);
+    let clamped_w = align_even_u32(width, APP_WINDOW_HIGH_RES_MAX_EDGE);
+    let clamped_h = align_even_u32(height, APP_WINDOW_HIGH_RES_MAX_EDGE);
     let clamped_density = if density == 0 {
         0
     } else {
@@ -168,7 +182,8 @@ pub fn normalize_app_viewport(width: u32, height: u32, density: u32) -> AppViewp
     };
     let scale = match clamped_density {
         0 => AppDisplayScale::Native,
-        d if d <= 240 => AppDisplayScale::Compact,
+        d if d <= 160 && clamped_w.max(clamped_h) > APP_WINDOW_MAX_EDGE => AppDisplayScale::HighRes,
+        d if d <= 180 => AppDisplayScale::Compact,
         _ => AppDisplayScale::Tablet,
     };
     AppViewport {
@@ -179,17 +194,17 @@ pub fn normalize_app_viewport(width: u32, height: u32, density: u32) -> AppViewp
     }
 }
 
-fn align_even_edge(value: f64) -> u32 {
+fn align_even_edge(value: f64, max_edge: u32) -> u32 {
     if !value.is_finite() || value <= 0.0 {
         return APP_WINDOW_MIN_EDGE;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let rounded_even = ((value / 2.0).round() as u32).saturating_mul(2);
-    rounded_even.clamp(APP_WINDOW_MIN_EDGE, APP_WINDOW_MAX_EDGE)
+    rounded_even.clamp(APP_WINDOW_MIN_EDGE, max_edge)
 }
 
-fn align_even_u32(value: u32) -> u32 {
-    let clamped = value.clamp(APP_WINDOW_MIN_EDGE, APP_WINDOW_MAX_EDGE);
+fn align_even_u32(value: u32, max_edge: u32) -> u32 {
+    let clamped = value.clamp(APP_WINDOW_MIN_EDGE, max_edge);
     let even = clamped & !1;
     even.max(APP_WINDOW_MIN_EDGE)
 }
@@ -203,25 +218,23 @@ mod tests {
         let tablet = initial_app_viewport(AppDisplayScale::Tablet);
         assert_eq!(
             (tablet.width, tablet.height, tablet.density),
-            (1920, 1280, 280)
+            (2880, 1920, 240)
         );
-        let smallest_width_dp = tablet.height * 160 / tablet.density;
-        assert!(smallest_width_dp >= 720);
+        // Even at a phone's native 480 dpi (3x), 1920 px = 640 dp >= 600 dp.
+        assert!(tablet.height * 160 / 480 >= 600);
 
         let compact = initial_app_viewport(AppDisplayScale::Compact);
         assert_eq!(
             (compact.width, compact.height, compact.density),
-            (2304, 1536, 240)
+            (2880, 1920, 180)
         );
-        assert!(compact.height * 160 / compact.density >= 1000);
 
         let high_res = initial_app_viewport(AppDisplayScale::HighRes);
         assert_eq!(
             (high_res.width, high_res.height, high_res.density),
-            (2880, 1920, 280)
+            (3456, 2304, 160)
         );
-        // Even if a phone ignores custom density and stays at 480 dpi (3x), 1920px = 640dp >= 600dp.
-        assert!(high_res.height * 160 / 480 >= 600);
+        assert!(high_res.height * 160 / 520 >= 700);
 
         let native = initial_app_viewport(AppDisplayScale::Native);
         assert_eq!(
@@ -233,15 +246,21 @@ mod tests {
     #[test]
     fn logical_viewport_aligns_even_and_respects_budget() {
         let wide = app_viewport_for_logical_size(840.0, 520.0, AppDisplayScale::Tablet);
-        assert_eq!((wide.width, wide.height, wide.density), (1680, 1040, 280));
+        assert_eq!((wide.width, wide.height, wide.density), (2520, 1560, 240));
 
         let tall = app_viewport_for_logical_size(420.0, 720.0, AppDisplayScale::Native);
         assert_eq!((tall.width, tall.height, tall.density), (840, 1440, 0));
 
-        let large = app_viewport_for_logical_size(3048.0, 2032.0, AppDisplayScale::HighRes);
+        let capped_3k = app_viewport_for_logical_size(1200.0, 800.0, AppDisplayScale::Tablet);
         assert_eq!(
-            (large.width, large.height, large.density),
-            (3048, 2032, 280)
+            (capped_3k.width, capped_3k.height, capped_3k.density),
+            (3048, 2032, 240)
+        );
+
+        let high_res = app_viewport_for_logical_size(1200.0, 800.0, AppDisplayScale::HighRes);
+        assert_eq!(
+            (high_res.width, high_res.height, high_res.density),
+            (3840, 2560, 160)
         );
 
         let fallback = app_viewport_for_logical_size(0.0, -10.0, AppDisplayScale::Compact);
@@ -302,7 +321,7 @@ mod tests {
         let clamped = normalize_app_viewport(4001, 201, 100);
         assert_eq!(
             (clamped.width, clamped.height, clamped.density),
-            (3048, 360, 160)
+            (3840, 360, 160)
         );
         let native = normalize_app_viewport(1921, 1281, 0);
         assert_eq!(

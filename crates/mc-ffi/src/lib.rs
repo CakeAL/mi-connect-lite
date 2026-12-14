@@ -2549,9 +2549,9 @@ mod tests {
             .to_owned();
         unsafe { mc_string_free(default_raw) };
         let vp_json: serde_json::Value = serde_json::from_str(&default_text).unwrap();
-        assert_eq!(vp_json["ok"]["width"], 1920);
-        assert_eq!(vp_json["ok"]["height"], 1280);
-        assert_eq!(vp_json["ok"]["density"], 280);
+        assert_eq!(vp_json["ok"]["width"], 2880);
+        assert_eq!(vp_json["ok"]["height"], 1920);
+        assert_eq!(vp_json["ok"]["density"], 240);
         assert_eq!(vp_json["ok"]["scale"], "tablet");
 
         let hi_mode = CString::new("high_res").unwrap();
@@ -2562,9 +2562,9 @@ mod tests {
             .to_owned();
         unsafe { mc_string_free(high_res_raw) };
         let hi_json: serde_json::Value = serde_json::from_str(&high_res_text).unwrap();
-        assert_eq!(hi_json["ok"]["width"], 2880);
-        assert_eq!(hi_json["ok"]["height"], 1920);
-        assert_eq!(hi_json["ok"]["density"], 280);
+        assert_eq!(hi_json["ok"]["width"], 3456);
+        assert_eq!(hi_json["ok"]["height"], 2304);
+        assert_eq!(hi_json["ok"]["density"], 160);
         assert_eq!(hi_json["ok"]["scale"], "high_res");
 
         unsafe { mc_mirror_stop(std::ptr::null_mut()) };

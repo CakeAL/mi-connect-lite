@@ -15,7 +15,6 @@ pub(super) struct Subscreen {
     retry_at: Option<Instant>,
     landscape: Option<bool>,
     viewport: AppViewport,
-    applied_density: Option<u32>,
     package: String,
     stop: Arc<AtomicBool>,
     input: mpsc::Receiver<MirrorInputCommand>,
@@ -116,21 +115,20 @@ impl Subscreen {
     fn resize_request(&mut self, id: u32, width: u32, height: u32, density: u32) -> (u8, Vec<u8>) {
         let viewport = normalize_app_viewport(width, height, density);
         let orientation_changed = self.landscape != Some(viewport.width > viewport.height);
-        let density_changed = self.applied_density != Some(viewport.density);
         self.viewport = viewport;
-        self.applied_density = Some(viewport.density);
 
-        // Re-negotiate via RequestAppScreen on rotation or density changes (when package is known)
-        // so HyperOS updates both Android window mode and virtual display density.
-        if orientation_changed || (density_changed && !self.package.is_empty()) {
+        // On Xiaomi HyperOS, RequestAppScreen(Resize) toggles between built-in landscape/portrait
+        // presets (3048x2032 / 1352x2032) and snaps landscape density switches back to portrait.
+        // Only send RequestAppScreen on genuine orientation flips; always use
+        // ProtoScreenAction::Resize (type 12) for same-orientation viewport and density updates.
+        if orientation_changed {
             return (
                 MSG_REQUEST_APP_SCREEN,
-                RequestAppScreen::application_with_density(
+                RequestAppScreen::application(
                     &self.package,
                     Some(id),
                     viewport.width,
                     viewport.height,
-                    viewport.density,
                 )
                 .encode(),
             );
@@ -149,10 +147,9 @@ impl Subscreen {
     }
 
     fn request_display(
-        &mut self,
+        &self,
         channel: &mut ChannelClient,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.applied_density = Some(self.viewport.density);
         let (kind, body) = open_request(self.session, &self.package, self.viewport);
         eprintln!(
             "-> mirror application request type={kind} {}x{} dpi={}",
@@ -277,7 +274,6 @@ impl MirrorController {
             retry_at: None,
             landscape: None,
             viewport,
-            applied_density: None,
             package,
             stop: stop.clone(),
             input,
@@ -451,17 +447,17 @@ mod tests {
         assert_eq!(decoded.session_id, 42);
         assert_eq!(
             (decoded.width, decoded.height, decoded.density),
-            (1920, 1280, 280)
+            (2880, 1920, 240)
         );
         assert!(decoded.is_support_display_adjust);
 
         let (app_kind, app_data) = open_request(42, "com.example.app", tablet);
         assert_eq!(app_kind, MSG_REQUEST_APP_SCREEN);
         let app_fields = mc_proto::pb::decode(&app_data).unwrap();
-        assert_eq!(mc_proto::pb::varint(&app_fields, 5), Some(1920));
-        assert_eq!(mc_proto::pb::varint(&app_fields, 6), Some(1280));
-        assert_eq!(mc_proto::pb::varint(&app_fields, 8), Some(280));
-        assert_eq!(mc_proto::pb::varint(&app_fields, 11), Some(280));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 5), Some(2880));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 6), Some(1920));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 8), Some(240));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 11), Some(240));
 
         let mut child = Subscreen {
             session: 42,
@@ -469,14 +465,13 @@ mod tests {
             retry_at: None,
             landscape: Some(true),
             viewport: tablet,
-            applied_density: Some(280),
             package: "com.example.app".into(),
             stop: Arc::default(),
             input: mpsc::channel().1,
             config: mpsc::channel().0,
         };
         // Same orientation & same density => smooth ProtoScreenAction::Resize preserving density.
-        let (kind, bytes) = child.resize_request(9, 1680, 1040, 280);
+        let (kind, bytes) = child.resize_request(9, 2520, 1560, 240);
         assert_eq!(kind, MSG_SCREEN_ACTION);
         let resize = ProtoScreenAction::decode(&bytes).unwrap();
         assert_eq!(
@@ -486,20 +481,27 @@ mod tests {
                 resize.height,
                 resize.density
             ),
-            (9, 1680, 1040, 280)
+            (9, 2520, 1560, 240)
         );
         assert_eq!(resize.action, ScreenActionKind::Resize as u32);
 
-        // Changing density with known package re-negotiates via RequestAppScreen.
-        let (density_kind, density_bytes) = child.resize_request(9, 2016, 1248, 240);
-        assert_eq!(density_kind, MSG_REQUEST_APP_SCREEN);
-        let density_fields = mc_proto::pb::decode(&density_bytes).unwrap();
-        assert_eq!(mc_proto::pb::varint(&density_fields, 8), Some(240));
-        assert_eq!(mc_proto::pb::varint(&density_fields, 11), Some(240));
-
-        // Rotation switches to RequestAppScreen as well.
+        // Changing density in the same orientation stays on ProtoScreenAction::Resize (type 12)
+        // so HyperOS does not snap the display back to its built-in portrait preset.
+        let (density_kind, density_bytes) = child.resize_request(9, 3048, 2032, 180);
+        assert_eq!(density_kind, MSG_SCREEN_ACTION);
+        let density_resize = ProtoScreenAction::decode(&density_bytes).unwrap();
         assert_eq!(
-            child.resize_request(9, 800, 1200, 240).0,
+            (
+                density_resize.width,
+                density_resize.height,
+                density_resize.density
+            ),
+            (3048, 2032, 180)
+        );
+
+        // Rotation switches to RequestAppScreen.
+        assert_eq!(
+            child.resize_request(9, 800, 1200, 180).0,
             MSG_REQUEST_APP_SCREEN
         );
         for (session_id, screen_id, expected) in [

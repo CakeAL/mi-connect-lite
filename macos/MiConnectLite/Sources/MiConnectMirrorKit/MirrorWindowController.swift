@@ -702,6 +702,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let connectionLabel = NSTextField(labelWithString: "正在连接手机…")
     private var userSized = false
     private var requestedLandscape = false
+    private var appliedInitialDisplayScale = false
     private var displayScale: MirrorAppDisplayScale = MirrorAppDisplayPreference.scale()
     private var appWindow: MirrorWindowController?
     private let appsButton = MirrorDockButton()
@@ -1069,6 +1070,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         session = nil
         streamID = nil
         isStreaming = false
+        appliedInitialDisplayScale = false
         trustLocked = false
         trustAuthenticating = false
         refreshTrustDockButton()
@@ -1164,6 +1166,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 let viewport = MirrorWindowLayout.applicationViewport(landscapeCanvas, scale: displayScale)
                 lastViewport = (viewport.width, viewport.height, viewport.density)
                 session?.resizeApplication(width: viewport.width, height: viewport.height, density: viewport.density)
+            } else if appTitle != nil && !appliedInitialDisplayScale && width >= height {
+                appliedInitialDisplayScale = true
+                if displayScale != .native {
+                    // HyperOS ignores density on RequestAppScreen(Open); follow up once with
+                    // ProtoScreenAction::Resize (type 12) so the selected density & 3K/4K budget apply.
+                    applyApplicationViewport(force: true)
+                }
             }
             runPendingAction()
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):

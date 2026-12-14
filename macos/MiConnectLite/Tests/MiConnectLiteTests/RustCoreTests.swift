@@ -595,15 +595,15 @@ func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
 @Test
 func applicationViewportTracksBothWindowAxesAndPresetsViaRust() {
     let wide = MirrorWindowLayout.applicationViewport(CGSize(width: 840, height: 520), scale: .tablet)
-    #expect(wide.width == 1680 && wide.height == 1040 && wide.density == 280 && wide.scale == .tablet)
-    let compact = MirrorWindowLayout.applicationViewport(CGSize(width: 960, height: 640), scale: .compact)
-    #expect(compact.width == 2304 && compact.height == 1536 && compact.density == 240 && compact.scale == .compact)
-    let highRes = MirrorWindowLayout.applicationViewport(CGSize(width: 960, height: 640), scale: .highRes)
-    #expect(highRes.width == 2880 && highRes.height == 1920 && highRes.density == 280 && highRes.scale == .highRes)
+    #expect(wide.width == 2520 && wide.height == 1560 && wide.density == 240 && wide.scale == .tablet)
+    let compact = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .compact)
+    #expect(compact.width == 3048 && compact.height == 2032 && compact.density == 180 && compact.scale == .compact)
+    let highRes = MirrorWindowLayout.applicationViewport(CGSize(width: 1200, height: 800), scale: .highRes)
+    #expect(highRes.width == 3840 && highRes.height == 2560 && highRes.density == 160 && highRes.scale == .highRes)
     let tall = MirrorWindowLayout.applicationViewport(CGSize(width: 420, height: 720), scale: .native)
     #expect(tall.width == 840 && tall.height == 1440 && tall.density == 0 && tall.scale == .native)
-    let large = MirrorWindowLayout.applicationViewport(CGSize(width: 3048, height: 2032), scale: .highRes)
-    #expect(large.width == 3048 && large.height == 2032)
+    let large = MirrorWindowLayout.applicationViewport(CGSize(width: 3840, height: 2560), scale: .highRes)
+    #expect(large.width == 3840 && large.height == 2560)
 }
 
 @Test

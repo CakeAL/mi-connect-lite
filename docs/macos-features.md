@@ -70,7 +70,7 @@
 | 功能项 | 界面入口 / 触发方式 | Rust 核心 | macOS 端实现 | 权限 / 前提 | 当前状态与说明 |
 | --- | --- | --- | --- | --- | --- |
 | 妙享桌面主屏投屏 | 「互传 → 设备卡片 → 妙享桌面」 | `mc-mirror`、`mc-daemon::native_mirror`、`mc-ffi` | `MiConnectMirror`、`MirrorWindowController`、`MirrorVideoRenderer` | 同小米账号 | **真机实测**：原生 H.264/HEVC VideoToolbox 硬件解码、横竖屏自适应缩放无黑边、支持多台手机独立进程隔离 |
-| 独立应用窗口 | 「互传 → 独立窗口」；投屏工具栏应用菜单；点击手机通知 | `mc-core::mirror`、`mc-daemon::native_mirror::subscreen`、`query_recent` | `RecentAppsView`、`MirrorWindowController`、`MirrorAppDisplayPreference` | 同小米账号 | **真机实测基础收发 + 单测（平板密度档位待真机验收）**：拉取手机最近应用图标/名称或手动输入包名，支持拖拽边缘自由调整窗口宽高；默认以 3:2 平板比例与 `280 dpi` 启动，底栏「显示密度」按钮及 `⌘- / ⌘+ / ⌘0` 可切换「平板 / 紧凑 / 高分兼容 3× / 手机原生」 |
+| 独立应用窗口 | 「互传 → 独立窗口」；投屏工具栏应用菜单；点击手机通知 | `mc-core::mirror`、`mc-daemon::native_mirror::subscreen`、`query_recent` | `RecentAppsView`、`MirrorWindowController`、`MirrorAppDisplayPreference` | 同小米账号 | **真机实测基础收发 + 单测（`type=12` 密度与 3840px 档位待真机验收）**：拉取手机最近应用图标/名称或手动输入包名，支持拖拽边缘自由调整窗口宽高；默认以 3:2 平板比例与 `240 dpi` / 3K 预算协商，底栏「显示密度」按钮及 `⌘- / ⌘+ / ⌘0` 可走 `ProtoScreenAction::Resize` 切换「平板 / 紧凑 / 超高分 / 手机原生」 |
 | 应用接力 | 「互传 → 应用接力」或投屏工具栏菜单 | `mc-daemon::native_mirror::subscreen` | `MirrorWindowController` | 同小米账号 | **真机实测**：将手机当前前台应用无缝移至 Mac 独立窗口，默认隐藏主屏、可随时点击「查看投屏」显示主屏 |
 | Dock 栏显示与窗口管理 | 打开任意妙享桌面 / 独立窗口 / 手机相机窗口 | — | `MirrorMain`（`.regular` 策略、`AppIcon`、「窗口」菜单、`applicationShouldHandleReopen`） | 无 | **单测 + 打包完成（待现场体验验收）**：在 Dock 栏与 `⌘Tab` 显示应用图标，支持 `⌘M` 最小化、`⌘W` 关闭、右键 Dock 列出窗口及点击 Dock 图标还原前置 |
 | 跨端触控 ID 解锁 | 锁屏开启投屏自动触发；「设置 → 跨端触控 ID 解锁」 | `mc-identity::trust`、`mc-daemon` | `TrustKeyStore`（LocalAuthentication + `~/.config/mcl/trust_rsa.key` `0600`） | Mac 具备 Touch ID；首次手机确认绑定 | **真机实测**：使用独立 RSA-2048 密钥与 Mac 触控 ID 签名解锁手机，支持系统指纹变更检测与一键重置绑定 |
@@ -123,6 +123,6 @@
 ## 九、当前已知限制与待适配项
 
 1. **锁屏通知细节**：锁屏/熄屏判断由 HyperOS 决定（熄屏未上锁也可能推送）；点击通知打开独立应用窗口暂不定位到具体聊天会话；每台手机同时支持一个独立应用窗口，投屏期间共享 Mesh 连接会暂停、结束后自动重连。
-2. **独立应用子屏兼容**：部分手机系统状态或第三方应用可能不响应子屏创建或自由缩放，取决于 HyperOS 与应用本身的分屏支持；自定义虚拟屏 DPI 若被手机端忽略，可切换至「高分兼容（3×）」档位通过提高虚拟分辨率缩小 UI，而手机版 QQ/微信等应用是否开启双栏平板布局仍取决于应用自身在手机 ROM 上的适配策略。
+2. **独立应用子屏兼容**：部分手机系统状态或第三方应用可能不响应子屏创建或自由缩放，取决于 HyperOS 与应用本身的分屏支持；在 Xiaomi 16 上实测 `RequestAppScreen`（`type=62`）仅提供内置横屏（`3048×2032`）与竖屏（`1352×2032`）两档，因此同方向密度与画布调整统一走 `ProtoScreenAction::Resize`（`type=12`）。手机版 QQ/小红书/微信等应用是否开启双栏或多列平板布局仍取决于应用自身在手机 ROM 上的适配策略。
 3. **系统级虚拟相机扩展**：独立 macOS CoreMediaIO Camera Extension 需要 Apple 付费开发者签名（临时签名在开启 SIP 时无法加载），当前通过 OBS Virtual Camera 直推与本地回环 HTTP MPEG-TS 流实现免签名桥接。
 4. **多平台状态**：跨平台协议与核心规则已按[跨平台职责表](cross-platform.md)下沉至 Rust crate，Windows 客户端界面与系统适配（蓝牙/剪贴板/托盘/音视频渲染/Windows Hello）尚未落地。
