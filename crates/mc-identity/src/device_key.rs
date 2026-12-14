@@ -1,13 +1,12 @@
 //! This client's own device key.
 //!
-//! The vendor app keeps a device keypair in the app-group keychain, under a label
-//! of the form `hyperconnect.trust.private:<did>`. That key is protected by the
-//! vendor's code signature and cannot be read by any other program, which is why a
-//! client of our own needs a key of its own rather than the app's.
+//! Because system keychain items are scoped to each app's access group and code
+//! signature, this independent client generates and manages its own P-256 device
+//! keypair.
 //!
-//! The public half is what a peer is shown. Captured announcements carry it as a
-//! 65-byte uncompressed point — `0x04` followed by the two coordinates — so that is
-//! the form this module exposes.
+//! The public half is what a peer is shown as a 65-byte uncompressed point —
+//! `0x04` followed by the two coordinates — so that is the form this module
+//! exposes.
 //!
 //! The private half is written to our own state file with owner-only permissions.
 //! It is deliberately not in the keychain: an item there would need a stable access

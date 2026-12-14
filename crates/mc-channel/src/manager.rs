@@ -1,14 +1,13 @@
 //! Service channel lifecycle.
 //!
 //! A channel is how one service on this Mac talks to the same service on a peer.
-//! The vendor log spells the order out:
+//! The channel lifecycle sequence is:
 //!
 //! ```text
 //! CreateChannel(device_id, service_name)
-//! RtmChannelManagerStub::CreateChannel(app_name, app_signature)
-//! NtbsOnChannelConfirm(chid)
-//! ClientChannelListener::ConnectSocketServer(local, remote)
-//! SendNegotiationMsg(peer_channel_id)
+//! -> ChannelConfirm(chid)
+//! -> ConnectSocketServer(local, remote)
+//! -> SendNegotiationMsg(peer_channel_id)
 //! ```
 //!
 //! So: ask for a channel by peer and service, wait for the peer to confirm it,

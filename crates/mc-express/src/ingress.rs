@@ -1,9 +1,8 @@
 //! TCP record framing for the `ExpressChannel` data plane.
 //!
 //! The sender writes a ten-byte header for each record. Its final four bytes
-//! give the big-endian payload length. The examined macOS sender emits six
-//! zero bytes before this length. A captured transfer has records of 2,097,248,
-//! 2,097,248, 636,836 and 96 bytes, each preceded by this header.
+//! give the big-endian payload length, preceded by six zero bytes.
+//! Typical transfers chunk payloads up to 2 MiB per record.
 
 use std::io::{self, Read};
 
@@ -11,7 +10,7 @@ use std::io::{self, Read};
 pub const PREFIX_LEN: usize = 6;
 /// Number of bytes in a complete record header.
 pub const HEADER_LEN: usize = PREFIX_LEN + 4;
-/// Local allocation limit per record, above the observed 2 MiB chunk size.
+/// Local allocation limit per record, above the 2 MiB chunk size.
 pub const MAX_RECORD_LEN: usize = 4 * 1024 * 1024;
 
 /// A failure reading an Express data stream.

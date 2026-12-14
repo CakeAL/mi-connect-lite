@@ -2,7 +2,7 @@
 //!
 //! Each control-plane message sent inside a Lyra secondary service channel
 //! (`ChannelPayload::Bytes` or `ChannelPayload::Message`) is prefixed with a
-//! 5-byte envelope verified against `LiveScreenTool.parseProtobuf`:
+//! 5-byte envelope:
 //!
 //! ```text
 //! [0]    u8      message type id (MSG_*)

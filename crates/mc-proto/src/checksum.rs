@@ -1,8 +1,7 @@
 //! The checksum lyra's cloud channel appends to every packet.
 //!
 //! It is plain Adler-32: two running sums modulo 65521, with `a` seeded to 1 and
-//! the result laid out as `(b << 16) | a`. The vendor's own client computes it
-//! the same way, so a packet built here verifies there and vice versa.
+//! the result laid out as `(b << 16) | a` for interoperability with peers.
 
 /// Adler-32 modulus.
 const MOD_ADLER: u32 = 65_521;

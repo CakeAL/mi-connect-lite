@@ -1,7 +1,6 @@
 //! The express file-transfer service that rides on a lyra channel.
 //!
-//! The vendor log records a complete 7.8 MB photo transfer, which pins down the
-//! vocabulary this module exposes:
+//! Example transfer lifecycle sequence:
 //!
 //! ```text
 //! [ECH30][MAIN]cch_id=30, svc_name=com.miui.mishare.connectivity:miLyraShareTransfer, dc_id=1A2B3C4D

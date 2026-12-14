@@ -10,11 +10,11 @@
 //! Addresses are taken from every non-loopback IPv4 interface, so a peer on
 //! either of this Mac's two subnets can reach us.
 //!
-//! Known asymmetry, measured against the live vendor app: the vendor's
-//! `lyra-mdns-core` responder does **not** answer `PTR _lyra-mdns._udp.local`,
-//! `ANY` or `TXT` questions for its instance, with or without the
-//! unicast-response bit, when they come from `:5353`. Its own browser side sends
-//! questions from an ephemeral port with the unicast-response bit set, so it is
+//! Known interoperability asymmetry: some peer responders do **not** answer
+//! `PTR _lyra-mdns._udp.local`, `ANY`, or `TXT` questions for their instance,
+//! with or without the unicast-response bit, when they come from `:5353`. Its
+//! own browser side sends questions from an ephemeral port with the
+//! unicast-response bit set, so it is
 //! likely to answer only that shape. This responder answers either shape, which
 //! is what a plain mDNS peer does; whether the phone accepts it is still to be
 //! measured once the `appdata` payload is understood.

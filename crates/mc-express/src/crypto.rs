@@ -1,7 +1,7 @@
 //! Authentication of individual Express data payloads with a transfer key.
 //!
-//! The vendor decoder uses a 12-byte nonce, a 16-byte tag and then ciphertext.
-//! It passes empty associated data to AES-GCM. The surrounding TCP record
+//! The wire format uses a 12-byte nonce, a 16-byte tag and then ciphertext,
+//! with empty associated data passed to AES-GCM. The surrounding TCP record
 //! header is outside this payload.
 
 use std::sync::Arc;

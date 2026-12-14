@@ -1,6 +1,6 @@
 //! Pure-Rust `MiTrustService` (`com.xiaomi.trustservice:mitrustservice`) state machine and TLV/crypto helpers.
 //!
-//! Aligns byte-for-byte with `MiTrustService.framework`:
+//! Protocol message types:
 //! - TLS handshake events (`595 -> 593`, `594`),
 //! - capability / bind status check (`578 -> 577`),
 //! - one-time RSA-2048 identity binding (`546 -> 547`, AES-ECB-PKCS7 + HMAC-SHA256),

@@ -271,7 +271,7 @@ private struct DropShelfView: View {
             HStack(spacing: 8) {
                 AppBrandIconView(size: 24)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("小米快传接收框")
+                    Text("MiConnectLite 快传接收框")
                         .font(.system(size: 13, weight: .semibold))
                     Text(targetLabel)
                         .font(.system(size: 11))

@@ -885,7 +885,7 @@ public struct PopoverRootView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("MiConnectLite v\(appModel.appVersion)")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("轻量原生小米互联客户端（Rust + SwiftUI）")
+                    Text("独立第三方跨端互操作客户端（Rust + SwiftUI，非官方）")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }

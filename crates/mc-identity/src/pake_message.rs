@@ -1,11 +1,10 @@
 //! The PAKE message the trust service exchanges, as far as it is known.
 //!
-//! `checkPassword` builds each field by name, so the shapes below are read off the
-//! binary rather than guessed. The order of operations inside that one function is:
+//! The sequence of operations for a pairing exchange is:
 //!
 //! ```text
 //! g  = computeGValue(stretchedLskf, ci)          // ci is the party identifier
-//! sp = CCRandomGenerateBytes(32)                 // random salt
+//! sp = random(32)                                // random salt
 //! derivedPrivate = hkdfExpand(sp, g, …, 32)      // the X25519 scalar
 //! Ya = X25519(derivedPrivate, base)              // our public value
 //! ss = calculateX25519SharedSecret(derivedPrivate, Yb0)
@@ -14,10 +13,8 @@
 //! Ta  = calculateTa(…, …)
 //! ```
 //!
-//! The field names are the vendor's, taken from its string table: `cipher_suit0`,
-//! `ci`, `sid`, `Yb0`, `Ya`, `ChallengeM`, `ChallengeN`, `ADb`, `Ta`, `pwd` and
-//! `pwd_file`. Note the case split: `ChallengeM` is a field name while
-//! `challengeM` appears only in log text.
+//! Expected JSON field names: `cipher_suit0`, `ci`, `sid`, `Yb0`, `Ya`,
+//! `ChallengeM`, `ChallengeN`, `ADb`, `Ta`, `pwd` and `pwd_file`.
 //!
 //! Three gaps remain, and they are the reason this is a data model rather than a
 //! working exchange:
@@ -26,14 +23,14 @@
 //!   (`hex(sid)`) and the fourth (the shared secret) are pinned;
 //! * the `hkdfExpand` salt and info strings;
 //! * the label passed to `computeGValue`, which is `ci` but whose value per role
-//!   is not yet observed.
+//!   is not yet specified.
 //!
 //! Keeping the fields typed makes those three answerable later without rewriting
 //! the parser.
 
 use std::collections::BTreeMap;
 
-/// A PAKE message: a JSON object with the vendor's field names.
+/// A PAKE message: a JSON object with the wire field names.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PakeMessage {
     /// `cipher_suit0` — cipher suite selector.

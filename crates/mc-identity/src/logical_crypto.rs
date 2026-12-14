@@ -152,12 +152,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opens_the_vendor_synthetic_key_agreement_fixture() {
+    fn opens_synthetic_key_agreement_fixture() {
         let mut shared = [0; 32];
         shared[0] = 1;
         let initiator = std::array::from_fn(|i| u8::try_from(i).unwrap());
         let responder = std::array::from_fn(|i| u8::try_from(i + 32).unwrap());
-        // Produced by the vendor's HKDF and AES-GCM routines with synthetic inputs.
+        // Synthetic HKDF + AES-GCM reference vector.
         let record = [
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x25, 0x8f,
             0x64, 0x7c, 0x7c, 0x25, 0x21, 0xe4, 0x8f, 0x0c, 0x3a, 0x7c, 0x2e, 0xd8, 0xf6, 0xef,

@@ -29,7 +29,7 @@ use crate::ingress::{IngressError, RecordReader};
 use crate::stream::{AssemblyError, Ranges, Streamlet};
 
 /// Default chunk size used by `ExpressDataClient` (2 MiB, matching the
-/// captured `0x200060` vendor records).
+/// `0x200060` Express record envelope).
 pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 /// Maximum chunk size accepted by `ExpressDataClient` so each encrypted
@@ -484,7 +484,7 @@ impl ExpressDataClient {
     }
 
     /// Closes all connections cleanly, sending the 6-zero-byte idle stub on
-    /// unused sockets to match vendor `ExpressDataSocket` teardown.
+    /// unused sockets to match `ExpressDataSocket` teardown.
     pub fn close(mut self) {
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if !self.used[index] {

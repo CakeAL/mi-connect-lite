@@ -54,7 +54,7 @@ pub(crate) struct Streamlet<'a> {
 impl<'a> Streamlet<'a> {
     /// Decodes a decrypted `ExpressDataSocket` record payload.
     ///
-    /// Supports both the live vendor zero-copy trailer layout
+    /// Supports both the zero-copy trailer layout
     /// (`raw_data || TlvStreamlet(tag0="") || be16(tlv_len)`) and the legacy
     /// inline layout (`TlvStreamlet` with payload inside tag 0). Returns
     /// `Ok(None)` for non-streamlet Express frames.

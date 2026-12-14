@@ -1,9 +1,7 @@
 //! The cloud device-messaging channel lyra keeps open.
 //!
 //! lyra's account layer does not poll for the device list; it holds a TLS
-//! connection to Xiaomi's messaging relay and receives pushes on it. The vendor
-//! client implements this channel in plain JavaScript, which is where every
-//! constant and field number below comes from:
+//! connection to Xiaomi's messaging relay and receives pushes on it:
 //!
 //! ```text
 //! TLS  ->  app.chat.xiaomi.net:5170
@@ -45,7 +43,7 @@ pub const HOST: &str = "app.chat.xiaomi.net";
 /// Relay port.
 pub const PORT: u16 = 5170;
 
-/// Channel id the vendor client binds.
+/// Channel id bound on the messaging relay.
 pub const CHANNEL_ID: u64 = 2;
 
 /// Client protocol version sent in the bind payload.

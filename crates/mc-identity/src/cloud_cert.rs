@@ -15,7 +15,7 @@
 //!    `~/.config/mcl/identity.json` with `0600` permissions.
 //!
 //! Both RPC endpoints use the `MIOT-ENCRYPT-ALGORITHM: ENCRYPT-AES` +
-//! `SHA-ALGORITHM: HASH-SHA256` wire format verified against `micontinuity_sdk`:
+//! `SHA-ALGORITHM: HASH-SHA256` wire format:
 //!
 //! * `_nonce = base64(rand(8) || be_u32(unix_seconds / 60))`
 //! * `key = SHA-256(base64_decode(ssecurity) || raw_nonce_12b)`
@@ -53,7 +53,7 @@ pub const PATH_CERT2: &str = "/appgateway/miot/miconnect_server/MiconnectService
 pub const PATH_CERT3: &str =
     "/appgateway/miot/miconnect_server/MiconnectService/common/lyra/getCert";
 
-/// `User-Agent` header sent by `micontinuity_sdk::HttpChannel`.
+/// `User-Agent` header expected by the cloud RPC endpoint.
 const CLOUD_USER_AGENT: &str = "IDM";
 
 /// `User-Agent` header used when refreshing a `miconnect` service token via Passport.

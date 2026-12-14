@@ -298,6 +298,17 @@ impl NotificationSubscriptionConfig {
         out
     }
 
+    /// Returns whether `package` is explicitly enabled in `apps`.
+    #[must_use]
+    pub fn allows_package(&self, package: &str) -> bool {
+        let trimmed = package.trim();
+        is_valid_package_name(trimmed)
+            && self
+                .apps
+                .iter()
+                .any(|entry| entry.enabled && entry.package.trim() == trimmed)
+    }
+
     /// Merges enabled configured packages with optional extra packages (such as
     /// phone recent apps when `include_recent_apps` is enabled).
     #[must_use]
@@ -332,6 +343,49 @@ impl NotificationSubscriptionConfig {
         }
         display_name_for_package(trimmed).map_or_else(|| trimmed.to_owned(), str::to_owned)
     }
+}
+
+/// Returns whether an inbound notification for `package` is allowed under the
+/// current active subscription list (or configured `notification-apps.json`
+/// allowlist before the session's subscription list has been resolved).
+#[must_use]
+pub fn is_package_allowed(
+    package: &str,
+    active_packages: &[String],
+    config: &NotificationSubscriptionConfig,
+) -> bool {
+    let trimmed = package.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !active_packages.is_empty() {
+        return active_packages.iter().any(|pkg| pkg.trim() == trimmed);
+    }
+    config.allows_package(trimmed)
+}
+
+/// Computes deduplicated, valid Android package names present in
+/// `remote_packages` (from `query_callback`) that are no longer part of
+/// `desired_packages`, preserving the phone's order.
+#[must_use]
+pub fn stale_subscribed_packages(
+    remote_packages: &[String],
+    desired_packages: &[String],
+) -> Vec<String> {
+    let desired: HashSet<&str> = desired_packages
+        .iter()
+        .map(|pkg| pkg.trim())
+        .filter(|pkg| !pkg.is_empty())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut stale = Vec::new();
+    for raw in remote_packages {
+        let pkg = raw.trim();
+        if is_valid_package_name(pkg) && !desired.contains(pkg) && seen.insert(pkg.to_owned()) {
+            stale.push(pkg.to_owned());
+        }
+    }
+    stale
 }
 
 /// Errors encountered while reading, initializing, or parsing `notification-apps.json`.
@@ -934,15 +988,25 @@ pub fn decode_inbound(extend_bytes: &[u8]) -> Result<InboundNotifTrans, serde_js
             let packages = entity
                 .data
                 .get("result")
+                .or_else(|| entity.data.get("app_list"))
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|v| {
-                            v.as_object()
-                                .and_then(|o| o.get("packageName"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
+                            v.as_str().or_else(|| {
+                                v.as_object().and_then(|o| {
+                                    o.get("packageName").and_then(Value::as_str).or_else(|| {
+                                        o.get("appInfo")
+                                            .and_then(Value::as_object)
+                                            .and_then(|a| a.get("packageName"))
+                                            .and_then(Value::as_str)
+                                    })
+                                })
+                            })
                         })
+                        .map(str::trim)
+                        .filter(|pkg| !pkg.is_empty())
+                        .map(str::to_owned)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1318,5 +1382,91 @@ mod tests {
         assert!(dedup.accept(&notif, 1000));
         assert!(!dedup.accept(&notif, 5000));
         assert!(dedup.accept(&notif, 12_000));
+    }
+
+    #[test]
+    fn allowlist_and_stale_reconciliation_filter_unlisted_packages() {
+        let cfg = NotificationSubscriptionConfig::from_json_str(
+            r#"{
+                "include_recent_apps": false,
+                "apps": [
+                    { "package": "com.tencent.mm", "enabled": true },
+                    { "package": "com.tencent.mobileqq", "enabled": false }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        // Fallback to config before active_packages is populated.
+        assert!(is_package_allowed("com.tencent.mm", &[], &cfg));
+        assert!(!is_package_allowed("com.tencent.mobileqq", &[], &cfg));
+        assert!(!is_package_allowed("com.omarea.vtools", &[], &cfg));
+        assert!(!is_package_allowed("", &[], &cfg));
+
+        // Active packages govern filtering (including merged recent apps when enabled).
+        let active = vec!["com.tencent.mm".to_owned(), "com.example.recent".to_owned()];
+        assert!(is_package_allowed("com.tencent.mm", &active, &cfg));
+        assert!(is_package_allowed("com.example.recent", &active, &cfg));
+        assert!(!is_package_allowed("com.omarea.vtools", &active, &cfg));
+
+        // Stale reconciliation computes remote - desired, deduplicated and validated.
+        let remote = vec![
+            "com.tencent.mm".to_owned(),
+            "com.omarea.vtools".to_owned(),
+            "com.omarea.vtools".to_owned(),
+            "com.tencent.mobileqq".to_owned(),
+            "bad pkg!".to_owned(),
+        ];
+        assert_eq!(
+            stale_subscribed_packages(&remote, &active),
+            vec![
+                "com.omarea.vtools".to_owned(),
+                "com.tencent.mobileqq".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_query_callback_across_wire_shapes() {
+        let wrapped = br#"{
+            "className": "query_callback",
+            "methodName": "query_callback",
+            "data": {
+                "code": 1.0,
+                "result": [
+                    {"packageName": "com.tencent.mm"},
+                    {"appInfo": {"packageName": "com.omarea.vtools"}},
+                    "com.android.mms"
+                ]
+            }
+        }"#;
+        let InboundNotifTrans::QueryCallback { code, packages } = decode_inbound(wrapped).unwrap()
+        else {
+            panic!("expected QueryCallback");
+        };
+        assert_eq!(code, CODE_SUCCESS);
+        assert_eq!(
+            packages,
+            vec![
+                "com.tencent.mm".to_owned(),
+                "com.omarea.vtools".to_owned(),
+                "com.android.mms".to_owned(),
+            ]
+        );
+
+        let app_list = br#"{
+            "className": "query_callback",
+            "methodName": "query_callback",
+            "data": {
+                "code": 1,
+                "app_list": [{"packageName": "com.omarea.vtools"}]
+            }
+        }"#;
+        let InboundNotifTrans::QueryCallback { code, packages } = decode_inbound(app_list).unwrap()
+        else {
+            panic!("expected QueryCallback");
+        };
+        assert_eq!(code, CODE_SUCCESS);
+        assert_eq!(packages, vec!["com.omarea.vtools".to_owned()]);
     }
 }

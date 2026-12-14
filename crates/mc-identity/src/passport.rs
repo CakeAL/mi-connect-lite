@@ -1,8 +1,7 @@
 //! The passport exchange that turns an account into a service token.
 //!
 //! Xiaomi's account service hands out a short-lived "service token" per service
-//! id (`sid`) in two steps, and the vendor client implements both in plain
-//! JavaScript, which is where every rule here comes from:
+//! id (`sid`) in two steps:
 //!
 //! 1. `GET {origin}/pass/serviceLogin?_locale=zh_CN&_snsNone=true&sid=<sid>&_json=true`
 //!    with the account cookies. The body is JSON behind an `&&&START&&&` marker
@@ -31,10 +30,10 @@ pub const PASSPORT_ORIGIN: &str = "https://account.xiaomi.com";
 /// Marker the account service puts in front of its JSON bodies.
 pub const BODY_PREFIX: &str = "&&&START&&&";
 
-/// Locale the vendor client always asks for.
+/// Default locale sent to the passport endpoint.
 pub const LOCALE: &str = "zh_CN";
 
-/// The fixed IV the vendor client uses for parameter encryption.
+/// Fixed IV used for parameter encryption.
 pub const PARAM_IV: &[u8; 16] = b"0102030405060708";
 
 /// Something that went wrong in the passport exchange.
@@ -83,7 +82,7 @@ impl AccountCookies {
     /// Builds the `Cookie` header value.
     ///
     /// `uDevId` is the base64 SHA-1 of the user id followed by the device id,
-    /// which the vendor client sends whenever it knows a device id.
+    /// included whenever a device id is present.
     #[must_use]
     pub fn header(&self) -> String {
         let mut parts = Vec::new();
@@ -181,9 +180,9 @@ pub fn redirect_url(location: &str, nonce: &str, ssecurity: &str) -> Result<Stri
 
 /// Finds the service token in a set of `Set-Cookie` header values.
 ///
-/// The account service names the cookie `<cUserId>_serviceToken`; the vendor
-/// client also accepts a bare `serviceToken`, and older deployments used
-/// `<sid>_serviceToken`, so all three are tried.
+/// The account service names the cookie `<cUserId>_serviceToken`, or a bare
+/// `serviceToken`, or `<sid>_serviceToken` in legacy responses; all three are
+/// tried.
 #[must_use]
 pub fn service_token_from_cookies<'a, I>(cookies: I, sid: &str, c_user_id: &str) -> Option<String>
 where
@@ -423,11 +422,10 @@ mod tests {
         );
     }
 
-    /// Vectors produced by Node's `createCipheriv("aes-128-cbc", key, iv)` with
-    /// the same key, IV and padding the vendor client uses. This is what proves
-    /// the encryption is byte-compatible rather than merely self-consistent.
+    /// Reference vectors for AES-128-CBC parameter encryption using `PARAM_IV`
+    /// and PKCS#7 padding.
     #[test]
-    fn parameter_encryption_matches_the_vendor_cipher() {
+    fn parameter_encryption_matches_reference_vectors() {
         const SECRET_32: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
         let cases = [
             ("", "druKoo/VUrppfwp5XKsJyg=="),

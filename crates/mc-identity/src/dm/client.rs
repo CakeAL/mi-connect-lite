@@ -238,9 +238,9 @@ impl Connection {
         self.drive_io()
     }
 
-    /// Sends the heartbeat the vendor client uses to keep the session alive.
+    /// Sends an empty heartbeat packet to keep the relay session alive.
     ///
-    /// The vendor's ping is a completely empty packet — no header fields at all.
+    /// The ping is a completely empty packet — no header fields at all.
     /// Adding an id to it makes the relay reset the connection, so this stays
     /// empty on purpose.
     pub fn send_ping(&mut self) -> Result<(), SessionError> {
@@ -273,9 +273,8 @@ impl Connection {
 
     /// Binds this connection and returns the relay's verdict.
     ///
-    /// The signature is the one the vendor client computes: base64 SHA-1 over
-    /// `XIAOMI-PASS&` followed by the request parameters in insertion order, then
-    /// the account secret.
+    /// The signature is base64 SHA-1 over `XIAOMI-PASS&` followed by the
+    /// request parameters in insertion order, then the account secret.
     pub fn bind(
         &mut self,
         token: &str,
@@ -288,7 +287,7 @@ impl Connection {
         let message_id = self.next_message_id();
         let from = format!("{}@{}/{}", self.user_id, self.domain, self.resource);
 
-        // The vendor builds this string in this exact order; the relay verifies it.
+        // Parameters must be concatenated in this exact order for relay verification.
         let signature_source = format!(
             "{}&chid={}&client_attrs=&cloud_attrs=&from={}&id={}&kick=0&to={}&token={}&{}",
             METHOD, CHANNEL_ID, from, message_id, self.domain, token, ssecurity

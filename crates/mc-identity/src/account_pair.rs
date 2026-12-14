@@ -1,7 +1,7 @@
 //! Same-account mutual authentication (`AccountPairHandshake`, `trust_level = 10`).
 //!
-//! Implements the four-message certificate-authenticated ECDH handshake verified
-//! against `lyra::identity::device_auth_service::AccountPairHandshake`:
+//! Implements the four-message certificate-authenticated ECDH handshake for
+//! same-account mutual authentication:
 //!
 //! 1. **`ClientNotify`** (`type = 1`): initiator sends ephemeral P-256 public key + 32B `client_random`.
 //! 2. **`ServerNotify`** (`type = 2`): responder generates ephemeral P-256 keypair + 32B `server_random`,

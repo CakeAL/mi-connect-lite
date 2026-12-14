@@ -1,20 +1,17 @@
 //! The hash half of the pairing PAKE.
 //!
-//! `MiTrustService` is not stripped, so the four functions that make up the key
-//! schedule can be read off the binary and cross-checked against the `CPace`
-//! specification they turn out to implement. The labels are the spec's own:
-//! `_ISK` and `CPaceMac`, both read straight out of `__const`.
+//! Implements the CPace-based key schedule used by `MiTrustService` with labels
+//! `_ISK` and `CPaceMac`:
 //!
-//! | function | construction |
+//! | step | construction |
 //! | --- | --- |
 //! | `computeGValue(pw, label)` | `SHA-256(pw ‖ label)`, 32 bytes, needs `pw ≥ 16` |
 //! | `deriveISK(v0..v3, a, b)` | `SHA-512("_ISK" ‖ v0 ‖ v1 ‖ v2 ‖ v3 ‖ a ‖ b)`, 64 bytes |
 //! | `deriveMacKey(isk)` | `SHA-512("CPaceMac" ‖ isk)`, 64 bytes |
 //! | `calculateTa(v0..v3, a, b)` | `HMAC-SHA-512(mac_key, v0 ‖ … ‖ v3 ‖ a ‖ b)`, 64 bytes |
 //!
-//! Every call site starts with `sodium_init`: the surrounding key exchange is
-//! X25519 through libsodium, and `calculateX25519SharedSecret` rejects a 32-byte
-//! peer value that has the wrong length or multiplies to all zeros.
+//! The surrounding key exchange uses X25519 and rejects a 32-byte peer value
+//! that has the wrong length or multiplies to all zeros.
 //!
 //! What is **not** here is the transcript: which four values and which two labels
 //! the caller passes in. Those are chosen by the state machine that drives the
@@ -48,19 +45,17 @@ pub const LABEL_PRIVATE: &[u8] = b"CPaceDerive";
 /// Something that went wrong deriving a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PakeError {
-    /// The password was shorter than the vendor code accepts.
+    /// The password was shorter than the 16-byte minimum.
     #[error("password of {0} bytes is below the {MIN_PASSWORD}-byte minimum")]
     PasswordTooShort(usize),
-    /// Multiplying by the peer's value gave an all-zero result, which the vendor
-    /// also rejects.
+    /// Multiplying by the peer's value gave an all-zero result.
     #[error("peer public value is degenerate")]
     DegenerateSharedSecret,
 }
 
 /// Derives the generator scalar from a stretched password.
 ///
-/// The vendor refuses anything under 16 bytes, which is exactly the length the
-/// weaver key is truncated to, so the two are meant to be used together.
+/// Requires at least 16 bytes, matching the truncated weaver key length.
 pub fn generator_scalar(password: &[u8], label: &[u8]) -> Result<[u8; SCALAR_LEN], PakeError> {
     if password.len() < MIN_PASSWORD {
         return Err(PakeError::PasswordTooShort(password.len()));
@@ -76,9 +71,8 @@ pub fn generator_scalar(password: &[u8], label: &[u8]) -> Result<[u8; SCALAR_LEN
 
 /// Clamps a 32-byte scalar the way X25519 requires.
 ///
-/// The vendor does this to the random bytes it draws before expanding them, so
-/// the clamping has to happen at the same point: clamping afterwards would give a
-/// different scalar.
+/// Clamping is applied to the random bytes before expansion, as required by
+/// the protocol key schedule.
 pub fn clamp_scalar(bytes: &mut [u8; SCALAR_LEN]) {
     bytes[0] &= 0xF8;
     bytes[SCALAR_LEN - 1] = (bytes[SCALAR_LEN - 1] & 0x3F) | 0x40;
@@ -86,8 +80,7 @@ pub fn clamp_scalar(bytes: &mut [u8; SCALAR_LEN]) {
 
 /// Derives the X25519 private scalar from a random salt and the generator.
 ///
-/// `hkdfExpand` in the vendor code is HKDF with HMAC-SHA-256 — the algorithm
-/// number in `CCHmacInit` is 2 — seeded with the clamped random bytes as input
+/// Uses HKDF with HMAC-SHA-256 seeded with the clamped random bytes as input
 /// keying material and the generator `g` as the salt.
 #[must_use]
 pub fn derive_private(random: &[u8; SCALAR_LEN], generator: &[u8; SCALAR_LEN]) -> [u8; SCALAR_LEN] {
@@ -257,9 +250,8 @@ mod tests {
         );
     }
 
-    // Vector computed with an independent implementation of the vendor's steps:
-    // clamp, then HKDF-SHA-256 with the generator as salt and 'CPaceDerive' as
-    // the info string.
+    // Reference vector: clamp, then HKDF-SHA-256 with the generator as salt and
+    // 'CPaceDerive' as the info string.
 
     #[test]
     fn clamping_matches_the_x25519_rules() {
@@ -348,8 +340,7 @@ mod tests {
     #[test]
     fn a_degenerate_peer_value_is_refused() {
         let party = Party::new(&[1_u8; 16], "A").expect("party");
-        // All-zero is the canonical low-order input the vendor's isAllZeros guard
-        // rejects as well.
+        // All-zero is the canonical low-order input that must be rejected.
         assert_eq!(
             party.exchange(&[2_u8; 32], &[0_u8; 32], &[], "peer"),
             Err(PakeError::DegenerateSharedSecret)
@@ -383,7 +374,7 @@ mod tests {
 
 /// One participant in the pairing exchange.
 ///
-/// The flow, in the order the vendor's `checkPassword` performs it:
+/// The protocol flow:
 ///
 /// ```text
 /// g     = SHA-256(stretched password ‖ ci)
@@ -398,7 +389,7 @@ mod tests {
 ///
 /// Note that the session key and the confirmation tag cover the transcript in
 /// *different* orders, and the tag omits the shared secret — it proves knowledge
-/// of the MAC key instead. Both were read off the call sites rather than guessed.
+/// of the MAC key instead.
 #[derive(Debug, Clone)]
 pub struct Party {
     generator: [u8; SCALAR_LEN],
@@ -453,7 +444,7 @@ impl Party {
         let values = [&sid[..], &shared[..], &public[..], &peer_public[..]];
         let session_key = derive_isk(values, b"client", associated_data.as_bytes());
         let mac_key = derive_mac_key(&session_key);
-        // The vendor's tag covers three values, not four, and in its own order.
+        // The confirmation tag covers three values in transcript order.
         let tag = vendor_tag(&mac_key, &public, peer_public, &sid, associated_data);
         Ok(Exchange {
             public,
@@ -469,7 +460,7 @@ impl Party {
     }
 }
 
-/// The confirmation tag the vendor computes: HMAC over three values and two labels.
+/// The confirmation tag: HMAC over three values and two labels.
 #[must_use]
 pub fn vendor_tag(
     mac_key: &[u8],

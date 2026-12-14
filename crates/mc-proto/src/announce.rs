@@ -555,8 +555,7 @@ impl Announcement {
 
 /// Builds the announcement a peer sends when it answers a service offer.
 ///
-/// The shape is copied field for field from the vendor app's reply: the outer kind
-/// 17 envelope, three levels of wrapping, and at the bottom
+/// Uses the outer kind-17 envelope with three levels of wrapping, and at the bottom:
 ///
 /// ```text
 /// 5 { 1: 6, 7 { 1: 8, 2 { 1: 5, 2: 6, 8 { 1: 2, 3 { 1: { 1: 1, 2: digest, 3: 32,

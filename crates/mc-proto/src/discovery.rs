@@ -61,10 +61,10 @@ pub const MEDIUM_TYPE_OBSERVED: u32 = 256;
 /// The byte layout is only partly understood. What has been confirmed against
 /// the same device's other records:
 ///
-/// | offset | meaning | evidence |
-/// | ------ | ------- | -------- |
+/// | offset | meaning | notes |
+/// | ------ | ------- | ----- |
 /// | 3..7   | device id, big-endian | equals the mDNS instance label |
-/// | 7..9   | account hash | equals the `uid_hash` in the vendor log |
+/// | 7..9   | account hash | matches the peer's `uid_hash` |
 ///
 /// The trailing bytes end in a length-prefixed model name. Everything else is
 /// kept as raw bytes rather than guessed at.
