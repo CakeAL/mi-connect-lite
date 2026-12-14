@@ -28,7 +28,7 @@ impl QrMatrix {
     }
 
     /// Rasterises a QR code for the given payload.
-    fn encode(payload: &str) -> Result<Self, String> {
+    pub(crate) fn encode(payload: &str) -> Result<Self, String> {
         use qrcode::types::Color;
         let code =
             qrcode::QrCode::with_error_correction_level(payload.as_bytes(), qrcode::EcLevel::L)

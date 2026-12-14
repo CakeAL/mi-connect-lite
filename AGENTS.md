@@ -124,6 +124,9 @@ powershell -ExecutionPolicy Bypass -File gate.ps1
 - `build.ps1` 支持 `-Release` / `-Test` / `-Clean` 开关。
 - PowerShell 脚本必须以 **UTF-8 BOM** 保存，且 `param()` 块内最后一项不得带
   尾逗号，注释中避免出现花括号（PowerShell 5.1 解析器限制）。
+- GPUI 壳的界面改动必须跑 `cargo test --locked --features headless-tests`（在
+  `apps/desktop-gpui` 下）：它用 gpui 的 TestAppContext 无头绘制真实面板并断言
+  几何与点击命中。不要弹出真实窗口或截图去验证界面（会打断用户）。
 
 > 说明：在 macOS 本地网络隐私受限的测试进程中，向 `224.0.0.251:5353` 发送 mDNS 多播可能返回 `EHOSTUNREACH`（Errno 65）；涉及真实局域网多播的测试需像 `mc-discovery/src/browser.rs` 那样兼容受限宿主环境，而核心协议与双端收发测试应通过本地 `127.0.0.1:0` 真实 Socket 闭环验证。
 

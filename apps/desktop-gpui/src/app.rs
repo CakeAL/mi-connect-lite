@@ -221,6 +221,10 @@ static FILES_RESULT: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
 /// Whether a fresh file-picker result is waiting for the main loop.
 static FILES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the view may really start the receiver. Headless layout tests
+/// clear it so that exercising the start/stop button never binds a socket.
+static SERVICE_ENABLED: AtomicBool = AtomicBool::new(true);
+
 /// Panel view model.
 pub struct RootView {
     appearance: gpui::WindowAppearance,
@@ -277,23 +281,44 @@ impl RootView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance = cx.window_appearance();
         let settings = Settings::load();
-        let service = Service::new();
-        let log = vec![LogEntry::info("面板已就绪，点击开关启动互传")];
         // The Run key is the truth for "start with Windows"; the JSON copy
         // only remembers what the toggle last showed.
         let launch_at_login = crate::autostart::is_enabled();
         let autostart = settings.autostart_service;
-        let mut view = Self {
+        let mut view = Self::build(
             appearance,
-            close_hovered: false,
-            reveal_epoch: 0,
-            settings: Settings {
+            Settings {
                 launch_at_login,
                 ..settings
             },
-            service,
+            window,
+            cx,
+        );
+        if autostart {
+            view.start_service();
+        }
+        view
+    }
+
+    /// Builds the panel from explicit settings without starting the receiver.
+    ///
+    /// The production constructor layers the saved settings and the autostart
+    /// preference on top of this; headless layout tests call it directly with
+    /// deterministic state.
+    fn build(
+        appearance: gpui::WindowAppearance,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let view = Self {
+            appearance,
+            close_hovered: false,
+            reveal_epoch: 0,
+            settings,
+            service: Service::new(),
             status: Status::Stopped,
-            log,
+            log: vec![LogEntry::info("面板已就绪，点击开关启动互传")],
             login: LoginView::Idle,
             login_events: Arc::new(Mutex::new(Vec::new())),
             login_generation: 0,
@@ -315,9 +340,6 @@ impl RootView {
             banner: None,
             notification_sync: NotificationSync::default(),
         };
-        if autostart {
-            view.start_service();
-        }
 
         cx.observe_window_appearance(window, |this, _window, cx| {
             this.appearance = cx.window_appearance();
@@ -327,6 +349,12 @@ impl RootView {
 
         view.spawn_poller(cx);
         view
+    }
+
+    /// The tab that is showing (tests read it after a simulated click).
+    #[cfg(all(test, feature = "headless-tests"))]
+    fn current_tab(&self) -> Tab {
+        self.tab
     }
 
     /// Background poll loop that folds worker events into the view.
@@ -356,6 +384,11 @@ impl RootView {
 
     /// Starts the receiver with the current settings, logging the outcome.
     fn start_service(&mut self) {
+        if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+            self.log
+                .push(LogEntry::warn("接收服务已在测试中停用，未启动"));
+            return;
+        }
         match self.service.start(
             &self.settings.device_name,
             self.settings.inbox_dir(),
@@ -822,6 +855,7 @@ impl RootView {
             "手机点「确认登录」",
         ];
         div()
+            .debug_selector(|| "login-root".into())
             .size_full()
             .bg(argb(p.bg))
             .text_color(argb(p.text))
@@ -848,6 +882,7 @@ impl RootView {
                     .child(
                         // The code sits on a true white card in both themes.
                         div()
+                            .debug_selector(|| "qr-card".into())
                             .p(px(8.))
                             .rounded(px(8.))
                             .bg(opaque(0xFF_FF_FF))
@@ -956,6 +991,7 @@ impl RootView {
         let peer_list: gpui::AnyElement = if self.peers.is_empty() {
             if self.discovering {
                 ui::empty_state(
+                    "empty-peers",
                     ui::Icon::Phone,
                     "正在查找附近的小米设备…",
                     "请确认手机与本机连接同一个 Wi‑Fi",
@@ -963,6 +999,7 @@ impl RootView {
                 )
             } else {
                 ui::empty_state(
+                    "empty-peers",
                     ui::Icon::Phone,
                     "未发现附近的小米设备",
                     "请确保手机与本机在同一 Wi‑Fi 下且已亮屏，在手机上打开「小米互传」后点击「刷新」",
@@ -1005,6 +1042,7 @@ impl RootView {
 
         let transfer_list: gpui::AnyElement = if self.transfers.is_empty() {
             ui::empty_state(
+                "empty-transfers",
                 ui::Icon::History,
                 "还没有传输记录",
                 "手机发来的文件和本机发出的文件都会显示在这里",
@@ -1014,7 +1052,8 @@ impl RootView {
             let rows: Vec<_> = self
                 .transfers
                 .iter()
-                .map(|t| {
+                .enumerate()
+                .map(|(index, t)| {
                     let inbound = t.direction == Direction::Inbound;
                     let detail = match &t.peer {
                         Some(peer) => format!("已发送至 {peer} · {}", t.size),
@@ -1026,7 +1065,8 @@ impl RootView {
                         Box::new(cx.listener(|this, _, _window, _cx| this.open_inbox()))
                             as ui::ClickHandler
                     });
-                    ui::transfer_row(inbound, &t.name, &detail, reveal, p)
+                    // Keyed by position, not name: the same file can arrive twice.
+                    ui::transfer_row(inbound, &t.name, &detail, &index.to_string(), reveal, p)
                 })
                 .collect();
             div()
@@ -1073,6 +1113,7 @@ impl RootView {
 
         div()
             .id("share-scroll")
+            .debug_selector(|| "share-scroll".into())
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -1103,6 +1144,7 @@ impl RootView {
             .child(
                 div()
                     .id("drop-target")
+                    .debug_selector(|| "drop-target".into())
                     .w_full()
                     // Drop only. Picking is the 选择文件… button in the section
                     // header, so the box does not need to be a second target.
@@ -1144,7 +1186,7 @@ impl RootView {
     /// Opens the native multi-file picker; the result lands in `picked` via
     /// the poll loop.
     fn pick_files(&mut self) {
-        if self.service.is_busy() {
+        if self.service.is_busy() || !SERVICE_ENABLED.load(Ordering::SeqCst) {
             return;
         }
         std::thread::spawn(|| {
@@ -1287,6 +1329,7 @@ impl RootView {
             .p(px(ui::PAGE_PAD))
             .child(ui::section_header("跨设备剪贴板", []))
             .child(ui::card(
+                "card-clipboard",
                 p,
                 [
                     ui::switch_row(
@@ -1335,6 +1378,7 @@ impl RootView {
                     .find(|c| c.is_alphanumeric())
                     .map_or_else(|| "?".to_owned(), |c| c.to_string());
                 ui::card(
+                    "card-account",
                     p,
                     [div()
                         .flex()
@@ -1385,6 +1429,7 @@ impl RootView {
                 )
             }
             None => ui::card(
+                "card-account",
                 p,
                 [
                     div()
@@ -1420,6 +1465,9 @@ impl RootView {
     /// the about card, grouped into Win11 cards.
     fn render_settings(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let pick_inbox = cx.listener(|_this, _, _window, _cx| {
+            if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+                return; // headless tests must not open a native dialog
+            }
             std::thread::spawn(|| {
                 let picked = crate::tray::pick_folder("选择文件接收目录")
                     .map(|dir| dir.to_string_lossy().into_owned());
@@ -1480,6 +1528,7 @@ impl RootView {
 
         div()
             .id("settings-scroll")
+            .debug_selector(|| "settings-scroll".into())
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -1491,6 +1540,7 @@ impl RootView {
             .overflow_y_scroll()
             .child(ui::section_header("常规", []))
             .child(ui::card(
+                "card-name",
                 p,
                 [
                     heading("本机广播名称"),
@@ -1499,6 +1549,7 @@ impl RootView {
                 ],
             ))
             .child(ui::card(
+                "card-inbox",
                 p,
                 [
                     heading("接收目录"),
@@ -1540,6 +1591,7 @@ impl RootView {
             .child(div().h(px(4.)))
             .child(ui::section_header("服务与通知", []))
             .child(ui::card(
+                "card-service",
                 p,
                 [
                     ui::switch_row(
@@ -1606,13 +1658,14 @@ impl RootView {
             .child(div().h(px(4.)))
             .child(ui::section_header("关于", []))
             .child(ui::card(
+                "card-about",
                 p,
                 [div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(12.))
-                    .child(ui::brand_logo(40.0))
+                    .child(ui::brand_logo("about-logo", 40.0))
                     .child(
                         div()
                             .flex_1()
@@ -1652,6 +1705,7 @@ impl RootView {
             .map(|entry| ui::log_row(entry.level, &entry.message, p))
             .collect();
         div()
+            .debug_selector(|| "log-drawer".into())
             .max_h(px(190.))
             .flex_shrink_0()
             .px(px(12.))
@@ -1724,6 +1778,12 @@ impl Render for RootView {
         // A short fade on tab change: Fluent pages cross-fade rather than
         // snapping. The epoch in the animation id restarts it per switch.
         let content = div()
+            .debug_selector({
+                let tab = self.tab;
+                // Keyed by tab so a test can tell "this page was drawn" from a
+                // selector left over from an earlier frame.
+                move || format!("page-{tab:?}")
+            })
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -1791,5 +1851,563 @@ impl Render for RootView {
                 quit,
             ))
             .into_any_element()
+    }
+}
+
+/// Headless layout tests: the real `RootView`, drawn through gpui's test
+/// platform with no window ever shown.
+///
+/// These exist because "it compiles" has twice shipped an invisible panel
+/// (transparent text, a blank logo). The test text system approximates glyph
+/// widths, so the assertions are about the fixed geometry WinUI prescribes —
+/// bar heights, paddings, where each control lands — and about hit-testing: a
+/// simulated click on a tab header must select that tab.
+#[cfg(all(test, feature = "headless-tests"))]
+mod headless {
+    use super::*;
+    use gpui::{Bounds, Entity, Modifiers, Pixels, VisualTestContext, size};
+
+    /// The drawn panel with a handle on its view.
+    struct Panel {
+        view: Entity<RootView>,
+        cx: &'static mut VisualTestContext,
+    }
+
+    impl Panel {
+        /// Opens the panel at its design size in the given theme, receiver off.
+        fn new(appearance: gpui::WindowAppearance) -> Self {
+            SERVICE_ENABLED.store(false, Ordering::SeqCst);
+            // Toggles persist their state; keep that away from the user's real
+            // settings.json for the whole test process.
+            static ISOLATE_APPDATA: std::sync::Once = std::sync::Once::new();
+            ISOLATE_APPDATA.call_once(|| {
+                let dir = std::env::temp_dir()
+                    .join("mcl-headless-tests")
+                    .join("Roaming");
+                let _ = std::fs::create_dir_all(&dir);
+                // Every read of the environment in this process happens after
+                // this point, on threads spawned later, so no reader races.
+                unsafe { std::env::set_var("APPDATA", dir) }
+            });
+            let mut cx = gpui::TestAppContext::single();
+            let (view, _) = cx.add_window_view(|window, cx| {
+                RootView::build(appearance, Settings::default(), window, cx)
+            });
+            let handle = cx.update(|app| {
+                app.windows()
+                    .into_iter()
+                    .next()
+                    .expect("the panel window is open")
+            });
+            let mut panel = Self {
+                view,
+                cx: VisualTestContext::from_window(handle, &cx).into_mut(),
+            };
+            // The test window opens at the test display's size; shrink it to the
+            // panel's design size so the frame is laid out like the real one.
+            panel
+                .cx
+                .simulate_resize(size(px(ui::PANEL_W), px(ui::PANEL_H)));
+            panel.draw();
+            panel
+        }
+
+        fn draw(&mut self) {
+            self.cx.update(|window, cx| {
+                let _clear = window.draw(cx);
+            });
+            self.cx.run_until_parked();
+        }
+
+        /// Mutates the view, then redraws.
+        fn with(&mut self, f: impl FnOnce(&mut RootView, &mut Context<RootView>)) {
+            let view = self.view.clone();
+            self.cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    f(view, cx);
+                    cx.notify();
+                })
+            });
+            self.draw();
+        }
+
+        fn read<R>(&mut self, f: impl FnOnce(&RootView) -> R) -> R {
+            let view = self.view.clone();
+            self.cx.read(|app| f(view.read(app)))
+        }
+
+        /// Bounds of the element carrying the debug selector, or `None`.
+        fn find(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+            self.cx.debug_bounds(selector)
+        }
+
+        fn bounds(&mut self, selector: &'static str) -> Bounds<Pixels> {
+            self.find(selector)
+                .unwrap_or_else(|| panic!("no element with selector {selector}"))
+        }
+
+        /// Clicks the centre of the element with the given selector.
+        fn click(&mut self, selector: &'static str) {
+            let centre = self.bounds(selector).center();
+            self.cx.simulate_mouse_move(centre, None, Modifiers::none());
+            self.cx.simulate_click(centre, Modifiers::none());
+            self.draw();
+        }
+
+        /// Scrolls the element under `selector` by `lines` (negative = down).
+        fn scroll(&mut self, selector: &'static str, lines: f32) {
+            let centre = self.bounds(selector).center();
+            self.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: centre,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, lines)),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            self.draw();
+        }
+
+        /// Switches to a tab by clicking its header, as a user would.
+        fn open_tab(&mut self, tab: Tab) {
+            self.click(match tab {
+                Tab::Share => "seg-0",
+                Tab::Clipboard => "seg-1",
+                Tab::Account => "seg-2",
+                Tab::Settings => "seg-3",
+            });
+            assert_eq!(self.read(RootView::current_tab), tab);
+            // Positive check only: the selector map is never pruned between
+            // frames, so an absent element can only be inferred from geometry.
+            assert!(
+                self.find(page_selector(tab)).is_some(),
+                "the {tab:?} page was not drawn"
+            );
+        }
+    }
+
+    /// Selector of the content area while `tab` is showing.
+    fn page_selector(tab: Tab) -> &'static str {
+        Box::leak(format!("page-{tab:?}").into_boxed_str())
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.6
+    }
+
+    fn height(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.size.height)
+    }
+
+    fn width(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.size.width)
+    }
+
+    fn top(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.origin.y)
+    }
+
+    fn left(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.origin.x)
+    }
+
+    fn bottom(b: Bounds<Pixels>) -> f32 {
+        top(b) + height(b)
+    }
+
+    fn right(b: Bounds<Pixels>) -> f32 {
+        left(b) + width(b)
+    }
+
+    /// Titlebar (32) + divider (1) + header padding (10) + header row (40).
+    const HEADER_BOTTOM: f32 = ui::TITLEBAR_H + 1.0 + 10.0 + 40.0;
+    /// Plus the 48px tab strip.
+    const TABS_BOTTOM: f32 = HEADER_BOTTOM + ui::NAV_PANE_H;
+    /// The 36px status bar sits at the bottom of the panel.
+    const STATUS_TOP: f32 = ui::PANEL_H - 36.0;
+    const CONTENT_W: f32 = ui::PANEL_W - 2.0 * ui::PAGE_PAD;
+
+    /// Everything that must hold on every page in every state.
+    fn assert_fixed_frame(panel: &mut Panel) {
+        let logo = panel.bounds("brand-logo");
+        assert!(
+            close(width(logo), 40.0) && close(height(logo), 40.0),
+            "{logo:?}"
+        );
+        assert!(close(left(logo), ui::PAGE_PAD), "logo {logo:?}");
+
+        let action = panel.bounds("header-action");
+        assert!(close(height(action), 32.0), "{action:?}");
+        assert!(width(action) >= 48.0 - 0.6, "{action:?}");
+        assert!(
+            close(right(action), ui::PANEL_W - ui::PAGE_PAD),
+            "{action:?}"
+        );
+        // The button is vertically centred on the 40px header row.
+        assert!(
+            close(top(logo) + 20.0, top(action) + 16.0),
+            "{logo:?} vs {action:?}"
+        );
+
+        for index in 0_u8..4 {
+            let tab = panel.bounds(match index {
+                0 => "seg-0",
+                1 => "seg-1",
+                2 => "seg-2",
+                _ => "seg-3",
+            });
+            assert!(
+                close(width(tab), ui::nav_item_width()) && close(height(tab), 40.0),
+                "{tab:?}"
+            );
+            assert!(
+                close(
+                    left(tab),
+                    ui::PAGE_PAD + ui::nav_item_width() * f32::from(index)
+                ) && close(top(tab), HEADER_BOTTOM),
+                "{tab:?}"
+            );
+        }
+
+        let bar = panel.bounds("status-bar");
+        assert!(
+            close(height(bar), 36.0)
+                && close(width(bar), ui::PANEL_W)
+                && close(left(bar), 0.0)
+                && close(bottom(bar), ui::PANEL_H),
+            "{bar:?}"
+        );
+    }
+
+    fn assert_page_between(panel: &mut Panel, tab: Tab, expected_top: f32, expected_bottom: f32) {
+        let page = panel.bounds(page_selector(tab));
+        assert!(
+            close(top(page), expected_top) && close(bottom(page), expected_bottom),
+            "page {page:?}, expected {expected_top}..{expected_bottom}"
+        );
+    }
+
+    fn tab_selector(index: u8) -> &'static str {
+        match index {
+            0 => "seg-0",
+            1 => "seg-1",
+            2 => "seg-2",
+            _ => "seg-3",
+        }
+    }
+
+    /// Right after a click the indicator is still sliding (a real-time
+    /// 220ms animation), so only its size and baseline can be checked.
+    fn assert_indicator_on_strip(panel: &mut Panel, index: u8) {
+        let tab = panel.bounds(tab_selector(index));
+        let indicator = panel.bounds("seg-indicator");
+        assert!(
+            close(width(indicator), 16.0) && close(height(indicator), 3.0),
+            "{indicator:?}"
+        );
+        assert!(
+            close(bottom(indicator), bottom(tab)),
+            "{indicator:?} in {tab:?}"
+        );
+    }
+
+    /// The selection indicator sits inside the selected tab, centred, 16x3.
+    fn assert_indicator_under(panel: &mut Panel, index: u8) {
+        let tab = panel.bounds(tab_selector(index));
+        let indicator = panel.bounds("seg-indicator");
+        assert!(
+            close(width(indicator), 16.0) && close(height(indicator), 3.0),
+            "{indicator:?}"
+        );
+        assert!(
+            close(left(indicator) - left(tab), (width(tab) - 16.0) / 2.0)
+                && close(bottom(indicator), bottom(tab)),
+            "{indicator:?} in {tab:?}"
+        );
+    }
+
+    #[test]
+    fn share_page_has_the_fluent_frame() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert_fixed_frame(&mut panel);
+        assert_indicator_under(&mut panel, 0);
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+
+        let empty = panel.bounds("empty-peers");
+        assert!(close(left(empty), ui::PAGE_PAD) && close(width(empty), CONTENT_W));
+        assert!(height(empty) >= 100.0, "{empty:?}");
+        let send = panel.bounds("send-box");
+        assert!(
+            close(width(send), CONTENT_W) && height(send) >= 84.0,
+            "{send:?}"
+        );
+        assert!(top(send) > bottom(empty), "{send:?} below {empty:?}");
+        let history = panel.bounds("empty-transfers");
+        assert!(top(history) > bottom(send), "{history:?} below {send:?}");
+    }
+
+    #[test]
+    fn clicking_a_tab_header_selects_that_tab() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Settings);
+        assert!(panel.find("card-service").is_some());
+        assert_indicator_on_strip(&mut panel, 3);
+        panel.open_tab(Tab::Clipboard);
+        assert!(panel.find("card-clipboard").is_some());
+        panel.open_tab(Tab::Account);
+        assert!(panel.find("card-account").is_some());
+        panel.open_tab(Tab::Share);
+        assert!(panel.find("send-box").is_some());
+        assert_indicator_on_strip(&mut panel, 0);
+    }
+
+    #[test]
+    fn log_drawer_opens_between_page_and_status_bar() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        // Closed at rest: the page reaches the status bar.
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        panel.click("status-log");
+        assert!(
+            panel.read(|view| view.log_open),
+            "clicking 日志 opens the drawer"
+        );
+        let drawer = panel.bounds("log-drawer");
+        assert!(
+            close(bottom(drawer), STATUS_TOP) && height(drawer) > 20.0,
+            "{drawer:?}"
+        );
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, top(drawer));
+        let item = panel.bounds("status-log");
+        assert!(close(height(item), 28.0), "{item:?}");
+        panel.click("status-log");
+        assert!(panel.read(|view| !view.log_open));
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+    }
+
+    #[test]
+    fn banner_pushes_the_page_down_by_its_own_height() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        panel.with(|view, _| {
+            view.banner = Some(Banner::transient(
+                "已接收文件",
+                "hqline.mp4 · 254.2 MB，已保存到接收目录",
+            ));
+        });
+        let bar = panel.bounds("info-bar");
+        assert!(
+            height(bar) >= 48.0 && close(left(bar), ui::PAGE_PAD),
+            "{bar:?}"
+        );
+        let close_button = panel.bounds("info-bar-close");
+        assert!(close(height(close_button), 38.0), "{close_button:?}");
+        // 4px below the bar (its container's bottom padding) before the page.
+        assert_page_between(&mut panel, Tab::Share, bottom(bar) + 4.0, STATUS_TOP);
+        panel.click("info-bar-close");
+        assert!(panel.read(|view| view.banner.is_none()));
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+    }
+
+    #[test]
+    fn start_stop_button_is_live_without_a_receiver() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| view.status = Status::Running(60562));
+        assert_fixed_frame(&mut panel);
+        // The service object was never started, so the button reads as "start":
+        // the click must reach the handler, and the test seam keeps it from
+        // binding a socket. Either way the frame must stay intact.
+        panel.click("header-action");
+        assert!(panel.read(|view| {
+            view.log
+                .iter()
+                .any(|entry| entry.message.contains("测试中停用"))
+        }));
+        panel.click("header-action");
+        assert_fixed_frame(&mut panel);
+    }
+
+    fn peer(did: &str, name: &str, ip: &str, same_account: bool) -> Peer {
+        Peer {
+            did: did.to_owned(),
+            name: name.to_owned(),
+            ip: ip.to_owned(),
+            port: 288,
+            same_account,
+        }
+    }
+
+    #[test]
+    fn peers_and_duplicate_transfer_names_render() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| {
+            view.peers = vec![
+                peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true),
+                peer("11AA22BB", "Xiaomi 15", "192.168.1.3", false),
+            ];
+            view.picked = (0..6)
+                .map(|n| std::path::PathBuf::from(format!("C:/tmp/photo-{n}.jpg")))
+                .collect();
+            // The same name twice is the macOS screenshot's exact history.
+            view.transfers = vec![
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "hqline.mp4".to_owned(),
+                    size: "254.2 MB".to_owned(),
+                    peer: None,
+                },
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "hqline.mp4".to_owned(),
+                    size: "1.1 MB".to_owned(),
+                    peer: None,
+                },
+                Transfer {
+                    direction: Direction::Outbound,
+                    name: "a.jpg".to_owned(),
+                    size: "3.4 MB".to_owned(),
+                    peer: Some("Xiaomi 16".to_owned()),
+                },
+            ];
+            view.status = Status::Running(60562);
+            view.did = "4CFD1EE7".to_owned();
+            view.account_hash = "1651".to_owned();
+        });
+        let first = panel.bounds("peer-28DD5FF0");
+        let second = panel.bounds("peer-11AA22BB");
+        for card in [first, second] {
+            assert!(
+                close(width(card), CONTENT_W) && height(card) >= 56.0,
+                "{card:?}"
+            );
+        }
+        assert!(
+            top(second) > bottom(first),
+            "cards stack: {first:?} {second:?}"
+        );
+        assert_fixed_frame(&mut panel);
+        // Staged files turn the send box into a list taller than at rest.
+        assert!(height(panel.bounds("send-box")) > 84.0);
+    }
+
+    #[test]
+    fn settings_cards_hold_switches_at_their_right_edge() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Settings);
+        for key in ["card-name", "card-inbox", "card-service", "card-about"] {
+            let card = panel.bounds(key);
+            assert!(
+                close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+                "{key} {card:?}"
+            );
+        }
+        for track in [
+            "launch-at-login-track",
+            "autostart-track",
+            "notif-sync-track",
+        ] {
+            let card = panel.bounds("card-service");
+            let track = panel.bounds(track);
+            assert!(
+                close(width(track), 40.0) && close(height(track), 20.0),
+                "{track:?}"
+            );
+            assert!(
+                // 16px padding inside the card's 1px border.
+                close(right(track), right(card) - 17.0),
+                "{track:?} in {card:?}"
+            );
+        }
+        // The service card sits below the fold: scroll the page to reach its
+        // notification switch, as a user would.
+        let page = panel.bounds(page_selector(Tab::Settings));
+        assert!(close(bottom(page), STATUS_TOP), "{page:?}");
+        assert!(top(panel.bounds("notif-sync-track")) > bottom(page));
+        panel.scroll(page_selector(Tab::Settings), -5.0);
+        let track = panel.bounds("notif-sync-track");
+        assert!(
+            top(track) >= top(page) && bottom(track) <= bottom(page),
+            "switch {track:?} must be inside the page {page:?} after scrolling"
+        );
+        panel.click("notif-sync-track");
+        let (enabled, log_tail) = panel.read(|view| {
+            (
+                view.settings.notification_sync,
+                view.log
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .map(|e| e.message.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert!(
+            enabled,
+            "clicking the switch must turn sync on; log: {log_tail:?}"
+        );
+        panel.click("notif-sync-track");
+        assert!(panel.read(|view| !view.settings.notification_sync));
+        panel.click("autostart-track");
+        assert!(panel.read(|view| !view.settings.autostart_service));
+        assert!(
+            panel.read(|view| view.notification_sync.state == "disabled"),
+            "the sync state follows the switch"
+        );
+    }
+
+    #[test]
+    fn login_page_centres_the_qr_code() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        let matrix =
+            QrMatrix::encode("https://account.xiaomi.com/longPolling/login?qr=abc").expect("qr");
+        let modules = matrix.width as f32;
+        panel.with(|view, _| {
+            view.login = LoginView::Waiting {
+                matrix,
+                tips: "打开手机小米账号扫一扫".to_owned(),
+            };
+        });
+        assert!(
+            panel.find("login-root").is_some(),
+            "the login page is showing"
+        );
+        let qr = panel.bounds("qr-card");
+        assert!(
+            // 8px padding and a 1px border on each side of the 4px modules.
+            close(width(qr), modules * 4.0 + 18.0) && close(height(qr), modules * 4.0 + 18.0),
+            "{qr:?}"
+        );
+        assert!(close(left(qr), (ui::PANEL_W - width(qr)) / 2.0), "{qr:?}");
+        let cancel = panel.bounds("cancel-login");
+        assert!(
+            bottom(cancel) <= ui::PANEL_H + 0.6 && close(height(cancel), 32.0),
+            "{cancel:?}"
+        );
+        panel.click("cancel-login");
+        assert!(panel.read(|view| matches!(view.login, LoginView::Idle)));
+        assert_fixed_frame(&mut panel);
+    }
+
+    #[test]
+    fn every_page_renders_in_both_themes() {
+        for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
+            let mut panel = Panel::new(appearance);
+            for tab in [Tab::Share, Tab::Clipboard, Tab::Account, Tab::Settings] {
+                panel.open_tab(tab);
+                assert_fixed_frame(&mut panel);
+            }
+            panel.with(|view, _| {
+                view.banner = Some(Banner::error("发送到 Xiaomi 16 失败：连接超时"));
+                view.notification_sync = NotificationSync {
+                    state: "active".to_owned(),
+                    subscribed_count: 12,
+                    message: String::new(),
+                };
+            });
+            assert!(panel.find("info-bar").is_some());
+            panel.open_tab(Tab::Share);
+            panel.with(|view, _| {
+                view.discovering = true;
+                view.drag_hover = true;
+            });
+            assert_fixed_frame(&mut panel);
+        }
     }
 }
