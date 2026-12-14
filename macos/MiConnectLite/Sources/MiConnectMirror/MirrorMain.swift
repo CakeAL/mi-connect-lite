@@ -166,7 +166,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: "="
         )
         viewMenu.addItem(
-            withTitle: "恢复平板默认",
+            withTitle: "恢复高清平板默认",
             action: #selector(MirrorWindowController.resetAppDisplayScale(_:)),
             keyEquivalent: "0"
         )

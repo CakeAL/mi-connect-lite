@@ -462,7 +462,7 @@ public enum RustCore {
 
     public static func applicationViewport(
         logicalSize: CGSize,
-        scale: MirrorAppDisplayScale = .tablet
+        scale: MirrorAppDisplayScale = .defaultScale
     ) -> MirrorAppViewport {
         let decoded: MirrorAppViewport? = scale.rawValue.withCString { cMode in
             try? decodeResult(
@@ -470,7 +470,7 @@ public enum RustCore {
                 as: MirrorAppViewport.self
             )
         }
-        return decoded ?? MirrorAppViewport(width: 1920, height: 1280, density: 280, scale: scale)
+        return decoded ?? MirrorAppViewport(width: 3840, height: 2560, density: 180, scale: scale)
     }
 
     fileprivate static func decodeResult<T: Decodable>(

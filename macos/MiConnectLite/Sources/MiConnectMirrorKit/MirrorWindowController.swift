@@ -604,7 +604,7 @@ public enum MirrorWindowLayout {
     /// Delegates virtual display pixel & density computation to Rust `mc-core::mirror`.
     public static func applicationViewport(
         _ size: CGSize,
-        scale: MirrorAppDisplayScale = .tablet
+        scale: MirrorAppDisplayScale = .defaultScale
     ) -> MirrorAppViewport {
         RustCore.applicationViewport(logicalSize: size, scale: scale)
     }
@@ -901,8 +901,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private func showDisplayScaleToast(_ viewport: MirrorAppViewport) {
         guard !trustLocked && !trustAuthenticating else { return }
         statusAutoHideWorkItem?.cancel()
-        let dpiText = viewport.density == 0 ? "原生 DPI" : "\(viewport.density) dpi"
-        updateStatus("\(displayScale.shortLabel) · \(viewport.width)×\(viewport.height) · \(dpiText)", hidden: false, symbol: "textformat.size")
+        updateStatus("\(displayScale.shortLabel) · \(viewport.width)×\(viewport.height)", hidden: false, symbol: "textformat.size")
         let hideWork = DispatchWorkItem { [weak self] in
             guard let self, !self.trustLocked, !self.trustAuthenticating, self.isStreaming else { return }
             self.updateStatus("", hidden: true)
@@ -1168,11 +1167,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 session?.resizeApplication(width: viewport.width, height: viewport.height, density: viewport.density)
             } else if appTitle != nil && !appliedInitialDisplayScale && width >= height {
                 appliedInitialDisplayScale = true
-                if displayScale != .native {
-                    // HyperOS ignores density on RequestAppScreen(Open); follow up once with
-                    // ProtoScreenAction::Resize (type 12) so the selected density & 3K/4K budget apply.
-                    applyApplicationViewport(force: true)
-                }
+                // HyperOS ignores custom viewport sizing on RequestAppScreen(Open) and opens at
+                // 3048x2032; immediately apply the user's saved scale tier via ProtoScreenAction::Resize
+                // (type 12) so every launch restores the last selected tier reliably.
+                applyApplicationViewport(force: true)
             }
             runPendingAction()
         case let .trustStatus(locked, bound, enableStatus, authenticating, message):
@@ -1815,9 +1813,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         largerItem.isEnabled = displayScale.largerUI != displayScale
         menu.addItem(largerItem)
 
-        let resetItem = NSMenuItem(title: "恢复平板默认", action: #selector(resetAppDisplayScale(_:)), keyEquivalent: "0")
+        let resetItem = NSMenuItem(title: "恢复高清平板默认", action: #selector(resetAppDisplayScale(_:)), keyEquivalent: "0")
         resetItem.target = self
-        resetItem.isEnabled = displayScale != .tablet
+        resetItem.isEnabled = displayScale != .defaultScale
         menu.addItem(resetItem)
 
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: displayScaleButton.bounds.maxY), in: displayScaleButton)
@@ -1842,7 +1840,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     @objc public func resetAppDisplayScale(_ sender: Any?) {
         guard appTitle != nil else { return }
-        applyDisplayScale(.tablet)
+        applyDisplayScale(.defaultScale)
     }
 
     private func applyDisplayScale(_ scale: MirrorAppDisplayScale) {

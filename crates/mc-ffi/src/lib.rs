@@ -2542,28 +2542,28 @@ mod tests {
             mc_mirror_resize_window_with_density(std::ptr::null(), 1920, 1280, 280)
         });
 
-        let default_raw = unsafe { mc_mirror_app_viewport_json(960.0, 640.0, std::ptr::null()) };
+        let default_raw = unsafe { mc_mirror_app_viewport_json(1080.0, 720.0, std::ptr::null()) };
         let default_text = unsafe { CStr::from_ptr(default_raw) }
             .to_str()
             .unwrap()
             .to_owned();
         unsafe { mc_string_free(default_raw) };
         let vp_json: serde_json::Value = serde_json::from_str(&default_text).unwrap();
-        assert_eq!(vp_json["ok"]["width"], 2880);
-        assert_eq!(vp_json["ok"]["height"], 1920);
-        assert_eq!(vp_json["ok"]["density"], 240);
-        assert_eq!(vp_json["ok"]["scale"], "tablet");
+        assert_eq!(vp_json["ok"]["width"], 3840);
+        assert_eq!(vp_json["ok"]["height"], 2560);
+        assert_eq!(vp_json["ok"]["density"], 180);
+        assert_eq!(vp_json["ok"]["scale"], "compact");
 
         let hi_mode = CString::new("high_res").unwrap();
-        let high_res_raw = unsafe { mc_mirror_app_viewport_json(960.0, 640.0, hi_mode.as_ptr()) };
+        let high_res_raw = unsafe { mc_mirror_app_viewport_json(1080.0, 720.0, hi_mode.as_ptr()) };
         let high_res_text = unsafe { CStr::from_ptr(high_res_raw) }
             .to_str()
             .unwrap()
             .to_owned();
         unsafe { mc_string_free(high_res_raw) };
         let hi_json: serde_json::Value = serde_json::from_str(&high_res_text).unwrap();
-        assert_eq!(hi_json["ok"]["width"], 3456);
-        assert_eq!(hi_json["ok"]["height"], 2304);
+        assert_eq!(hi_json["ok"]["width"], 4096);
+        assert_eq!(hi_json["ok"]["height"], 2736);
         assert_eq!(hi_json["ok"]["density"], 160);
         assert_eq!(hi_json["ok"]["scale"], "high_res");
 

@@ -594,27 +594,27 @@ func mirrorWindowLayoutPreservesPhoneAspectWithoutSidebars() {
 
 @Test
 func applicationViewportTracksBothWindowAxesAndPresetsViaRust() {
-    let wide = MirrorWindowLayout.applicationViewport(CGSize(width: 840, height: 520), scale: .tablet)
-    #expect(wide.width == 2520 && wide.height == 1560 && wide.density == 240 && wide.scale == .tablet)
+    let native = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .native)
+    #expect(native.width == 2160 && native.height == 1440 && native.density == 0 && native.scale == .native)
+    let tablet = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .tablet)
+    #expect(tablet.width == 3040 && tablet.height == 2032 && tablet.density == 240 && tablet.scale == .tablet)
     let compact = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .compact)
-    #expect(compact.width == 3048 && compact.height == 2032 && compact.density == 180 && compact.scale == .compact)
-    let highRes = MirrorWindowLayout.applicationViewport(CGSize(width: 1200, height: 800), scale: .highRes)
-    #expect(highRes.width == 3840 && highRes.height == 2560 && highRes.density == 160 && highRes.scale == .highRes)
+    #expect(compact.width == 3840 && compact.height == 2560 && compact.density == 180 && compact.scale == .compact)
+    let highRes = MirrorWindowLayout.applicationViewport(CGSize(width: 1080, height: 720), scale: .highRes)
+    #expect(highRes.width == 4096 && highRes.height == 2736 && highRes.density == 160 && highRes.scale == .highRes)
     let tall = MirrorWindowLayout.applicationViewport(CGSize(width: 420, height: 720), scale: .native)
-    #expect(tall.width == 840 && tall.height == 1440 && tall.density == 0 && tall.scale == .native)
-    let large = MirrorWindowLayout.applicationViewport(CGSize(width: 3840, height: 2560), scale: .highRes)
-    #expect(large.width == 3840 && large.height == 2560)
+    #expect(tall.width == 848 && tall.height == 1440 && tall.density == 0 && tall.scale == .native)
 }
 
 @Test
-func appDisplayScalePreferenceDefaultsToTabletAndStepsMonotonically() throws {
+func appDisplayScalePreferenceDefaultsToCompactAndStepsMonotonically() throws {
     let suite = "test.mirrorDisplayScale.\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
-    #expect(MirrorAppDisplayPreference.scale(in: defaults) == .tablet)
-
-    MirrorAppDisplayPreference.setScale(.compact, in: defaults)
     #expect(MirrorAppDisplayPreference.scale(in: defaults) == .compact)
+
+    MirrorAppDisplayPreference.setScale(.tablet, in: defaults)
+    #expect(MirrorAppDisplayPreference.scale(in: defaults) == .tablet)
 
     #expect(MirrorAppDisplayScale.native.smallerUI == .tablet)
     #expect(MirrorAppDisplayScale.tablet.smallerUI == .compact)

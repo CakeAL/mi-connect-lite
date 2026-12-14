@@ -3,30 +3,32 @@ import Foundation
 /// Cross-platform standalone application window display scale preset.
 /// Raw values match `mc_core::mirror::AppDisplayScale` across the Rust C ABI.
 public enum MirrorAppDisplayScale: String, CaseIterable, Codable, Sendable {
-    /// Tablet-like density (240 dpi) at up to 3× / 3048 px.
-    case tablet = "tablet"
-    /// Denser tablet layout (180 dpi) at up to 3× / 3048 px.
-    case compact = "compact"
-    /// Extended high-resolution mode (160 dpi, up to 3.6× / 3840 px) for maximum density.
-    case highRes = "high_res"
-    /// Phone-native density (0, letting the phone decide) at 2× pixel scale.
+    /// Power-saving standard mode (2×, up to 2400 px).
     case native = "native"
+    /// Balanced tablet mode (3×, up to 3040 px).
+    case tablet = "tablet"
+    /// HD tablet mode (3.6×, up to 3840 px) — default preset.
+    case compact = "compact"
+    /// Ultra-compact 4K+ mode (4×, up to 4096 px).
+    case highRes = "high_res"
+
+    public static let defaultScale: Self = .compact
 
     public var title: String {
         switch self {
-        case .tablet: return "平板（默认 · 240 dpi · 3K）"
-        case .compact: return "紧凑（180 dpi · 3K）"
-        case .highRes: return "超高分（160 dpi · 最高 3840px）"
-        case .native: return "手机原生（系统默认 DPI · 2×）"
+        case .native: return "省电标准（2× · 上限 2400px）"
+        case .tablet: return "均衡平板（3× · 上限 3040px）"
+        case .compact: return "高清平板（默认 · 3.6× · 上限 3840px）"
+        case .highRes: return "超紧凑（4× · 上限 4096px）"
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .tablet: return "平板"
-        case .compact: return "紧凑"
-        case .highRes: return "超高分"
-        case .native: return "手机原生"
+        case .native: return "省电标准"
+        case .tablet: return "均衡平板"
+        case .compact: return "高清平板"
+        case .highRes: return "超紧凑"
         }
     }
 
@@ -65,6 +67,7 @@ public struct MirrorAppViewport: Equatable, Decodable, Sendable {
 }
 
 /// Persisted display scale preference for standalone application windows.
+/// Shared by `MiConnectLite` and `MiConnectMirror` within the same app bundle domain.
 public enum MirrorAppDisplayPreference {
     static let key = "mcl.mirrorAppDisplayScale"
 
@@ -72,7 +75,7 @@ public enum MirrorAppDisplayPreference {
         guard let raw = defaults.string(forKey: key),
               let parsed = MirrorAppDisplayScale(rawValue: raw)
         else {
-            return .tablet
+            return .defaultScale
         }
         return parsed
     }

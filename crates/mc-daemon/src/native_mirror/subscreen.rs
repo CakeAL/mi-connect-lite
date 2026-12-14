@@ -245,7 +245,7 @@ impl MirrorController {
     ) -> Result<Self, String> {
         self.open_window_with_viewport(
             package,
-            initial_app_viewport(AppDisplayScale::Tablet),
+            initial_app_viewport(AppDisplayScale::default()),
             video,
             audio,
             state,
@@ -447,15 +447,15 @@ mod tests {
         assert_eq!(decoded.session_id, 42);
         assert_eq!(
             (decoded.width, decoded.height, decoded.density),
-            (2880, 1920, 240)
+            (3040, 2032, 240)
         );
         assert!(decoded.is_support_display_adjust);
 
         let (app_kind, app_data) = open_request(42, "com.example.app", tablet);
         assert_eq!(app_kind, MSG_REQUEST_APP_SCREEN);
         let app_fields = mc_proto::pb::decode(&app_data).unwrap();
-        assert_eq!(mc_proto::pb::varint(&app_fields, 5), Some(2880));
-        assert_eq!(mc_proto::pb::varint(&app_fields, 6), Some(1920));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 5), Some(3040));
+        assert_eq!(mc_proto::pb::varint(&app_fields, 6), Some(2032));
         assert_eq!(mc_proto::pb::varint(&app_fields, 8), Some(240));
         assert_eq!(mc_proto::pb::varint(&app_fields, 11), Some(240));
 
@@ -471,7 +471,7 @@ mod tests {
             config: mpsc::channel().0,
         };
         // Same orientation & same density => smooth ProtoScreenAction::Resize preserving density.
-        let (kind, bytes) = child.resize_request(9, 2520, 1560, 240);
+        let (kind, bytes) = child.resize_request(9, 2512, 1568, 240);
         assert_eq!(kind, MSG_SCREEN_ACTION);
         let resize = ProtoScreenAction::decode(&bytes).unwrap();
         assert_eq!(
@@ -481,13 +481,13 @@ mod tests {
                 resize.height,
                 resize.density
             ),
-            (9, 2520, 1560, 240)
+            (9, 2512, 1568, 240)
         );
         assert_eq!(resize.action, ScreenActionKind::Resize as u32);
 
-        // Changing density in the same orientation stays on ProtoScreenAction::Resize (type 12)
+        // Changing tier in the same orientation stays on ProtoScreenAction::Resize (type 12)
         // so HyperOS does not snap the display back to its built-in portrait preset.
-        let (density_kind, density_bytes) = child.resize_request(9, 3048, 2032, 180);
+        let (density_kind, density_bytes) = child.resize_request(9, 3840, 2560, 180);
         assert_eq!(density_kind, MSG_SCREEN_ACTION);
         let density_resize = ProtoScreenAction::decode(&density_bytes).unwrap();
         assert_eq!(
@@ -496,7 +496,7 @@ mod tests {
                 density_resize.height,
                 density_resize.density
             ),
-            (3048, 2032, 180)
+            (3840, 2560, 180)
         );
 
         // Rotation switches to RequestAppScreen.
