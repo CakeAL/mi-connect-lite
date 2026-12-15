@@ -272,10 +272,10 @@ impl Pasteboard for WindowsPasteboard {
         let Ok(_clip) = Clipboard::new_attempts(10) else {
             return false;
         };
-        if let Some(format) = raw::register_format(EXCLUDE) {
-            if raw::is_format_avail(format.get()) {
-                return true;
-            }
+        if let Some(format) = raw::register_format(EXCLUDE)
+            && raw::is_format_avail(format.get())
+        {
+            return true;
         }
         for name in [INCLUDE_HISTORY, UPLOAD_CLOUD] {
             let Some(format) = raw::register_format(name) else {
