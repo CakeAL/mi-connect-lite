@@ -104,6 +104,9 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **构建**：`apps/desktop-gpui/build.ps1`（MSVC 环境初始化、产物固定到 ASCII 路径
   `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编、构建前自动停旧实例）
 - **门禁**：仓库根 `gate.ps1` 一键跑主工作区 + 壳的 fmt/clippy/test
+- **滚动条**：自绘 Win11 覆盖式滚动条（gpui 0.2.2 没有内置滚动条）——右侧 12px 栏、静止
+  8px 圆角滑块（最小 30px、圆角 3px，填充 `ControlStrongFillColorDefault`）、悬停 100ms 增到
+  12px、点轨道翻页、拖滑块 1:1 跟手；只有内容超出视口才出现，不占内容宽度
 - **无头布局测试**：`cargo test --features headless-tests` 用 gpui TestAppContext
   绘制真实 `RootView`（不弹窗），断言 logo/按钮/标签页/指示条/状态栏的 WinUI 固定几何、
   页面区恰好夹在标签页与状态栏之间，并模拟点击/滚动验证命中（切页、日志抽屉、设置开关、

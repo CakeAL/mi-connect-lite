@@ -125,6 +125,8 @@ pub struct Palette {
     pub control_stroke: u32,
     /// `ControlStrongStrokeColorDefault` — an empty checkbox / unfocused field.
     pub control_strong_stroke: u32,
+    /// `ControlStrongFillColorDefault` — the scrollbar thumb fill.
+    pub control_strong_fill: u32,
     /// `SubtleFillColorSecondary` — an icon button / hyperlink under the pointer.
     pub subtle_hover: u32,
     /// `SubtleFillColorTertiary` — an icon button being pressed.
@@ -191,6 +193,7 @@ const DARK: Palette = Palette {
     control_alt_pressed: 0x12FFFFFF,
     control_stroke: 0x12FFFFFF,
     control_strong_stroke: 0x8BFFFFFF,
+    control_strong_fill: 0x8BFFFFFF,
     subtle_hover: 0x0FFFFFFF,
     subtle_pressed: 0x0AFFFFFF,
     text: 0xFFFFFFFF,
@@ -234,6 +237,7 @@ const LIGHT: Palette = Palette {
     control_alt_pressed: 0x18000000,
     control_stroke: 0x0F000000,
     control_strong_stroke: 0x72000000,
+    control_strong_fill: 0x72000000,
     subtle_hover: 0x09000000,
     subtle_pressed: 0x06000000,
     text: 0xE4000000,
@@ -986,13 +990,65 @@ pub fn icon_button(
         .into_any_element()
 }
 
-/// Shared hover flag for [`hover_fill`].
-pub type HoverFlag = std::rc::Rc<std::cell::Cell<bool>>;
+/// Hover state for a fading layer.
+///
+/// The three states matter because the fade direction is encoded in the
+/// animation id: a layer that is *shown* fades in from its first frame, a
+/// layer that is *leaving* fades out, and a layer at *rest* is simply
+/// invisible. Without `Rest` a freshly rendered layer would start its
+/// "leaving" animation — fully visible — and flash for 150ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HoverState {
+    /// Hidden; never shown, or already faded out.
+    #[default]
+    Rest,
+    /// Visible; fading in or fully shown.
+    Shown,
+    /// Fading out after the pointer left.
+    Leaving,
+}
 
-/// A new hover flag, initially clear.
+/// Shared hover flag for the fading layers.
+#[derive(Debug, Clone, Default)]
+pub struct HoverFlag(std::rc::Rc<std::cell::Cell<HoverState>>);
+
+impl HoverFlag {
+    /// A flag at rest.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The raw state, for the layer's render.
+    #[must_use]
+    pub fn state(&self) -> HoverState {
+        self.0.get()
+    }
+
+    /// Whether the layer should be at full strength (`Shown`).
+    #[must_use]
+    pub fn get(&self) -> bool {
+        self.0.get() == HoverState::Shown
+    }
+
+    /// Records a hover change: shown → `Shown`; hidden → `Leaving` if it was
+    /// `Shown`, otherwise stays at `Rest`.
+    pub fn set(&self, shown: bool) {
+        let next = if shown {
+            HoverState::Shown
+        } else if self.0.get() == HoverState::Shown {
+            HoverState::Leaving
+        } else {
+            HoverState::Rest
+        };
+        self.0.set(next);
+    }
+}
+
+/// A new hover flag, initially at rest.
 #[must_use]
 pub fn hover_flag() -> HoverFlag {
-    std::rc::Rc::new(std::cell::Cell::new(false))
+    HoverFlag::new()
 }
 
 /// Stable 64-bit hash of a string, for deriving element ids from borrowed keys.
@@ -1003,12 +1059,13 @@ fn stable_hash(key: &str) -> usize {
     hasher.finish() as usize
 }
 
-/// A Fluent tint that *fades** in and out instead of snapping.
+/// A Fluent tint that *fades* in and out instead of snapping.
 ///
 /// gpui's `.hover()` pseudo-class applies instantly, which reads as a flicker
 /// next to Win11's ~100ms transitions. This paints a tinted layer and
-/// animates its opacity; the animation id includes the flag, so raising it
-/// plays the fade-in and clearing it the fade-out.
+/// animates its opacity; the animation id carries the [`HoverState`], so
+/// showing plays the fade-in, leaving plays the fade-out and rest is simply
+/// invisible (see `HoverState` for why rest must be its own state).
 ///
 /// Place it as the *first* child of a `relative()` container that has **no
 /// padding**, before the content, so it sits underneath and never intercepts
@@ -1024,7 +1081,8 @@ pub fn fade_layer(
     border: Option<u32>,
     radius: f32,
 ) -> gpui::AnyElement {
-    let shown = flag.get();
+    let state = flag.state();
+    let visible = u8::from(state != HoverState::Rest);
     // Element ids must be stable across frames for the animation to be
     // tracked; hash the key so callers can pass borrowed strings.
     let id = stable_hash(key);
@@ -1040,15 +1098,24 @@ pub fn fade_layer(
         // outline, so only the dash segments change colour.
         layer = layer.border_1().border_dashed().border_color(argb(border));
     }
-    layer
-        // Encode the state into the id: a new id restarts the animation,
-        // which is what makes leaving play the reverse fade.
-        .with_animation(
-            ("fade", id ^ usize::from(shown)),
-            Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-            move |el, delta| el.opacity(if shown { delta } else { 1.0 - delta }),
-        )
-        .into_any_element()
+    let duration = Duration::from_millis(150);
+    match state {
+        HoverState::Rest => layer.opacity(0.0).into_any_element(),
+        HoverState::Shown => layer
+            .with_animation(
+                ("fade", id ^ usize::from(visible)),
+                Animation::new(duration).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
+            .into_any_element(),
+        HoverState::Leaving => layer
+            .with_animation(
+                ("fade", id ^ usize::from(visible)),
+                Animation::new(duration).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(1.0 - delta),
+            )
+            .into_any_element(),
+    }
 }
 
 /// [`fade_layer`] with a fill only — a hover tint.
@@ -1251,8 +1318,188 @@ pub fn spinner(size: f32, colour: u32) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// A page body: a scrolling column of `children` above an optional
-/// `footer` that stays pinned to the bottom of the page.
+/// Win11 `ScrollBar` metrics from `ScrollBar_themeresources.xaml`:
+/// a 12px hit/track column at the edge, an 8px thumb at rest that grows to
+/// the full 12px while the scrollbar is under the pointer, a 30px minimum
+/// thumb length and a 3px corner radius. The track itself has no fill — it
+/// is an overlay scrollbar, so it never takes layout width from the content.
+/// Thumb fill: `ControlStrongFillColorDefault`.
+pub const SCROLLBAR_W: f32 = 12.0;
+pub const SCROLLBAR_THUMB_W: f32 = 8.0;
+pub const SCROLLBAR_THUMB_W_EXPANDED: f32 = 12.0;
+pub const SCROLLBAR_THUMB_MIN: f32 = 30.0;
+pub const SCROLLBAR_RADIUS: f32 = 3.0;
+
+/// Where the scrollbar thumb sits for the handle's current offset.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollbarMetrics {
+    /// Top of the thumb relative to the top of the scroll viewport.
+    pub thumb_top: f32,
+    /// Length of the thumb.
+    pub thumb_h: f32,
+    /// Height of the scroll viewport.
+    pub viewport_h: f32,
+    /// How far the content can still scroll.
+    pub max: f32,
+}
+
+/// Computes the thumb geometry, or `None` when the content fits.
+///
+/// Reads the handle's state from the last painted frame (gpui fills it in
+/// during prepaint), which is exactly the frame the thumb is drawn over.
+#[must_use]
+pub fn scrollbar_metrics(handle: &gpui::ScrollHandle) -> Option<ScrollbarMetrics> {
+    let viewport_h = f32::from(handle.bounds().size.height);
+    let max = f32::from(handle.max_offset().height);
+    if viewport_h <= 0.0 || max <= 0.0 {
+        return None;
+    }
+    let content_h = viewport_h + max;
+    let thumb_h = (viewport_h * viewport_h / content_h)
+        .max(SCROLLBAR_THUMB_MIN)
+        .min(viewport_h);
+    let travel = viewport_h - thumb_h;
+    let scrolled = (-f32::from(handle.offset().y)).clamp(0.0, max);
+    let thumb_top = if max > 0.0 {
+        scrolled / max * travel
+    } else {
+        0.0
+    };
+    Some(ScrollbarMetrics {
+        thumb_top,
+        thumb_h,
+        viewport_h,
+        max,
+    })
+}
+
+/// A hover listener for a scroll area.
+pub type HoverHandler = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
+/// A mouse-down listener (scrollbar track / thumb press).
+pub type MouseDownHandler = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static>;
+/// A mouse-move listener (scrollbar thumb drag).
+pub type MouseMoveHandler = Box<dyn Fn(&gpui::MouseMoveEvent, &mut Window, &mut App) + 'static>;
+/// A mouse-up listener (scrollbar thumb drag end).
+pub type MouseUpHandler = Box<dyn Fn(&gpui::MouseUpEvent, &mut Window, &mut App) + 'static>;
+
+/// What the scrollbar's parts do.
+pub struct ScrollbarHandlers {
+    /// Pointer entered or left the scrollbar (expands the thumb).
+    pub hover: HoverHandler,
+    /// Pressed the track outside the thumb (pages up or down).
+    pub track_press: MouseDownHandler,
+    /// Pressed the thumb (starts a drag).
+    pub thumb_press: MouseDownHandler,
+    /// Pointer moved while dragging the thumb.
+    pub drag_move: MouseMoveHandler,
+    /// Mouse released over the scrollbar (ends a drag).
+    pub drag_end: MouseUpHandler,
+    /// Mouse released outside the scrollbar (ends a drag).
+    pub drag_end_out: MouseUpHandler,
+}
+
+/// One scrollable page: the viewport plus its Win11 overlay scrollbar.
+pub struct ScrollPage<'a> {
+    /// Element id / test key of the page ("share-scroll", ...).
+    pub key: &'static str,
+    /// The scroll state; gpui fills it in and the scrollbar reads it back.
+    pub handle: gpui::ScrollHandle,
+    /// Whether the scrollbar is under the pointer (thumb expanded).
+    pub expanded: HoverFlag,
+    /// Scrollbar interactions.
+    pub handlers: ScrollbarHandlers,
+    /// Page content.
+    pub children: Vec<gpui::AnyElement>,
+    /// Optional pinned footer below the scrolling part.
+    pub footer: Option<gpui::AnyElement>,
+    /// Colours.
+    pub p: &'a Palette,
+}
+
+/// The Win11 overlay scrollbar: a 12px column on the right edge of the
+/// viewport with a rounded `ControlStrongFillColorDefault` thumb.
+///
+/// The thumb is sized from the content/viewport ratio with a 30px minimum and
+/// slides with the offset. It expands from 8px to 12px over 150ms while the
+/// scrollbar is under the pointer. Pressing the track pages up or down;
+/// pressing the thumb drags it. The column has no fill and takes no layout
+/// space, so the content keeps its full width; it only appears when the
+/// content actually overflows.
+fn scrollbar(
+    key: &'static str,
+    handle: &gpui::ScrollHandle,
+    expanded: &HoverFlag,
+    handlers: ScrollbarHandlers,
+    palette: &Palette,
+) -> gpui::AnyElement {
+    let Some(metrics) = scrollbar_metrics(handle) else {
+        return div().into_any_element();
+    };
+    let hover = expanded.state();
+    let thumb_w = match hover {
+        HoverState::Shown => SCROLLBAR_THUMB_W_EXPANDED,
+        _ => SCROLLBAR_THUMB_W,
+    };
+    // Resting thumb stays 8px; showing grows it to 12px and leaving shrinks it
+    // back over 100ms (Win11 `ScrollBarExpandDuration`). Rest is its own state
+    // so a fresh scrollbar never starts from 12px.
+    let thumb = div()
+        .id(SharedString::from(format!("scroll-thumb-{key}")))
+        .debug_selector(move || format!("scroll-thumb-{key}"))
+        .absolute()
+        .top(px(metrics.thumb_top))
+        .right(px(0.))
+        .w(px(thumb_w))
+        .h(px(metrics.thumb_h))
+        .rounded(px(SCROLLBAR_RADIUS))
+        .bg(argb(palette.control_strong_fill))
+        .on_mouse_down(gpui::MouseButton::Left, handlers.thumb_press);
+    let thumb_id = stable_hash(key).wrapping_mul(3);
+    let thumb: gpui::AnyElement = match hover {
+        HoverState::Rest => thumb.into_any_element(),
+        HoverState::Shown => thumb
+            .with_animation(
+                ("scroll-thumb", thumb_id + 1),
+                Animation::new(Duration::from_millis(100)).with_easing(ease_out_quint()),
+                move |el, delta| {
+                    let w = SCROLLBAR_THUMB_W
+                        + (SCROLLBAR_THUMB_W_EXPANDED - SCROLLBAR_THUMB_W) * delta;
+                    el.w(px(w))
+                },
+            )
+            .into_any_element(),
+        HoverState::Leaving => thumb
+            .with_animation(
+                ("scroll-thumb", thumb_id + 2),
+                Animation::new(Duration::from_millis(100)).with_easing(ease_out_quint()),
+                move |el, delta| {
+                    let w = SCROLLBAR_THUMB_W_EXPANDED
+                        - (SCROLLBAR_THUMB_W_EXPANDED - SCROLLBAR_THUMB_W) * delta;
+                    el.w(px(w))
+                },
+            )
+            .into_any_element(),
+    };
+    div()
+        .id(SharedString::from(format!("scrollbar-{key}")))
+        .debug_selector(move || format!("scrollbar-{key}"))
+        .absolute()
+        .top(px(0.))
+        .bottom(px(0.))
+        .right(px(0.))
+        .w(px(SCROLLBAR_W))
+        .on_hover(handlers.hover)
+        .on_mouse_down(gpui::MouseButton::Left, handlers.track_press)
+        .on_mouse_move(handlers.drag_move)
+        .capture_any_mouse_up(handlers.drag_end)
+        .on_mouse_up_out(gpui::MouseButton::Left, handlers.drag_end_out)
+        .child(thumb)
+        .into_any_element()
+}
+
+/// A page body: a scrolling column of content above an optional `footer`
+/// that stays pinned to the bottom, with the Win11 overlay scrollbar on the
+/// right edge of the viewport.
 ///
 /// Two layout facts are baked in here. The column never shrinks: a flex child
 /// of a scroll container is compressed to fit the viewport otherwise, so once
@@ -1263,11 +1510,17 @@ pub fn spinner(size: f32, colour: u32) -> gpui::AnyElement {
 /// shrink-wrapped its content (the settings cards came out 157px wide) until
 /// the column was given a width in pixels. The panel is a fixed-size window,
 /// so the column can simply be as wide as the panel.
-pub fn scroll_page(
-    key: &'static str,
-    children: impl IntoIterator<Item = gpui::AnyElement>,
-    footer: Option<gpui::AnyElement>,
-) -> gpui::AnyElement {
+pub fn scroll_page(page: ScrollPage<'_>) -> gpui::AnyElement {
+    let ScrollPage {
+        key,
+        handle,
+        expanded,
+        handlers,
+        children,
+        footer,
+        p,
+    } = page;
+    let bar = scrollbar(key, &handle, &expanded, handlers, p);
     let footer = footer.map(|footer| {
         div()
             .px(px(PAGE_PAD))
@@ -1283,24 +1536,36 @@ pub fn scroll_page(
         .flex()
         .flex_col()
         .child(
+            // The viewport's host: relative so the overlay scrollbar anchors
+            // to the visible area rather than to the footer too.
             div()
-                .id(key)
+                .relative()
                 .flex_1()
                 .min_h(px(0.))
-                .overflow_y_scroll()
+                .flex()
+                .flex_col()
                 .child(
                     div()
-                        // Absolute, not 100%: see the type comment.
-                        .w(px(PANEL_W))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .pt(px(4.))
-                        .pb(px(PAGE_PAD))
-                        .px(px(PAGE_PAD))
-                        .children(children),
-                ),
+                        .id(key)
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .track_scroll(&handle)
+                        .child(
+                            div()
+                                // Absolute, not 100%: see the type comment.
+                                .w(px(PANEL_W))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .pt(px(4.))
+                                .pb(px(PAGE_PAD))
+                                .px(px(PAGE_PAD))
+                                .children(children),
+                        ),
+                )
+                .child(bar),
         )
         .children(footer)
         .into_any_element()
