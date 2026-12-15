@@ -5,9 +5,12 @@
 //! * [`ts_demux`] parses RTP + MPEG-2 Transport Streams (`PAT`/`PMT`/`PES`)
 //!   into Annex-B H.264 / HEVC video and WFD audio access units;
 //! * [`wfd_rtsp`] runs the Wi-Fi Display 1.0 (`MiPlay` WFD) RTSP/1.0 client over TCP
-//!   (with TCP interleaved or UDP RTP transport).
+//!   (with TCP interleaved or UDP RTP transport);
+//! * [`input`] maps a host window's pointer events onto phone coordinates and
+//!   Android keys, shared by every client UI.
 
 pub mod audio;
+pub mod input;
 pub mod ts_demux;
 pub mod wfd_rtsp;
 pub mod wire;
