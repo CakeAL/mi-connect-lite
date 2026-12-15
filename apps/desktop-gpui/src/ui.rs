@@ -1277,6 +1277,8 @@ pub struct PeerCardInfo<'a> {
     pub same_account: bool,
     /// Whether clicking would send (files staged, nothing in flight).
     pub enabled: bool,
+    /// Starts mirroring this phone in its own window, when offered.
+    pub on_mirror: Option<ClickHandler>,
 }
 
 /// Win11 `Card` metrics (`Card.xaml`): the 4px `ControlCornerRadius` and the
@@ -1287,9 +1289,11 @@ pub const CARD_RADIUS: f32 = 4.0;
 ///
 /// A Win11 `Card` with Microsoft's phone icon, the advertised model name in
 /// `BodyStrong`, the address in `Caption`, and an `InfoBadge` for
-/// same-account peers. Once files are staged the card shows a `发送` affordance,
-/// highlights under the pointer and the whole card is the click target; with
-/// nothing staged it is inert — no pointer cursor, no hover tint.
+/// same-account peers. A `投屏` link on the right opens the phone's screen in
+/// its own window (its click stops propagation, so it never also sends). Once
+/// files are staged the card shows a `发送` affordance, highlights under the
+/// pointer and the whole card is the click target; with nothing staged it is
+/// inert — no pointer cursor, no hover tint.
 pub fn peer_card(
     info: PeerCardInfo<'_>,
     p: &Palette,
@@ -1302,6 +1306,7 @@ pub fn peer_card(
         addr,
         same_account,
         enabled,
+        on_mirror,
     } = info;
     let mut title = div().flex().flex_row().items_center().gap(px(8.)).child(
         text(BODY_STRONG)
@@ -1348,6 +1353,9 @@ pub fn peer_card(
         .border_1()
         .border_color(argb(p.card_stroke))
         .on_hover(hover.1);
+    if let Some(on_mirror) = on_mirror {
+        content = content.child(ui_mirror_link(did, p, on_mirror));
+    }
     if enabled {
         card = card.cursor_pointer().child(hover_fill(
             &format!("peer-{did}"),
@@ -1367,6 +1375,18 @@ pub fn peer_card(
         );
     }
     card.on_click(on_click).child(content).into_any_element()
+}
+
+/// The `投屏` link on a device card: a `HyperlinkButton` with the cast glyph.
+fn ui_mirror_link(did: &str, p: &Palette, on_click: ClickHandler) -> gpui::AnyElement {
+    hyperlink_button(
+        SharedString::from(format!("mirror-{did}")),
+        Some(Icon::Cast),
+        "投屏",
+        true,
+        p,
+        on_click,
+    )
 }
 
 /// A Fluent empty state, the way Win11 Settings presents "nothing here yet":
@@ -2281,6 +2301,8 @@ pub enum Icon {
     History,
     /// A warning triangle.
     Warning,
+    /// A screen casting to a display, for mirroring the phone.
+    Cast,
 }
 
 impl Icon {
@@ -2306,6 +2328,7 @@ impl Icon {
             (Self::FolderOpen, _) => "icons/folder-open-regular.svg",
             (Self::History, _) => "icons/history-regular.svg",
             (Self::Warning, _) => "icons/warning-regular.svg",
+            (Self::Cast, _) => "icons/cast-regular.svg",
         }
     }
 }

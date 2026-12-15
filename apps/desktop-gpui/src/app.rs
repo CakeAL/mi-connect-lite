@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, ease_out_quint, px,
+    Animation, AnimationExt, AppContext, Context, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, Styled, Window, div, ease_out_quint, px,
 };
 
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
@@ -368,6 +368,8 @@ pub struct RootView {
     /// Set by the screenshot mode: a staged demo scene is on screen and the
     /// panel reports itself online regardless of the (disabled) receiver.
     demo: bool,
+    /// Open mirror windows by peer DID, so a second 投屏 raises the window.
+    mirror_windows: Vec<(String, gpui::WindowHandle<crate::mirror::view::MirrorView>)>,
     /// An in-flight scrollbar thumb drag: which page, where the pointer went
     /// down and the offset at that moment.
     scroll_drag: Option<ScrollDrag>,
@@ -446,6 +448,7 @@ impl RootView {
             close_epoch: 0,
             log_epoch: 0,
             demo: false,
+            mirror_windows: Vec::new(),
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll_drag: None,
             scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -555,6 +558,81 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    /// Opens the mirror window for a phone, or raises it when already open.
+    ///
+    /// The window owns the session: closing it tears the control channel down.
+    fn start_mirror(&mut self, peer: Peer, cx: &mut gpui::App) {
+        if let Some((_, handle)) = self.mirror_windows.iter().find(|(did, _)| *did == peer.did) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let Ok(ip) = peer.ip.parse::<std::net::IpAddr>() else {
+            self.log
+                .push(LogEntry::warn(format!("无法投屏到 {}：地址无效", peer.ip)));
+            return;
+        };
+        let (identity, identity_bundle) = self.service.mirror_identity();
+        let session = crate::mirror::MirrorSession::start(
+            mc_daemon::native_mirror::MirrorOptions {
+                identity,
+                name: self.settings.device_name.clone(),
+                peer: std::net::SocketAddr::new(ip, peer.port),
+                identity_bundle,
+                width: 1080,
+                height: 2400,
+                duration: None,
+                trust_rsa_pub_pkcs1: None,
+                touch_id_available: false,
+            },
+            gpui::size(420, 880),
+        );
+        let title = format!("投屏 · {}", peer.name);
+        let bounds = cx.primary_display().map_or_else(
+            || {
+                gpui::Bounds::new(
+                    gpui::point(px(200.), px(200.)),
+                    gpui::size(px(420.), px(880.)),
+                )
+            },
+            |display| {
+                let display = display.bounds();
+                gpui::Bounds::new(
+                    gpui::point(
+                        display.origin.x + (display.size.width - px(420.)) / 2.,
+                        display.origin.y + (display.size.height - px(880.)) / 2.,
+                    ),
+                    gpui::size(px(420.), px(880.)),
+                )
+            },
+        );
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(280.), px(480.))),
+                is_resizable: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_window, cx| cx.new(|cx| crate::mirror::view::MirrorView::with_session(session, cx)),
+        );
+        match opened {
+            Ok(handle) => {
+                self.mirror_windows.push((peer.did.clone(), handle));
+                self.log
+                    .push(LogEntry::info(format!("正在连接 {} 投屏…", peer.name)));
+            }
+            Err(error) => {
+                self.log
+                    .push(LogEntry::error(format!("无法打开投屏窗口：{error}")));
+            }
+        }
     }
 
     /// Starts the receiver with the current settings, logging the outcome.
@@ -1275,6 +1353,10 @@ impl RootView {
                     let send = cx.listener(move |this, _, _window, cx| {
                         this.send_to(target.clone(), cx);
                     });
+                    let mirror_peer = peer.clone();
+                    let on_mirror = cx.listener(move |this, _, _window, cx| {
+                        this.start_mirror(mirror_peer.clone(), cx);
+                    });
                     ui::peer_card(
                         ui::PeerCardInfo {
                             did: &peer.did,
@@ -1282,6 +1364,7 @@ impl RootView {
                             addr: &format!("{}:{}", peer.ip, peer.port),
                             same_account: peer.same_account,
                             enabled: has_files && !busy,
+                            on_mirror: Some(Box::new(on_mirror) as ui::ClickHandler),
                         },
                         p,
                         (
@@ -2579,6 +2662,16 @@ impl RootView {
     }
 }
 
+/// Serialises every headless test in the binary: gpui's test platform, the
+/// tray request flags and the environment are process-wide, so two panels at
+/// once once had one test's show request consumed by another's poller.
+#[cfg(all(test, feature = "headless-tests"))]
+pub(crate) fn headless_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Headless layout tests: the real `RootView`, drawn through gpui's test
 /// platform with no window ever shown.
 ///
@@ -2604,9 +2697,7 @@ mod headless {
     }
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        super::headless_serial()
     }
 
     impl Panel {
@@ -3599,6 +3690,20 @@ mod headless {
         });
         let first = panel.bounds("peer-28DD5FF0");
         let second = panel.bounds("peer-11AA22BB");
+        // Every card offers 投屏 inside its right half (never clicked here:
+        // that would open a real session to the phone's address).
+        for did in ["28DD5FF0", "11AA22BB"] {
+            let link = panel.bounds(Box::leak(format!("mirror-{did}").into_boxed_str()));
+            let card = panel.bounds(Box::leak(format!("peer-{did}").into_boxed_str()));
+            assert!(
+                top(link) >= top(card)
+                    && bottom(link) <= bottom(card)
+                    && close(height(link), 28.0)
+                    && left(link) > left(card) + CONTENT_W / 2.0
+                    && right(link) <= right(card) - 12.0,
+                "{link:?} in {card:?}"
+            );
+        }
         for card in [first, second] {
             assert!(
                 close(width(card), CONTENT_W) && height(card) >= 56.0,

@@ -148,6 +148,28 @@ impl Service {
         self.running
     }
 
+    /// Identity for an outbound session to a phone (mirroring): the enrolled
+    /// short DID and certificate bundle when signed in, otherwise the fixed
+    /// stranger id the receiver also falls back to.
+    #[must_use]
+    pub fn mirror_identity(
+        &self,
+    ) -> (
+        DidShort,
+        Option<mc_identity::cloud_cert::IdentityCertBundle>,
+    ) {
+        let bundle = mc_identity::cloud_cert::IdentityCertBundle::load(
+            &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
+        )
+        .ok();
+        let identity = bundle
+            .as_ref()
+            .and_then(|b| DidShort::parse(&b.did_short).ok())
+            .or_else(|| DidShort::parse(DEVICE_ID).ok())
+            .expect("DEVICE_ID is a valid literal");
+        (identity, bundle)
+    }
+
     /// Starts the receiver on a worker thread.
     pub fn start(
         &mut self,

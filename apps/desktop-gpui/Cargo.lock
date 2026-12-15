@@ -3548,6 +3548,7 @@ dependencies = [
  "mc-core",
  "mc-daemon",
  "mc-identity",
+ "mc-mirror",
  "mc-proto",
  "qrcode",
  "rfd",
