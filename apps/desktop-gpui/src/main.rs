@@ -123,10 +123,10 @@ static PANEL_HANDLE: std::sync::OnceLock<gpui::WindowHandle<app::RootView>> =
     std::sync::OnceLock::new();
 
 fn main() {
-    // Second instance: raise the existing panel and leave.
+    // Second instance: raise the existing panel and leave. Routed through the
+    // tray's request so the panel is positioned for the click and animates open.
     if SingleInstance::acquire().is_none() {
-        tray::hide_panel();
-        tray::show_panel_via_existing();
+        tray::show_panel();
         return;
     }
 
@@ -163,11 +163,16 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.on_window_should_close(cx, |_window, _cx| {
+                    window.on_window_should_close(cx, |_window, cx| {
                         if tray::quit_requested() || QUITTING.load(Ordering::SeqCst) {
                             return true;
                         }
-                        tray::hide_panel();
+                        // ✕ plays the close animation and hides when it ends.
+                        if let Some(panel) = PANEL_HANDLE.get() {
+                            let _ = panel.update(cx, |view, _window, cx| view.request_close(cx));
+                        } else {
+                            tray::hide_panel();
+                        }
                         false
                     });
                     cx.new(|cx| RootView::new(window, cx))

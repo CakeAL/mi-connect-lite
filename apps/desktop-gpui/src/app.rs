@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Timer, Window, div, ease_out_quint, px,
+    SharedString, Styled, Window, div, ease_out_quint, px,
 };
 
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
@@ -21,6 +21,15 @@ use crate::ui::{self, argb, opaque};
 
 /// GitHub repository shown in the About card.
 const REPO_URL: &str = "https://github.com/CakeAL/mi-connect-lite";
+
+/// How often the view folds worker and tray events.
+const POLL_INTERVAL: Duration = Duration::from_millis(60);
+/// The Win11 flyout motion: fade in while rising 12px from the tray.
+const OPEN_ANIMATION: Duration = Duration::from_millis(200);
+const OPEN_SLIDE: f32 = 12.0;
+/// Dismissal is quicker and travels less.
+const CLOSE_ANIMATION: Duration = Duration::from_millis(130);
+const CLOSE_SLIDE: f32 = 8.0;
 
 /// Which tab of the main window is showing.
 ///
@@ -136,6 +145,15 @@ impl Banner {
         self.expires
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
+}
+
+/// The panel's visibility as the render saw it; see [`RootView::animate_reveal`].
+#[derive(Debug, Clone, Copy)]
+struct RevealState {
+    revealed: bool,
+    closing: bool,
+    reveal_epoch: usize,
+    close_epoch: usize,
 }
 
 /// Lock-screen notification subscription state, mirrored from the receiver.
@@ -266,8 +284,17 @@ pub struct RootView {
     log_open: bool,
     /// Set while the pointer is over the close button (drives the white glyph).
     close_hovered: bool,
-    /// Bumped every time the panel is revealed, so the fade-in replays.
+    /// Bumped every time the panel is revealed, so the open animation replays.
     reveal_epoch: usize,
+    /// Whether the panel has been revealed since it was last hidden. While
+    /// false the root renders fully transparent, so the frame Windows shows
+    /// on the next `SW_SHOW` is blank and the open animation starts from
+    /// nothing instead of flashing stale content.
+    revealed: bool,
+    /// While the close animation is playing; the window is hidden when it ends.
+    closing: bool,
+    /// Bumped every time a close starts, so the close animation restarts.
+    close_epoch: usize,
     /// The InfoBar under the tabs, when there is something to say.
     banner: Option<Banner>,
     /// Notification subscription state reported by the receiver.
@@ -336,6 +363,9 @@ impl RootView {
             log_open: false,
             banner: None,
             notification_sync: NotificationSync::default(),
+            revealed: false,
+            closing: false,
+            close_epoch: 0,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -355,10 +385,16 @@ impl RootView {
     }
 
     /// Background poll loop that folds worker events into the view.
+    ///
+    /// 60ms rather than 150ms: the tray's show/hide requests are picked up
+    /// here, and the open/close animations should start on the click, not a
+    /// sixth of a second later. The tick only swaps two atomics and drains a
+    /// usually-empty event queue. The timer is the executor's, not smol's, so
+    /// a test clock can advance it.
     fn spawn_poller(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(150)).await;
+                cx.background_executor().timer(POLL_INTERVAL).await;
                 let _ = this.update(cx, |view, cx| {
                     let mut changed = view.poll();
                     if crate::tray::take_show_request() {
@@ -367,14 +403,55 @@ impl RootView {
                         // creation position and then jumps (a visible flicker).
                         crate::tray::position_panel_near(crate::tray::take_click_point());
                         crate::tray::show_panel_via_existing();
-                        view.reveal_epoch = view.reveal_epoch.wrapping_add(1);
+                        view.reveal();
                         changed = true;
+                    }
+                    if crate::tray::take_hide_request() {
+                        view.request_close(cx);
                     }
                     if changed {
                         cx.notify();
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Marks the panel as shown: the next frame starts the open animation.
+    fn reveal(&mut self) {
+        self.revealed = true;
+        self.closing = false;
+        self.reveal_epoch = self.reveal_epoch.wrapping_add(1);
+    }
+
+    /// Dismisses the panel with the close animation, then hides the window.
+    ///
+    /// A close already in flight is left alone, and a reveal that lands while
+    /// the animation plays wins: the pending hide then does nothing.
+    pub fn request_close(&mut self, cx: &mut Context<Self>) {
+        if self.closing || !self.revealed {
+            return;
+        }
+        if !crate::tray::animations_enabled() {
+            crate::tray::hide_panel();
+            self.revealed = false;
+            cx.notify();
+            return;
+        }
+        self.closing = true;
+        self.close_epoch = self.close_epoch.wrapping_add(1);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLOSE_ANIMATION).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.closing {
+                    crate::tray::hide_panel();
+                    view.closing = false;
+                    view.revealed = false;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -851,7 +928,8 @@ impl RootView {
             "扫描本窗口的二维码",
             "手机点「确认登录」",
         ];
-        div()
+        let reveal = self.reveal_state();
+        let root = div()
             .debug_selector(|| "login-root".into())
             .size_full()
             .bg(argb(p.bg))
@@ -921,8 +999,9 @@ impl RootView {
                         p,
                         cancel,
                     )),
-            )
-            .into_any_element()
+            );
+        // The login page replaces the panel, so it fades with the window too.
+        Self::animate_reveal(root, reveal)
     }
 
     /// The header card shared by every tab: brand, status, DID and start/stop.
@@ -1153,6 +1232,7 @@ impl RootView {
                 ),
                 transfer_list,
             ],
+            None,
         )
     }
 
@@ -1292,31 +1372,29 @@ impl RootView {
             .w_full()
             .bg(argb(p.divider))
             .into_any_element();
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(ui::PAGE_PAD))
-            .child(ui::section_header("跨设备剪贴板", []))
-            .child(ui::card(
-                "card-clipboard",
-                p,
-                [
-                    ui::switch_row(
-                        "clip-row",
-                        "与同账号设备双向同步剪贴板",
-                        "复制的内容会同步到已登录同一小米账号的手机，手机复制的内容也会回到本机",
-                        self.settings.clipboard,
-                        p,
-                        on_toggle,
-                    ),
-                    divider,
-                    note,
-                ],
-            ))
-            .into_any_element()
+        ui::scroll_page(
+            "clipboard-scroll",
+            [
+                ui::section_header("跨设备剪贴板", []),
+                ui::card(
+                    "card-clipboard",
+                    p,
+                    [
+                        ui::switch_row(
+                            "clip-row",
+                            "与同账号设备双向同步剪贴板",
+                            "复制的内容会同步到已登录同一小米账号的手机，手机复制的内容也会回到本机",
+                            self.settings.clipboard,
+                            p,
+                            on_toggle,
+                        ),
+                        divider,
+                        note,
+                    ],
+                ),
+            ],
+            None,
+        )
     }
 
     /// Tab: 账号 — signed in: identity + sign out; signed out: start login.
@@ -1419,18 +1497,12 @@ impl RootView {
                 ],
             ),
         };
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(ui::PAGE_PAD))
-            .child(ui::section_header("小米账号", []))
-            .child(body)
-            .child(div().flex_1())
-            .child(footer)
-            .into_any_element()
+        // The sign-out / login button stays pinned under the scrolling part.
+        ui::scroll_page(
+            "account-scroll",
+            [ui::section_header("小米账号", []), body],
+            Some(footer.into_any_element()),
+        )
     }
 
     /// Tab: 设置 — advertised name, inbox directory, behaviour switches and
@@ -1656,6 +1728,7 @@ impl RootView {
                         .into_any_element()],
                 ),
             ],
+            None,
         )
     }
 
@@ -1778,7 +1851,8 @@ impl Render for RootView {
                 ))
         });
 
-        div()
+        let reveal = self.reveal_state();
+        let root = div()
             .size_full()
             .flex()
             .flex_col()
@@ -1813,8 +1887,53 @@ impl Render for RootView {
                 p,
                 toggle_log,
                 quit,
-            ))
-            .into_any_element()
+            ));
+        Self::animate_reveal(root, reveal)
+    }
+}
+
+impl RootView {
+    /// The panel's open/close state as the render saw it.
+    fn reveal_state(&self) -> RevealState {
+        RevealState {
+            revealed: self.revealed,
+            closing: self.closing,
+            reveal_epoch: self.reveal_epoch,
+            close_epoch: self.close_epoch,
+        }
+    }
+
+    /// Wraps the panel's root in the Win11 flyout motion.
+    ///
+    /// Hidden: fully transparent, so the frame Windows presents on the next
+    /// `SW_SHOW` is blank rather than stale content. Opening: fades in while
+    /// rising `OPEN_SLIDE`px from the tray over `OPEN_ANIMATION`. Closing:
+    /// fades out while sinking over `CLOSE_ANIMATION`, after which
+    /// `request_close` hides the window. Steady state is the finished open
+    /// animation — progress 1 means no offset and full opacity.
+    ///
+    /// The fade is real: the DirectX swap chain is composed with premultiplied
+    /// alpha, so an unpainted or transparent root shows the desktop through.
+    fn animate_reveal(root: gpui::Div, reveal: RevealState) -> gpui::AnyElement {
+        let root = root.relative();
+        if !reveal.revealed {
+            return root.opacity(0.0).into_any_element();
+        }
+        if reveal.closing {
+            return root
+                .with_animation(
+                    ("panel-close", reveal.close_epoch),
+                    Animation::new(CLOSE_ANIMATION).with_easing(gpui::ease_in_out),
+                    move |el, delta| el.opacity(1.0 - delta).top(px(delta * CLOSE_SLIDE)),
+                )
+                .into_any_element();
+        }
+        root.with_animation(
+            ("panel-open", reveal.reveal_epoch),
+            Animation::new(OPEN_ANIMATION).with_easing(ease_out_quint()),
+            move |el, delta| el.opacity(delta).top(px((1.0 - delta) * OPEN_SLIDE)),
+        )
+        .into_any_element()
     }
 }
 
@@ -1835,11 +1954,23 @@ mod headless {
     struct Panel {
         view: Entity<RootView>,
         cx: &'static mut VisualTestContext,
+        /// Held for the panel's life: the tray request flags, the service
+        /// seam and the environment are process-wide, so panels must not
+        /// overlap (one test's show request was once consumed by another
+        /// test's poller, which then played the open animation mid-assertion).
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     impl Panel {
         /// Opens the panel at its design size in the given theme, receiver off.
         fn new(appearance: gpui::WindowAppearance) -> Self {
+            let _serial = serial();
             SERVICE_ENABLED.store(false, Ordering::SeqCst);
             // Toggles persist their state; keep that away from the user's real
             // settings.json for the whole test process.
@@ -1866,6 +1997,7 @@ mod headless {
             let mut panel = Self {
                 view,
                 cx: VisualTestContext::from_window(handle, &cx).into_mut(),
+                _serial,
             };
             // The test window opens at the test display's size; shrink it to the
             // panel's design size so the frame is laid out like the real one.
@@ -2115,9 +2247,24 @@ mod headless {
         assert!(panel.find("card-service").is_some());
         assert_indicator_on_strip(&mut panel, 3);
         panel.open_tab(Tab::Clipboard);
-        assert!(panel.find("card-clipboard").is_some());
+        let card = panel.bounds("card-clipboard");
+        assert!(
+            close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+            "clipboard card {card:?}"
+        );
         panel.open_tab(Tab::Account);
-        assert!(panel.find("card-account").is_some());
+        let card = panel.bounds("card-account");
+        assert!(
+            close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+            "account card {card:?}"
+        );
+        // The login button is pinned under the scrolling part, above the
+        // status bar, not floating after the card.
+        let login = panel.bounds("login");
+        assert!(
+            close(bottom(login), STATUS_TOP - ui::PAGE_PAD) && close(height(login), 32.0),
+            "{login:?}"
+        );
         panel.open_tab(Tab::Share);
         assert!(panel.find("send-box").is_some());
         assert_indicator_on_strip(&mut panel, 0);
@@ -2268,6 +2415,63 @@ mod headless {
         assert!(close(height(last), 28.0), "{last:?}");
     }
 
+    /// The open/close motion is time-based and painted, so the harness can
+    /// only pin its state machine: a tray show request reveals the panel on
+    /// the next poll tick, a close request plays the close animation and
+    /// hides when it ends, and a reveal that lands mid-close wins.
+    #[test]
+    fn tray_show_and_hide_requests_drive_the_reveal_state() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert!(panel.read(|view| !view.revealed && !view.closing));
+        // The login page and the panel both render blank while hidden.
+        assert_fixed_frame(&mut panel);
+
+        // Let the poller reach its first sleep before moving the test clock.
+        panel.cx.run_until_parked();
+        crate::tray::show_panel();
+        panel.cx.executor().advance_clock(POLL_INTERVAL);
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(
+            panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 1),
+            "a tray show request reveals the panel on the next poll tick"
+        );
+
+        if !crate::tray::animations_enabled() {
+            return; // the user turned Windows animations off: no close state
+        }
+        panel.with(|view, cx| view.request_close(cx));
+        assert!(panel.read(|view| view.closing && view.revealed));
+
+        // A tray click during the fade re-opens instead of hiding.
+        crate::tray::show_panel();
+        panel.cx.executor().advance_clock(POLL_INTERVAL);
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 2));
+        panel
+            .cx
+            .executor()
+            .advance_clock(CLOSE_ANIMATION + Duration::from_millis(50));
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(
+            panel.read(|view| view.revealed && !view.closing),
+            "the pending hide from the cancelled close must not fire"
+        );
+
+        panel.with(|view, cx| view.request_close(cx));
+        assert!(panel.read(|view| view.closing));
+        panel
+            .cx
+            .executor()
+            .advance_clock(CLOSE_ANIMATION + Duration::from_millis(50));
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(panel.read(|view| !view.revealed && !view.closing));
+        assert_fixed_frame(&mut panel);
+    }
+
     #[test]
     fn start_stop_button_is_live_without_a_receiver() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
@@ -2353,6 +2557,12 @@ mod headless {
     #[test]
     fn settings_cards_hold_switches_at_their_right_edge() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        // Short texts on purpose: a card that only *shrinks to* its content
+        // looks full width when the default strings happen to be long enough.
+        panel.with(|view, _| {
+            view.settings.device_name = "X".to_owned();
+            view.settings.inbox_dir = Some("C:\\a".to_owned());
+        });
         panel.open_tab(Tab::Settings);
         for key in ["card-name", "card-inbox", "card-service", "card-about"] {
             let card = panel.bounds(key);

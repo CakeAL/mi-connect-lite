@@ -1228,35 +1228,58 @@ pub fn spinner(size: f32, colour: u32) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// A scrolling page body. The outer div is the viewport; everything inside
-/// lives in one column that never shrinks.
+/// A page body: a scrolling column of `children` above an optional
+/// `footer` that stays pinned to the bottom of the page.
 ///
-/// The inner column is the point: a flex child of a scroll container is
-/// compressed to fit the viewport otherwise, so once the content grew taller
-/// than the page — several devices, a long transfer history — every row was
-/// squashed instead of the page scrolling.
+/// Two layout facts are baked in here. The column never shrinks: a flex child
+/// of a scroll container is compressed to fit the viewport otherwise, so once
+/// the content grew taller than the page every row was squashed instead of the
+/// page scrolling. And the column has an *absolute* width: Taffy resolves a
+/// percentage width against a flex container that is merely stretched, or
+/// itself sized by a percentage, as `auto` — so every `w_full` card inside
+/// shrink-wrapped its content (the settings cards came out 157px wide) until
+/// the column was given a width in pixels. The panel is a fixed-size window,
+/// so the column can simply be as wide as the panel.
 pub fn scroll_page(
     key: &'static str,
     children: impl IntoIterator<Item = gpui::AnyElement>,
+    footer: Option<gpui::AnyElement>,
 ) -> gpui::AnyElement {
+    let footer = footer.map(|footer| {
+        div()
+            .px(px(PAGE_PAD))
+            .pt(px(4.))
+            .pb(px(PAGE_PAD))
+            .child(footer)
+            .into_any_element()
+    });
     div()
-        .id(key)
         .debug_selector(move || key.into())
         .flex_1()
         .min_h(px(0.))
-        .overflow_y_scroll()
+        .flex()
+        .flex_col()
         .child(
             div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .pt(px(4.))
-                .pb(px(PAGE_PAD))
-                .px(px(PAGE_PAD))
-                .children(children),
+                .id(key)
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        // Absolute, not 100%: see the type comment.
+                        .w(px(PANEL_W))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .pt(px(4.))
+                        .pb(px(PAGE_PAD))
+                        .px(px(PAGE_PAD))
+                        .children(children),
+                ),
         )
+        .children(footer)
         .into_any_element()
 }
 

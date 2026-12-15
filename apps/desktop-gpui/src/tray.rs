@@ -18,11 +18,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, GetWindowRect,
     GetWindowThreadProcessId, HICON, IMAGE_ICON, IsWindowVisible, LR_LOADFROMFILE, LoadImageW,
-    MENU_ITEM_FLAGS, PostMessageW, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS,
-    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+    MENU_ITEM_FLAGS, PostMessageW, PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -162,8 +162,9 @@ unsafe extern "system" fn tray_wndproc(
 /// Requests the gpui main loop to reveal the panel.
 ///
 /// The poll loop positions the window first and only then shows it, so the
-/// panel never paints a frame at its creation position before moving.
-fn show_panel() {
+/// panel never paints a frame at its creation position before moving, and
+/// the view plays its open animation on that first visible frame.
+pub(crate) fn show_panel() {
     SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -173,6 +174,37 @@ pub fn take_show_request() -> bool {
 }
 
 static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Requests the gpui main loop to dismiss the panel with its close
+/// animation. The tray thread cannot hide the window directly: the fade has
+/// to be rendered first, and only then is the Win32 window hidden.
+pub(crate) fn request_hide() {
+    HIDE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Consumes a pending hide request (polled from the gpui main loop).
+pub fn take_hide_request() -> bool {
+    HIDE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+static HIDE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Windows has visual animations enabled (Settings → Accessibility →
+/// Visual effects). Off means the user asked for no motion, so the panel
+/// shows and hides instantly instead.
+#[must_use]
+pub fn animations_enabled() -> bool {
+    let mut enabled = BOOL(0);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && enabled.as_bool()
+}
 
 /// Screen coordinates of the last tray click (the tray icon position).
 static CLICK_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -277,8 +309,9 @@ fn toggle_panel() {
     };
     unsafe {
         if IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            eprintln!("[tray] toggle: hidden");
+            // Not hidden here: the view fades out first, then hides itself.
+            request_hide();
+            eprintln!("[tray] toggle: hide requested");
         } else {
             eprintln!("[tray] toggle: requesting show");
             show_panel();
