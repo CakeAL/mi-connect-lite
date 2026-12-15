@@ -109,6 +109,13 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   系统 `Windows`、名称 = 壳里的「本机广播名称」（空则 `COMPUTERNAME` → `MiConnectLite`）；
   CLI `--name` / FFI 缺省名同样不再用 `MacBook (mcl)`。macOS 的协议取值保持不变。
   见 `mc_proto::platform` 与 `mc_daemon::platform`
+- **✕ 关闭**：标题栏关闭按钮走 Win32 非客户区命中（`WindowControlArea::Close` → `WM_CLOSE`），
+  gpui 的 `on_window_should_close` 回调里窗口仍在更新栈上，重入 `WindowHandle::update` 会
+  报 "window not found"（导致点 ✕ 无反应）；现在回调里用 `App::defer` 延到本次更新结束再
+  调 `request_close`，并给按钮加了客户端 `on_click` 兜底；`request_close` 在视图已自认隐藏时
+  也会直接 `hide_panel()`，避免窗口「可见却关不掉」
+- **开场动画只有一层**：进程第一帧的页面淡入与窗口弹出动效同时起播会让内容看起来「慢半拍
+  飞出来」；`tab_epoch == 0` 的首帧页面直接静态绘制，只有窗口本身淡入上滑，切页仍淡入
 - **日志浮层**：日志不再是一条挤占页面的抽屉，而是状态栏上方居中的 Win11 flyout 卡片（宽
   面板 − 24px、8px 圆角、细微描边、环境 + 键两层阴影、160ms 淡入上浮）；页面高度不变，
   点卡片外任意处关闭（点状态栏「日志」仍是开关，不重复触发）

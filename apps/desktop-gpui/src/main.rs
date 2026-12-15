@@ -168,8 +168,22 @@ fn main() {
                             return true;
                         }
                         // ✕ plays the close animation and hides when it ends.
+                        // This callback runs with the window itself on the
+                        // update stack, so re-entering it through
+                        // `WindowHandle::update` fails ("window not found") and
+                        // the panel would stay open — the close button read as
+                        // dead. Defer to the end of the effect cycle, once the
+                        // window is back in the app.
                         if let Some(panel) = PANEL_HANDLE.get() {
-                            let _ = panel.update(cx, |view, _window, cx| view.request_close(cx));
+                            cx.defer(move |cx| {
+                                let started = panel
+                                    .update(cx, |view, _window, cx| view.request_close(cx))
+                                    .is_ok();
+                                if !started {
+                                    // Nothing else would hide the window then.
+                                    tray::hide_panel();
+                                }
+                            });
                         } else {
                             tray::hide_panel();
                         }

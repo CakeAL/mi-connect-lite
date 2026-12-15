@@ -496,7 +496,13 @@ impl RootView {
     /// A close already in flight is left alone, and a reveal that lands while
     /// the animation plays wins: the pending hide then does nothing.
     pub fn request_close(&mut self, cx: &mut Context<Self>) {
-        if self.closing || !self.revealed {
+        if self.closing {
+            return;
+        }
+        if !self.revealed {
+            // The view already believes it is hidden; make sure Win32 agrees
+            // so the panel can never be left visible with no way to dismiss.
+            crate::tray::hide_panel();
             return;
         }
         if !crate::tray::animations_enabled() {
@@ -950,7 +956,15 @@ impl RootView {
                 cx.notify();
             }
         });
-        ui::titlebar(&status, running, p, self.close_hovered, on_close_hover)
+        let on_close = cx.listener(|this, _, _window, cx| this.request_close(cx));
+        ui::titlebar(
+            &status,
+            running,
+            p,
+            self.close_hovered,
+            on_close_hover,
+            on_close,
+        )
     }
 
     /// Renders the QR waiting screen.
@@ -2323,7 +2337,7 @@ impl Render for RootView {
 
         // A short fade on tab change: Fluent pages cross-fade rather than
         // snapping. The epoch in the animation id restarts it per switch.
-        let content = div()
+        let page = div()
             .debug_selector({
                 let tab = self.tab;
                 // Keyed by tab so a test can tell "this page was drawn" from a
@@ -2339,12 +2353,21 @@ impl Render for RootView {
                 Tab::Clipboard => self.render_clipboard(p, cx),
                 Tab::Account => self.render_account(p, cx),
                 Tab::Settings => self.render_settings(p, cx),
-            })
-            .with_animation(
+            });
+        // The page cross-fades on a tab switch. The very first frame of the
+        // process is the window's own flyout motion, though; a page fade on
+        // top of it made the content appear to fly in separately from the
+        // frame, so epoch 0 paints the page statically.
+        let content: gpui::AnyElement = if self.tab_epoch == 0 {
+            page.into_any_element()
+        } else {
+            page.with_animation(
                 ("page", self.tab_epoch),
                 Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
                 |el, delta| el.opacity(delta),
-            );
+            )
+            .into_any_element()
+        };
 
         let banner = self.banner.as_ref().map(|banner| {
             div()
@@ -3095,6 +3118,37 @@ mod headless {
         panel.cx.executor().advance_clock(Duration::from_millis(ms));
         panel.cx.run_until_parked();
         panel.draw();
+    }
+
+    /// The caption ✕ must dismiss the panel. Its client-click path goes
+    /// straight to `request_close` (the OS `WM_CLOSE` path is deferred in
+    /// main.rs, because inside that callback the window is still on the update
+    /// stack and re-entering it through `WindowHandle::update` fails — which is
+    /// how the close button ended up dead), plays the close animation and
+    /// ends hidden.
+    #[test]
+    fn caption_close_click_dismisses_the_panel() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        // Open the way the tray does: a show request picked up by the poller.
+        panel.cx.run_until_parked();
+        crate::tray::show_panel();
+        panel.cx.executor().advance_clock(POLL_INTERVAL);
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(panel.read(|view| view.revealed && !view.closing));
+        settle(&mut panel);
+
+        panel.click("caption-close");
+        assert!(
+            panel.read(|view| view.closing || !view.revealed),
+            "the click starts the close (animation, or an immediate hide)"
+        );
+        advance(&mut panel, CLOSE_ANIMATION.as_millis() as u64 + 50);
+        assert!(
+            panel.read(|view| !view.revealed && !view.closing),
+            "the panel ends hidden"
+        );
+        assert_fixed_frame(&mut panel);
     }
 
     /// Win11 overlay scrollbar geometry: a 12px column at the right edge of
