@@ -280,6 +280,8 @@ pub const CAPTION_W: f32 = 46.0;
 pub const PANEL_W: f32 = 420.0;
 /// Panel design height in DIPs.
 pub const PANEL_H: f32 = 680.0;
+/// Height of the bottom status bar.
+pub const STATUS_BAR_H: f32 = 36.0;
 /// Horizontal padding of the page content, matching Win11 Settings (14px).
 pub const PAGE_PAD: f32 = 14.0;
 
@@ -1743,6 +1745,8 @@ pub type DropHandler = Box<dyn Fn(&gpui::ExternalPaths, &mut Window, &mut App) +
 pub struct SendBoxHandlers {
     /// The box was clicked: open the file picker.
     pub pick: ClickHandler,
+    /// Pointer entered or left the box.
+    pub hover: HoverHandler,
     /// Tracks whether the dragged files are over the box.
     pub drag_move: DragMoveHandler,
     /// Files were dropped on the box.
@@ -1753,18 +1757,20 @@ pub struct SendBoxHandlers {
 /// files on it.
 ///
 /// Rest is a 1px dashed `ControlStrongStroke` outline (Win11's drop-target
-/// convention) over `ControlAltFillColorSecondary`. While files are being
-/// dragged over it, `drag_over` fades in an accent tint and an accent dashed
-/// outline — the same dashed frame, turning blue — rather than snapping to a
-/// solid border. A plain pointer pass changes nothing.
+/// convention) over `ControlAltFillColorSecondary`. Hovering the box fades
+/// the same dashed frame to accent over 150ms and adds a faint accent tint —
+/// it never turns solid. While files are being dragged over it, a second
+/// layer fades in a stronger accent tint (the frame is already accent), so a
+/// drag reads as "more" than a hover.
 pub fn send_box(
     picked: &[String],
     busy: bool,
+    hover: &HoverFlag,
     drag_over: &HoverFlag,
     p: &Palette,
     handlers: SendBoxHandlers,
 ) -> gpui::AnyElement {
-    let accent_tint = (p.accent & 0x00FF_FFFF) | (0x14_u32 << 24);
+    let accent_tint = |alpha: u32| (p.accent & 0x00FF_FFFF) | (alpha << 24);
     let body: gpui::AnyElement = if busy {
         div()
             .flex()
@@ -1825,6 +1831,7 @@ pub fn send_box(
     };
     let SendBoxHandlers {
         pick,
+        hover: on_hover,
         drag_move,
         drop,
     } = handlers;
@@ -1840,15 +1847,24 @@ pub fn send_box(
         .border_dashed()
         .border_color(argb(p.control_strong_stroke))
         .cursor_pointer()
+        .on_hover(on_hover)
         .on_click(pick)
         .on_drag_move(drag_move)
         .on_drop(drop)
-        // The fade layer is absolutely placed: the shell has no padding and
-        // the content below carries it.
+        // The fade layers are absolutely placed: the shell has no padding and
+        // the content below carries it. Hover first, drag on top: both draw
+        // the accent dashed outline, the drag adds a stronger tint.
         .child(fade_layer(
-            "send-box",
+            "send-box-hover",
+            hover,
+            accent_tint(0x12),
+            Some(p.accent),
+            BTN_RADIUS,
+        ))
+        .child(fade_layer(
+            "send-box-drag",
             drag_over,
-            accent_tint,
+            accent_tint(0x29),
             Some(p.accent),
             BTN_RADIUS,
         ))
@@ -2120,7 +2136,7 @@ pub fn status_bar(
 ) -> gpui::AnyElement {
     div()
         .debug_selector(|| "status-bar".into())
-        .h(px(36.))
+        .h(px(STATUS_BAR_H))
         .flex_shrink_0()
         .flex()
         .flex_row()
