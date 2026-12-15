@@ -826,9 +826,13 @@ public struct PopoverRootView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
         }
-        .onAppear { appModel.refreshLoginItemStatus() }
+        .onAppear {
+            appModel.refreshLoginItemStatus()
+            appModel.syncTrustCapability()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             appModel.refreshLoginItemStatus()
+            appModel.syncTrustCapability()
         }
     }
 
