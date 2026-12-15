@@ -2826,8 +2826,23 @@ mod headless {
     fn hover_tints_align_with_their_surfaces() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         let send = panel.bounds("send-box");
-        assert_same_box(panel.bounds("fade-send-box-hover"), send, "send box hover");
-        assert_same_box(panel.bounds("fade-send-box-drag"), send, "send box drag");
+        // The send box shell has no border or padding, so its outline and
+        // both fade layers coincide with it exactly (they sat 1px inside while
+        // the shell carried the border, which read as a crooked double frame).
+        for layer in [
+            "send-box-outline",
+            "fade-send-box-hover",
+            "fade-send-box-drag",
+        ] {
+            let box_ = panel.bounds(layer);
+            assert!(
+                close(left(box_), left(send))
+                    && close(right(box_), right(send))
+                    && close(top(box_), top(send))
+                    && close(bottom(box_), bottom(send)),
+                "{layer} {box_:?} must coincide with the send box {send:?}"
+            );
+        }
         panel.with(|view, _| {
             view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
             view.picked = vec![std::path::PathBuf::from("C:/tmp/a.jpg")];

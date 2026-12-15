@@ -126,6 +126,11 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 - 发送框的悬停/拖拽反馈：始终是虚线框；鼠标悬停时 150ms 渐变为强调色虚线 + 极淡强调底色，
   Explorer 拖着文件经过时底色更浓（两个叠加的渐变层）；都不会突变实线。拖拽位置由
   `on_drag_move` 判定——gpui 在拖拽期间会刻意抑制 hover，靠 hover 猜是错的
+- 发送框外壳**不画边框也不留内边距**：绝对定位的覆盖层从内容盒原点起算，边框/内边距会让
+  虚线外框与两个渐变层各缩进 1px、错位成「歪的双层框」；静止虚线改为独立的 size_full 层，
+  三层与外壳像素级重合（`hover_tints_align_with_their_surfaces` 断言）
+- 渐变层的动画 id 必须按状态区分（显示 / 离开各一个）：共用一个 id 时再次悬停会沿用上一段
+  已播完的动画状态（delta=1），颜色直接跳变、不再渐变
 - 悬停/拖拽的渐变层必须放在**没有内边距**的外壳里，内边距放在内容 div 上：Taffy 把绝对
   定位子元素放在内容盒原点，层会被内边距顶偏并悬出边缘（曾表现为「阴影对歪」）；
   `hover_tints_align_with_the_surfaces` 测试钉死
