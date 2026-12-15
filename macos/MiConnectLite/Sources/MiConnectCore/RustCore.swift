@@ -561,6 +561,23 @@ public enum RustCore {
         ))
     }
 
+    static func loadRememberedPeersFile(path: String) throws -> [DiscoveredPeer] {
+        struct Request: Encodable {
+            let operation = "load_file"
+            let path: String
+        }
+        return try peerRequest(Request(path: path))
+    }
+
+    static func saveRememberedPeersFile(path: String, peers: [DiscoveredPeer]) throws {
+        struct Request: Encodable {
+            let operation = "save_file"
+            let path: String
+            let peers: [DiscoveredPeer]
+        }
+        let _: Bool = try peerRequest(Request(path: path, peers: peers))
+    }
+
     static func parseFC66(_ data: Data) -> BleLyraHint? {
         data.withUnsafeBytes { bytes in
             guard let result = mc_ble_parse_fc66(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)

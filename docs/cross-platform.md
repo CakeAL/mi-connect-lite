@@ -46,7 +46,7 @@ Windows 迁移时可按 `device_type=21`（`isOtherPc()`）上报：手机端会
 
 ## 迁移与验收
 
-1. **已迁移第一批设备发现规则。** `mc_ble::parse_fc66` 解析广播，`mc_core::peers` 统一历史设备去重、数量上限、在线列表合并、过期、排序和探测候选选择。Swift 经 `mc_ble_parse_fc66` 和 `mc_peer_request` 调用，仍负责扫描、调度网络探测、读写原有偏好和缓存文件。下一步统一持久化与探测执行。
+1. **已迁移第一批设备发现规则。** `mc_ble::parse_fc66` 解析广播，`mc_core::peers` 统一历史设备去重、数量上限、在线列表合并、过期、排序和探测候选选择。Swift 经 `mc_ble_parse_fc66` 和 `mc_peer_request` 调用，仍负责扫描、调度网络探测和 `UserDefaults` 旧偏好；`peers.json` 的读取、规范化、原子写入与损坏报错统一由 Rust 负责（`load_file` / `save_file`）。下一步统一探测执行。
 2. 隔离 Unix 控制套接字、目录和剪贴板实现，补充 Windows 编译检查。先验证纯 Rust crate，再验证服务与 C ABI。
 3. 迁移登录、剪贴板、文件任务和服务管理，覆盖手动断开、重连及取消。2026-12-16 已把剪贴板自动连接条件、失败退避、投屏互斥后的恢复时序迁入 `mc-core::clipboard`，Swift 只上报状态与时钟，不再保存退避秒数；剪贴板系统读写和手动断开状态仍待迁移。
 4. 迁移投屏、独立窗口、接力与音视频策略，分别验证状态机和真机音画。其中独立应用窗口的平板默认比例（3:2）、四档 16 像素对齐虚拟分辨率阶梯（省电标准 2× 2400px / 均衡平板 3× 3040px / 高清平板 3.6× 3840px（默认）/ 超紧凑 4× 4096px）已下沉至 `mc-core::mirror` 并通过 `mc_mirror_app_viewport_json`、`mc_mirror_open_window_with_config`、`mc_mirror_resize_window_with_density` 暴露，同方向调整统一走 `ProtoScreenAction::Resize`（`type=12`），Swift 侧仅负责偏好持久化与界面交互，不再保留重复视口计算。跨端文件拖拽的协议、状态机与协同发流也已在 Rust（`mc-mirror::wire`、`mc-proto::channel`、`mc-daemon`），平台侧只保留拖放交互、`NSFilePromiseProvider` 与窗口提示。

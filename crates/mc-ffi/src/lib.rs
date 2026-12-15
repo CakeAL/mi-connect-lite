@@ -18,7 +18,7 @@ use mc_daemon::config::Config;
 use mc_daemon::native_mirror::{MirrorController, MirrorInputCommand, MirrorOptions};
 use mc_daemon::native_send::{
     SendOptions, default_peer_cache_path, discover_peer, discover_peers, load_cached_peers,
-    probe_peer_hello, save_cached_peers, send_files,
+    probe_peer_hello, save_cached_peers, send_files, try_load_cached_peers, write_cached_peers,
 };
 use mc_daemon::receive_probe::{
     OfferMode, ReceiveOptions, ServiceCommand, notification_config_path, run_with_stop_and_commands,
@@ -371,17 +371,24 @@ enum PeerRequest {
         local_did: Option<String>,
         local_hash: Option<String>,
     },
+    LoadFile {
+        path: String,
+    },
+    SaveFile {
+        path: String,
+        peers: Vec<mc_core::peers::DiscoveredPeer>,
+    },
 }
 
 fn peer_request_value(input: &str) -> Result<Value, String> {
     use mc_core::peers::{plan_probes, remembered};
     let request: PeerRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
-    match request {
+    let value = match request {
         PeerRequest::Remembered {
             existing,
             fresh,
             limit,
-        } => serde_json::to_value(remembered(existing, fresh, limit)),
+        } => serde_json::to_value(remembered(existing, fresh, limit)).map_err(|e| e.to_string())?,
         PeerRequest::Refresh {
             mut snapshot,
             discovered,
@@ -389,7 +396,7 @@ fn peer_request_value(input: &str) -> Result<Value, String> {
             ttl,
         } => {
             snapshot.refresh(discovered, now, ttl);
-            serde_json::to_value(snapshot)
+            serde_json::to_value(snapshot).map_err(|e| e.to_string())?
         }
         PeerRequest::Plan {
             mdns,
@@ -403,9 +410,20 @@ fn peer_request_value(input: &str) -> Result<Value, String> {
             &cached,
             local_did.as_deref(),
             local_hash.as_deref(),
-        )),
-    }
-    .map_err(|e| e.to_string())
+        ))
+        .map_err(|e| e.to_string())?,
+        PeerRequest::LoadFile { path } => {
+            let peers = try_load_cached_peers(std::path::Path::new(&path))
+                .map_err(|error| error.to_string())?;
+            serde_json::to_value(peers).map_err(|e| e.to_string())?
+        }
+        PeerRequest::SaveFile { path, peers } => {
+            write_cached_peers(std::path::Path::new(&path), &peers)
+                .map_err(|error| error.to_string())?;
+            Value::Bool(true)
+        }
+    };
+    Ok(value)
 }
 
 #[derive(serde::Deserialize)]
@@ -2576,6 +2594,46 @@ mod tests {
             sequence,
             channel: "test".to_owned(),
         }
+    }
+
+    #[test]
+    fn peer_store_file_round_trips_and_reports_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcl-ffi-peer-store-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("peers.json");
+        let path = path.to_str().expect("UTF-8 temp path").to_owned();
+        let peer = json!({
+            "did": "9160C327",
+            "name": "Xiaomi 16",
+            "ip": "192.168.1.2",
+            "port": 38911,
+            "uid_hash_hex": "AF5F",
+            "same_account": true
+        });
+
+        let save = peer_request_value(
+            &json!({"operation": "save_file", "path": path, "peers": [peer.clone()]}).to_string(),
+        )
+        .expect("save peer cache");
+        assert_eq!(save, json!(true));
+        let loaded =
+            peer_request_value(&json!({"operation": "load_file", "path": path}).to_string())
+                .expect("load peer cache");
+        assert_eq!(loaded, json!([peer]));
+
+        std::fs::write(&path, b"{not json").expect("corrupt cache");
+        let error =
+            peer_request_value(&json!({"operation": "load_file", "path": path}).to_string())
+                .expect_err("corrupt cache should be reported");
+        assert!(error.contains("invalid peer cache"), "{error}");
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[test]

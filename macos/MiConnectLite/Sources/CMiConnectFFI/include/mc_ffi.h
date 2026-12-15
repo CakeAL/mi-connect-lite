@@ -109,7 +109,7 @@ char *mc_discover_peers(uint32_t timeout_ms);
 /* FC66 service bytes without UUID. Invalid adverts return NULL, otherwise free JSON with mc_string_free. */
 char *mc_ble_parse_fc66(const uint8_t *data, size_t len);
 
-/* Discovery policies: operation = remembered, refresh or plan. Free the JSON with mc_string_free. */
+/* Peer policies/store: operation = remembered, refresh, plan, load_file or save_file. Free the JSON with mc_string_free. */
 char *mc_peer_request(const char *request);
 
 /* Clipboard retry/auto-connect policies: operation = apply or auto_connect. Free the JSON with mc_string_free. */

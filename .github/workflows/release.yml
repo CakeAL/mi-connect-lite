@@ -85,6 +85,10 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
 
+      - name: Guard structural lint baseline and FFI header parity
+        if: matrix.arch == 'arm64'
+        run: ./scripts/check-structure.sh
+
       - name: Build MiConnectLite.app (${{ matrix.arch }})
         run: |
           ./scripts/build-macos-app.sh \

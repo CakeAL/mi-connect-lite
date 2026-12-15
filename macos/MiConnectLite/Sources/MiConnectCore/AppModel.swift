@@ -108,11 +108,8 @@ public enum RememberedPeerStore {
     }
 
     public static func loadFile(at url: URL = sharedCacheURL) -> [DiscoveredPeer] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         do {
-            let data = try Data(contentsOf: url)
-            let decoded = try JSONDecoder().decode([DiscoveredPeer].self, from: data)
-            return merge(existing: decoded, fresh: [])
+            return try RustCore.loadRememberedPeersFile(path: url.path)
         } catch {
             logSwiftFailure("load remembered peers from \(url.path)", error)
             return []
@@ -121,13 +118,7 @@ public enum RememberedPeerStore {
 
     public static func saveFile(_ peers: [DiscoveredPeer], to url: URL = sharedCacheURL) {
         do {
-            let normalized = try RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(normalized)
-            let dir = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
+            try RustCore.saveRememberedPeersFile(path: url.path, peers: peers)
         } catch {
             logSwiftFailure("save remembered peers to \(url.path)", error)
         }

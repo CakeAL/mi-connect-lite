@@ -100,18 +100,40 @@ pub fn default_peer_cache_path() -> PathBuf {
 /// Loads cached peers from `path`, returning an empty list if missing or invalid.
 #[must_use]
 pub fn load_cached_peers(path: &Path) -> Vec<DiscoveredPeer> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
+    match try_load_cached_peers(path) {
+        Ok(peers) => peers,
+        Err(error) => {
+            eprintln!("mc-daemon: ignored peer cache {}: {error}", path.display());
+            Vec::new()
+        }
+    }
+}
+
+/// Loads cached peers and reports an unreadable or corrupt cache to the caller.
+pub fn try_load_cached_peers(path: &Path) -> io::Result<Vec<DiscoveredPeer>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let Ok(peers) = serde_json::from_slice::<Vec<DiscoveredPeer>>(&bytes) else {
-        return Vec::new();
-    };
-    remembered(peers, Vec::new(), None)
+    let peers = serde_json::from_slice::<Vec<DiscoveredPeer>>(&bytes).map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid peer cache {}: {error}", path.display()),
+        )
+    })?;
+    Ok(remembered(peers, Vec::new(), None))
 }
 
 /// Merges `fresh` peers ahead of any existing entries at `path` and atomically writes `peers.json`.
 pub fn save_cached_peers(path: &Path, fresh: &[DiscoveredPeer]) -> io::Result<()> {
     let normalized = remembered(load_cached_peers(path), fresh.to_vec(), None);
+    write_cached_peers(path, &normalized)
+}
+
+/// Normalizes `peers` and atomically replaces the cache at `path`.
+pub fn write_cached_peers(path: &Path, peers: &[DiscoveredPeer]) -> io::Result<()> {
+    let normalized = remembered(peers.to_vec(), Vec::new(), None);
     let payload = serde_json::to_vec_pretty(&normalized).map_err(io::Error::other)?;
     let parent = path
         .parent()

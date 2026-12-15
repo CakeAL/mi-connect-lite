@@ -503,6 +503,11 @@ func rememberedPeerStoreFileRoundTripsInTempDir() throws {
     RememberedPeerStore.saveFile([xiaomi], to: fileURL)
     let loaded = RememberedPeerStore.loadFile(at: fileURL)
     #expect(loaded == [xiaomi])
+
+    try Data("{not json".utf8).write(to: fileURL)
+    #expect(throws: RustCoreError.self) {
+        _ = try RustCore.loadRememberedPeersFile(path: fileURL.path)
+    }
 }
 
 @Test
