@@ -158,6 +158,29 @@ struct ScrollDrag {
     offset_y: f32,
 }
 
+/// Per-page scrollbar interaction state (Win11 auto-hide).
+#[derive(Default)]
+struct ScrollbarRuntime {
+    /// The pointer is over the 12px scrollbar column.
+    hovered: bool,
+    /// Bumped on hover changes; the expand / collapse timers check it.
+    hover_gen: u64,
+    /// Bumped on scroll activity and hover changes; the fade-out timer checks it.
+    activity_gen: u64,
+}
+
+/// What a switch looked like on its previous frame, so a state change can
+/// animate from there and a first frame paints statically (no slide-in).
+#[derive(Debug, Clone, Copy)]
+struct SwitchPaint {
+    /// The state painted last frame.
+    last: ui::SwitchVisual,
+    /// The state the current transition starts from.
+    from: ui::SwitchVisual,
+    /// Bumped on every state change; identifies the animation.
+    epoch: u32,
+}
+
 /// The panel's visibility as the render saw it; see [`RootView::animate_reveal`].
 #[derive(Debug, Clone, Copy)]
 struct RevealState {
@@ -316,6 +339,12 @@ pub struct RootView {
     /// An in-flight scrollbar thumb drag: which page, where the pointer went
     /// down and the offset at that moment.
     scroll_drag: Option<ScrollDrag>,
+    /// Per-page scrollbar hover / auto-hide state.
+    scrollbars: std::cell::RefCell<std::collections::HashMap<&'static str, ScrollbarRuntime>>,
+    /// Last seen scroll offset per page, to notice wheel / drag / page scrolling.
+    scroll_last_offset: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
+    /// Last painted switch state per switch id, for the knob animation.
+    switch_paints: std::cell::RefCell<std::collections::HashMap<&'static str, SwitchPaint>>,
 }
 
 impl RootView {
@@ -385,6 +414,9 @@ impl RootView {
             close_epoch: 0,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll_drag: None,
+            scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scroll_last_offset: std::cell::RefCell::new(std::collections::HashMap::new()),
+            switch_paints: std::cell::RefCell::new(std::collections::HashMap::new()),
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -416,6 +448,7 @@ impl RootView {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let _ = this.update(cx, |view, cx| {
                     let mut changed = view.poll();
+                    changed |= view.tick_scrollbars(cx);
                     if crate::tray::take_show_request() {
                         // Position and size the window *before* it becomes
                         // visible: showing it first paints one frame at the
@@ -1419,13 +1452,16 @@ impl RootView {
                     "card-clipboard",
                     p,
                     [
-                        ui::switch_row(
+                        self.switch_row(
                             "clip-row",
-                            "与同账号设备双向同步剪贴板",
-                            "复制的内容会同步到已登录同一小米账号的手机，手机复制的内容也会回到本机",
+                            (
+                                "与同账号设备双向同步剪贴板",
+                                "复制的内容会同步到已登录同一小米账号的手机，手机复制的内容也会回到本机",
+                            ),
                             self.settings.clipboard,
                             p,
                             on_toggle,
+                            cx,
                         ),
                         divider,
                         note,
@@ -1672,19 +1708,24 @@ impl RootView {
                     "card-service",
                     p,
                     [
-                        ui::switch_row(
+                        self.switch_row(
                             "launch-at-login",
-                            "登录时自动启动",
-                            "登录 Windows 时在后台启动 MiConnect Lite（写入当前用户的启动项）",
+                            (
+                                "登录时自动启动",
+                                "登录 Windows 时在后台启动 MiConnect Lite（写入当前用户的启动项）",
+                            ),
                             self.settings.launch_at_login,
                             p,
                             toggle_launch,
+                            cx,
                         ),
                         divider(),
-                        ui::switch_row(
+                        self.switch_row(
                             "autostart",
-                            "启动时自动开启接收服务",
-                            "MiConnect Lite 启动后立即广播并接收，不必再点「启动」",
+                            (
+                                "启动时自动开启接收服务",
+                                "MiConnect Lite 启动后立即广播并接收，不必再点「启动」",
+                            ),
                             self.settings.autostart_service,
                             p,
                             cx.listener(|this, _, _window, cx| {
@@ -1692,15 +1733,19 @@ impl RootView {
                                 this.settings.save();
                                 cx.notify();
                             }),
+                            cx,
                         ),
                         divider(),
-                        ui::switch_row(
+                        self.switch_row(
                             "notif-sync",
-                            "同步手机锁屏通知",
-                            "同账号手机锁屏时收到的通知，以 Windows 通知显示（手机需确认授权）",
+                            (
+                                "同步手机锁屏通知",
+                                "同账号手机锁屏时收到的通知，以 Windows 通知显示（手机需确认授权）",
+                            ),
                             notif_on,
                             p,
                             toggle_notif,
+                            cx,
                         ),
                         caption(
                             &self.notification_sync.summary(),
@@ -1800,17 +1845,14 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let handle = self.scroll_handle(key);
-        let expanded = self.hover_flag_by(&format!("scrollbar-{key}"));
+        let show = self.hover_flag_by(&format!("scrollbar-show-{key}"));
+        let expanded = self.hover_flag_by(&format!("scrollbar-expand-{key}"));
 
-        let hover = {
-            let expanded = expanded.clone();
-            cx.listener(move |_, hovered: &bool, _window, cx| {
-                if expanded.get() != *hovered {
-                    expanded.set(*hovered);
-                    cx.notify();
-                }
-            })
-        };
+        // Win11 auto-hide: hovering the column shows the bar immediately,
+        // expands the thumb after 400ms, and schedules the collapse/fade.
+        let hover = cx.listener(move |this, hovered: &bool, _window, cx| {
+            this.scrollbar_hover(key, *hovered, cx);
+        });
         let track_press = {
             let handle = handle.clone();
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -1877,6 +1919,7 @@ impl RootView {
         ui::scroll_page(ui::ScrollPage {
             key,
             handle,
+            show,
             expanded,
             handlers: ui::ScrollbarHandlers {
                 hover: Box::new(hover),
@@ -1890,6 +1933,246 @@ impl RootView {
             footer,
             p,
         })
+    }
+
+    /// The pointer entered or left a page's scrollbar column.
+    ///
+    /// Win11 keeps the bar visible while the column is hovered, widens the
+    /// thumb after 400ms of hover, shrinks it 500ms after the pointer leaves,
+    /// and fades the bar out 2s after the last activity. The delays are
+    /// executor timers (not wall-clock deadlines) so the test clock can drive
+    /// them; every timer checks the generation it was scheduled under, so a
+    /// newer hover or scroll supersedes an older timer.
+    fn scrollbar_hover(&mut self, key: &'static str, hovered: bool, cx: &mut Context<Self>) {
+        let (hover_gen, activity_gen) = {
+            let mut bars = self.scrollbars.borrow_mut();
+            let state = bars.entry(key).or_default();
+            state.hovered = hovered;
+            state.hover_gen += 1;
+            state.activity_gen += 1;
+            (state.hover_gen, state.activity_gen)
+        };
+        let show = self.hover_flag_by(&format!("scrollbar-show-{key}"));
+        if hovered {
+            // Entering the column shows the bar at once (opacity change is a
+            // quick 83ms fade) and arms the 400ms widen.
+            show.set(true);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ui::SCROLLBAR_EXPAND_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let still = view
+                        .scrollbars
+                        .borrow()
+                        .get(key)
+                        .is_some_and(|state| state.hovered && state.hover_gen == hover_gen);
+                    if still {
+                        let expand = view.hover_flag_by(&format!("scrollbar-expand-{key}"));
+                        if !expand.get() {
+                            expand.set(true);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        } else {
+            // Leaving: shrink after 500ms, fade out after 2s unless the page
+            // scrolls again first (tick_scrollbars restarts both).
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ui::SCROLLBAR_COLLAPSE_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let still = view
+                        .scrollbars
+                        .borrow()
+                        .get(key)
+                        .is_some_and(|state| !state.hovered && state.hover_gen == hover_gen);
+                    if still {
+                        let expand = view.hover_flag_by(&format!("scrollbar-expand-{key}"));
+                        if expand.get() {
+                            expand.set(false);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ui::SCROLLBAR_HIDE_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let idle =
+                        view.scrollbars.borrow().get(key).is_some_and(|state| {
+                            !state.hovered && state.activity_gen == activity_gen
+                        });
+                    if idle {
+                        let show = view.hover_flag_by(&format!("scrollbar-show-{key}"));
+                        if show.get() {
+                            show.set(false);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Notices wheel / drag / page scrolling on every page and keeps the
+    /// Win11 scrollbar auto-hide honest: scrolling shows the bar and restarts
+    /// its 2s fade-out timer. Returns whether a flag changed.
+    fn tick_scrollbars(&mut self, cx: &mut Context<Self>) -> bool {
+        let keys: Vec<&'static str> = self.scroll_handles.borrow().keys().copied().collect();
+        let mut changed = false;
+        for key in keys {
+            let offset = f32::from(self.scroll_handle(key).offset().y);
+            let moved = {
+                let mut last = self.scroll_last_offset.borrow_mut();
+                let moved = last.get(key).copied() != Some(offset);
+                if moved {
+                    last.insert(key, offset);
+                }
+                moved
+            };
+            if !moved {
+                continue;
+            }
+            let (activity_gen, hovered) = {
+                let mut bars = self.scrollbars.borrow_mut();
+                let state = bars.entry(key).or_default();
+                state.activity_gen += 1;
+                (state.activity_gen, state.hovered)
+            };
+            let show = self.hover_flag_by(&format!("scrollbar-show-{key}"));
+            if !show.get() {
+                show.set(true);
+                changed = true;
+            }
+            if !hovered {
+                // Restart the 2s fade-out; a hover or another scroll bumps
+                // activity_gen and supersedes this timer.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ui::SCROLLBAR_HIDE_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        let idle = view.scrollbars.borrow().get(key).is_some_and(|state| {
+                            !state.hovered && state.activity_gen == activity_gen
+                        });
+                        if idle {
+                            let show = view.hover_flag_by(&format!("scrollbar-show-{key}"));
+                            if show.get() {
+                                show.set(false);
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        changed
+    }
+
+    /// A Win11 toggle row whose knob, fill and transitions follow the
+    /// `ToggleSwitch` storyboards; the previous frame's state is remembered so
+    /// a first frame paints statically and every change animates from it.
+    fn switch_row(
+        &self,
+        id: &'static str,
+        (title, subtitle): (&str, &str),
+        on: bool,
+        p: &ui::Palette,
+        on_toggle: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let hover = self.hover_flag_by(&format!("switch-hover-{id}"));
+        let pressed = self.hover_flag_by(&format!("switch-pressed-{id}"));
+        let visual = ui::SwitchVisual {
+            on,
+            hovered: hover.get(),
+            pressed: pressed.get(),
+        };
+        let transition = {
+            let mut paints = self.switch_paints.borrow_mut();
+            if let Some(paint) = paints.get_mut(id) {
+                if paint.last != visual {
+                    paint.from = paint.last;
+                    paint.last = visual;
+                    paint.epoch += 1;
+                }
+                Some(ui::SwitchTransition {
+                    epoch: paint.epoch,
+                    from: paint.from,
+                })
+            } else {
+                paints.insert(
+                    id,
+                    SwitchPaint {
+                        last: visual,
+                        from: visual,
+                        epoch: 0,
+                    },
+                );
+                None
+            }
+        };
+        let hover_listener = {
+            let hover = hover.clone();
+            cx.listener(move |_, hovered: &bool, _window, cx| {
+                if hover.get() != *hovered {
+                    hover.set(*hovered);
+                    cx.notify();
+                }
+            })
+        };
+        let press = {
+            let pressed = pressed.clone();
+            cx.listener(move |_, _event: &gpui::MouseDownEvent, _window, cx| {
+                if !pressed.get() {
+                    pressed.set(true);
+                    cx.notify();
+                }
+            })
+        };
+        let release = {
+            let pressed = pressed.clone();
+            cx.listener(move |_, _event: &gpui::MouseUpEvent, _window, cx| {
+                if pressed.get() {
+                    pressed.set(false);
+                    cx.notify();
+                }
+            })
+        };
+        let release_out = {
+            let pressed = pressed.clone();
+            cx.listener(move |_, _event: &gpui::MouseUpEvent, _window, cx| {
+                if pressed.get() {
+                    pressed.set(false);
+                    cx.notify();
+                }
+            })
+        };
+        ui::switch_row(
+            id,
+            title,
+            subtitle,
+            visual,
+            transition,
+            p,
+            ui::SwitchHandlers {
+                click: Box::new(on_toggle),
+                hover: Box::new(hover_listener),
+                press: Box::new(press),
+                release: Box::new(release),
+                release_out: Box::new(release_out),
+            },
+        )
     }
 
     /// The collapsible log drawer above the status bar.
@@ -2670,12 +2953,21 @@ mod headless {
         assert_fixed_frame(&mut panel);
     }
 
-    /// Win11 overlay scrollbar: only on pages whose content overflows, a 12px
-    /// column at the right edge of the viewport, an 8px thumb (30px minimum)
-    /// parked at the top at offset zero, moving with the scroll offset and
-    /// with the thumb size, ending flush with the viewport bottom at the end.
+    /// Advances the test clock in one step and lets the poller and any
+    /// executor timers (scrollbar expand / collapse / hide) run.
+    fn advance(panel: &mut Panel, ms: u64) {
+        panel.cx.run_until_parked();
+        panel.cx.executor().advance_clock(Duration::from_millis(ms));
+        panel.cx.run_until_parked();
+        panel.draw();
+    }
+
+    /// Win11 overlay scrollbar geometry: a 12px column at the right edge of
+    /// the viewport; an 8px thumb inset `ScrollBarThumbOffset` (2px) from the
+    /// edge, 30px minimum, parked at the top at offset zero and flush with
+    /// the viewport bottom at the end; only on pages whose content overflows.
     #[test]
-    fn scrollbar_appears_only_when_the_page_overflows() {
+    fn scrollbar_matches_the_win11_geometry() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         // The share page at rest is taller than the panel, so it scrolls.
         let share = panel.bounds("scrollbar-share-scroll");
@@ -2697,47 +2989,89 @@ mod headless {
             "scrollbar {bar:?} on page {page:?}"
         );
         let thumb = panel.bounds("scroll-thumb-settings-scroll");
+        // Rest: 8px wide and 2px in from the edge — not flush with it.
         assert!(
             close(width(thumb), ui::SCROLLBAR_THUMB_W)
+                && close(right(thumb), ui::PANEL_W - ui::SCROLLBAR_THUMB_INSET)
                 && height(thumb) >= ui::SCROLLBAR_THUMB_MIN
                 && close(top(thumb), top(page)),
-            "thumb {thumb:?} at the top"
+            "thumb {thumb:?}"
         );
-        // A long history turns the share page into a scrolling one.
-        panel.open_tab(Tab::Share);
+        // Scrolled to the end, the thumb sits flush with the viewport bottom.
         panel.with(|view, _| {
-            view.transfers = (0..10)
-                .map(|n| Transfer {
-                    direction: Direction::Inbound,
-                    name: format!("clip-{n}.mp4"),
-                    size: "1.0 MB".to_owned(),
-                    peer: None,
-                })
-                .collect();
+            let handle = view.scroll_handle("settings-scroll");
+            handle.set_offset(gpui::point(px(0.), -handle.max_offset().height));
         });
-        assert!(panel.find("scrollbar-share-scroll").is_some());
-        let bar = panel.bounds("scrollbar-share-scroll");
-        assert!(close(right(bar), ui::PANEL_W) && close(width(bar), ui::SCROLLBAR_W));
+        let page = panel.bounds(page_selector(Tab::Settings));
+        let thumb = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(close(bottom(thumb), bottom(page)), "{thumb:?} in {page:?}");
     }
 
+    /// Win11 scrollbar auto-hide: hidden at rest, shown at once by hovering the
+    /// column (the thumb widens only after `ScrollBarExpandBeginTime` = 400ms,
+    /// shrinks back 500ms after the pointer leaves) and by scrolling, and
+    /// faded out 2s after the last activity (`ScrollBarContractDelay`).
     #[test]
-    fn scrollbar_thumb_follows_scroll_paging_and_dragging() {
+    fn scrollbar_auto_hides_after_idle() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         panel.open_tab(Tab::Settings);
         let page = panel.bounds(page_selector(Tab::Settings));
-        let thumb0 = panel.bounds("scroll-thumb-settings-scroll");
         let bar = panel.bounds("scrollbar-settings-scroll");
-        // Hovering the scrollbar raises the expand flag (the thumb widens).
+        let show = |panel: &mut Panel| {
+            panel.read(|view| view.hover_flag_by("scrollbar-show-settings-scroll").get())
+        };
+        let expand = |panel: &mut Panel| {
+            panel.read(|view| view.hover_flag_by("scrollbar-expand-settings-scroll").get())
+        };
+        assert!(!show(&mut panel) && !expand(&mut panel), "hidden at rest");
+
+        // Hovering the column shows the bar at once; the thumb waits 400ms.
         panel
             .cx
             .simulate_mouse_move(bar.center(), None, Modifiers::none());
         panel.draw();
-        assert!(panel.read(|view| view.hover_flag_by("scrollbar-settings-scroll").get()));
+        assert!(show(&mut panel), "hover shows the bar");
+        advance(&mut panel, 350);
+        assert!(!expand(&mut panel), "the thumb waits for the expand delay");
+        advance(&mut panel, 100);
+        assert!(expand(&mut panel), "400ms of hover widens the thumb");
+
+        // Leaving: still shown, thumb shrinks after 500ms, the bar fades out
+        // after 2s.
         panel
             .cx
             .simulate_mouse_move(page.center(), None, Modifiers::none());
         panel.draw();
-        assert!(!panel.read(|view| view.hover_flag_by("scrollbar-settings-scroll").get()));
+        advance(&mut panel, 550);
+        assert!(
+            !expand(&mut panel),
+            "the thumb shrinks after the contract delay"
+        );
+        assert!(show(&mut panel), "the bar stays for the contract delay");
+        advance(&mut panel, 1300);
+        assert!(show(&mut panel), "still shown before the 2s idle timeout");
+        advance(&mut panel, 200);
+        assert!(!show(&mut panel), "2s after leaving the bar fades out");
+
+        // Scrolling shows it again; the idle timer restarts on every scroll.
+        panel.scroll(page_selector(Tab::Settings), -3.0);
+        advance(&mut panel, 80);
+        assert!(show(&mut panel), "scrolling shows the bar");
+        advance(&mut panel, 1100);
+        assert!(show(&mut panel), "still shown 1.1s after the scroll");
+        advance(&mut panel, 1100);
+        assert!(!show(&mut panel), "2s after the last scroll the bar hides");
+    }
+
+    /// The wheel, a thumb drag (one-to-one with the pointer) and a track press
+    /// all move the scroll offset; the thumb follows the offset and stays the
+    /// same length; releasing the thumb ends the drag.
+    #[test]
+    fn scrollbar_thumb_follows_scroll_paging_and_dragging() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Settings);
+        let thumb0 = panel.bounds("scroll-thumb-settings-scroll");
+        let bar = panel.bounds("scrollbar-settings-scroll");
 
         // The wheel scrolls, and the thumb follows while staying the same size.
         panel.scroll(page_selector(Tab::Settings), -3.0);
@@ -2808,15 +3142,94 @@ mod headless {
         );
         let thumb3 = panel.bounds("scroll-thumb-settings-scroll");
         assert!(top(thumb3) > top(thumb2));
+    }
 
-        // Scrolled to the end, the thumb sits flush with the viewport bottom.
-        panel.with(|view, _| {
-            let handle = view.scroll_handle("settings-scroll");
-            handle.set_offset(gpui::point(px(0.), -handle.max_offset().height));
-        });
-        let page = panel.bounds(page_selector(Tab::Settings));
-        let thumb = panel.bounds("scroll-thumb-settings-scroll");
-        assert!(close(bottom(thumb), bottom(page)), "{thumb:?} in {page:?}");
+    /// WinUI `ToggleSwitch` geometry: 40x20 track, a 12px knob 3px in from its
+    /// active edge at rest (the on knob is 3px from the right edge, not 2px),
+    /// 14px on hover and 17x14 while pressed; and the first frame already sits
+    /// at the target position — no slide-in from the off end.
+    #[test]
+    fn switch_knob_matches_the_win11_geometry() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| view.settings.clipboard = true);
+        panel.open_tab(Tab::Clipboard);
+        let track = panel.bounds("clip-row-track");
+        assert!(
+            close(width(track), 40.0) && close(height(track), 20.0),
+            "{track:?}"
+        );
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 12.0)
+                && close(height(knob), 12.0)
+                && close(top(knob), top(track) + 4.0)
+                && close(right(knob), right(track) - 3.0),
+            "on knob {knob:?} in track {track:?}"
+        );
+
+        // The knob storyboards take 167ms of real time; draw, wait, draw.
+        fn settle(panel: &mut Panel) {
+            panel.draw();
+            std::thread::sleep(Duration::from_millis(220));
+            panel.draw();
+        }
+
+        // Hover: 14x14, still 3px in from the right edge.
+        panel
+            .cx
+            .simulate_mouse_move(track.center(), None, Modifiers::none());
+        settle(&mut panel);
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 14.0)
+                && close(height(knob), 14.0)
+                && close(top(knob), top(track) + 3.0)
+                && close(right(knob), right(track) - 3.0),
+            "hover knob {knob:?} in track {track:?}"
+        );
+
+        // Pressed: 17x14, anchored 3px from the right edge.
+        panel
+            .cx
+            .simulate_mouse_down(track.center(), gpui::MouseButton::Left, Modifiers::none());
+        settle(&mut panel);
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 17.0)
+                && close(height(knob), 14.0)
+                && close(right(knob), right(track) - 3.0),
+            "pressed knob {knob:?} in track {track:?}"
+        );
+
+        // Release over the switch toggles it off; while still hovered the off
+        // knob sits 3px from the left edge and is 14px wide.
+        panel
+            .cx
+            .simulate_mouse_up(track.center(), gpui::MouseButton::Left, Modifiers::none());
+        settle(&mut panel);
+        assert!(!panel.read(|view| view.settings.clipboard));
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 14.0)
+                && close(height(knob), 14.0)
+                && close(left(knob), left(track) + 3.0),
+            "off hovered knob {knob:?} in track {track:?}"
+        );
+
+        // Away from the row: back to 12x12, 3px from the left edge.
+        let page = panel.bounds(page_selector(Tab::Clipboard));
+        panel
+            .cx
+            .simulate_mouse_move(page.center(), None, Modifiers::none());
+        settle(&mut panel);
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 12.0)
+                && close(height(knob), 12.0)
+                && close(left(knob), left(track) + 3.0)
+                && close(top(knob), top(track) + 4.0),
+            "off knob {knob:?} in track {track:?}"
+        );
     }
 
     #[test]

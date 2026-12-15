@@ -508,40 +508,152 @@ pub fn step_list(steps: &[&str], p: &Palette) -> gpui::AnyElement {
 }
 
 /// Win11 `ToggleSwitch` metrics from `ToggleSwitch_themeresources.xaml`:
-/// a 40x20 track with a fully rounded 10px radius, a 12x12 knob inset 4px
-/// from the active edge, and a 1px outer border while off.
+/// a 40x20 track with a 10px radius; a knob 12x12 at rest, 14x14 under the
+/// pointer and 17x14 while pressed (the hover/pressed storyboards on
+/// `SwitchKnobOn`/`SwitchKnobOff`, `ControlFasterAnimationDuration` =
+/// 167ms), always 3px in from its active edge. Off is
+/// `ControlAltFillColorSecondary` with a `ControlStrongStrokeColorDefault`
+/// hairline, on is `AccentFillColorDefault` with none; both step to the
+/// hover/pressed fills of the same family. The knob follows the same rule:
+/// `TextFillColorSecondary` off, `TextOnAccentFillColorPrimary` on.
 const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 20.0;
 const SWITCH_KNOB: f32 = 12.0;
-/// Where the knob sits when off / on (track height minus knob, halved).
-const SWITCH_INSET: f32 = (SWITCH_H - SWITCH_KNOB) / 2.0;
+const SWITCH_KNOB_HOVER: f32 = 14.0;
+const SWITCH_KNOB_PRESSED: f32 = 17.0;
+const SWITCH_KNOB_INSET: f32 = 3.0;
+const SWITCH_ANIM_MS: u64 = 167;
+
+/// The state a switch frame is painted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchVisual {
+    /// Toggled on.
+    pub on: bool,
+    /// The pointer is over the row.
+    pub hovered: bool,
+    /// The switch is being pressed.
+    pub pressed: bool,
+}
+
+/// A transition the knob and fills should play: they start at `from` and end
+/// at the current state. `gen` identifies the transition, so the animation
+/// runs while the state changes and rests at its target afterwards.
+#[derive(Debug, Clone, Copy)]
+pub struct SwitchTransition {
+    /// Changes whenever the visual state changes.
+    pub epoch: u32,
+    /// The state the animation starts from.
+    pub from: SwitchVisual,
+}
+
+/// What the switch's parts do.
+pub struct SwitchHandlers {
+    /// Pressed the row: toggles.
+    pub click: ClickHandler,
+    /// Pointer entered or left the row.
+    pub hover: HoverHandler,
+    /// Pressed the switch (the knob stretches).
+    pub press: MouseDownHandler,
+    /// Released over the switch.
+    pub release: MouseUpHandler,
+    /// Released outside the switch.
+    pub release_out: MouseUpHandler,
+}
+
+/// Knob geometry for a state: `(left, top, width, height)` in track pixels.
+fn switch_knob(v: SwitchVisual) -> (f32, f32, f32, f32) {
+    let (w, h) = if v.pressed {
+        (SWITCH_KNOB_PRESSED, SWITCH_KNOB_HOVER)
+    } else if v.hovered {
+        (SWITCH_KNOB_HOVER, SWITCH_KNOB_HOVER)
+    } else {
+        (SWITCH_KNOB, SWITCH_KNOB)
+    };
+    // Anchored to the active edge: 3px from the left when off, 3px from the
+    // right when on, so growing the knob keeps that gap and eats into the
+    // middle — the WinUI storyboards move the margins to the same effect.
+    let left = if v.on {
+        SWITCH_W - SWITCH_KNOB_INSET - w
+    } else {
+        SWITCH_KNOB_INSET
+    };
+    (left, (SWITCH_H - h) / 2.0, w, h)
+}
+
+/// Track fill for a state.
+fn switch_track(v: SwitchVisual, p: &Palette) -> u32 {
+    match (v.on, v.pressed, v.hovered) {
+        (true, true, _) => p.accent_pressed,
+        (true, false, true) => p.accent_hover,
+        (true, false, false) => p.accent,
+        (false, true, _) => p.control_alt_pressed,
+        (false, false, true) => p.control_alt_hover,
+        (false, false, false) => p.control_alt,
+    }
+}
 
 /// A settings-style row with a Win11 toggle switch on the right.
 ///
-/// Colours follow the spec: off is `ControlAltFillColorSecondary` with a
-/// `ControlStrongStroke` border, on is `AccentFillColorDefault`; both step to
-/// the hover / pressed fills of the same tokens. The knob slides over 150ms.
+/// The whole row is the click target, so the pointer over the row is the
+/// switch's hover state. The knob is a circle at rest, grows to 14px on
+/// hover and stretches to 17x14 while pressed, sliding between the two ends
+/// over 167ms; the track fill steps through the Fluent hover/pressed tokens.
 pub fn switch_row(
     id: &'static str,
     title: &str,
     subtitle: &str,
-    on: bool,
+    visual: SwitchVisual,
+    transition: Option<SwitchTransition>,
     p: &Palette,
-    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    handlers: SwitchHandlers,
 ) -> gpui::AnyElement {
-    let (track, track_hover, track_pressed, border) = if on {
-        (p.accent, p.accent_hover, p.accent_pressed, p.accent)
-    } else {
-        (
-            p.control_alt,
-            p.control_alt_hover,
-            p.control_alt_pressed,
-            p.control_strong_stroke,
-        )
+    let SwitchHandlers {
+        click,
+        hover,
+        press,
+        release,
+        release_out,
+    } = handlers;
+    let (kl, kt, kw, kh) = switch_knob(visual);
+    let knob = div()
+        .id(SharedString::from(format!("{id}-knob")))
+        .debug_selector(move || format!("{id}-knob"))
+        .absolute()
+        .left(px(kl))
+        .top(px(kt))
+        .w(px(kw))
+        .h(px(kh))
+        .rounded(px(kh / 2.0))
+        .bg(argb(if visual.on {
+            p.on_accent
+        } else {
+            p.text_secondary
+        }));
+    let knob: gpui::AnyElement = match transition {
+        None => knob.into_any_element(),
+        Some(t) => {
+            let (fl, ft, fw, fh) = switch_knob(t.from);
+            knob.with_animation(
+                (
+                    "switch-knob",
+                    stable_hash(id).wrapping_mul(7) ^ t.epoch as usize,
+                ),
+                Animation::new(Duration::from_millis(SWITCH_ANIM_MS)).with_easing(ease_out_quint()),
+                move |el, delta| {
+                    let h = fh + (kh - fh) * delta;
+                    el.left(px(fl + (kl - fl) * delta))
+                        .top(px(ft + (kt - ft) * delta))
+                        .w(px(fw + (kw - fw) * delta))
+                        .h(px(h))
+                        .rounded(px(h / 2.0))
+                },
+            )
+            .into_any_element()
+        }
     };
-    let knob = if on { p.on_accent } else { p.text_secondary };
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .flex()
         .flex_row()
         .items_center()
@@ -549,7 +661,8 @@ pub fn switch_row(
         .gap(px(12.))
         .min_h(px(32.))
         .cursor_pointer()
-        .on_click(on_toggle)
+        .on_hover(hover)
+        .on_click(click)
         .child(
             div()
                 .flex_1()
@@ -565,47 +678,31 @@ pub fn switch_row(
                 ),
         )
         .child(
-            // The track is a stateful element so hover/pressed apply to it,
-            // while the click still lands on the whole row.
+            // No border on the track: the off-state hairline is an absolute
+            // overlay so the track is exactly 40x20 and the knob's
+            // coordinates are track coordinates, not content-box ones.
             div()
                 .id(SharedString::from(format!("{id}-track")))
                 .debug_selector(move || format!("{id}-track"))
+                .relative()
                 .w(px(SWITCH_W))
                 .h(px(SWITCH_H))
                 .flex_shrink_0()
                 .rounded(px(SWITCH_H / 2.0))
-                .bg(argb(track))
-                .border_1()
-                .border_color(argb(border))
-                .hover(move |s| s.bg(argb(track_hover)))
-                .active(move |s| s.bg(argb(track_pressed)))
-                .relative()
-                .child(
+                .bg(argb(switch_track(visual, p)))
+                .on_mouse_down(gpui::MouseButton::Left, press)
+                .on_mouse_up(gpui::MouseButton::Left, release)
+                .on_mouse_up_out(gpui::MouseButton::Left, release_out)
+                .children((!visual.on).then(|| {
                     div()
                         .absolute()
-                        .top(px(SWITCH_INSET - 1.0))
-                        .w(px(SWITCH_KNOB))
-                        .h(px(SWITCH_KNOB))
-                        .rounded_full()
-                        .bg(argb(knob))
-                        .with_animation(
-                            (id, if on { 1_u32 } else { 0_u32 }),
-                            Animation::new(Duration::from_millis(150))
-                                .with_easing(ease_out_quint()),
-                            move |el, delta| {
-                                // Inside the 1px border the knob travels between
-                                // the inset and (width - inset - knob).
-                                let lo = SWITCH_INSET - 1.0;
-                                let hi = SWITCH_W - SWITCH_INSET - SWITCH_KNOB + 1.0;
-                                let x = if on {
-                                    lo + (hi - lo) * delta
-                                } else {
-                                    hi - (hi - lo) * delta
-                                };
-                                el.left(px(x))
-                            },
-                        ),
-                ),
+                        .size_full()
+                        .rounded(px(SWITCH_H / 2.0))
+                        .border_1()
+                        .border_color(argb(p.control_strong_stroke))
+                        .into_any_element()
+                }))
+                .child(knob),
         )
         .into_any_element()
 }
@@ -1318,17 +1415,29 @@ pub fn spinner(size: f32, colour: u32) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// Win11 `ScrollBar` metrics from `ScrollBar_themeresources.xaml`:
-/// a 12px hit/track column at the edge, an 8px thumb at rest that grows to
-/// the full 12px while the scrollbar is under the pointer, a 30px minimum
-/// thumb length and a 3px corner radius. The track itself has no fill — it
-/// is an overlay scrollbar, so it never takes layout width from the content.
-/// Thumb fill: `ControlStrongFillColorDefault`.
+/// Win11 `ScrollBar` metrics and motion from `ScrollBar_themeresources.xaml`:
+/// a 12px column at the edge, an 8px thumb at rest inset `ScrollBarThumbOffset`
+/// (2px) from the edge, a 30px minimum thumb length, a 3px corner radius, and
+/// a thumb that grows to the full 12px (flush) once the column has been
+/// hovered for 400ms over 167ms. The bar fades out 2s after the last scroll
+/// or pointer activity; it is an overlay, so it never takes layout width from
+/// the content. Thumb fill: `ControlStrongFillColorDefault`.
 pub const SCROLLBAR_W: f32 = 12.0;
 pub const SCROLLBAR_THUMB_W: f32 = 8.0;
 pub const SCROLLBAR_THUMB_W_EXPANDED: f32 = 12.0;
+pub const SCROLLBAR_THUMB_INSET: f32 = 2.0;
 pub const SCROLLBAR_THUMB_MIN: f32 = 30.0;
 pub const SCROLLBAR_RADIUS: f32 = 3.0;
+/// `ScrollBarExpandBeginTime` — hover this long before the thumb widens.
+pub const SCROLLBAR_EXPAND_DELAY_MS: u64 = 400;
+/// `ScrollBarExpandDuration` / `ScrollBarContractDuration` — width/inset slide.
+pub const SCROLLBAR_EXPAND_MS: u64 = 167;
+/// `ScrollBarOpacityChangeDuration` — fade in/out of the whole bar.
+pub const SCROLLBAR_FADE_MS: u64 = 100;
+/// `ScrollBarContractBeginTime` — shrink back this long after the pointer leaves.
+pub const SCROLLBAR_COLLAPSE_DELAY_MS: u64 = 500;
+/// `ScrollBarContractDelay` — hide the bar this long after the last activity.
+pub const SCROLLBAR_HIDE_DELAY_MS: u64 = 2000;
 
 /// Where the scrollbar thumb sits for the handle's current offset.
 #[derive(Debug, Clone, Copy)]
@@ -1404,7 +1513,9 @@ pub struct ScrollPage<'a> {
     pub key: &'static str,
     /// The scroll state; gpui fills it in and the scrollbar reads it back.
     pub handle: gpui::ScrollHandle,
-    /// Whether the scrollbar is under the pointer (thumb expanded).
+    /// Whether the bar is visible (auto-hide): Rest, Shown, Leaving.
+    pub show: HoverFlag,
+    /// Whether the thumb is expanded (400ms hover): Rest, Shown, Leaving.
     pub expanded: HoverFlag,
     /// Scrollbar interactions.
     pub handlers: ScrollbarHandlers,
@@ -1417,17 +1528,26 @@ pub struct ScrollPage<'a> {
 }
 
 /// The Win11 overlay scrollbar: a 12px column on the right edge of the
-/// viewport with a rounded `ControlStrongFillColorDefault` thumb.
+/// viewport with a rounded `ControlStrongFillColorDefault` thumb that
+/// auto-hides.
 ///
-/// The thumb is sized from the content/viewport ratio with a 30px minimum and
-/// slides with the offset. It expands from 8px to 12px over 150ms while the
-/// scrollbar is under the pointer. Pressing the track pages up or down;
-/// pressing the thumb drags it. The column has no fill and takes no layout
-/// space, so the content keeps its full width; it only appears when the
-/// content actually overflows.
+/// Geometry and motion follow `ScrollBar_themeresources.xaml`:
+/// - the thumb length is the content/viewport ratio (30px minimum) and it
+///   slides with the offset;
+/// - at rest it is 8px wide, inset `ScrollBarThumbOffset` = 2px from the edge;
+/// - 400ms after the pointer enters the column it grows to the full 12px
+///   (flush with the edge) over 167ms, and shrinks back 500ms after the
+///   pointer leaves;
+/// - the whole bar fades in on scroll or hover and fades out 2s after the
+///   last scroll or pointer activity.
+///
+/// Pressing the track pages up or down; pressing the thumb drags it. The
+/// column has no fill and takes no layout space, so the content keeps its
+/// full width; it only exists when the content actually overflows.
 fn scrollbar(
     key: &'static str,
     handle: &gpui::ScrollHandle,
+    show: &HoverFlag,
     expanded: &HoverFlag,
     handlers: ScrollbarHandlers,
     palette: &Palette,
@@ -1435,48 +1555,86 @@ fn scrollbar(
     let Some(metrics) = scrollbar_metrics(handle) else {
         return div().into_any_element();
     };
-    let hover = expanded.state();
-    let thumb_w = match hover {
-        HoverState::Shown => SCROLLBAR_THUMB_W_EXPANDED,
-        _ => SCROLLBAR_THUMB_W,
+    let show_state = show.state();
+    let expand_state = expanded.state();
+    let fill = argb(palette.control_strong_fill);
+    let id = stable_hash(key);
+    let rest_w = SCROLLBAR_THUMB_W;
+    let rest_inset = SCROLLBAR_THUMB_INSET;
+
+    // The knob: 8px at rest, 2px in from the edge; grows to 12px flush after
+    // the column has been hovered for 400ms, over 167ms.
+    let knob_w = if expand_state == HoverState::Shown {
+        SCROLLBAR_THUMB_W_EXPANDED
+    } else {
+        rest_w
     };
-    // Resting thumb stays 8px; showing grows it to 12px and leaving shrinks it
-    // back over 100ms (Win11 `ScrollBarExpandDuration`). Rest is its own state
-    // so a fresh scrollbar never starts from 12px.
-    let thumb = div()
+    let knob_inset = if expand_state == HoverState::Shown {
+        0.0
+    } else {
+        rest_inset
+    };
+    let knob = div()
         .id(SharedString::from(format!("scroll-thumb-{key}")))
         .debug_selector(move || format!("scroll-thumb-{key}"))
         .absolute()
-        .top(px(metrics.thumb_top))
-        .right(px(0.))
-        .w(px(thumb_w))
+        .top(px(0.))
+        .right(px(knob_inset))
+        .w(px(knob_w))
         .h(px(metrics.thumb_h))
         .rounded(px(SCROLLBAR_RADIUS))
-        .bg(argb(palette.control_strong_fill))
+        .bg(fill)
         .on_mouse_down(gpui::MouseButton::Left, handlers.thumb_press);
-    let thumb_id = stable_hash(key).wrapping_mul(3);
-    let thumb: gpui::AnyElement = match hover {
-        HoverState::Rest => thumb.into_any_element(),
-        HoverState::Shown => thumb
+    let anim = Duration::from_millis(SCROLLBAR_EXPAND_MS);
+    let knob: gpui::AnyElement = match expand_state {
+        HoverState::Rest => knob.into_any_element(),
+        HoverState::Shown => knob
             .with_animation(
-                ("scroll-thumb", thumb_id + 1),
-                Animation::new(Duration::from_millis(100)).with_easing(ease_out_quint()),
+                ("scroll-thumb", id.wrapping_mul(5) + 3),
+                Animation::new(anim).with_easing(ease_out_quint()),
                 move |el, delta| {
-                    let w = SCROLLBAR_THUMB_W
-                        + (SCROLLBAR_THUMB_W_EXPANDED - SCROLLBAR_THUMB_W) * delta;
-                    el.w(px(w))
+                    el.w(px(rest_w + (SCROLLBAR_THUMB_W_EXPANDED - rest_w) * delta))
+                        .right(px(rest_inset - rest_inset * delta))
                 },
             )
             .into_any_element(),
-        HoverState::Leaving => thumb
+        HoverState::Leaving => knob
             .with_animation(
-                ("scroll-thumb", thumb_id + 2),
-                Animation::new(Duration::from_millis(100)).with_easing(ease_out_quint()),
+                ("scroll-thumb", id.wrapping_mul(5) + 4),
+                Animation::new(anim).with_easing(ease_out_quint()),
                 move |el, delta| {
-                    let w = SCROLLBAR_THUMB_W_EXPANDED
-                        - (SCROLLBAR_THUMB_W_EXPANDED - SCROLLBAR_THUMB_W) * delta;
-                    el.w(px(w))
+                    el.w(px(
+                        SCROLLBAR_THUMB_W_EXPANDED - (SCROLLBAR_THUMB_W_EXPANDED - rest_w) * delta
+                    ))
+                    .right(px(rest_inset * delta))
                 },
+            )
+            .into_any_element(),
+    };
+    // The slot is the thumb's travel band; the bar's opacity lives here so
+    // the whole bar fades as one while the knob's width animation stays inside.
+    let slot = div()
+        .absolute()
+        .top(px(metrics.thumb_top))
+        .right(px(0.))
+        .w(px(SCROLLBAR_W))
+        .h(px(metrics.thumb_h))
+        .child(knob);
+    let fade = Duration::from_millis(SCROLLBAR_FADE_MS);
+    let slot: gpui::AnyElement = match show_state {
+        HoverState::Rest => slot.opacity(0.0).into_any_element(),
+        HoverState::Shown => slot
+            .with_animation(
+                ("scroll-thumb-show", id.wrapping_mul(5) + 1),
+                Animation::new(fade).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
+            .into_any_element(),
+        HoverState::Leaving => slot
+            .with_animation(
+                ("scroll-thumb-show", id.wrapping_mul(5) + 2),
+                Animation::new(fade).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(1.0 - delta),
             )
             .into_any_element(),
     };
@@ -1493,7 +1651,7 @@ fn scrollbar(
         .on_mouse_move(handlers.drag_move)
         .capture_any_mouse_up(handlers.drag_end)
         .on_mouse_up_out(gpui::MouseButton::Left, handlers.drag_end_out)
-        .child(thumb)
+        .child(slot)
         .into_any_element()
 }
 
@@ -1514,13 +1672,14 @@ pub fn scroll_page(page: ScrollPage<'_>) -> gpui::AnyElement {
     let ScrollPage {
         key,
         handle,
+        show,
         expanded,
         handlers,
         children,
         footer,
         p,
     } = page;
-    let bar = scrollbar(key, &handle, &expanded, handlers, p);
+    let bar = scrollbar(key, &handle, &show, &expanded, handlers, p);
     let footer = footer.map(|footer| {
         div()
             .px(px(PAGE_PAD))
@@ -2120,6 +2279,24 @@ pub fn icon(glyph: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyEleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The WinUI `ToggleSwitch` knob storyboards: 12x12 at rest, 14x14 on
+    /// hover, 17x14 while pressed, always 3px in from its active edge inside
+    /// the 40x20 track.
+    #[test]
+    fn switch_knob_geometry_matches_winui() {
+        let v = |on, hovered, pressed| SwitchVisual {
+            on,
+            hovered,
+            pressed,
+        };
+        assert_eq!(switch_knob(v(false, false, false)), (3.0, 4.0, 12.0, 12.0));
+        assert_eq!(switch_knob(v(true, false, false)), (25.0, 4.0, 12.0, 12.0));
+        assert_eq!(switch_knob(v(false, true, false)), (3.0, 3.0, 14.0, 14.0));
+        assert_eq!(switch_knob(v(true, true, false)), (23.0, 3.0, 14.0, 14.0));
+        assert_eq!(switch_knob(v(false, false, true)), (3.0, 3.0, 17.0, 14.0));
+        assert_eq!(switch_knob(v(true, false, true)), (20.0, 3.0, 17.0, 14.0));
+    }
 
     #[test]
     fn palette_follows_window_appearance() {

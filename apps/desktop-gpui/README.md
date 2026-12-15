@@ -29,7 +29,8 @@
 | InfoBar 横幅 | 48px 最小高、16px 状态圆、`BodyStrong` 标题 + `Body` 正文、38px 关闭键 | `InfoBar.xaml` |
 | 底部状态栏 | 36px `SolidBackgroundFillColorSecondary` 条、28px 条目、Captions 版本号、1×14 分隔线 | 紧凑 `CommandBar` 规格 |
 | 空状态 | 48px 圆底图标 + `BodyStrong` 标题 + `Caption` 说明 | Win11 设置页空状态 |
-| 滚动条 | 右侧 12px 覆盖式栏、静止 8px 宽圆角滑块（最小 30px、3px 圆角）、悬停 100ms 变 12px、滑块填充 `ControlStrongFillColorDefault`；点轨道翻页、拖滑块 1:1 跟手 | `ScrollBar_themeresources.xaml` |
+| 滚动条 | 右侧 12px 覆盖式栏、静止 8px 宽圆角滑块（距边 2px、最小 30px、圆角 3px，填充 `ControlStrongFillColorDefault`）、悬停 400ms 后 167ms 变 12px 贴边、离开 500ms 缩回；无操作 2s 后整条淡出；点轨道翻页、拖滑块 1:1 跟手 | `ScrollBar_themeresources.xaml` |
+| 开关 | 40×20 轨道、10px 圆角；滑块静止 12px、悬停 14px、按下 17×14（167ms），始终距活动边 3px；关=ControlAlt 系列 + ControlStrongStroke 细线，开=Accent 系列 | `ToggleSwitch_themeresources.xaml` |
 | 调色板 | `Common_themeresources_any.xaml` 的 Light / Default 字典原值（`0xAARRGGBB`） | `Common_themeresources_any.xaml` |
 
 颜色一律以 `0xAARRGGBB` 存、经 `ui::argb()` 转成 gpui 的 `0xRRGGBBAA`；
@@ -128,8 +129,8 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 - 悬停/拖拽的渐变层必须放在**没有内边距**的外壳里，内边距放在内容 div 上：Taffy 把绝对
   定位子元素放在内容盒原点，层会被内边距顶偏并悬出边缘（曾表现为「阴影对歪」）；
   `hover_tints_align_with_the_surfaces` 测试钉死
-- 滚动条只在该页内容超出视口时出现（Win11 覆盖式，不占内容宽度）；悬停/拖拽渐变用三态
-  （静止 / 显示 / 离开）——只有两态的话，新出现的层会从「离开」动画起播（满不透明）闪一下
+- 滚动条只在该页内容超出视口时存在（Win11 覆盖式，不占内容宽度），静止时隐藏：滚轮/拖动/点轨道或悬停右缘 12px 列时淡入，2s 无操作淡出；延迟（悬停展开 400ms、离开收缩 500ms、隐藏 2s）用执行器计时器以便测试时钟驱动
+- 悬停/拖拽渐变用三态（静止 / 显示 / 离开）——只有两态的话，新出现的层会从「离开」动画起播（满不透明）闪一下；开关首帧同理会从「关」位滑入，所以开关记忆上一帧状态、首帧直接画目标位
 - 设置页「同步手机锁屏通知」：默认关闭；开启后同账号手机在锁屏时推送的通知以
   Windows Toast 显示（首次需在手机上点允许），短信验证码自动复制到本机剪贴板且
   带 `ExcludeClipboardContentFromMonitorProcessing` 标记，不会回传手机；订阅名单在
