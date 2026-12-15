@@ -83,6 +83,17 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Clean
 powershell -ExecutionPolicy Bypass -File gate.ps1
 ```
 
+### 离屏截图（`--screenshot`）
+
+```powershell
+C:\mcl-target\release\mcl-desktop-gpui.exe --screenshot pic
+```
+
+生成 `windows-{share,clipboard,account,settings}.png`：面板在虚拟屏幕之外创建并以 `SW_SHOWNA` 显示
+（不激活、不抢焦点，可在游戏前台时运行），每页先铺一层演示场景（运行中、同账号手机、几条传输记录、
+通知同步已激活），再以 `PrintWindow(PW_RENDERFULLCONTENT)` 抓图，最后自行退出。跳过单实例检查、
+托盘与接收服务，可与常驻实例并存；README 的 Windows 截图即由此生成。
+
 ### 无头布局测试（不弹窗）
 
 ```powershell

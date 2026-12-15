@@ -116,6 +116,16 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   也会直接 `hide_panel()`，避免窗口「可见却关不掉」
 - **开场动画只有一层**：进程第一帧的页面淡入与窗口弹出动效同时起播会让内容看起来「慢半拍
   飞出来」；`tab_epoch == 0` 的首帧页面直接静态绘制，只有窗口本身淡入上滑，切页仍淡入
+- **README 截图**：`mcl-desktop-gpui --screenshot <dir>` 离屏渲染——面板停在虚拟屏幕外、`SW_SHOWNA`
+  不激活、跳过单实例/托盘/接收服务，每页铺演示场景后 `PrintWindow` 抓图并自行退出
+- **通知同步跟随上游**：Windows 壳不另写一套逻辑——协议、分批订阅、残留对账退订、名单过滤与验证码
+  提取全在共享 crate（`mc_core::notification` / `mc_daemon::receive_probe`），与 macOS 端同一条路径；
+  壳只做三件事：开关（`ServiceCommand::SetNotificationSync` 运行时生效，不重启服务）、「打开订阅名单」
+  （`%APPDATA%\mcl\notification-apps.json`，文件不存在时先按上游模板生成，可先编辑再开启）、
+  「重新加载名单」（`ReloadNotificationConfig`：退订已移除的包并重新订阅）。验证码复制仍由 JSON 的
+  `auto_copy_verify_code` 控制：守护进程在剪贴板同步开启时自己写剪贴板，事件里的 `verify_code` 也只在
+  开启时携带，壳据此写 Windows 剪贴板并提示。二次启动实例改为向常驻实例的托盘窗口投递消息，由它
+  定位并播放开场动画（原先只翻转了本进程的请求标志，常驻实例毫无反应）
 - **日志浮层**：日志不再是一条挤占页面的抽屉，而是状态栏上方居中的 Win11 flyout 卡片（宽
   面板 − 24px、8px 圆角、细微描边、环境 + 键两层阴影、160ms 淡入上浮）；页面高度不变，
   点卡片外任意处关闭（点状态栏「日志」仍是开关，不重复触发）

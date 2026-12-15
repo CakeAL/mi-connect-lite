@@ -56,13 +56,20 @@ pub fn quit_requested() -> bool {
 
 /// Starts the tray icon thread.
 pub fn start() -> Result<(), String> {
-    let _ = MAIN_PID.set(std::process::id());
+    bind_process_id();
     let icon_path = write_icon_file()?;
     std::thread::Builder::new()
         .name("mcl-tray".to_owned())
         .spawn(move || tray_thread(icon_path))
         .map_err(|error| format!("无法启动托盘线程：{error}"))?;
     Ok(())
+}
+
+/// Records this process id so `find_panel_hwnd` only matches our own window.
+///
+/// Called by `start`, and by the screenshot mode, which runs without a tray.
+pub fn bind_process_id() {
+    let _ = MAIN_PID.set(std::process::id());
 }
 
 /// Tray thread body: register the class, add the icon, pump messages.
@@ -497,6 +504,38 @@ pub fn find_panel_hwnd() -> Option<HWND> {
 /// The thread id that owns the panel window (the GPUI main thread).
 fn find_panel_thread() -> Option<u32> {
     find_panel_hwnd().map(|hwnd| unsafe { GetWindowThreadProcessId(hwnd, None) })
+}
+
+/// Second-instance path: ask the *resident* instance to open its panel.
+///
+/// The show request is a static in this process, so a second launch must not
+/// flip it here — nothing would ever see it. The resident tray host window is
+/// found across processes and handed the same message a left click produces,
+/// so the panel is positioned for the click and plays its open animation.
+pub fn show_resident_panel() {
+    unsafe {
+        let _ = EnumWindows(Some(enumerate_tray_host), LPARAM(0));
+    }
+}
+
+/// EnumWindows callback: the tray host of another process.
+unsafe extern "system" fn enumerate_tray_host(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == std::process::id() {
+        return BOOL(1);
+    }
+    let mut class = [0_u16; 64];
+    let class_len =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
+    if String::from_utf16_lossy(&class[..class_len.max(0) as usize]) != "MclTrayHost" {
+        return BOOL(1);
+    }
+    // WM_TRAY_CALLBACK carrying WM_LBUTTONUP: exactly what a left click does.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_TRAY_CALLBACK, WPARAM(0), LPARAM(0x0202));
+    }
+    BOOL(0)
 }
 
 /// Second-instance path: search all processes for the panel and raise it.

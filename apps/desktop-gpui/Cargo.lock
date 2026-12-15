@@ -3557,7 +3557,9 @@ name = "mcl-desktop-gpui"
 version = "0.2.0"
 dependencies = [
  "gpui",
+ "image",
  "mc-clipboard",
+ "mc-core",
  "mc-daemon",
  "mc-identity",
  "mc-proto",
