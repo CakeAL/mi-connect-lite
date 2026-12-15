@@ -930,11 +930,12 @@ fn dm_probe(bind_dummy: bool) -> Result<(), mc_identity::dm::client::SessionErro
         // real credential.
         println!("bind        sending CBIND with an invalid token");
         let mut connection = connection;
+        let (model, os) = dm::bind_identity();
         match connection.bind(
             "invalid-token-for-encoding-check",
             "",
-            "mcl",
-            "macOS",
+            model,
+            os,
             "0F1E2D3C",
             "zh_CN",
         ) {
@@ -1006,14 +1007,8 @@ fn bind(
     .map_err(|error| convert(&error))?;
     println!("connected   {:?}", connection.protocol_version());
 
-    match connection.bind(
-        &token,
-        &ssecurity,
-        "mcl",
-        "macOS",
-        &material.device_id,
-        "zh_CN",
-    ) {
+    let (model, os) = dm::bind_identity();
+    match connection.bind(&token, &ssecurity, model, os, &material.device_id, "zh_CN") {
         Ok(reply) => {
             println!("bind        accepted");
             println!("challenge   {}", reply.challenge.unwrap_or_default());
@@ -1231,7 +1226,8 @@ fn show_config(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the `LaunchAgent` and loads it.
+/// Writes the `LaunchAgent` and loads it (macOS).
+#[cfg(unix)]
 fn install(args: &[String]) -> Result<(), String> {
     let binary = std::env::current_exe().map_err(|error| error.to_string())?;
     let config_path = flag_value(args, "--config")
@@ -1277,7 +1273,56 @@ fn install(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Unloads and removes the `LaunchAgent`.
+/// Registers a Run-key autostart entry (Windows).
+///
+/// Windows has no per-user launchd equivalent in the box, so the daemon is
+/// launched at logon from `HKCU\...\Run`. The Run key starts the daemon once
+/// per logon and does not restart it after a crash; for supervision use the
+/// Tauri tray app or run `mcl serve` under a task.
+#[cfg(windows)]
+fn install(args: &[String]) -> Result<(), String> {
+    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+    let inbox = flag_value(args, "--dir").map_or_else(
+        || config::home_dir().join("Downloads").join("MiConnect"),
+        std::path::PathBuf::from,
+    );
+    std::fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
+    if let Some(parent) = service::log_path().parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let value = service::autostart_command(&binary, &inbox);
+    let output = std::process::Command::new("reg")
+        .args([
+            "add",
+            service::RUN_KEY,
+            "/v",
+            service::AUTOSTART_VALUE,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &value,
+            "/f",
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "reg add failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    println!(
+        "registered {}\\{}",
+        service::RUN_KEY,
+        service::AUTOSTART_VALUE
+    );
+    println!("command     {value}");
+    println!("log         {}", service::log_path().display());
+    Ok(())
+}
+
+/// Unloads and removes the `LaunchAgent` (macOS).
+#[cfg(unix)]
 fn uninstall() -> Result<(), String> {
     let agent = service::agent_path();
     let _ = std::process::Command::new("/bin/launchctl")
@@ -1300,7 +1345,58 @@ fn uninstall() -> Result<(), String> {
     Ok(())
 }
 
+/// Removes the Run-key autostart entry (Windows).
+#[cfg(windows)]
+fn uninstall() -> Result<(), String> {
+    let output = std::process::Command::new("reg")
+        .args([
+            "delete",
+            service::RUN_KEY,
+            "/v",
+            service::AUTOSTART_VALUE,
+            "/f",
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        println!("removed {}\\{}", service::RUN_KEY, service::AUTOSTART_VALUE);
+    } else {
+        println!("no autostart entry under {}", service::RUN_KEY);
+    }
+    Ok(())
+}
+
+/// Reports whether the autostart entry is registered and whether the log
+/// exists (Windows).
+#[cfg(windows)]
+fn show_status() {
+    println!(
+        "autostart   {}\\ {}",
+        service::RUN_KEY,
+        service::AUTOSTART_VALUE
+    );
+    let query = std::process::Command::new("reg")
+        .args(["query", service::RUN_KEY, "/v", service::AUTOSTART_VALUE])
+        .output();
+    let registered = query.as_ref().is_ok_and(|out| out.status.success());
+    println!("registered  {registered}");
+    if let Ok(out) = &query {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = text.lines().find(|line| line.contains("REG_SZ")) {
+            let value = line.split("REG_SZ").nth(1).unwrap_or("").trim();
+            println!("command     {value}");
+        }
+    }
+    let log = service::log_path();
+    println!(
+        "log         {}{}",
+        log.display(),
+        if log.exists() { "" } else { " (absent)" }
+    );
+}
+
 /// The current user's uid, for launchctl's `gui/<uid>` domain.
+#[cfg(unix)]
 fn user_id() -> u32 {
     // `id -u` avoids pulling in a libc dependency for one number.
     std::process::Command::new("/usr/bin/id")
@@ -1312,7 +1408,8 @@ fn user_id() -> u32 {
         .unwrap_or(501)
 }
 
-/// Reports whether the agent is loaded and whether the log exists.
+/// Reports whether the agent is loaded and whether the log exists (macOS).
+#[cfg(unix)]
 fn show_status() {
     let agent = service::agent_path();
     println!(
@@ -1448,7 +1545,7 @@ fn probe_link(args: &[String]) -> Result<(), String> {
             name: "mcl".to_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             sdk_version: "0".to_owned(),
-            hardware: "Mac".to_owned(),
+            hardware: mc_proto::hello::platform_hardware().to_owned(),
             extras: vec![
                 (9, mc_proto::pb::Field::Varint(262_274)),
                 (
@@ -1882,7 +1979,7 @@ fn answer(args: &[String]) -> Result<(), String> {
             name: "mcl".to_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             sdk_version: "0".to_owned(),
-            hardware: "Mac".to_owned(),
+            hardware: mc_proto::hello::platform_hardware().to_owned(),
             extras: Vec::new(),
         },
         advert: Vec::new(),
@@ -2065,7 +2162,8 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let peer = flag_value(args, "--peer")
         .map(|value| value.parse::<std::net::Ipv4Addr>())
         .transpose()?
@@ -2142,7 +2240,8 @@ fn native_send_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let target = flag_value(args, "--to");
     let timeout = Duration::from_secs(
         flag_value(args, "--timeout")
@@ -2205,7 +2304,8 @@ fn native_clipboard_command(args: &[String]) -> Result<(), Box<dyn std::error::E
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let target = flag_value(args, "--to");
     let duration = flag_value(args, "--seconds")
         .map(|raw| raw.parse::<u64>())
@@ -2240,7 +2340,8 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let target = flag_value(args, "--to");
     let duration = flag_value(args, "--seconds")
         .map(|raw| raw.parse::<u64>())
@@ -2551,7 +2652,7 @@ fn device(args: &[String]) -> Result<(), String> {
                 name: "mcl".to_owned(),
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 sdk_version: "0".to_owned(),
-                hardware: "Mac".to_owned(),
+                hardware: mc_proto::hello::platform_hardware().to_owned(),
                 extras: Vec::new(),
             },
             // Field 8 of the app's greeting is a 44-byte block: eight bytes and

@@ -16,7 +16,7 @@ use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as CLIPBOARD_SERVICE,
     TOPIC_NAME as CLIPBOARD_TOPIC_NAME, encode_message_center_clipboard,
 };
-use mc_clipboard::pasteboard::{MacPasteboard, NoopPasteboard, Pasteboard};
+use mc_clipboard::pasteboard::{NoopPasteboard, Pasteboard, SystemPasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_core::notification::{
     AppSubscriptionResult, CODE_SUCCESS, InboundNotifTrans, NOTIFICATION_CONFIG_FILENAME,
@@ -405,6 +405,11 @@ pub fn run_with_stop_and_commands(
     commands: Option<&Receiver<ServiceCommand>>,
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
+    // Resolve the advertised name once so mDNS, Hello, file responses and the
+    // same-account mesh all report the same identity. Windows falls back to the
+    // real computer name when the caller left it blank; macOS keeps the input.
+    let effective_name = crate::platform::effective_device_name(options.name);
+    let options = with_effective_name(options, &effective_name);
     let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
     socket.set_read_timeout(Some(IDLE_POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
@@ -465,7 +470,7 @@ pub fn run_with_stop_and_commands(
         run_udp_loop_with_clipboard_and_events(
             &socket,
             Some(&mut responder),
-            options,
+            &options,
             Some(&mut bridge),
             stop,
             commands,
@@ -475,7 +480,7 @@ pub fn run_with_stop_and_commands(
         let mut bridge = if options.clipboard {
             Some(ClipboardBridge::new(
                 options.identity.to_text(),
-                MacPasteboard::new(),
+                SystemPasteboard::new(),
             )?)
         } else {
             None
@@ -483,7 +488,7 @@ pub fn run_with_stop_and_commands(
         run_udp_loop_with_clipboard_and_events(
             &socket,
             Some(&mut responder),
-            options,
+            &options,
             bridge.as_mut(),
             stop,
             commands,
@@ -496,6 +501,25 @@ pub fn run_with_stop_and_commands(
         summary.greeted, summary.control, summary.saved_total
     );
     Ok(summary)
+}
+
+/// Clones the runtime options with the resolved device name substituted.
+fn with_effective_name<'a>(options: &'a ReceiveOptions<'_>, name: &'a str) -> ReceiveOptions<'a> {
+    ReceiveOptions {
+        name,
+        template: options.template,
+        identity: options.identity,
+        phone: options.phone,
+        port: options.port,
+        duration: options.duration,
+        offer_mode: options.offer_mode,
+        inbox_dir: options.inbox_dir.clone(),
+        auto_accept: options.auto_accept,
+        clipboard: options.clipboard,
+        external_clipboard: options.external_clipboard,
+        notification_sync: options.notification_sync,
+        identity_bundle: options.identity_bundle.clone(),
+    }
 }
 
 /// Summary counters returned by the native receiver loop.
@@ -517,7 +541,7 @@ pub(crate) fn run_udp_loop(
     options: &ReceiveOptions<'_>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
-    run_udp_loop_with_clipboard::<MacPasteboard>(socket, responder, options, None, stop)
+    run_udp_loop_with_clipboard::<SystemPasteboard>(socket, responder, options, None, stop)
 }
 
 #[cfg(test)]
@@ -4556,7 +4580,7 @@ mod tests {
                         let mut notif_state =
                             NotificationRuntimeState::new(false, notification_config_path());
                         for msg in incoming {
-                            link.handle_message::<MacPasteboard>(
+                            link.handle_message::<SystemPasteboard>(
                                 &mac_sock,
                                 *now,
                                 &msg,
@@ -4696,7 +4720,7 @@ mod tests {
                 .unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            link.poll_channel_socket::<MacPasteboard>(*now, &mut trust_state, None, None);
+            link.poll_channel_socket::<SystemPasteboard>(*now, &mut trust_state, None, None);
             let mut out = Vec::new();
             loop {
                 match phone_ch_sock.recv_from(&mut buf) {
@@ -4916,7 +4940,7 @@ mod tests {
             let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
             for dgram in phone_ep.send_datagrams(payload, *now).unwrap() {
                 for msg in link.endpoint.receive(&dgram, *now).unwrap() {
-                    link.handle_message::<MacPasteboard>(
+                    link.handle_message::<SystemPasteboard>(
                         &mac_sock,
                         *now,
                         &msg,
@@ -5466,7 +5490,7 @@ mod tests {
             let options = ReceiveOptions {
                 template: None,
                 identity: mac_did,
-                name: "MacBook",
+                name: "Test Computer",
                 phone: None,
                 port: 0,
                 duration: Some(Duration::from_secs(12)),

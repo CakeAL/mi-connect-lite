@@ -1,0 +1,3849 @@
+//! Root panel view: service switches, live log and the in-app QR login.
+//!
+//! UI pieces come from `crate::ui`; this module holds the state, the
+//! in-process service handle and the login flow wiring.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Animation, AnimationExt, AppContext, Context, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, Styled, Window, div, ease_out_quint, px,
+};
+
+use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
+
+use crate::login::{self, LoginEvent, QrMatrix};
+use crate::service::{Service, ServiceEvent};
+use crate::settings::Settings;
+use crate::ui::{self, argb, opaque};
+
+/// GitHub repository shown in the About card.
+const REPO_URL: &str = "https://github.com/CakeAL/mi-connect-lite";
+
+/// How often the view folds worker and tray events.
+const POLL_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Top edge of the status bar, i.e. the bottom edge of the page.
+const STATUS_TOP: f32 = ui::PANEL_H - ui::STATUS_BAR_H;
+/// The log tooltip's inset from the panel's left and right edges.
+const LOG_MARGIN: f32 = 12.0;
+/// Gap between the log tooltip and the status bar.
+const LOG_GAP: f32 = 8.0;
+/// Maximum height of the log tooltip.
+const LOG_MAX_H: f32 = 220.0;
+/// How many recent log entries the tooltip shows.
+const LOG_ROWS: usize = 8;
+/// The Win11 flyout motion: fade in while rising 12px from the tray.
+const OPEN_ANIMATION: Duration = Duration::from_millis(200);
+const OPEN_SLIDE: f32 = 12.0;
+/// Dismissal is quicker and travels less.
+const CLOSE_ANIMATION: Duration = Duration::from_millis(130);
+const CLOSE_SLIDE: f32 = 8.0;
+
+/// Which tab of the main window is showing.
+///
+/// Mirrors the macOS app's four sections so the two shells present the same
+/// information architecture; only the visual language differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// Discovery, sending and the transfer history.
+    Share,
+    /// Cross-device clipboard.
+    Clipboard,
+    /// Xiaomi account management.
+    Account,
+    /// Advertised name, inbox directory and behaviour switches.
+    Settings,
+}
+
+impl Tab {
+    /// The tab at a strip index (out of range wraps to Share).
+    const fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::Clipboard,
+            2 => Self::Account,
+            3 => Self::Settings,
+            _ => Self::Share,
+        }
+    }
+
+    /// Index into the tab strip.
+    const fn index(self) -> u8 {
+        match self {
+            Self::Share => 0,
+            Self::Clipboard => 1,
+            Self::Account => 2,
+            Self::Settings => 3,
+        }
+    }
+}
+
+/// Direction of a completed transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    /// The phone sent this to us.
+    Inbound,
+    /// We sent this to the phone.
+    Outbound,
+}
+
+/// One row of the transfer history.
+#[derive(Debug, Clone)]
+struct Transfer {
+    direction: Direction,
+    name: String,
+    size: String,
+    /// Peer the files went to, for outbound rows.
+    peer: Option<String>,
+}
+
+/// A nearby phone the user can send to.
+type Peer = crate::service::Discovered;
+
+/// Receiver state as the panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Status {
+    /// Not running.
+    Stopped,
+    /// Running and listening on the given port.
+    Running(u16),
+}
+
+/// Login screen state.
+#[derive(Debug, Clone)]
+enum LoginView {
+    /// No login in flight.
+    Idle,
+    /// QR code is on screen waiting for the phone.
+    Waiting {
+        /// Rasterised code.
+        matrix: QrMatrix,
+        /// Prompt from Passport.
+        tips: String,
+    },
+    /// Signed in.
+    Done,
+    /// Could not sign in.
+    Failed,
+}
+
+/// A Win11 InfoBar message, replaced by the next one and dismissed by the
+/// user (or on its own for routine success, which only needs a moment).
+#[derive(Debug, Clone)]
+struct Banner {
+    severity: ui::Severity,
+    title: Option<String>,
+    message: String,
+    /// When set, the bar clears itself once this instant has passed.
+    expires: Option<Instant>,
+}
+
+impl Banner {
+    /// A success bar that clears itself after a short while.
+    fn transient(title: &str, message: impl Into<String>) -> Self {
+        Self {
+            severity: ui::Severity::Success,
+            title: Some(title.to_owned()),
+            message: message.into(),
+            expires: Some(Instant::now() + Duration::from_secs(8)),
+        }
+    }
+
+    /// An error bar that stays until dismissed.
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            severity: ui::Severity::Error,
+            title: None,
+            message: message.into(),
+            expires: None,
+        }
+    }
+
+    /// Whether the bar has outlived its own deadline.
+    fn expired(&self) -> bool {
+        self.expires
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+}
+
+/// A scrollbar thumb being dragged.
+#[derive(Debug, Clone, Copy)]
+struct ScrollDrag {
+    /// Page whose scrollbar is dragged.
+    key: &'static str,
+    /// Pointer y when the drag started.
+    pointer_y: f32,
+    /// Scroll offset y (negative) when the drag started.
+    offset_y: f32,
+}
+
+/// Per-page scrollbar interaction state (Win11 auto-hide).
+#[derive(Default)]
+struct ScrollbarRuntime {
+    /// The pointer is over the 12px scrollbar column.
+    hovered: bool,
+    /// Bumped on hover changes; the expand / collapse timers check it.
+    hover_gen: u64,
+    /// Bumped on scroll activity and hover changes; the fade-out timer checks it.
+    activity_gen: u64,
+}
+
+/// What a switch looked like on its previous frame, so a state change can
+/// animate from there and a first frame paints statically (no slide-in).
+#[derive(Debug, Clone, Copy)]
+struct SwitchPaint {
+    /// The state painted last frame.
+    last: ui::SwitchVisual,
+    /// The state the current transition starts from.
+    from: ui::SwitchVisual,
+    /// Bumped on every state change; identifies the animation.
+    epoch: u32,
+}
+
+/// The panel's visibility as the render saw it; see [`RootView::animate_reveal`].
+#[derive(Debug, Clone, Copy)]
+struct RevealState {
+    revealed: bool,
+    closing: bool,
+    reveal_epoch: usize,
+    close_epoch: usize,
+}
+
+/// Lock-screen notification subscription state, mirrored from the receiver.
+#[derive(Debug, Clone, Default)]
+struct NotificationSync {
+    state: String,
+    subscribed_count: usize,
+    message: String,
+}
+
+impl NotificationSync {
+    /// One-line status for the settings page.
+    fn summary(&self) -> String {
+        match self.state.as_str() {
+            "active" => format!("已订阅手机上 {} 个应用的通知", self.subscribed_count),
+            "awaiting_phone_permission" => {
+                let _ = &self.message;
+                "请在手机上点击「允许」以开启通知同步".to_owned()
+            }
+            "switch_off" => "手机端的跨设备通知开关未开启".to_owned(),
+            "waiting_mesh" | "subscribing" => "正在等待同账号手机上线…".to_owned(),
+            "error" => format!("同步失败：{}", self.message),
+            _ => "开启后，同账号手机锁屏时收到的通知会显示为 Windows 通知".to_owned(),
+        }
+    }
+}
+
+/// Formats a byte count for display (e.g. `1.4 MB`).
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value < KIB {
+        format!("{bytes} B")
+    } else if value < KIB * KIB {
+        format!("{:.1} KB", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        format!("{:.1} MB", value / (KIB * KIB))
+    } else {
+        format!("{:.2} GB", value / (KIB * KIB * KIB))
+    }
+}
+
+/// One line in the activity log.
+#[derive(Debug, Clone)]
+struct LogEntry {
+    level: ui::LogLevel,
+    message: String,
+}
+
+impl LogEntry {
+    fn info(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Info,
+            message: message.into(),
+        }
+    }
+    fn success(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Success,
+            message: message.into(),
+        }
+    }
+    fn warn(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Warn,
+            message: message.into(),
+        }
+    }
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            level: ui::LogLevel::Error,
+            message: message.into(),
+        }
+    }
+}
+
+/// Result of the background folder picker, consumed by the poll loop.
+static PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
+/// Whether a fresh picker result is waiting for the main loop.
+static PICK_DONE: AtomicBool = AtomicBool::new(false);
+/// Result of the background file picker (empty when cancelled).
+static FILES_RESULT: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
+/// Whether a fresh file-picker result is waiting for the main loop.
+static FILES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the view may really start the receiver. Headless layout tests
+/// clear it so that exercising the start/stop button never binds a socket.
+static SERVICE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Keeps the receiver from binding a port: the screenshot mode runs next to
+/// the resident instance and must not touch the network or the user's files.
+pub fn disable_service_for_screenshots() {
+    SERVICE_ENABLED.store(false, Ordering::SeqCst);
+}
+
+/// Panel view model.
+pub struct RootView {
+    appearance: gpui::WindowAppearance,
+    settings: Settings,
+    service: Service,
+    status: Status,
+    log: Vec<LogEntry>,
+    login: LoginView,
+    login_events: Arc<Mutex<Vec<(usize, LoginEvent)>>>,
+    login_generation: usize,
+    login_in_flight: bool,
+    /// Masked account display name once signed in; `None` when signed out.
+    account_name: Option<String>,
+    /// Which tab is showing.
+    tab: Tab,
+    /// Transfers completed since the panel opened, newest first.
+    transfers: Vec<Transfer>,
+    /// Peers seen since the receiver started.
+    peers: Vec<Peer>,
+    /// DID the receiver is advertising, when running.
+    did: String,
+    /// Account hash the receiver advertises with, when signed in.
+    account_hash: String,
+    /// Files picked for the next send, empty until the user chooses some.
+    picked: Vec<std::path::PathBuf>,
+    /// Human-readable label of the outgoing files, for the history row.
+    pending_send_name: String,
+    /// While an mDNS discovery round is running.
+    discovering: bool,
+    /// Hover flags for Fluent fade transitions, keyed by element name.
+    hovered: std::cell::RefCell<std::collections::HashMap<String, ui::HoverFlag>>,
+
+    /// The tab that was selected before the current one; the navigation
+    /// indicator slides from here to `tab`.
+    tab_previous: Tab,
+    /// Bumped on every tab switch so the page transition replays.
+    tab_epoch: usize,
+    /// Whether the log drawer at the bottom is expanded.
+    log_open: bool,
+    /// Set while the pointer is over the close button (drives the white glyph).
+    close_hovered: bool,
+    /// Bumped every time the panel is revealed, so the open animation replays.
+    reveal_epoch: usize,
+    /// Whether the panel has been revealed since it was last hidden. While
+    /// false the root renders fully transparent, so the frame Windows shows
+    /// on the next `SW_SHOW` is blank and the open animation starts from
+    /// nothing instead of flashing stale content.
+    revealed: bool,
+    /// While the close animation is playing; the window is hidden when it ends.
+    closing: bool,
+    /// Bumped every time a close starts, so the close animation restarts.
+    close_epoch: usize,
+    /// The InfoBar under the tabs, when there is something to say.
+    banner: Option<Banner>,
+    /// Notification subscription state reported by the receiver.
+    notification_sync: NotificationSync,
+    /// One scroll handle per page, kept so the overlay scrollbar can read the
+    /// offset and total range back and drive them on drag or track press.
+    scroll_handles: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::ScrollHandle>>,
+    /// Bumped whenever the log tooltip opens, so its flyout motion replays.
+    log_epoch: u32,
+    /// Set by the screenshot mode: a staged demo scene is on screen and the
+    /// panel reports itself online regardless of the (disabled) receiver.
+    demo: bool,
+    /// Open mirror windows by peer DID, so a second 投屏 raises the window.
+    mirror_windows: Vec<(String, gpui::WindowHandle<crate::mirror::view::MirrorView>)>,
+    /// An in-flight scrollbar thumb drag: which page, where the pointer went
+    /// down and the offset at that moment.
+    scroll_drag: Option<ScrollDrag>,
+    /// Per-page scrollbar hover / auto-hide state.
+    scrollbars: std::cell::RefCell<std::collections::HashMap<&'static str, ScrollbarRuntime>>,
+    /// Last seen scroll offset per page, to notice wheel / drag / page scrolling.
+    scroll_last_offset: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
+    /// Last painted switch state per switch id, for the knob animation.
+    switch_paints: std::cell::RefCell<std::collections::HashMap<&'static str, SwitchPaint>>,
+}
+
+impl RootView {
+    /// Builds the panel, starts the receiver if configured, and polls events.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = cx.window_appearance();
+        let settings = Settings::load();
+        // The Run key is the truth for "start with Windows"; the JSON copy
+        // only remembers what the toggle last showed.
+        let launch_at_login = crate::autostart::is_enabled();
+        let autostart = settings.autostart_service;
+        let mut view = Self::build(
+            appearance,
+            Settings {
+                launch_at_login,
+                ..settings
+            },
+            window,
+            cx,
+        );
+        if autostart {
+            view.start_service();
+        }
+        view
+    }
+
+    /// Builds the panel from explicit settings without starting the receiver.
+    ///
+    /// The production constructor layers the saved settings and the autostart
+    /// preference on top of this; headless layout tests call it directly with
+    /// deterministic state.
+    fn build(
+        appearance: gpui::WindowAppearance,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let view = Self {
+            appearance,
+            close_hovered: false,
+            reveal_epoch: 0,
+            settings,
+            service: Service::new(),
+            status: Status::Stopped,
+            log: vec![LogEntry::info("面板已就绪，点击开关启动互传")],
+            login: LoginView::Idle,
+            login_events: Arc::new(Mutex::new(Vec::new())),
+            login_generation: 0,
+            login_in_flight: false,
+            account_name: login::masked_account_name(),
+            tab: Tab::Share,
+            transfers: Vec::new(),
+            peers: Vec::new(),
+            did: String::new(),
+            account_hash: String::new(),
+            picked: Vec::new(),
+            pending_send_name: String::new(),
+            discovering: false,
+            hovered: std::cell::RefCell::new(std::collections::HashMap::new()),
+            tab_previous: Tab::Share,
+            tab_epoch: 0,
+            log_open: false,
+            banner: None,
+            notification_sync: NotificationSync::default(),
+            revealed: false,
+            closing: false,
+            close_epoch: 0,
+            log_epoch: 0,
+            demo: false,
+            mirror_windows: Vec::new(),
+            scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scroll_drag: None,
+            scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scroll_last_offset: std::cell::RefCell::new(std::collections::HashMap::new()),
+            switch_paints: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+
+        cx.observe_window_appearance(window, |this, _window, cx| {
+            this.appearance = cx.window_appearance();
+            cx.notify();
+        })
+        .detach();
+
+        view.spawn_poller(cx);
+        view
+    }
+
+    /// The tab that is showing (tests read it after a simulated click).
+    #[cfg(all(test, feature = "headless-tests"))]
+    fn current_tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Background poll loop that folds worker events into the view.
+    ///
+    /// 60ms rather than 150ms: the tray's show/hide requests are picked up
+    /// here, and the open/close animations should start on the click, not a
+    /// sixth of a second later. The tick only swaps two atomics and drains a
+    /// usually-empty event queue. The timer is the executor's, not smol's, so
+    /// a test clock can advance it.
+    fn spawn_poller(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let _ = this.update(cx, |view, cx| {
+                    let mut changed = view.poll();
+                    changed |= view.tick_scrollbars(cx);
+                    if let Some(tab) = crate::screenshot::take_tab_request() {
+                        view.stage_screenshot(tab, cx);
+                        changed = true;
+                    }
+                    if crate::screenshot::finished() {
+                        crate::tray::hide_panel();
+                        cx.quit();
+                        return;
+                    }
+                    if crate::tray::take_show_request() {
+                        // Position and size the window *before* it becomes
+                        // visible: showing it first paints one frame at the
+                        // creation position and then jumps (a visible flicker).
+                        crate::tray::position_panel_near(crate::tray::take_click_point());
+                        crate::tray::show_panel_via_existing();
+                        view.reveal();
+                        changed = true;
+                    }
+                    if crate::tray::take_hide_request() {
+                        view.request_close(cx);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Marks the panel as shown: the next frame starts the open animation.
+    fn reveal(&mut self) {
+        self.revealed = true;
+        self.closing = false;
+        self.reveal_epoch = self.reveal_epoch.wrapping_add(1);
+    }
+
+    /// Dismisses the panel with the close animation, then hides the window.
+    ///
+    /// A close already in flight is left alone, and a reveal that lands while
+    /// the animation plays wins: the pending hide then does nothing.
+    pub fn request_close(&mut self, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        if !self.revealed {
+            // The view already believes it is hidden; make sure Win32 agrees
+            // so the panel can never be left visible with no way to dismiss.
+            crate::tray::hide_panel();
+            return;
+        }
+        if !crate::tray::animations_enabled() {
+            crate::tray::hide_panel();
+            self.revealed = false;
+            cx.notify();
+            return;
+        }
+        self.closing = true;
+        self.close_epoch = self.close_epoch.wrapping_add(1);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLOSE_ANIMATION).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.closing {
+                    crate::tray::hide_panel();
+                    view.closing = false;
+                    view.revealed = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the mirror window for a phone, or raises it when already open.
+    ///
+    /// The window owns the session: closing it tears the control channel down.
+    fn start_mirror(&mut self, peer: Peer, cx: &mut gpui::App) {
+        if let Some((_, handle)) = self.mirror_windows.iter().find(|(did, _)| *did == peer.did) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let Ok(ip) = peer.ip.parse::<std::net::IpAddr>() else {
+            self.log
+                .push(LogEntry::warn(format!("无法投屏到 {}：地址无效", peer.ip)));
+            return;
+        };
+        let (identity, identity_bundle) = self.service.mirror_identity();
+        let session = crate::mirror::MirrorSession::start(
+            mc_daemon::native_mirror::MirrorOptions {
+                identity,
+                name: self.settings.device_name.clone(),
+                peer: std::net::SocketAddr::new(ip, peer.port),
+                identity_bundle,
+                width: 1080,
+                height: 2400,
+                duration: None,
+                trust_rsa_pub_pkcs1: None,
+                touch_id_available: false,
+            },
+            gpui::size(420, 880),
+        );
+        let title = format!("投屏 · {}", peer.name);
+        let bounds = cx.primary_display().map_or_else(
+            || {
+                gpui::Bounds::new(
+                    gpui::point(px(200.), px(200.)),
+                    gpui::size(px(420.), px(880.)),
+                )
+            },
+            |display| {
+                let display = display.bounds();
+                gpui::Bounds::new(
+                    gpui::point(
+                        display.origin.x + (display.size.width - px(420.)) / 2.,
+                        display.origin.y + (display.size.height - px(880.)) / 2.,
+                    ),
+                    gpui::size(px(420.), px(880.)),
+                )
+            },
+        );
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(280.), px(480.))),
+                is_resizable: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_window, cx| cx.new(|cx| crate::mirror::view::MirrorView::with_session(session, cx)),
+        );
+        match opened {
+            Ok(handle) => {
+                self.mirror_windows.push((peer.did.clone(), handle));
+                self.log
+                    .push(LogEntry::info(format!("正在连接 {} 投屏…", peer.name)));
+            }
+            Err(error) => {
+                self.log
+                    .push(LogEntry::error(format!("无法打开投屏窗口：{error}")));
+            }
+        }
+    }
+
+    /// Starts the receiver with the current settings, logging the outcome.
+    fn start_service(&mut self) {
+        if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+            self.log
+                .push(LogEntry::warn("接收服务已在测试中停用，未启动"));
+            return;
+        }
+        match self.service.start(
+            &self.settings.device_name,
+            self.settings.inbox_dir(),
+            self.settings.clipboard,
+            self.settings.listen_port,
+            self.settings.notification_sync,
+        ) {
+            Ok(()) => {
+                self.log.push(LogEntry::info("正在启动互传接收服务…"));
+                // The receiver starts in `waiting_mesh` when sync is on (its
+                // own words), but only reports on the next transition; say so
+                // now rather than showing the generic "turn on" hint.
+                if self.settings.notification_sync {
+                    self.notification_sync.state = "waiting_mesh".to_owned();
+                }
+            }
+            Err(error) => self.log.push(LogEntry::error(format!("启动失败：{error}"))),
+        }
+    }
+
+    /// Folds pending worker events into the view; returns whether it changed.
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if self.banner.as_ref().is_some_and(Banner::expired) {
+            self.banner = None;
+            changed = true;
+        }
+        if PICK_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let picked = PICK_RESULT.lock().ok().and_then(|mut guard| guard.take());
+            match picked {
+                Some(Some(dir)) => {
+                    self.settings.inbox_dir = Some(dir.clone());
+                    self.settings.save();
+                    self.log
+                        .push(LogEntry::success(format!("接收目录已改为 {dir}")));
+                    // Deliberately NOT restarting the receiver: the phone
+                    // keeps dialling the port it discovered, so a restart drops
+                    // its next share. The inbox path is only read when a file
+                    // lands, so persisting it is enough.
+                    changed = true;
+                }
+                Some(None) => {
+                    self.log.push(LogEntry::warn("已取消选择接收目录"));
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        if FILES_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let picked = FILES_RESULT.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(picked) = picked
+                && !picked.is_empty()
+            {
+                self.picked = picked;
+                self.log.push(LogEntry::info(format!(
+                    "已选择 {} 个文件，点击附近设备发送",
+                    self.picked.len()
+                )));
+                changed = true;
+            }
+        }
+        for event in self.service.drain() {
+            changed = true;
+            match event {
+                ServiceEvent::Started {
+                    port,
+                    did,
+                    account_hash,
+                } => {
+                    self.status = Status::Running(port);
+                    self.did = did;
+                    self.account_hash = account_hash;
+                    // The identity is registered by now, so the device list
+                    // can fill itself in without waiting for a click.
+                    if self.service.discover() {
+                        self.discovering = true;
+                    }
+                    self.log
+                        .push(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
+                }
+                ServiceEvent::Stopped => {
+                    self.status = Status::Stopped;
+                    self.peers.clear();
+                    self.discovering = false;
+                    self.did.clear();
+                    self.account_hash.clear();
+                    self.notification_sync = NotificationSync::default();
+                    self.log.push(LogEntry::warn("服务已停止"));
+                }
+                ServiceEvent::FileReceived { name, bytes } => {
+                    let size = format_bytes(bytes);
+                    self.transfers.insert(
+                        0,
+                        Transfer {
+                            direction: Direction::Inbound,
+                            name: name.clone(),
+                            size: size.clone(),
+                            peer: None,
+                        },
+                    );
+                    self.transfers.truncate(50);
+                    self.log
+                        .push(LogEntry::success(format!("已接收 {name}（{size}）")));
+                    self.banner = Some(Banner::transient(
+                        "已接收文件",
+                        format!("{name} · {size}，已保存到接收目录"),
+                    ));
+                    // Windows notification so a transfer is visible even when
+                    // the panel is hidden in the tray.
+                    crate::tray::notify("已接收文件", &format!("{name} · {}", format_bytes(bytes)));
+                }
+                ServiceEvent::PeerConnected {
+                    did, same_account, ..
+                } => {
+                    // Passive link events only annotate the log; the device
+                    // list itself comes from active mDNS discovery, which
+                    // knows the model name and the address to send to.
+                    self.log.push(LogEntry::info(format!(
+                        "设备已连接：{did}{}",
+                        if same_account { "（同账号）" } else { "" }
+                    )));
+                }
+                ServiceEvent::PeerDisconnected { did } => {
+                    self.log.push(LogEntry::info(format!("设备已断开：{did}")));
+                }
+                ServiceEvent::PeersDiscovered { peers } => {
+                    let count = peers.len();
+                    self.peers = peers;
+                    self.discovering = false;
+                    self.log
+                        .push(LogEntry::info(format!("发现 {count} 台附近设备")));
+                }
+                ServiceEvent::SendFinished { files, bytes, peer } => {
+                    let size = format_bytes(bytes);
+                    let label = if files == 1 {
+                        self.pending_send_name.clone()
+                    } else {
+                        format!("{files} 个文件")
+                    };
+                    self.transfers.insert(
+                        0,
+                        Transfer {
+                            direction: Direction::Outbound,
+                            name: label.clone(),
+                            size: size.clone(),
+                            peer: Some(peer.clone()),
+                        },
+                    );
+                    self.transfers.truncate(50);
+                    self.pending_send_name.clear();
+                    self.banner = Some(Banner::transient(
+                        "已发送",
+                        format!("{label} → {peer} · {size}"),
+                    ));
+                    self.log.push(LogEntry::success(format!(
+                        "已发送 {label} 到 {peer}（{size}）"
+                    )));
+                }
+                ServiceEvent::SendFailed(error) => {
+                    self.pending_send_name.clear();
+                    self.banner = Some(Banner::error(error.clone()));
+                    self.log.push(LogEntry::error(error));
+                }
+                ServiceEvent::PhoneNotification {
+                    app_name,
+                    device_name,
+                    title,
+                    content,
+                    verify_code,
+                } => {
+                    let copied = verify_code.as_deref().and_then(|code| {
+                        SystemPasteboard::new()
+                            .write_text_local_only(code)
+                            .ok()
+                            .map(|()| code)
+                    });
+                    // The toast names the app first, like a phone does; the
+                    // body carries the title when there is one.
+                    let toast_title = if device_name.is_empty() {
+                        app_name.clone()
+                    } else {
+                        format!("{app_name} · {device_name}")
+                    };
+                    let mut toast_body = if title.is_empty() {
+                        content.clone()
+                    } else {
+                        format!("{title}\n{content}")
+                    };
+                    if let Some(code) = copied {
+                        toast_body.push_str(&format!("\n验证码 {code} 已复制到剪贴板"));
+                        self.banner = Some(Banner::transient(
+                            &app_name,
+                            format!("验证码 {code} 已复制到剪贴板"),
+                        ));
+                    }
+                    crate::tray::notify(&toast_title, &toast_body);
+                    self.log.push(LogEntry::info(format!(
+                        "手机通知：{app_name} {title}{}",
+                        if copied.is_some() {
+                            "（验证码已复制）"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+                ServiceEvent::NotificationSync {
+                    state,
+                    subscribed_count,
+                    message,
+                } => {
+                    if state == "awaiting_phone_permission" {
+                        self.banner = Some(Banner {
+                            severity: ui::Severity::Warning,
+                            title: Some("等待手机授权".to_owned()),
+                            message: message.clone(),
+                            expires: None,
+                        });
+                    }
+                    self.notification_sync = NotificationSync {
+                        state,
+                        subscribed_count,
+                        message,
+                    };
+                }
+                ServiceEvent::Log(line) => self.log.push(LogEntry::info(line)),
+            }
+        }
+        let events = self
+            .login_events
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for (generation, event) in events {
+            if generation != self.login_generation {
+                continue; // stale poll thread (cancelled / retried)
+            }
+            changed = true;
+            match event {
+                LoginEvent::Qr { matrix, tips } => {
+                    self.login = LoginView::Waiting { matrix, tips };
+                }
+                LoginEvent::Enrolling => {
+                    self.log
+                        .push(LogEntry::info("正在签发小米证书（Cert2/Cert3）…"));
+                }
+                LoginEvent::Done { user, did } => {
+                    self.login_in_flight = false;
+                    self.login = LoginView::Done;
+                    self.account_name = Some(user.clone());
+
+                    self.log
+                        .push(LogEntry::success(format!("登录成功：{user}，设备号 {did}")));
+                    self.banner = Some(Banner::transient(
+                        "登录成功",
+                        format!("{user}，设备号 {did}，正在重启服务…"),
+                    ));
+                    self.restart_service();
+                }
+                LoginEvent::Failed(error) => {
+                    self.login = LoginView::Failed;
+                    self.login_in_flight = false;
+                    self.banner = Some(Banner::error(format!("登录失败：{error}")));
+                    self.log.push(LogEntry::error(format!("登录失败：{error}")));
+                }
+            }
+        }
+        if self.log.len() > 200 {
+            let drop = self.log.len() - 200;
+            self.log.drain(0..drop);
+        }
+        changed
+    }
+
+    /// Starts the QR login worker (ignored while one is already running).
+    fn begin_login(&mut self) {
+        if self.login_in_flight {
+            return;
+        }
+        if let Ok(mut queue) = self.login_events.lock() {
+            queue.clear();
+        }
+        self.login_generation += 1;
+        self.login_in_flight = true;
+        self.login = LoginView::Idle;
+        login::start(
+            Arc::clone(&self.login_events),
+            self.login_generation,
+            Arc::new(|| {}),
+        );
+    }
+
+    /// Toggles the receiver.
+    fn toggle_service(&mut self) {
+        if self.service.is_running() {
+            self.service.stop();
+            self.status = Status::Stopped;
+            self.log.push(LogEntry::info("正在停止服务…"));
+        } else {
+            self.start_service();
+        }
+    }
+
+    /// Flips the clipboard switch and restarts the receiver.
+    fn toggle_clipboard(&mut self) {
+        self.settings.clipboard = !self.settings.clipboard;
+        self.settings.save();
+        self.log.push(LogEntry::info(format!(
+            "跨设备剪贴板已{}",
+            if self.settings.clipboard {
+                "开启"
+            } else {
+                "关闭"
+            }
+        )));
+        self.restart_service();
+    }
+
+    /// Toggles lock-screen notification sync on the running receiver.
+    ///
+    /// A runtime command rather than a restart: the phone keeps its mesh
+    /// link, so turning the feature on or off does not drop a share.
+    fn toggle_notification_sync(&mut self) {
+        self.settings.notification_sync = !self.settings.notification_sync;
+        self.settings.save();
+        let enabled = self.settings.notification_sync;
+        if self.service.is_running() && !self.service.set_notification_sync(enabled) {
+            self.log
+                .push(LogEntry::warn("通知同步设置未能即时生效，请重启服务"));
+        } else if !self.service.is_running() {
+            self.log
+                .push(LogEntry::info("通知同步设置将在服务启动后生效"));
+        }
+        self.notification_sync = NotificationSync {
+            state: if enabled { "waiting_mesh" } else { "disabled" }.to_owned(),
+            ..NotificationSync::default()
+        };
+        self.log.push(LogEntry::info(format!(
+            "手机锁屏通知同步已{}",
+            if enabled { "开启" } else { "关闭" }
+        )));
+    }
+
+    /// Restarts the receiver so fresh settings take effect.
+    fn restart_service(&mut self) {
+        if self.service.is_running() {
+            self.service.stop();
+        }
+        self.start_service();
+    }
+
+    /// Signs out: drops the Passport credentials and the device certificate
+    /// bundle, then restarts the receiver in anonymous (no-account) mode.
+    fn sign_out(&mut self) {
+        let _ = std::fs::remove_file(mc_identity::account::StoredAccount::default_path());
+        let _ = std::fs::remove_file(mc_identity::cloud_cert::IdentityCertBundle::default_path());
+        self.account_name = None;
+
+        self.restart_service();
+        self.log
+            .push(LogEntry::info("已退出小米账号，回到无账号广播"));
+    }
+
+    /// Opens the inbox folder in Explorer.
+    fn open_inbox(&mut self) {
+        let dir = self.settings.inbox_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+
+    /// Opens a path or URL with its default handler, without a console window.
+    fn open_external(target: &str) {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
+            .spawn();
+    }
+
+    /// Opens the notification subscription list in the default JSON editor.
+    ///
+    /// Creates the file with the common-apps template first when it does not
+    /// exist yet (the same `ensure_config_file` the receiver uses), so the list
+    /// can be edited *before* turning sync on; 「重新加载名单」 then applies it.
+    fn open_notification_config(&mut self) {
+        let path = mc_daemon::receive_probe::notification_config_path();
+        let _ = mc_core::notification::ensure_config_file(&path);
+        if !path.exists() {
+            self.log.push(LogEntry::warn(
+                "无法创建订阅名单文件，请检查 %APPDATA%\\mcl 目录权限",
+            ));
+            return;
+        }
+        Self::open_external(&path.to_string_lossy());
+    }
+
+    /// Asks the receiver to re-read the subscription list.
+    fn reload_notification_config(&mut self) {
+        if self.service.reload_notification_config() {
+            self.log.push(LogEntry::info("已重新加载通知订阅名单"));
+        } else {
+            self.log
+                .push(LogEntry::warn("服务未运行，重新加载名单未生效"));
+        }
+    }
+
+    /// Applies the "start with Windows" preference to the HKCU Run key.
+    fn set_launch_at_login(&mut self, enabled: bool) {
+        self.settings.launch_at_login = enabled;
+        self.settings.save();
+        match crate::autostart::set_launch_at_login(enabled) {
+            Ok(()) => self.log.push(LogEntry::info(if enabled {
+                "已设置登录时自动启动"
+            } else {
+                "已取消登录时自动启动"
+            })),
+            Err(error) => {
+                self.log
+                    .push(LogEntry::error(format!("设置自动启动失败：{error}")));
+            }
+        }
+    }
+
+    /// Whether the panel presents itself as online: the receiver is running,
+    /// or the screenshot mode staged its demo scene.
+    fn online(&self) -> bool {
+        self.demo || self.service.is_running()
+    }
+
+    /// Stages the README scene on `tab` for the off-screen screenshot mode.
+    ///
+    /// The first call replaces the live state with a representative one — a
+    /// running receiver, a same-account phone, a few transfers, sync active —
+    /// so the pictures show the panel as it looks in use, without needing a
+    /// real device. Later calls only switch tabs (with the usual fade).
+    pub fn stage_screenshot(&mut self, tab: u8, cx: &mut Context<Self>) {
+        if !self.demo {
+            self.demo = true;
+            self.status = Status::Running(60562);
+            self.did = "1A2B3C4D".to_owned();
+            self.account_hash = "8888".to_owned();
+            self.account_name = Some("138****8888".to_owned());
+            self.peers = vec![Peer {
+                did: "28DD5FF0".to_owned(),
+                name: "Xiaomi 16".to_owned(),
+                ip: "192.168.1.2".to_owned(),
+                port: 288,
+                same_account: true,
+            }];
+            self.transfers = vec![
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "IMG_20241215_083012.jpg".to_owned(),
+                    size: "3.4 MB".to_owned(),
+                    peer: None,
+                },
+                Transfer {
+                    direction: Direction::Outbound,
+                    name: "年度总结.pdf".to_owned(),
+                    size: "1.2 MB".to_owned(),
+                    peer: Some("Xiaomi 16".to_owned()),
+                },
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "会议纪要.docx".to_owned(),
+                    size: "86 KB".to_owned(),
+                    peer: None,
+                },
+            ];
+            self.settings.inbox_dir = Some(r"C:\Users\you\Downloads".to_owned());
+            self.settings.notification_sync = true;
+            self.notification_sync = NotificationSync {
+                state: "active".to_owned(),
+                subscribed_count: 12,
+                message: String::new(),
+            };
+            self.reveal();
+        }
+        let next = Tab::from_index(tab);
+        self.tab_previous = self.tab;
+        self.tab = next;
+        self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// The shared titlebar strip (from `ui`), fed with live status.
+    fn render_titlebar(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let status = match self.status {
+            Status::Running(port) => format!("运行中 · UDP {port}"),
+            Status::Stopped => "未运行".to_owned(),
+        };
+        let running = self.online();
+
+        let on_close_hover = cx.listener(|this, hovered: &bool, _window, cx| {
+            if this.close_hovered != *hovered {
+                this.close_hovered = *hovered;
+                cx.notify();
+            }
+        });
+        let on_close = cx.listener(|this, _, _window, cx| this.request_close(cx));
+        ui::titlebar(
+            &status,
+            running,
+            p,
+            self.close_hovered,
+            on_close_hover,
+            on_close,
+        )
+    }
+
+    /// Renders the QR waiting screen.
+    fn render_login(
+        &self,
+        p: &ui::Palette,
+        matrix: &QrMatrix,
+        tips: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let cell = px(4.);
+        let rows: Vec<_> = (0..matrix.width)
+            .map(|y| {
+                let row: Vec<_> = (0..matrix.width)
+                    .map(|x| {
+                        // Pure black on pure white regardless of the theme:
+                        // a QR code is read by the phone's camera, not the user.
+                        div()
+                            .w(cell)
+                            .h(cell)
+                            .flex_shrink_0()
+                            .bg(opaque(if matrix.row(y)[x] {
+                                0x00_00_00
+                            } else {
+                                0xFF_FF_FF
+                            }))
+                    })
+                    .collect();
+                div().flex().flex_row().children(row)
+            })
+            .collect();
+        let cancel = cx.listener(|this, _, _window, cx| {
+            this.login_generation += 1; // stale poll results are dropped
+            this.login_in_flight = false;
+            this.login = LoginView::Idle;
+            cx.notify();
+        });
+        let steps = [
+            "打开手机「设置 → 小米账号」",
+            "点右上角「扫一扫」",
+            "扫描本窗口的二维码",
+            "手机点「确认登录」",
+        ];
+        let reveal = self.reveal_state();
+        let root = div()
+            .debug_selector(|| "login-root".into())
+            .size_full()
+            .bg(argb(p.bg))
+            .text_color(argb(p.text))
+            .flex()
+            .flex_col()
+            .child(self.render_titlebar(p, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .pt(px(16.))
+                    .px(px(ui::PAGE_PAD))
+                    .child(
+                        div()
+                            .text_size(px(ui::SUBTITLE.size))
+                            .line_height(px(ui::SUBTITLE.line))
+                            .font_weight(ui::SUBTITLE.weight)
+                            .child("扫码登录小米账号"),
+                    )
+                    .child(
+                        // The code sits on a true white card in both themes.
+                        div()
+                            .debug_selector(|| "qr-card".into())
+                            .p(px(8.))
+                            .rounded(px(8.))
+                            .bg(opaque(0xFF_FF_FF))
+                            .border_1()
+                            .border_color(argb(p.card_stroke))
+                            .flex()
+                            .flex_col()
+                            .children(rows)
+                            .with_animation(
+                                ("qr-card", self.login_generation),
+                                Animation::new(Duration::from_millis(220))
+                                    .with_easing(ease_out_quint()),
+                                |el, delta| el.opacity(delta),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(ui::CAPTION.size))
+                            .line_height(px(ui::CAPTION.line))
+                            .text_color(argb(p.text_secondary))
+                            .text_center()
+                            .max_w(px(320.))
+                            .child(tips.to_owned()),
+                    )
+                    .child(ui::step_list(&steps, p)),
+            )
+            .child(
+                div()
+                    .px(px(ui::PAGE_PAD))
+                    .pb(px(ui::PAGE_PAD))
+                    .pt(px(8.))
+                    .flex()
+                    .flex_row()
+                    .justify_center()
+                    .child(ui::button(
+                        "cancel-login",
+                        "取消登录",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        cancel,
+                    )),
+            );
+        // The login page replaces the panel, so it fades with the window too.
+        Self::animate_reveal(root, reveal)
+    }
+
+    /// The header card shared by every tab: brand, status, DID and start/stop.
+    fn render_header(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let running = self.status != Status::Stopped;
+        let detail = match self.status {
+            Status::Running(port) => {
+                let account = if self.account_hash.is_empty() || self.account_hash == "0000" {
+                    "未登录".to_owned()
+                } else {
+                    format!("账号 {}", self.account_hash.to_uppercase())
+                };
+                let did = if self.did.is_empty() {
+                    "—".to_owned()
+                } else {
+                    self.did.clone()
+                };
+                format!("DID {did} · 端口 {port} · {account}")
+            }
+            Status::Stopped => "接收服务未运行".to_owned(),
+        };
+        let on_action = cx.listener(|this, _, _window, cx| {
+            this.toggle_service();
+            cx.notify();
+        });
+        ui::status_header(
+            &self.settings.device_name,
+            self.online(),
+            &detail,
+            running,
+            p,
+            on_action,
+        )
+    }
+
+    /// Tab: 互传 — nearby devices, sending, transfer history.
+    fn render_share(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let open_inbox = cx.listener(|this, _, _window, cx| {
+            this.open_inbox();
+            let _ = cx;
+        });
+        let refresh = cx.listener(|this, _, _window, cx| {
+            // One discovery round per click; `discovering` clears when the
+            // result arrives so the list can show a busy state.
+            if this.discovering || !this.service.discover() {
+                return;
+            }
+            this.discovering = true;
+            cx.notify();
+        });
+        let pick_files = cx.listener(|this, _, _window, cx| {
+            this.pick_files();
+            let _ = cx;
+        });
+        let clear_picked = cx.listener(|this, _, _window, cx| {
+            this.picked.clear();
+            cx.notify();
+        });
+
+        let has_files = !self.picked.is_empty();
+        let busy = self.service.is_busy();
+
+        let peer_list: gpui::AnyElement = if self.peers.is_empty() {
+            if self.discovering {
+                ui::empty_state(
+                    "empty-peers",
+                    ui::Icon::Phone,
+                    "正在查找附近的小米设备…",
+                    "请确认手机与本机连接同一个 Wi‑Fi",
+                    p,
+                )
+            } else {
+                ui::empty_state(
+                    "empty-peers",
+                    ui::Icon::Phone,
+                    "未发现附近的小米设备",
+                    "请确保手机与本机在同一 Wi‑Fi 下且已亮屏，在手机上打开「小米互传」后点击「刷新」",
+                    p,
+                )
+            }
+        } else {
+            let cards: Vec<_> = self
+                .peers
+                .iter()
+                .map(|peer| {
+                    let target = peer.clone();
+                    let send = cx.listener(move |this, _, _window, cx| {
+                        this.send_to(target.clone(), cx);
+                    });
+                    let mirror_peer = peer.clone();
+                    let on_mirror = cx.listener(move |this, _, _window, cx| {
+                        this.start_mirror(mirror_peer.clone(), cx);
+                    });
+                    ui::peer_card(
+                        ui::PeerCardInfo {
+                            did: &peer.did,
+                            name: &peer.name,
+                            addr: &format!("{}:{}", peer.ip, peer.port),
+                            same_account: peer.same_account,
+                            enabled: has_files && !busy,
+                            on_mirror: Some(Box::new(on_mirror) as ui::ClickHandler),
+                        },
+                        p,
+                        (
+                            &self.hover_flag_by(&peer.did),
+                            self.on_hover_by(&peer.did, cx),
+                        ),
+                        send,
+                    )
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(cards)
+                .into_any_element()
+        };
+
+        let transfer_list: gpui::AnyElement = if self.transfers.is_empty() {
+            ui::empty_state(
+                "empty-transfers",
+                ui::Icon::History,
+                "还没有传输记录",
+                "手机发来的文件和本机发出的文件都会显示在这里",
+                p,
+            )
+        } else {
+            let rows: Vec<_> = self
+                .transfers
+                .iter()
+                .enumerate()
+                .map(|(index, t)| {
+                    let inbound = t.direction == Direction::Inbound;
+                    let detail = match &t.peer {
+                        Some(peer) => format!("已发送至 {peer} · {}", t.size),
+                        None => format!("已接收 · {}", t.size),
+                    };
+                    // Only a received file lives in the inbox, so only that
+                    // row gets the "show in Explorer" button.
+                    let reveal = inbound.then(|| {
+                        Box::new(cx.listener(|this, _, _window, _cx| this.open_inbox()))
+                            as ui::ClickHandler
+                    });
+                    // Keyed by position, not name: the same file can arrive twice.
+                    ui::transfer_row(inbound, &t.name, &detail, &index.to_string(), reveal, p)
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(rows)
+                .into_any_element()
+        };
+
+        let picked: Vec<String> = self
+            .picked
+            .iter()
+            .map(|path| {
+                path.file_name().map_or_else(
+                    || path.to_string_lossy().to_string(),
+                    |n| n.to_string_lossy().to_string(),
+                )
+            })
+            .collect();
+
+        // The send box is the one place files come from (click it, or drop
+        // on it), so the header carries no 选择文件 button — that read as a
+        // duplicate of the box. Once files are staged the header offers 清除.
+        let clear_action: Option<gpui::AnyElement> = has_files.then(|| {
+            ui::hyperlink_button(
+                SharedString::from("clear-picked"),
+                Some(ui::Icon::Dismiss),
+                "清除",
+                true,
+                p,
+                clear_picked,
+            )
+        });
+        let clear_actions: Vec<gpui::AnyElement> = clear_action.into_iter().collect();
+
+        // Drag-over state for the box: gpui reports every pointer move of a
+        // drag to this listener, inside the box or out, so containment is
+        // decided here rather than by hover (which gpui suppresses during
+        // drags). Rendered only while the drag is actually in flight, so a
+        // drag that leaves the window never leaves the box lit up.
+        let drag_move = cx.listener(
+            |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
+                let over = event.bounds.contains(&event.event.position);
+                let flag = this.hover_flag_by("send-box-drag");
+                if flag.get() != over {
+                    flag.set(over);
+                    cx.notify();
+                }
+            },
+        );
+        let send_drag_over = ui::hover_flag();
+        send_drag_over.set(self.hover_flag_by("send-box-drag").get() && cx.has_active_drag());
+        // Hover feedback: the dashed frame fades to accent while the pointer is
+        // over the box. gpui suppresses hover during a drag, which is why the
+        // drag state is tracked separately above.
+        let send_hover = self.hover_flag_by("send-box-hover");
+        let send_hover_listener = cx.listener(|this, hovered: &bool, _window, cx| {
+            let flag = this.hover_flag_by("send-box-hover");
+            if flag.get() != *hovered {
+                flag.set(*hovered);
+                cx.notify();
+            }
+        });
+
+        self.scroll_page(
+            "share-scroll",
+            vec![
+                ui::section_header(
+                    "附近小米设备",
+                    [ui::hyperlink_button(
+                        SharedString::from("refresh-peers"),
+                        Some(ui::Icon::ArrowClockwise),
+                        if self.discovering {
+                            "查找中…"
+                        } else {
+                            "刷新"
+                        },
+                        !self.discovering,
+                        p,
+                        refresh,
+                    )],
+                ),
+                peer_list,
+                div().h(px(8.)).into_any_element(),
+                ui::section_header("发送文件", clear_actions),
+                ui::send_box(
+                    &picked,
+                    busy,
+                    &send_hover,
+                    &send_drag_over,
+                    p,
+                    ui::SendBoxHandlers {
+                        pick: Box::new(pick_files),
+                        hover: Box::new(send_hover_listener),
+                        drag_move: Box::new(drag_move),
+                        // The platform registers an OLE IDropTarget on the
+                        // window and hands the CF_HDROP file list here.
+                        drop: Box::new(cx.listener(
+                            |this, paths: &gpui::ExternalPaths, _window, cx| {
+                                this.hover_flag_by("send-box-drag").set(false);
+                                this.handle_drop(paths.paths(), cx);
+                            },
+                        )),
+                    },
+                ),
+                div().h(px(8.)).into_any_element(),
+                ui::section_header(
+                    "传输记录",
+                    [ui::hyperlink_button(
+                        SharedString::from("open-inbox"),
+                        Some(ui::Icon::FolderOpen),
+                        "打开接收目录",
+                        true,
+                        p,
+                        open_inbox,
+                    )],
+                ),
+                transfer_list,
+            ],
+            None,
+            p,
+            cx,
+        )
+    }
+
+    /// Opens the native multi-file picker; the result lands in `picked` via
+    /// the poll loop.
+    fn pick_files(&mut self) {
+        if self.service.is_busy() || !SERVICE_ENABLED.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(|| {
+            let picked = crate::tray::pick_files("选择要发送的文件").unwrap_or_default();
+            if let Ok(mut slot) = FILES_RESULT.lock() {
+                *slot = Some(picked);
+            }
+            FILES_DONE.store(true, Ordering::SeqCst);
+        });
+    }
+
+    /// Returns the hover flag for `key`, creating it on first use.
+    ///
+    /// `RefCell` so render methods, which only get `&self`, can register new
+    /// flags lazily instead of pre-declaring every key.
+    fn hover_flag_by(&self, key: &str) -> ui::HoverFlag {
+        self.hovered
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(ui::hover_flag)
+            .clone()
+    }
+
+    /// A listener that mirrors the pointer state into `key`'s hover flag.
+    fn on_hover_by(
+        &self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&bool, &mut Window, &mut gpui::App) + 'static {
+        let flag = self.hover_flag_by(key);
+        cx.listener(move |_, state: &bool, _window, cx| {
+            if flag.get() != *state {
+                flag.set(*state);
+                cx.notify();
+            }
+        })
+    }
+
+    /// Starts an outbound transfer right away.
+    ///
+    /// Used by drag-and-drop: Explorer hands us paths and a target in one
+    /// gesture, so there is no intermediate "picked" state to show.
+    fn send_files_now(
+        &mut self,
+        peer: Peer,
+        files: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_send_name = files
+            .first()
+            .and_then(|path| path.file_name())
+            .map_or_else(|| "文件".to_owned(), |n| n.to_string_lossy().to_string());
+        if !self.service.send(&peer, files) {
+            self.log
+                .push(LogEntry::warn("已有任务正在进行，请稍候再试"));
+        } else {
+            self.log
+                .push(LogEntry::info(format!("正在发送到 {}…", peer.name)));
+        }
+        cx.notify();
+    }
+
+    /// Files dropped on the send box: stage them, and send straight away when
+    /// exactly one device is known (the unambiguous case). With several
+    /// devices the user picks the target by clicking a card.
+    fn handle_drop(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        let files: Vec<std::path::PathBuf> = paths
+            .iter()
+            .filter(|path| path.is_file())
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            self.log
+                .push(LogEntry::warn("拖入的不是文件（暂不支持文件夹）"));
+            cx.notify();
+            return;
+        }
+        let count = files.len();
+        if self.peers.len() == 1 {
+            let peer = self.peers[0].clone();
+            self.send_files_now(peer, files, cx);
+        } else {
+            self.picked = files;
+            self.log.push(LogEntry::info(format!(
+                "已拖入 {count} 个文件，点击附近设备发送"
+            )));
+            cx.notify();
+        }
+    }
+
+    /// Sends the picked files to `peer`.
+    ///
+    /// The picked list is handed to the worker and cleared here so the send
+    /// box empties immediately; a failure is reported through the log.
+    fn send_to(&mut self, peer: Peer, cx: &mut Context<Self>) {
+        if self.picked.is_empty() {
+            self.log.push(LogEntry::warn("请先选择要发送的文件"));
+            cx.notify();
+            return;
+        }
+        let files = std::mem::take(&mut self.picked);
+        self.pending_send_name = files
+            .first()
+            .and_then(|path| path.file_name())
+            .map_or_else(|| "文件".to_owned(), |n| n.to_string_lossy().to_string());
+        if !self.service.send(&peer, files) {
+            self.log
+                .push(LogEntry::warn("已有任务正在进行，请稍候再试"));
+        } else {
+            self.log
+                .push(LogEntry::info(format!("正在发送到 {}…", peer.name)));
+        }
+        cx.notify();
+    }
+
+    /// Tab: 剪贴板 — the cross-device clipboard switch and its explanation.
+    fn render_clipboard(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let on_toggle = cx.listener(|this, _, _window, cx| {
+            this.toggle_clipboard();
+            cx.notify();
+        });
+        let note = div()
+            .text_size(px(ui::BODY.size))
+            .line_height(px(ui::BODY.line))
+            .text_color(argb(p.text_secondary))
+            .child("密码管理器与标记为敏感的内容不会被同步；手机锁屏通知里的短信验证码只复制到本机，不会回传手机。")
+            .into_any_element();
+        let divider = div()
+            .h(px(1.))
+            .w_full()
+            .bg(argb(p.divider))
+            .into_any_element();
+        self.scroll_page(
+            "clipboard-scroll",
+            vec![
+                ui::section_header("跨设备剪贴板", []),
+                ui::card(
+                    "card-clipboard",
+                    p,
+                    [
+                        self.switch_row(
+                            "clip-row",
+                            (
+                                "与同账号设备双向同步剪贴板",
+                                "复制的内容会同步到已登录同一小米账号的手机，手机复制的内容也会回到本机",
+                            ),
+                            self.settings.clipboard,
+                            p,
+                            on_toggle,
+                            cx,
+                        ),
+                        divider,
+                        note,
+                    ],
+                ),
+            ],
+            None,
+            p,
+            cx,
+        )
+    }
+
+    /// Tab: 账号 — signed in: identity + sign out; signed out: start login.
+    fn render_account(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let sign_out = cx.listener(|this, _, _window, cx| {
+            this.sign_out();
+            cx.notify();
+        });
+        let login = cx.listener(|this, _, _window, cx| {
+            this.begin_login();
+            cx.notify();
+        });
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .child(match &self.account_name {
+                Some(_) => ui::button(
+                    "sign-out",
+                    "退出登录",
+                    ui::ButtonVariant::Critical,
+                    p,
+                    sign_out,
+                ),
+                None => ui::button("login", "扫码登录", ui::ButtonVariant::Accent, p, login),
+            });
+        let body: gpui::AnyElement = match &self.account_name {
+            Some(name) => {
+                let initial = name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map_or_else(|| "?".to_owned(), |c| c.to_string());
+                ui::card(
+                    "card-account",
+                    p,
+                    [div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(
+                            // A PersonPicture-style avatar with the initial.
+                            div()
+                                .w(px(56.))
+                                .h(px(56.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(argb(p.accent))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(24.))
+                                .line_height(px(28.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(argb(p.on_accent))
+                                .child(initial),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(ui::SUBTITLE.size))
+                                        .line_height(px(ui::SUBTITLE.line))
+                                        .font_weight(ui::SUBTITLE.weight)
+                                        .text_ellipsis()
+                                        .child(name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(ui::CAPTION.size))
+                                        .line_height(px(ui::CAPTION.line))
+                                        .text_color(argb(p.text_secondary))
+                                        .child("已登录 · 凭据与设备证书保存在本机"),
+                                ),
+                        )
+                        .into_any_element()],
+                )
+            }
+            None => ui::card(
+                "card-account",
+                p,
+                [
+                    div()
+                        .text_size(px(ui::BODY.size))
+                        .line_height(px(ui::BODY.line))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("未登录小米账号")
+                        .into_any_element(),
+                    div()
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .text_color(argb(p.text_secondary))
+                        .child("登录后可与同账号手机免确认互传，并同步跨设备剪贴板与锁屏通知。")
+                        .into_any_element(),
+                ],
+            ),
+        };
+        // The sign-out / login button stays pinned under the scrolling part.
+        self.scroll_page(
+            "account-scroll",
+            vec![ui::section_header("小米账号", []), body],
+            Some(footer.into_any_element()),
+            p,
+            cx,
+        )
+    }
+
+    /// Tab: 设置 — advertised name, inbox directory, behaviour switches and
+    /// the about card, grouped into Win11 cards.
+    fn render_settings(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let pick_inbox = cx.listener(|_this, _, _window, _cx| {
+            if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+                return; // headless tests must not open a native dialog
+            }
+            std::thread::spawn(|| {
+                let picked = crate::tray::pick_folder("选择文件接收目录")
+                    .map(|dir| dir.to_string_lossy().into_owned());
+                if let Ok(mut slot) = PICK_RESULT.lock() {
+                    *slot = Some(picked);
+                }
+                PICK_DONE.store(true, Ordering::SeqCst);
+            });
+        });
+        let open_inbox = cx.listener(|this, _, _window, cx| {
+            this.open_inbox();
+            cx.notify();
+        });
+        let toggle_launch = cx.listener(|this, _, _window, cx| {
+            this.set_launch_at_login(!this.settings.launch_at_login);
+            cx.notify();
+        });
+        let toggle_notif = cx.listener(|this, _, _window, cx| {
+            this.toggle_notification_sync();
+            cx.notify();
+        });
+        let open_config = cx.listener(|this, _, _window, cx| {
+            this.open_notification_config();
+            cx.notify();
+        });
+        let reload_config = cx.listener(|this, _, _window, cx| {
+            this.reload_notification_config();
+            cx.notify();
+        });
+        let open_repo = cx.listener(|_this, _, _window, _cx| {
+            Self::open_external(REPO_URL);
+        });
+
+        let caption = |text: &str, colour| {
+            div()
+                .text_size(px(ui::CAPTION.size))
+                .line_height(px(ui::CAPTION.line))
+                .text_color(argb(colour))
+                .child(text.to_owned())
+                .into_any_element()
+        };
+        let heading = |text: &str| {
+            div()
+                .text_size(px(ui::BODY.size))
+                .line_height(px(ui::BODY.line))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(text.to_owned())
+                .into_any_element()
+        };
+        let divider = || {
+            div()
+                .h(px(1.))
+                .w_full()
+                .bg(argb(p.divider))
+                .into_any_element()
+        };
+        let notif_on = self.settings.notification_sync;
+
+        self.scroll_page(
+            "settings-scroll",
+            vec![
+                ui::section_header("常规", []),
+                ui::card(
+                    "card-name",
+                    p,
+                    [
+                        heading("本机广播名称"),
+                        caption("手机「小米互传」里显示的本机名称。", p.text_secondary),
+                        ui::text_field(&self.settings.device_name, p),
+                    ],
+                ),
+                ui::card(
+                    "card-inbox",
+                    p,
+                    [
+                        heading("接收目录"),
+                        caption("手机发来的文件会自动保存到这里。", p.text_secondary),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).child(ui::text_field(
+                                &self.settings.inbox_dir().to_string_lossy(),
+                                p,
+                            )))
+                            // Fit, not Grow: a secondary action should not take half
+                            // the row away from the path it acts on.
+                            .child(ui::button(
+                                "inbox-pick",
+                                "更改…",
+                                ui::ButtonVariant::Standard,
+                                p,
+                                pick_inbox,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .child(ui::hyperlink_button(
+                                SharedString::from("settings-open-inbox"),
+                                Some(ui::Icon::FolderOpen),
+                                "打开接收目录",
+                                true,
+                                p,
+                                open_inbox,
+                            ))
+                            .into_any_element(),
+                    ],
+                ),
+                div().h(px(4.)).into_any_element(),
+                ui::section_header("服务与通知", []),
+                ui::card(
+                    "card-service",
+                    p,
+                    [
+                        self.switch_row(
+                            "launch-at-login",
+                            (
+                                "登录时自动启动",
+                                "登录 Windows 时在后台启动 MiConnect Lite（写入当前用户的启动项）",
+                            ),
+                            self.settings.launch_at_login,
+                            p,
+                            toggle_launch,
+                            cx,
+                        ),
+                        divider(),
+                        self.switch_row(
+                            "autostart",
+                            (
+                                "启动时自动开启接收服务",
+                                "MiConnect Lite 启动后立即广播并接收，不必再点「启动」",
+                            ),
+                            self.settings.autostart_service,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.autostart_service = !this.settings.autostart_service;
+                                this.settings.save();
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
+                        divider(),
+                        self.switch_row(
+                            "notif-sync",
+                            (
+                                "同步手机锁屏通知",
+                                "同账号手机锁屏时收到的通知，以 Windows 通知显示（手机需确认授权）",
+                            ),
+                            notif_on,
+                            p,
+                            toggle_notif,
+                            cx,
+                        ),
+                        caption(
+                            &self.notification_sync.summary(),
+                            if notif_on {
+                                p.text_secondary
+                            } else {
+                                p.text_tertiary
+                            },
+                        ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .child(ui::hyperlink_button(
+                                SharedString::from("notif-open-config"),
+                                Some(ui::Icon::FolderOpen),
+                                "打开订阅名单 (JSON)",
+                                true,
+                                p,
+                                open_config,
+                            ))
+                            .child(ui::hyperlink_button(
+                                SharedString::from("notif-reload"),
+                                Some(ui::Icon::ArrowClockwise),
+                                "重新加载名单",
+                                true,
+                                p,
+                                reload_config,
+                            ))
+                            .into_any_element(),
+                    ],
+                ),
+                div().h(px(4.)).into_any_element(),
+                ui::section_header("关于", []),
+                ui::card(
+                    "card-about",
+                    p,
+                    [div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(ui::brand_logo("about-logo", 40.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading("MiConnect Lite"))
+                                .child(caption(
+                                    &format!(
+                                        "版本 {} · 非官方的跨平台互操作客户端",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                    p.text_secondary,
+                                )),
+                        )
+                        .child(ui::hyperlink_button(
+                            SharedString::from("about-repo"),
+                            None,
+                            "GitHub",
+                            true,
+                            p,
+                            open_repo,
+                        ))
+                        .into_any_element()],
+                ),
+            ],
+            None,
+            p,
+            cx,
+        )
+    }
+
+    /// The persistent scroll handle for a page.
+    fn scroll_handle(&self, key: &'static str) -> gpui::ScrollHandle {
+        self.scroll_handles
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
+    /// Builds a scrolling page with its Win11 overlay scrollbar.
+    ///
+    /// The scrollbar's interactions live here because they need the view's
+    /// state and a repaint: paging, thumb dragging (offset follows the
+    /// pointer), and the hover flag that widens the thumb.
+    fn scroll_page(
+        &self,
+        key: &'static str,
+        children: Vec<gpui::AnyElement>,
+        footer: Option<gpui::AnyElement>,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let handle = self.scroll_handle(key);
+        let show = self.hover_flag_by(&format!("scrollbar-show-{key}"));
+        let expanded = self.hover_flag_by(&format!("scrollbar-expand-{key}"));
+
+        // Win11 auto-hide: hovering the column shows the bar immediately,
+        // expands the thumb after 400ms, and schedules the collapse/fade.
+        let hover = cx.listener(move |this, hovered: &bool, _window, cx| {
+            this.scrollbar_hover(key, *hovered, cx);
+        });
+        let track_press = {
+            let handle = handle.clone();
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                // Page up when the click is above the thumb, down below it.
+                let Some(metrics) = ui::scrollbar_metrics(&handle) else {
+                    return;
+                };
+                let local_y = f32::from(event.position.y) - f32::from(handle.bounds().origin.y);
+                let offset = f32::from(handle.offset().y);
+                let step = (metrics.viewport_h * 0.9).min(metrics.max);
+                let target = if local_y < metrics.thumb_top {
+                    offset + step
+                } else if local_y > metrics.thumb_top + metrics.thumb_h {
+                    offset - step
+                } else {
+                    return;
+                };
+                let target = target.clamp(-metrics.max, 0.0);
+                if (target - offset).abs() > 0.5 {
+                    handle.set_offset(gpui::point(px(0.), px(target)));
+                    this.scroll_drag = None;
+                    cx.notify();
+                }
+            })
+        };
+        let thumb_press = {
+            let handle = handle.clone();
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                // Do not also page: the press belongs to the thumb.
+                cx.stop_propagation();
+                this.scroll_drag = Some(ScrollDrag {
+                    key,
+                    pointer_y: f32::from(event.position.y),
+                    offset_y: f32::from(handle.offset().y),
+                });
+            })
+        };
+        let drag_move = {
+            let handle = handle.clone();
+            cx.listener(move |this, event: &gpui::MouseMoveEvent, _window, cx| {
+                let Some(drag) = this.scroll_drag.filter(|drag| drag.key == key) else {
+                    return;
+                };
+                let Some(metrics) = ui::scrollbar_metrics(&handle) else {
+                    return;
+                };
+                // The thumb follows the pointer one-to-one: a pointer delta of
+                // dy moves the thumb by dy, which is a scroll delta of
+                // dy * max / travel.
+                let travel = (metrics.viewport_h - metrics.thumb_h).max(1.0);
+                let dy = f32::from(event.position.y) - drag.pointer_y;
+                let target = (drag.offset_y - dy * metrics.max / travel).clamp(-metrics.max, 0.0);
+                handle.set_offset(gpui::point(px(0.), px(target)));
+                cx.notify();
+            })
+        };
+        let drag_end = cx.listener(|this, _event: &gpui::MouseUpEvent, _window, _cx| {
+            this.scroll_drag = None;
+        });
+        let drag_end_out = cx.listener(|this, _event: &gpui::MouseUpEvent, _window, _cx| {
+            this.scroll_drag = None;
+        });
+
+        ui::scroll_page(ui::ScrollPage {
+            key,
+            handle,
+            show,
+            expanded,
+            handlers: ui::ScrollbarHandlers {
+                hover: Box::new(hover),
+                track_press: Box::new(track_press),
+                thumb_press: Box::new(thumb_press),
+                drag_move: Box::new(drag_move),
+                drag_end: Box::new(drag_end),
+                drag_end_out: Box::new(drag_end_out),
+            },
+            children,
+            footer,
+            p,
+        })
+    }
+
+    /// The pointer entered or left a page's scrollbar column.
+    ///
+    /// Win11 keeps the bar visible while the column is hovered, widens the
+    /// thumb after 400ms of hover, shrinks it 500ms after the pointer leaves,
+    /// and fades the bar out 2s after the last activity. The delays are
+    /// executor timers (not wall-clock deadlines) so the test clock can drive
+    /// them; every timer checks the generation it was scheduled under, so a
+    /// newer hover or scroll supersedes an older timer.
+    fn scrollbar_hover(&mut self, key: &'static str, hovered: bool, cx: &mut Context<Self>) {
+        let (hover_gen, activity_gen) = {
+            let mut bars = self.scrollbars.borrow_mut();
+            let state = bars.entry(key).or_default();
+            state.hovered = hovered;
+            state.hover_gen += 1;
+            state.activity_gen += 1;
+            (state.hover_gen, state.activity_gen)
+        };
+        let show = self.hover_flag_by(&format!("scrollbar-show-{key}"));
+        if hovered {
+            // Entering the column shows the bar at once (opacity change is a
+            // quick 83ms fade) and arms the 400ms widen.
+            show.set(true);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ui::SCROLLBAR_EXPAND_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let still = view
+                        .scrollbars
+                        .borrow()
+                        .get(key)
+                        .is_some_and(|state| state.hovered && state.hover_gen == hover_gen);
+                    if still {
+                        let expand = view.hover_flag_by(&format!("scrollbar-expand-{key}"));
+                        if !expand.get() {
+                            expand.set(true);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        } else {
+            // Leaving: shrink after 500ms, fade out after 2s unless the page
+            // scrolls again first (tick_scrollbars restarts both).
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ui::SCROLLBAR_COLLAPSE_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let still = view
+                        .scrollbars
+                        .borrow()
+                        .get(key)
+                        .is_some_and(|state| !state.hovered && state.hover_gen == hover_gen);
+                    if still {
+                        let expand = view.hover_flag_by(&format!("scrollbar-expand-{key}"));
+                        if expand.get() {
+                            expand.set(false);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ui::SCROLLBAR_HIDE_DELAY_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let idle =
+                        view.scrollbars.borrow().get(key).is_some_and(|state| {
+                            !state.hovered && state.activity_gen == activity_gen
+                        });
+                    if idle {
+                        let show = view.hover_flag_by(&format!("scrollbar-show-{key}"));
+                        if show.get() {
+                            show.set(false);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Notices wheel / drag / page scrolling on every page and keeps the
+    /// Win11 scrollbar auto-hide honest: scrolling shows the bar and restarts
+    /// its 2s fade-out timer. Returns whether a flag changed.
+    fn tick_scrollbars(&mut self, cx: &mut Context<Self>) -> bool {
+        let keys: Vec<&'static str> = self.scroll_handles.borrow().keys().copied().collect();
+        let mut changed = false;
+        for key in keys {
+            let offset = f32::from(self.scroll_handle(key).offset().y);
+            let moved = {
+                let mut last = self.scroll_last_offset.borrow_mut();
+                // The first look at a page only records its offset; treating
+                // it as movement lit the scrollbar for 2s on every fresh page.
+                let moved = last.get(key).is_some_and(|prev| *prev != offset);
+                last.insert(key, offset);
+                moved
+            };
+            if !moved {
+                continue;
+            }
+            let (activity_gen, hovered) = {
+                let mut bars = self.scrollbars.borrow_mut();
+                let state = bars.entry(key).or_default();
+                state.activity_gen += 1;
+                (state.activity_gen, state.hovered)
+            };
+            let show = self.hover_flag_by(&format!("scrollbar-show-{key}"));
+            if !show.get() {
+                show.set(true);
+                changed = true;
+            }
+            if !hovered {
+                // Restart the 2s fade-out; a hover or another scroll bumps
+                // activity_gen and supersedes this timer.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ui::SCROLLBAR_HIDE_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        let idle = view.scrollbars.borrow().get(key).is_some_and(|state| {
+                            !state.hovered && state.activity_gen == activity_gen
+                        });
+                        if idle {
+                            let show = view.hover_flag_by(&format!("scrollbar-show-{key}"));
+                            if show.get() {
+                                show.set(false);
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        changed
+    }
+
+    /// A Win11 toggle row whose knob, fill and transitions follow the
+    /// `ToggleSwitch` storyboards; the previous frame's state is remembered so
+    /// a first frame paints statically and every change animates from it.
+    fn switch_row(
+        &self,
+        id: &'static str,
+        (title, subtitle): (&str, &str),
+        on: bool,
+        p: &ui::Palette,
+        on_toggle: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let hover = self.hover_flag_by(&format!("switch-hover-{id}"));
+        let pressed = self.hover_flag_by(&format!("switch-pressed-{id}"));
+        let visual = ui::SwitchVisual {
+            on,
+            hovered: hover.get(),
+            pressed: pressed.get(),
+        };
+        let transition = {
+            let mut paints = self.switch_paints.borrow_mut();
+            if let Some(paint) = paints.get_mut(id) {
+                if paint.last != visual {
+                    paint.from = paint.last;
+                    paint.last = visual;
+                    paint.epoch += 1;
+                }
+                Some(ui::SwitchTransition {
+                    epoch: paint.epoch,
+                    from: paint.from,
+                })
+            } else {
+                paints.insert(
+                    id,
+                    SwitchPaint {
+                        last: visual,
+                        from: visual,
+                        epoch: 0,
+                    },
+                );
+                None
+            }
+        };
+        let hover_listener = {
+            let hover = hover.clone();
+            cx.listener(move |_, hovered: &bool, _window, cx| {
+                if hover.get() != *hovered {
+                    hover.set(*hovered);
+                    cx.notify();
+                }
+            })
+        };
+        let press = {
+            let pressed = pressed.clone();
+            cx.listener(move |_, _event: &gpui::MouseDownEvent, _window, cx| {
+                if !pressed.get() {
+                    pressed.set(true);
+                    cx.notify();
+                }
+            })
+        };
+        let release = {
+            let pressed = pressed.clone();
+            cx.listener(move |_, _event: &gpui::MouseUpEvent, _window, cx| {
+                if pressed.get() {
+                    pressed.set(false);
+                    cx.notify();
+                }
+            })
+        };
+        let release_out = {
+            let pressed = pressed.clone();
+            cx.listener(move |_, _event: &gpui::MouseUpEvent, _window, cx| {
+                if pressed.get() {
+                    pressed.set(false);
+                    cx.notify();
+                }
+            })
+        };
+        ui::switch_row(
+            id,
+            title,
+            subtitle,
+            visual,
+            transition,
+            p,
+            ui::SwitchHandlers {
+                click: Box::new(on_toggle),
+                hover: Box::new(hover_listener),
+                press: Box::new(press),
+                release: Box::new(release),
+                release_out: Box::new(release_out),
+            },
+        )
+    }
+
+    /// The log as a Win11 flyout: a centred floating card above the status
+    /// bar, a little narrower than the panel, with a two-layer shadow. It
+    /// floats over the page instead of shrinking it; clicking outside
+    /// dismisses it (light dismiss, except over the status bar, whose 日志
+    /// item is the toggle) while clicks inside the card do nothing.
+    fn render_log_tooltip(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let rows: Vec<_> = self
+            .log
+            .iter()
+            .rev()
+            .take(LOG_ROWS)
+            .map(|entry| ui::log_row(entry.level, &entry.message, p))
+            .collect();
+        // Win11 flyout elevation: a soft ambient shadow under a tight key
+        // shadow; deepens in dark theme where the surface needs the lift.
+        let dark = matches!(
+            self.appearance,
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let (ambient, key) = if dark { (0.48, 0.30) } else { (0.14, 0.10) };
+        let shadow = |alpha: f32, blur: f32, y: f32| gpui::BoxShadow {
+            color: gpui::hsla(0., 0., 0., alpha),
+            offset: gpui::point(px(0.), px(y)),
+            blur_radius: px(blur),
+            spread_radius: px(0.),
+        };
+        div()
+            .id("log-tooltip")
+            .debug_selector(|| "log-tooltip".into())
+            .absolute()
+            .left(px(LOG_MARGIN))
+            .bottom(px(ui::STATUS_BAR_H + LOG_GAP))
+            .w(px(ui::PANEL_W - 2.0 * LOG_MARGIN))
+            .max_h(px(LOG_MAX_H))
+            .rounded(px(8.))
+            .bg(argb(p.bg_tertiary))
+            .border_1()
+            .border_color(argb(p.card_stroke))
+            .shadow(vec![shadow(ambient, 16., 8.), shadow(key, 2., 0.)])
+            .overflow_hidden()
+            .px(px(12.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .on_mouse_down_out(
+                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                    // The status bar is the toggle: closing here first would make
+                    // the click on 日志 re-open the card.
+                    if this.log_open && f32::from(event.position.y) < STATUS_TOP {
+                        this.log_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .children(rows)
+            .with_animation(
+                ("log-tooltip", self.log_epoch),
+                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                |el, delta| {
+                    el.opacity(delta)
+                        .bottom(px(ui::STATUS_BAR_H + LOG_GAP + 6. * (1. - delta)))
+                },
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for RootView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ui::palette(self.appearance);
+
+        // Keep the panel at its design size: Aero Snap (dragging the titlebar
+        // to a screen edge) can leave the window stretched, and Win32-side
+        // SetWindowPos does not always make gpui re-lay out the content.
+        let design = gpui::size(px(ui::PANEL_W), px(ui::PANEL_H));
+        if _window.bounds().size != design {
+            _window.resize(design);
+        }
+
+        if let LoginView::Waiting { matrix, tips } = &self.login {
+            let matrix = matrix.clone();
+            let tips = tips.clone();
+            return self.render_login(p, &matrix, &tips, cx);
+        }
+
+        let on_select = cx.listener(|this, index: &u8, _window, cx| {
+            let next = match index {
+                1 => Tab::Clipboard,
+                2 => Tab::Account,
+                3 => Tab::Settings,
+                _ => Tab::Share,
+            };
+            if next != this.tab {
+                // Remember where the indicator slides from, and bump the
+                // epoch so the page fade restarts for the new tab.
+                this.tab_previous = this.tab;
+                this.tab = next;
+                this.tab_epoch = this.tab_epoch.wrapping_add(1);
+            }
+            cx.notify();
+        });
+        let dismiss_banner = cx.listener(|this, _, _window, cx| {
+            this.banner = None;
+            cx.notify();
+        });
+        let toggle_log = cx.listener(|this, _, _window, cx| {
+            this.log_open = !this.log_open;
+            this.log_epoch = this.log_epoch.wrapping_add(1);
+            cx.notify();
+        });
+        let quit = cx.listener(|this, _, _window, cx| {
+            // Same path as the tray menu's 退出: raise the flag and let the
+            // close interceptor wind the receiver down gracefully.
+            this.log.push(LogEntry::info("正在退出…"));
+            crate::tray::QUIT_REQUESTED.store(true, Ordering::SeqCst);
+            cx.notify();
+        });
+
+        // A short fade on tab change: Fluent pages cross-fade rather than
+        // snapping. The epoch in the animation id restarts it per switch.
+        let page = div()
+            .debug_selector({
+                let tab = self.tab;
+                // Keyed by tab so a test can tell "this page was drawn" from a
+                // selector left over from an earlier frame.
+                move || format!("page-{tab:?}")
+            })
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(match self.tab {
+                Tab::Share => self.render_share(p, cx),
+                Tab::Clipboard => self.render_clipboard(p, cx),
+                Tab::Account => self.render_account(p, cx),
+                Tab::Settings => self.render_settings(p, cx),
+            });
+        // The page cross-fades on a tab switch. The very first frame of the
+        // process is the window's own flyout motion, though; a page fade on
+        // top of it made the content appear to fly in separately from the
+        // frame, so epoch 0 paints the page statically.
+        let content: gpui::AnyElement = if self.tab_epoch == 0 {
+            page.into_any_element()
+        } else {
+            page.with_animation(
+                ("page", self.tab_epoch),
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
+            .into_any_element()
+        };
+
+        let banner = self.banner.as_ref().map(|banner| {
+            div()
+                .px(px(ui::PAGE_PAD))
+                .pt(px(4.))
+                .pb(px(4.))
+                .child(ui::info_bar(
+                    banner.severity,
+                    banner.title.as_deref(),
+                    &banner.message,
+                    p,
+                    dismiss_banner,
+                ))
+        });
+
+        // The log tooltip floats over the panel as a Win11 flyout: an absolute
+        // card above the status bar, so the page keeps its height instead of
+        // being pushed up by a drawer.
+        let log_overlay: Vec<gpui::AnyElement> = if self.log_open {
+            vec![self.render_log_tooltip(p, cx)]
+        } else {
+            Vec::new()
+        };
+
+        let reveal = self.reveal_state();
+        let root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(argb(p.bg))
+            .text_color(argb(p.text))
+            .child(self.render_titlebar(p, cx))
+            .child(div().h(px(1.)).w_full().flex_shrink_0().bg(argb(p.divider)))
+            .child(
+                div()
+                    .px(px(ui::PAGE_PAD))
+                    .pt(px(10.))
+                    .child(self.render_header(p, cx)),
+            )
+            // The tab strip's 48px pane already carries the breathing room an
+            // extra margin would double.
+            .child(div().px(px(ui::PAGE_PAD)).child(ui::segmented(
+                self.tab.index(),
+                self.tab_previous.index(),
+                p,
+                move |index, window, cx| on_select(&index, window, cx),
+            )))
+            .children(banner)
+            .child(content)
+            .child(ui::status_bar(
+                env!("CARGO_PKG_VERSION"),
+                self.log_open,
+                p,
+                toggle_log,
+                quit,
+            ))
+            .children(log_overlay);
+        Self::animate_reveal(root, reveal)
+    }
+}
+
+impl RootView {
+    /// The panel's open/close state as the render saw it.
+    fn reveal_state(&self) -> RevealState {
+        RevealState {
+            revealed: self.revealed,
+            closing: self.closing,
+            reveal_epoch: self.reveal_epoch,
+            close_epoch: self.close_epoch,
+        }
+    }
+
+    /// Wraps the panel's root in the Win11 flyout motion.
+    ///
+    /// Hidden: fully transparent, so the frame Windows presents on the next
+    /// `SW_SHOW` is blank rather than stale content. Opening: fades in while
+    /// rising `OPEN_SLIDE`px from the tray over `OPEN_ANIMATION`. Closing:
+    /// fades out while sinking over `CLOSE_ANIMATION`, after which
+    /// `request_close` hides the window. Steady state is the finished open
+    /// animation — progress 1 means no offset and full opacity.
+    ///
+    /// The fade is real: the DirectX swap chain is composed with premultiplied
+    /// alpha, so an unpainted or transparent root shows the desktop through.
+    fn animate_reveal(root: gpui::Div, reveal: RevealState) -> gpui::AnyElement {
+        let root = root.relative();
+        if !reveal.revealed {
+            return root.opacity(0.0).into_any_element();
+        }
+        if reveal.closing {
+            return root
+                .with_animation(
+                    ("panel-close", reveal.close_epoch),
+                    Animation::new(CLOSE_ANIMATION).with_easing(gpui::ease_in_out),
+                    move |el, delta| el.opacity(1.0 - delta).top(px(delta * CLOSE_SLIDE)),
+                )
+                .into_any_element();
+        }
+        root.with_animation(
+            ("panel-open", reveal.reveal_epoch),
+            Animation::new(OPEN_ANIMATION).with_easing(ease_out_quint()),
+            move |el, delta| el.opacity(delta).top(px((1.0 - delta) * OPEN_SLIDE)),
+        )
+        .into_any_element()
+    }
+}
+
+/// Serialises every headless test in the binary: gpui's test platform, the
+/// tray request flags and the environment are process-wide, so two panels at
+/// once once had one test's show request consumed by another's poller.
+#[cfg(all(test, feature = "headless-tests"))]
+pub(crate) fn headless_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Headless layout tests: the real `RootView`, drawn through gpui's test
+/// platform with no window ever shown.
+///
+/// These exist because "it compiles" has twice shipped an invisible panel
+/// (transparent text, a blank logo). The test text system approximates glyph
+/// widths, so the assertions are about the fixed geometry WinUI prescribes —
+/// bar heights, paddings, where each control lands — and about hit-testing: a
+/// simulated click on a tab header must select that tab.
+#[cfg(all(test, feature = "headless-tests"))]
+mod headless {
+    use super::*;
+    use gpui::{Bounds, Entity, Modifiers, Pixels, VisualTestContext, size};
+
+    /// The drawn panel with a handle on its view.
+    struct Panel {
+        view: Entity<RootView>,
+        cx: &'static mut VisualTestContext,
+        /// Held for the panel's life: the tray request flags, the service
+        /// seam and the environment are process-wide, so panels must not
+        /// overlap (one test's show request was once consumed by another
+        /// test's poller, which then played the open animation mid-assertion).
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        super::headless_serial()
+    }
+
+    impl Panel {
+        /// Opens the panel at its design size in the given theme, receiver off.
+        fn new(appearance: gpui::WindowAppearance) -> Self {
+            let _serial = serial();
+            SERVICE_ENABLED.store(false, Ordering::SeqCst);
+            // Toggles persist their state; keep that away from the user's real
+            // settings.json for the whole test process.
+            static ISOLATE_APPDATA: std::sync::Once = std::sync::Once::new();
+            ISOLATE_APPDATA.call_once(|| {
+                let dir = std::env::temp_dir()
+                    .join("mcl-headless-tests")
+                    .join("Roaming");
+                let _ = std::fs::create_dir_all(&dir);
+                // Every read of the environment in this process happens after
+                // this point, on threads spawned later, so no reader races.
+                unsafe { std::env::set_var("APPDATA", dir) }
+            });
+            let mut cx = gpui::TestAppContext::single();
+            let (view, _) = cx.add_window_view(|window, cx| {
+                RootView::build(appearance, Settings::default(), window, cx)
+            });
+            let handle = cx.update(|app| {
+                app.windows()
+                    .into_iter()
+                    .next()
+                    .expect("the panel window is open")
+            });
+            let mut panel = Self {
+                view,
+                cx: VisualTestContext::from_window(handle, &cx).into_mut(),
+                _serial,
+            };
+            // The test window opens at the test display's size; shrink it to the
+            // panel's design size so the frame is laid out like the real one.
+            panel
+                .cx
+                .simulate_resize(size(px(ui::PANEL_W), px(ui::PANEL_H)));
+            panel.draw();
+            panel
+        }
+
+        fn draw(&mut self) {
+            self.cx.update(|window, cx| {
+                let _clear = window.draw(cx);
+            });
+            self.cx.run_until_parked();
+        }
+
+        /// Mutates the view, then redraws.
+        fn with(&mut self, f: impl FnOnce(&mut RootView, &mut Context<RootView>)) {
+            let view = self.view.clone();
+            self.cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    f(view, cx);
+                    cx.notify();
+                })
+            });
+            self.draw();
+        }
+
+        fn read<R>(&mut self, f: impl FnOnce(&RootView) -> R) -> R {
+            let view = self.view.clone();
+            self.cx.read(|app| f(view.read(app)))
+        }
+
+        /// Bounds of the element carrying the debug selector, or `None`.
+        fn find(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+            self.cx.debug_bounds(selector)
+        }
+
+        fn bounds(&mut self, selector: &'static str) -> Bounds<Pixels> {
+            self.find(selector)
+                .unwrap_or_else(|| panic!("no element with selector {selector}"))
+        }
+
+        /// Clicks the centre of the element with the given selector.
+        fn click(&mut self, selector: &'static str) {
+            let centre = self.bounds(selector).center();
+            self.cx.simulate_mouse_move(centre, None, Modifiers::none());
+            self.cx.simulate_click(centre, Modifiers::none());
+            self.draw();
+        }
+
+        /// Scrolls the element under `selector` by `lines` (negative = down).
+        fn scroll(&mut self, selector: &'static str, lines: f32) {
+            let centre = self.bounds(selector).center();
+            self.cx.simulate_event(gpui::ScrollWheelEvent {
+                position: centre,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, lines)),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            self.draw();
+        }
+
+        /// Switches to a tab by clicking its header, as a user would.
+        fn open_tab(&mut self, tab: Tab) {
+            self.click(match tab {
+                Tab::Share => "seg-0",
+                Tab::Clipboard => "seg-1",
+                Tab::Account => "seg-2",
+                Tab::Settings => "seg-3",
+            });
+            assert_eq!(self.read(RootView::current_tab), tab);
+            // Positive check only: the selector map is never pruned between
+            // frames, so an absent element can only be inferred from geometry.
+            assert!(
+                self.find(page_selector(tab)).is_some(),
+                "the {tab:?} page was not drawn"
+            );
+        }
+    }
+
+    /// Selector of the content area while `tab` is showing.
+    fn page_selector(tab: Tab) -> &'static str {
+        Box::leak(format!("page-{tab:?}").into_boxed_str())
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.6
+    }
+
+    fn height(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.size.height)
+    }
+
+    fn width(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.size.width)
+    }
+
+    fn top(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.origin.y)
+    }
+
+    fn left(b: Bounds<Pixels>) -> f32 {
+        f32::from(b.origin.x)
+    }
+
+    fn bottom(b: Bounds<Pixels>) -> f32 {
+        top(b) + height(b)
+    }
+
+    fn right(b: Bounds<Pixels>) -> f32 {
+        left(b) + width(b)
+    }
+
+    /// Titlebar (32) + divider (1) + header padding (10) + header row (40).
+    const HEADER_BOTTOM: f32 = ui::TITLEBAR_H + 1.0 + 10.0 + 40.0;
+    /// Plus the 48px tab strip.
+    const TABS_BOTTOM: f32 = HEADER_BOTTOM + ui::NAV_PANE_H;
+    /// The 36px status bar sits at the bottom of the panel.
+    const CONTENT_W: f32 = ui::PANEL_W - 2.0 * ui::PAGE_PAD;
+
+    /// Everything that must hold on every page in every state.
+    fn assert_fixed_frame(panel: &mut Panel) {
+        let logo = panel.bounds("brand-logo");
+        assert!(
+            close(width(logo), 40.0) && close(height(logo), 40.0),
+            "{logo:?}"
+        );
+        assert!(close(left(logo), ui::PAGE_PAD), "logo {logo:?}");
+
+        let action = panel.bounds("header-action");
+        assert!(close(height(action), 32.0), "{action:?}");
+        assert!(width(action) >= 48.0 - 0.6, "{action:?}");
+        assert!(
+            close(right(action), ui::PANEL_W - ui::PAGE_PAD),
+            "{action:?}"
+        );
+        // The button is vertically centred on the 40px header row.
+        assert!(
+            close(top(logo) + 20.0, top(action) + 16.0),
+            "{logo:?} vs {action:?}"
+        );
+
+        for index in 0_u8..4 {
+            let tab = panel.bounds(match index {
+                0 => "seg-0",
+                1 => "seg-1",
+                2 => "seg-2",
+                _ => "seg-3",
+            });
+            assert!(
+                close(width(tab), ui::nav_item_width()) && close(height(tab), 40.0),
+                "{tab:?}"
+            );
+            assert!(
+                close(
+                    left(tab),
+                    ui::PAGE_PAD + ui::nav_item_width() * f32::from(index)
+                ) && close(top(tab), HEADER_BOTTOM),
+                "{tab:?}"
+            );
+        }
+
+        let bar = panel.bounds("status-bar");
+        assert!(
+            close(height(bar), 36.0)
+                && close(width(bar), ui::PANEL_W)
+                && close(left(bar), 0.0)
+                && close(bottom(bar), ui::PANEL_H),
+            "{bar:?}"
+        );
+    }
+
+    fn assert_page_between(panel: &mut Panel, tab: Tab, expected_top: f32, expected_bottom: f32) {
+        let page = panel.bounds(page_selector(tab));
+        assert!(
+            close(top(page), expected_top) && close(bottom(page), expected_bottom),
+            "page {page:?}, expected {expected_top}..{expected_bottom}"
+        );
+    }
+
+    fn tab_selector(index: u8) -> &'static str {
+        match index {
+            0 => "seg-0",
+            1 => "seg-1",
+            2 => "seg-2",
+            _ => "seg-3",
+        }
+    }
+
+    /// Right after a click the indicator is still sliding (a real-time
+    /// 220ms animation), so only its size and baseline can be checked.
+    fn assert_indicator_on_strip(panel: &mut Panel, index: u8) {
+        let tab = panel.bounds(tab_selector(index));
+        let indicator = panel.bounds("seg-indicator");
+        assert!(
+            close(width(indicator), 16.0) && close(height(indicator), 3.0),
+            "{indicator:?}"
+        );
+        assert!(
+            close(bottom(indicator), bottom(tab)),
+            "{indicator:?} in {tab:?}"
+        );
+    }
+
+    /// The selection indicator sits inside the selected tab, centred, 16x3.
+    fn assert_indicator_under(panel: &mut Panel, index: u8) {
+        let tab = panel.bounds(tab_selector(index));
+        let indicator = panel.bounds("seg-indicator");
+        assert!(
+            close(width(indicator), 16.0) && close(height(indicator), 3.0),
+            "{indicator:?}"
+        );
+        assert!(
+            close(left(indicator) - left(tab), (width(tab) - 16.0) / 2.0)
+                && close(bottom(indicator), bottom(tab)),
+            "{indicator:?} in {tab:?}"
+        );
+    }
+
+    #[test]
+    fn share_page_has_the_fluent_frame() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert_fixed_frame(&mut panel);
+        assert_indicator_under(&mut panel, 0);
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+
+        let empty = panel.bounds("empty-peers");
+        assert!(close(left(empty), ui::PAGE_PAD) && close(width(empty), CONTENT_W));
+        assert!(height(empty) >= 100.0, "{empty:?}");
+        let send = panel.bounds("send-box");
+        assert!(
+            close(width(send), CONTENT_W) && height(send) >= 84.0,
+            "{send:?}"
+        );
+        assert!(top(send) > bottom(empty), "{send:?} below {empty:?}");
+        let history = panel.bounds("empty-transfers");
+        assert!(top(history) > bottom(send), "{history:?} below {send:?}");
+    }
+
+    #[test]
+    fn clicking_a_tab_header_selects_that_tab() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Settings);
+        assert!(panel.find("card-service").is_some());
+        assert_indicator_on_strip(&mut panel, 3);
+        panel.open_tab(Tab::Clipboard);
+        let card = panel.bounds("card-clipboard");
+        assert!(
+            close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+            "clipboard card {card:?}"
+        );
+        panel.open_tab(Tab::Account);
+        let card = panel.bounds("card-account");
+        assert!(
+            close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+            "account card {card:?}"
+        );
+        // The login button is pinned under the scrolling part, above the
+        // status bar, not floating after the card.
+        let login = panel.bounds("login");
+        assert!(
+            close(bottom(login), STATUS_TOP - ui::PAGE_PAD) && close(height(login), 32.0),
+            "{login:?}"
+        );
+        panel.open_tab(Tab::Share);
+        assert!(panel.find("send-box").is_some());
+        assert_indicator_on_strip(&mut panel, 0);
+    }
+
+    fn assert_same_box(a: Bounds<Pixels>, b: Bounds<Pixels>, what: &str) {
+        // Within the 1px border: the fade layer fills the padding box.
+        assert!(
+            (left(a) - left(b)).abs() <= 1.1
+                && (top(a) - top(b)).abs() <= 1.1
+                && (right(a) - right(b)).abs() <= 1.1
+                && (bottom(a) - bottom(b)).abs() <= 1.1,
+            "{what}: {a:?} vs {b:?}"
+        );
+    }
+
+    /// The hover tint must sit exactly on its card. Taffy places an absolute
+    /// child at the content-box origin, so while the card carried its own
+    /// padding the tint came out shifted by the padding and hanging over the
+    /// edge — the "crooked shadow" in the user's screenshot.
+    #[test]
+    fn hover_tints_align_with_their_surfaces() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let send = panel.bounds("send-box");
+        // The send box shell has no border or padding, so its outline and
+        // both fade layers coincide with it exactly (they sat 1px inside while
+        // the shell carried the border, which read as a crooked double frame).
+        for layer in [
+            "send-box-outline",
+            "fade-send-box-hover",
+            "fade-send-box-drag",
+        ] {
+            let box_ = panel.bounds(layer);
+            assert!(
+                close(left(box_), left(send))
+                    && close(right(box_), right(send))
+                    && close(top(box_), top(send))
+                    && close(bottom(box_), bottom(send)),
+                "{layer} {box_:?} must coincide with the send box {send:?}"
+            );
+        }
+        panel.with(|view, _| {
+            view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
+            view.picked = vec![std::path::PathBuf::from("C:/tmp/a.jpg")];
+        });
+        let card = panel.bounds("peer-28DD5FF0");
+        assert_same_box(panel.bounds("fade-peer-28DD5FF0"), card, "device card");
+    }
+
+    /// The log opens as a Win11 flyout, not a drawer: a centred card above the
+    /// status bar, a little narrower than the panel, floating over the page
+    /// (which keeps its full height), dismissed by a click outside it — except
+    /// on the status bar, whose 日志 item is the toggle.
+    #[test]
+    fn log_tooltip_floats_centered_above_the_status_bar() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        // Closed at rest: the page reaches the status bar, no card.
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert!(panel.find("log-tooltip").is_none());
+
+        panel.click("status-log");
+        assert!(
+            panel.read(|view| view.log_open),
+            "clicking 日志 opens the card"
+        );
+        settle(&mut panel);
+        let tip = panel.bounds("log-tooltip");
+        assert!(
+            close(width(tip), ui::PANEL_W - 2.0 * LOG_MARGIN)
+                && close(left(tip), LOG_MARGIN)
+                && close(right(tip), ui::PANEL_W - LOG_MARGIN),
+            "the card is centred and a little narrower than the panel: {tip:?}"
+        );
+        assert!(
+            close(bottom(tip), STATUS_TOP - LOG_GAP)
+                && height(tip) > 20.0
+                && height(tip) <= LOG_MAX_H,
+            "the card floats LOG_GAP above the status bar: {tip:?}"
+        );
+        // It floats over the page: nothing gets pushed up.
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_fixed_frame(&mut panel);
+        // Clicking inside the card leaves it open.
+        panel.click("log-tooltip");
+        assert!(panel.read(|view| view.log_open));
+        // Clicking the page outside it dismisses the card (light dismiss) and
+        // the page keeps its geometry.
+        let page = panel.bounds(page_selector(Tab::Share));
+        panel
+            .cx
+            .simulate_mouse_move(page.center(), None, Modifiers::none());
+        panel.cx.simulate_click(page.center(), Modifiers::none());
+        panel.draw();
+        assert!(
+            !panel.read(|view| view.log_open),
+            "a click outside the card dismisses it"
+        );
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+
+        // The status bar item toggles: open, then closed (the click on it is
+        // not treated as an outside click that would reopen the card).
+        panel.click("status-log");
+        assert!(panel.read(|view| view.log_open));
+        let item = panel.bounds("status-log");
+        assert!(close(height(item), 28.0), "{item:?}");
+        panel.click("status-log");
+        assert!(!panel.read(|view| view.log_open));
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+    }
+
+    #[test]
+    fn banner_pushes_the_page_down_by_its_own_height() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        panel.with(|view, _| {
+            view.banner = Some(Banner::transient(
+                "已接收文件",
+                "hqline.mp4 · 254.2 MB，已保存到接收目录",
+            ));
+        });
+        let bar = panel.bounds("info-bar");
+        assert!(
+            height(bar) >= 48.0 && close(left(bar), ui::PAGE_PAD),
+            "{bar:?}"
+        );
+        let close_button = panel.bounds("info-bar-close");
+        assert!(close(height(close_button), 38.0), "{close_button:?}");
+        // 4px below the bar (its container's bottom padding) before the page.
+        assert_page_between(&mut panel, Tab::Share, bottom(bar) + 4.0, STATUS_TOP);
+        panel.click("info-bar-close");
+        assert!(panel.read(|view| view.banner.is_none()));
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+    }
+
+    /// The send box is the one place files come from: there is no second
+    /// 选择文件 button in the header, a plain pointer pass lights nothing up,
+    /// an Explorer drag lights the box while it is over it and only then, the
+    /// drop reaches the handler, and a click opens the picker.
+    #[test]
+    fn send_box_is_the_single_pick_and_drop_target() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert!(
+            panel.find("pick-files").is_none(),
+            "the header must not carry a second pick button"
+        );
+        let send = panel.bounds("send-box");
+        // Hovering the box drives the fade to the accent dashed frame.
+        panel
+            .cx
+            .simulate_mouse_move(send.center(), None, Modifiers::none());
+        panel.draw();
+        assert!(
+            panel.read(|view| view.hover_flag_by("send-box-hover").get()),
+            "hovering the box lights the accent dashed frame"
+        );
+        assert!(
+            !panel.read(|view| view.hover_flag_by("send-box-drag").get()),
+            "a plain pointer pass is not a drag-over"
+        );
+        assert!(!panel.cx.read(|app| app.has_active_drag()));
+        let away = panel.bounds("status-bar").center();
+        panel.cx.simulate_mouse_move(away, None, Modifiers::none());
+        panel.draw();
+        assert!(
+            !panel.read(|view| view.hover_flag_by("send-box-hover").get()),
+            "leaving the box fades the accent back out"
+        );
+        panel
+            .cx
+            .simulate_mouse_move(send.center(), None, Modifiers::none());
+        panel.draw();
+        assert!(panel.read(|view| view.hover_flag_by("send-box-hover").get()));
+
+        // What the platform sends for an Explorer drag: enter, then positions.
+        panel.cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: send.center(),
+            paths: gpui::ExternalPaths::default(),
+        });
+        panel.cx.simulate_event(gpui::FileDropEvent::Pending {
+            position: send.center(),
+        });
+        panel.draw();
+        assert!(
+            panel.read(|view| view.hover_flag_by("send-box-drag").get()),
+            "the drag is over the box"
+        );
+        // Moving the drag off the box clears it again.
+        let elsewhere = panel.bounds("seg-1").center();
+        panel.cx.simulate_event(gpui::FileDropEvent::Pending {
+            position: elsewhere,
+        });
+        panel.draw();
+        assert!(!panel.read(|view| view.hover_flag_by("send-box-drag").get()));
+        panel.cx.simulate_event(gpui::FileDropEvent::Pending {
+            position: send.center(),
+        });
+        panel.draw();
+        assert!(panel.read(|view| view.hover_flag_by("send-box-drag").get()));
+
+        panel.cx.simulate_event(gpui::FileDropEvent::Submit {
+            position: send.center(),
+        });
+        panel.draw();
+        assert!(
+            !panel.cx.read(|app| app.has_active_drag()),
+            "the drop ends the drag"
+        );
+        assert!(!panel.read(|view| view.hover_flag_by("send-box-drag").get()));
+        // The drop reached the handler (the test double carries no paths, so
+        // it is reported as "nothing droppable").
+        let last = panel.read(|view| view.log.last().map(|entry| entry.message.clone()));
+        assert!(
+            last.as_deref()
+                .is_some_and(|m| m.contains("拖入的不是文件")),
+            "{last:?}"
+        );
+
+        // Clicking the box is the picker (disabled under the test seam, so it
+        // must simply be a no-op that leaves the frame intact).
+        panel.click("send-box");
+        assert_fixed_frame(&mut panel);
+    }
+    /// histories.
+    #[test]
+    fn long_lists_scroll_instead_of_squashing() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| {
+            view.picked = (0..6)
+                .map(|n| std::path::PathBuf::from(format!("C:/tmp/photo-{n}.jpg")))
+                .collect();
+            view.transfers = (0..8)
+                .map(|n| Transfer {
+                    direction: Direction::Inbound,
+                    name: format!("clip-{n}.mp4"),
+                    size: "1.0 MB".to_owned(),
+                    peer: None,
+                })
+                .collect();
+        });
+        let page = panel.bounds(page_selector(Tab::Share));
+        let send = panel.bounds("send-box");
+        assert!(
+            height(send) > 84.0,
+            "staged list keeps its height: {send:?}"
+        );
+        // The last row's reveal button is laid out at full size below the fold.
+        let last = panel.bounds("transfer-open-7");
+        assert!(close(height(last), 28.0), "{last:?}");
+        assert!(top(last) > bottom(page), "{last:?} starts below {page:?}");
+        panel.scroll(page_selector(Tab::Share), -40.0);
+        let page = panel.bounds(page_selector(Tab::Share));
+        let last = panel.bounds("transfer-open-7");
+        assert!(
+            bottom(last) <= bottom(page),
+            "{last:?} scrolled into {page:?}"
+        );
+        assert!(close(height(last), 28.0), "{last:?}");
+    }
+
+    /// The open/close motion is time-based and painted, so the harness can
+    /// only pin its state machine: a tray show request reveals the panel on
+    /// the next poll tick, a close request plays the close animation and
+    /// hides when it ends, and a reveal that lands mid-close wins.
+    #[test]
+    fn tray_show_and_hide_requests_drive_the_reveal_state() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert!(panel.read(|view| !view.revealed && !view.closing));
+        // The login page and the panel both render blank while hidden.
+        assert_fixed_frame(&mut panel);
+
+        // Let the poller reach its first sleep before moving the test clock.
+        panel.cx.run_until_parked();
+        crate::tray::show_panel();
+        panel.cx.executor().advance_clock(POLL_INTERVAL);
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(
+            panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 1),
+            "a tray show request reveals the panel on the next poll tick"
+        );
+
+        if !crate::tray::animations_enabled() {
+            return; // the user turned Windows animations off: no close state
+        }
+        panel.with(|view, cx| view.request_close(cx));
+        assert!(panel.read(|view| view.closing && view.revealed));
+
+        // A tray click during the fade re-opens instead of hiding.
+        crate::tray::show_panel();
+        panel.cx.executor().advance_clock(POLL_INTERVAL);
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 2));
+        panel
+            .cx
+            .executor()
+            .advance_clock(CLOSE_ANIMATION + Duration::from_millis(50));
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(
+            panel.read(|view| view.revealed && !view.closing),
+            "the pending hide from the cancelled close must not fire"
+        );
+
+        panel.with(|view, cx| view.request_close(cx));
+        assert!(panel.read(|view| view.closing));
+        panel
+            .cx
+            .executor()
+            .advance_clock(CLOSE_ANIMATION + Duration::from_millis(50));
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(panel.read(|view| !view.revealed && !view.closing));
+        assert_fixed_frame(&mut panel);
+    }
+
+    /// Lets a real-time animation (switch knob, log flyout) finish: draw so
+    /// the animation starts, wait past its duration, draw again.
+    fn settle(panel: &mut Panel) {
+        panel.draw();
+        std::thread::sleep(Duration::from_millis(220));
+        panel.draw();
+    }
+
+    /// Advances the test clock in one step and lets the poller and any
+    /// executor timers (scrollbar expand / collapse / hide) run.
+    fn advance(panel: &mut Panel, ms: u64) {
+        panel.cx.run_until_parked();
+        panel.cx.executor().advance_clock(Duration::from_millis(ms));
+        panel.cx.run_until_parked();
+        panel.draw();
+    }
+
+    /// The caption ✕ must dismiss the panel. Its client-click path goes
+    /// straight to `request_close` (the OS `WM_CLOSE` path is deferred in
+    /// main.rs, because inside that callback the window is still on the update
+    /// stack and re-entering it through `WindowHandle::update` fails — which is
+    /// how the close button ended up dead), plays the close animation and
+    /// ends hidden.
+    #[test]
+    fn caption_close_click_dismisses_the_panel() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        // Open the way the tray does: a show request picked up by the poller.
+        panel.cx.run_until_parked();
+        crate::tray::show_panel();
+        panel.cx.executor().advance_clock(POLL_INTERVAL);
+        panel.cx.run_until_parked();
+        panel.draw();
+        assert!(panel.read(|view| view.revealed && !view.closing));
+        settle(&mut panel);
+
+        panel.click("caption-close");
+        assert!(
+            panel.read(|view| view.closing || !view.revealed),
+            "the click starts the close (animation, or an immediate hide)"
+        );
+        advance(&mut panel, CLOSE_ANIMATION.as_millis() as u64 + 50);
+        assert!(
+            panel.read(|view| !view.revealed && !view.closing),
+            "the panel ends hidden"
+        );
+        assert_fixed_frame(&mut panel);
+    }
+
+    /// Win11 overlay scrollbar geometry: a 12px column at the right edge of
+    /// the viewport; an 8px thumb inset `ScrollBarThumbOffset` (2px) from the
+    /// edge, 30px minimum, parked at the top at offset zero and flush with
+    /// the viewport bottom at the end; only on pages whose content overflows.
+    #[test]
+    fn scrollbar_matches_the_win11_geometry() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        // The share page at rest is taller than the panel, so it scrolls.
+        let share = panel.bounds("scrollbar-share-scroll");
+        assert!(
+            close(right(share), ui::PANEL_W) && close(width(share), ui::SCROLLBAR_W),
+            "{share:?}"
+        );
+        // The clipboard page fits: no scrollbar.
+        panel.open_tab(Tab::Clipboard);
+        assert!(panel.find("scrollbar-clipboard-scroll").is_none());
+        panel.open_tab(Tab::Settings);
+        let bar = panel.bounds("scrollbar-settings-scroll");
+        let page = panel.bounds(page_selector(Tab::Settings));
+        assert!(
+            close(width(bar), ui::SCROLLBAR_W)
+                && close(right(bar), ui::PANEL_W)
+                && close(top(bar), top(page))
+                && close(bottom(bar), bottom(page)),
+            "scrollbar {bar:?} on page {page:?}"
+        );
+        let thumb = panel.bounds("scroll-thumb-settings-scroll");
+        // Rest: 8px wide and 2px in from the edge — not flush with it.
+        assert!(
+            close(width(thumb), ui::SCROLLBAR_THUMB_W)
+                && close(right(thumb), ui::PANEL_W - ui::SCROLLBAR_THUMB_INSET)
+                && height(thumb) >= ui::SCROLLBAR_THUMB_MIN
+                && close(top(thumb), top(page)),
+            "thumb {thumb:?}"
+        );
+        // Scrolled to the end, the thumb sits flush with the viewport bottom.
+        panel.with(|view, _| {
+            let handle = view.scroll_handle("settings-scroll");
+            handle.set_offset(gpui::point(px(0.), -handle.max_offset().height));
+        });
+        let page = panel.bounds(page_selector(Tab::Settings));
+        let thumb = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(close(bottom(thumb), bottom(page)), "{thumb:?} in {page:?}");
+    }
+
+    /// Win11 scrollbar auto-hide: hidden at rest, shown at once by hovering the
+    /// column (the thumb widens only after `ScrollBarExpandBeginTime` = 400ms,
+    /// shrinks back 500ms after the pointer leaves) and by scrolling, and
+    /// faded out 2s after the last activity (`ScrollBarContractDelay`).
+    #[test]
+    fn scrollbar_auto_hides_after_idle() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Settings);
+        let page = panel.bounds(page_selector(Tab::Settings));
+        let bar = panel.bounds("scrollbar-settings-scroll");
+        let show = |panel: &mut Panel| {
+            panel.read(|view| view.hover_flag_by("scrollbar-show-settings-scroll").get())
+        };
+        let expand = |panel: &mut Panel| {
+            panel.read(|view| view.hover_flag_by("scrollbar-expand-settings-scroll").get())
+        };
+        assert!(!show(&mut panel) && !expand(&mut panel), "hidden at rest");
+
+        // Hovering the column shows the bar at once; the thumb waits 400ms.
+        panel
+            .cx
+            .simulate_mouse_move(bar.center(), None, Modifiers::none());
+        panel.draw();
+        assert!(show(&mut panel), "hover shows the bar");
+        advance(&mut panel, 350);
+        assert!(!expand(&mut panel), "the thumb waits for the expand delay");
+        advance(&mut panel, 100);
+        assert!(expand(&mut panel), "400ms of hover widens the thumb");
+
+        // Leaving: still shown, thumb shrinks after 500ms, the bar fades out
+        // after 2s.
+        panel
+            .cx
+            .simulate_mouse_move(page.center(), None, Modifiers::none());
+        panel.draw();
+        advance(&mut panel, 550);
+        assert!(
+            !expand(&mut panel),
+            "the thumb shrinks after the contract delay"
+        );
+        assert!(show(&mut panel), "the bar stays for the contract delay");
+        advance(&mut panel, 1300);
+        assert!(show(&mut panel), "still shown before the 2s idle timeout");
+        advance(&mut panel, 200);
+        assert!(!show(&mut panel), "2s after leaving the bar fades out");
+
+        // Scrolling shows it again; the idle timer restarts on every scroll.
+        panel.scroll(page_selector(Tab::Settings), -3.0);
+        advance(&mut panel, 80);
+        assert!(show(&mut panel), "scrolling shows the bar");
+        advance(&mut panel, 1100);
+        assert!(show(&mut panel), "still shown 1.1s after the scroll");
+        advance(&mut panel, 1100);
+        assert!(!show(&mut panel), "2s after the last scroll the bar hides");
+    }
+
+    /// The wheel, a thumb drag (one-to-one with the pointer) and a track press
+    /// all move the scroll offset; the thumb follows the offset and stays the
+    /// same length; releasing the thumb ends the drag.
+    #[test]
+    fn scrollbar_thumb_follows_scroll_paging_and_dragging() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Settings);
+        let thumb0 = panel.bounds("scroll-thumb-settings-scroll");
+        let bar = panel.bounds("scrollbar-settings-scroll");
+
+        // The wheel scrolls, and the thumb follows while staying the same size.
+        panel.scroll(page_selector(Tab::Settings), -3.0);
+        let thumb1 = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(top(thumb1) > top(thumb0), "{thumb0:?} -> {thumb1:?}");
+        assert!(close(height(thumb1), height(thumb0)));
+        let offset1 = panel.read(|view| view.scroll_handle("settings-scroll").offset().y);
+        assert!(offset1 < px(0.));
+
+        // Dragging the thumb down scrolls, one-to-one with the pointer;
+        // releasing ends the drag.
+        let start = thumb1.center();
+        panel.cx.simulate_mouse_move(start, None, Modifiers::none());
+        panel
+            .cx
+            .simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        let dragged = gpui::Point {
+            x: start.x,
+            y: start.y + px(40.),
+        };
+        panel
+            .cx
+            .simulate_mouse_move(dragged, Some(gpui::MouseButton::Left), Modifiers::none());
+        panel.draw();
+        let offset2 = panel.read(|view| view.scroll_handle("settings-scroll").offset().y);
+        assert!(
+            offset2 < offset1,
+            "dragging down scrolls: {offset1:?} -> {offset2:?}"
+        );
+        assert!(panel.read(|view| view.scroll_drag.is_some()));
+        let thumb2 = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(
+            close(top(thumb2) - top(thumb1), 40.0),
+            "the thumb follows the pointer: {thumb1:?} -> {thumb2:?}"
+        );
+        panel
+            .cx
+            .simulate_mouse_up(dragged, gpui::MouseButton::Left, Modifiers::none());
+        panel.draw();
+        assert!(panel.read(|view| view.scroll_drag.is_none()));
+        // Moving after release no longer scrolls.
+        panel.cx.simulate_mouse_move(
+            gpui::Point {
+                x: start.x,
+                y: start.y + px(90.),
+            },
+            None,
+            Modifiers::none(),
+        );
+        panel.draw();
+        assert_eq!(
+            panel.read(|view| view.scroll_handle("settings-scroll").offset().y),
+            offset2
+        );
+
+        // Pressing the track below the thumb pages down.
+        let below = gpui::Point {
+            x: bar.center().x,
+            y: px(bottom(thumb2) + 12.0),
+        };
+        panel.cx.simulate_mouse_move(below, None, Modifiers::none());
+        panel.cx.simulate_click(below, Modifiers::none());
+        panel.draw();
+        let offset3 = panel.read(|view| view.scroll_handle("settings-scroll").offset().y);
+        assert!(
+            offset3 < offset2,
+            "paging down scrolls: {offset2:?} -> {offset3:?}"
+        );
+        let thumb3 = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(top(thumb3) > top(thumb2));
+    }
+
+    /// WinUI `ToggleSwitch` geometry: 40x20 track, a 12px knob 3px in from its
+    /// active edge at rest (the on knob is 3px from the right edge, not 2px),
+    /// 14px on hover and 17x14 while pressed; and the first frame already sits
+    /// at the target position — no slide-in from the off end.
+    #[test]
+    fn switch_knob_matches_the_win11_geometry() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| view.settings.clipboard = true);
+        panel.open_tab(Tab::Clipboard);
+        let track = panel.bounds("clip-row-track");
+        assert!(
+            close(width(track), 40.0) && close(height(track), 20.0),
+            "{track:?}"
+        );
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 12.0)
+                && close(height(knob), 12.0)
+                && close(top(knob), top(track) + 4.0)
+                && close(right(knob), right(track) - 3.0),
+            "on knob {knob:?} in track {track:?}"
+        );
+
+        // Hover: 14x14, still 3px in from the right edge.
+        panel
+            .cx
+            .simulate_mouse_move(track.center(), None, Modifiers::none());
+        settle(&mut panel);
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 14.0)
+                && close(height(knob), 14.0)
+                && close(top(knob), top(track) + 3.0)
+                && close(right(knob), right(track) - 3.0),
+            "hover knob {knob:?} in track {track:?}"
+        );
+
+        // Pressed: 17x14, anchored 3px from the right edge.
+        panel
+            .cx
+            .simulate_mouse_down(track.center(), gpui::MouseButton::Left, Modifiers::none());
+        settle(&mut panel);
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 17.0)
+                && close(height(knob), 14.0)
+                && close(right(knob), right(track) - 3.0),
+            "pressed knob {knob:?} in track {track:?}"
+        );
+
+        // Release over the switch toggles it off; while still hovered the off
+        // knob sits 3px from the left edge and is 14px wide.
+        panel
+            .cx
+            .simulate_mouse_up(track.center(), gpui::MouseButton::Left, Modifiers::none());
+        settle(&mut panel);
+        assert!(!panel.read(|view| view.settings.clipboard));
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 14.0)
+                && close(height(knob), 14.0)
+                && close(left(knob), left(track) + 3.0),
+            "off hovered knob {knob:?} in track {track:?}"
+        );
+
+        // Away from the row: back to 12x12, 3px from the left edge.
+        let page = panel.bounds(page_selector(Tab::Clipboard));
+        panel
+            .cx
+            .simulate_mouse_move(page.center(), None, Modifiers::none());
+        settle(&mut panel);
+        let knob = panel.bounds("clip-row-knob");
+        assert!(
+            close(width(knob), 12.0)
+                && close(height(knob), 12.0)
+                && close(left(knob), left(track) + 3.0)
+                && close(top(knob), top(track) + 4.0),
+            "off knob {knob:?} in track {track:?}"
+        );
+    }
+
+    #[test]
+    fn start_stop_button_is_live_without_a_receiver() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| view.status = Status::Running(60562));
+        assert_fixed_frame(&mut panel);
+        // The service object was never started, so the button reads as "start":
+        // the click must reach the handler, and the test seam keeps it from
+        // binding a socket. Either way the frame must stay intact.
+        panel.click("header-action");
+        assert!(panel.read(|view| {
+            view.log
+                .iter()
+                .any(|entry| entry.message.contains("测试中停用"))
+        }));
+        panel.click("header-action");
+        assert_fixed_frame(&mut panel);
+    }
+
+    fn peer(did: &str, name: &str, ip: &str, same_account: bool) -> Peer {
+        Peer {
+            did: did.to_owned(),
+            name: name.to_owned(),
+            ip: ip.to_owned(),
+            port: 288,
+            same_account,
+        }
+    }
+
+    #[test]
+    fn peers_and_duplicate_transfer_names_render() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| {
+            view.peers = vec![
+                peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true),
+                peer("11AA22BB", "Xiaomi 15", "192.168.1.3", false),
+            ];
+            view.picked = (0..6)
+                .map(|n| std::path::PathBuf::from(format!("C:/tmp/photo-{n}.jpg")))
+                .collect();
+            // The same name twice is the macOS screenshot's exact history.
+            view.transfers = vec![
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "hqline.mp4".to_owned(),
+                    size: "254.2 MB".to_owned(),
+                    peer: None,
+                },
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "hqline.mp4".to_owned(),
+                    size: "1.1 MB".to_owned(),
+                    peer: None,
+                },
+                Transfer {
+                    direction: Direction::Outbound,
+                    name: "a.jpg".to_owned(),
+                    size: "3.4 MB".to_owned(),
+                    peer: Some("Xiaomi 16".to_owned()),
+                },
+            ];
+            view.status = Status::Running(60562);
+            view.did = "4CFD1EE7".to_owned();
+            view.account_hash = "1651".to_owned();
+        });
+        let first = panel.bounds("peer-28DD5FF0");
+        let second = panel.bounds("peer-11AA22BB");
+        // Every card offers 投屏 inside its right half (never clicked here:
+        // that would open a real session to the phone's address).
+        for did in ["28DD5FF0", "11AA22BB"] {
+            let link = panel.bounds(Box::leak(format!("mirror-{did}").into_boxed_str()));
+            let card = panel.bounds(Box::leak(format!("peer-{did}").into_boxed_str()));
+            assert!(
+                top(link) >= top(card)
+                    && bottom(link) <= bottom(card)
+                    && close(height(link), 28.0)
+                    && left(link) > left(card) + CONTENT_W / 2.0
+                    && right(link) <= right(card) - 12.0,
+                "{link:?} in {card:?}"
+            );
+        }
+        for card in [first, second] {
+            assert!(
+                close(width(card), CONTENT_W) && height(card) >= 56.0,
+                "{card:?}"
+            );
+        }
+        assert!(
+            top(second) > bottom(first),
+            "cards stack: {first:?} {second:?}"
+        );
+        assert_fixed_frame(&mut panel);
+        // Staged files turn the send box into a list taller than at rest.
+        let send = panel.bounds("send-box");
+        assert!(height(send) > 84.0, "{send:?}");
+    }
+
+    #[test]
+    fn settings_cards_hold_switches_at_their_right_edge() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        // Short texts on purpose: a card that only *shrinks to* its content
+        // looks full width when the default strings happen to be long enough.
+        panel.with(|view, _| {
+            view.settings.device_name = "X".to_owned();
+            view.settings.inbox_dir = Some("C:\\a".to_owned());
+        });
+        panel.open_tab(Tab::Settings);
+        for key in ["card-name", "card-inbox", "card-service", "card-about"] {
+            let card = panel.bounds(key);
+            assert!(
+                close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+                "{key} {card:?}"
+            );
+        }
+        for track in [
+            "launch-at-login-track",
+            "autostart-track",
+            "notif-sync-track",
+        ] {
+            let card = panel.bounds("card-service");
+            let track = panel.bounds(track);
+            assert!(
+                close(width(track), 40.0) && close(height(track), 20.0),
+                "{track:?}"
+            );
+            assert!(
+                // 16px padding inside the card's 1px border.
+                close(right(track), right(card) - 17.0),
+                "{track:?} in {card:?}"
+            );
+        }
+        // The service card sits below the fold: scroll the page to reach its
+        // notification switch, as a user would.
+        let page = panel.bounds(page_selector(Tab::Settings));
+        assert!(close(bottom(page), STATUS_TOP), "{page:?}");
+        assert!(top(panel.bounds("notif-sync-track")) > bottom(page));
+        panel.scroll(page_selector(Tab::Settings), -5.0);
+        let track = panel.bounds("notif-sync-track");
+        assert!(
+            top(track) >= top(page) && bottom(track) <= bottom(page),
+            "switch {track:?} must be inside the page {page:?} after scrolling"
+        );
+        panel.click("notif-sync-track");
+        let (enabled, log_tail) = panel.read(|view| {
+            (
+                view.settings.notification_sync,
+                view.log
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .map(|e| e.message.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert!(
+            enabled,
+            "clicking the switch must turn sync on; log: {log_tail:?}"
+        );
+        panel.click("notif-sync-track");
+        assert!(panel.read(|view| !view.settings.notification_sync));
+        panel.click("autostart-track");
+        assert!(panel.read(|view| !view.settings.autostart_service));
+        assert!(
+            panel.read(|view| view.notification_sync.state == "disabled"),
+            "the sync state follows the switch"
+        );
+    }
+
+    #[test]
+    fn login_page_centres_the_qr_code() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        let matrix =
+            QrMatrix::encode("https://account.xiaomi.com/longPolling/login?qr=abc").expect("qr");
+        let modules = matrix.width as f32;
+        panel.with(|view, _| {
+            view.login = LoginView::Waiting {
+                matrix,
+                tips: "打开手机小米账号扫一扫".to_owned(),
+            };
+        });
+        assert!(
+            panel.find("login-root").is_some(),
+            "the login page is showing"
+        );
+        let qr = panel.bounds("qr-card");
+        assert!(
+            // 8px padding and a 1px border on each side of the 4px modules.
+            close(width(qr), modules * 4.0 + 18.0) && close(height(qr), modules * 4.0 + 18.0),
+            "{qr:?}"
+        );
+        assert!(close(left(qr), (ui::PANEL_W - width(qr)) / 2.0), "{qr:?}");
+        let cancel = panel.bounds("cancel-login");
+        assert!(
+            bottom(cancel) <= ui::PANEL_H + 0.6 && close(height(cancel), 32.0),
+            "{cancel:?}"
+        );
+        panel.click("cancel-login");
+        assert!(panel.read(|view| matches!(view.login, LoginView::Idle)));
+        assert_fixed_frame(&mut panel);
+    }
+
+    #[test]
+    fn every_page_renders_in_both_themes() {
+        for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
+            let mut panel = Panel::new(appearance);
+            for tab in [Tab::Share, Tab::Clipboard, Tab::Account, Tab::Settings] {
+                panel.open_tab(tab);
+                assert_fixed_frame(&mut panel);
+            }
+            panel.with(|view, _| {
+                view.banner = Some(Banner::error("发送到 Xiaomi 16 失败：连接超时"));
+                view.notification_sync = NotificationSync {
+                    state: "active".to_owned(),
+                    subscribed_count: 12,
+                    message: String::new(),
+                };
+            });
+            assert!(panel.find("info-bar").is_some());
+            panel.open_tab(Tab::Share);
+            panel.with(|view, _| view.discovering = true);
+            assert_fixed_frame(&mut panel);
+        }
+    }
+}

@@ -1,0 +1,164 @@
+# Windows 迁移可行性报告（feat/windows-port 分支）
+
+> 状态：协议栈本体与 GPUI 桌面壳均已在 Windows 本机完成编译、单元测试、本地 socket
+> 集成测试与壳交互验证；与真实 Xiaomi 手机的现场互操作验收**尚未完成**（见文末验收层级声明）。
+
+## 一、结论
+
+**可行，且成本远低于预期。** 全部 12 个 crate 的协议层（wire 编解码、mDNS、
+KCP 传输、加密、Express 文件面、镜像控制码流）本来就是纯 Rust、零 macOS 依赖，
+Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在本分支完成移植或隔离：
+
+| 模块 | macOS 实现 | Windows 处理 | 迁移成本 |
+| --- | --- | --- | --- |
+| 控制通道（mc-daemon/control） | Unix socket | TCP + 端点文件 + 令牌认证 | 中 |
+| 剪贴板（mc-clipboard） | pbpaste/pbcopy + JXA | clipboard-win 安全封装 + 剪贴板历史敏感格式检测 | 中 |
+| 自启服务（service.rs + install） | launchd agent | HKCU Run 键（reg.exe） | 小 |
+| mDNS socket | SO_REUSEPORT | cfg 门控；SO_REUSEADDR 已可共享 5353 | 极小 |
+| BLE 扫描（mc-ble） | 实为占位常量，扫描在 Swift 壳 | 暂不阻塞；后续可用 WinRT BLE API | 未做 |
+| 投屏壳（macos/MiConnectLite + mc-ffi） | Swift AppKit/AVFoundation | 未移植（后续经 GPUI 窗口 + WebCodecs 渲染） | 大 |
+
+## 二、Windows 验证结果（本分支实测）
+
+- `cargo check --workspace --all-targets`：通过。
+- `cargo test --locked --workspace`：25 个测试目标全部通过，含
+  - mc-daemon 33 项（含 `full_loopback_native_file_receive_from_simulated_phone`
+    真实 127.0.0.1 socket 端到端收文件）；
+    - mc-clipboard 11 项（含 Windows 真实剪贴板读写往返）；
+  - mc-control 6 项（含 TCP 端点文件 + 令牌往返）。
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`：通过。
+- `cargo fmt --all --check`：通过。
+- `cargo build --release --locked -p mc-daemon`：mcl.exe 5.3 MB。
+- 冒烟：`mcl status` 正确报告注册表自启状态与 %LOCALAPPDATA% 日志路径。
+
+## 三、改动概览
+
+2. `mc-daemon` 控制通道跨平台 + SO_REUSEPORT 门控。
+3. 基础路径与自启：home 兼容 USERPROFILE，配置/日志落 %APPDATA%/%LOCALAPPDATA%，
+   install/uninstall/status 走 Run 键，信号注册容错（Windows 无 SIGTERM 语义）。
+4. 剪贴板 Windows 后端 + SystemPasteboard 平台别名。
+5. fmt/clippy 门禁收敛。
+6. 桌面壳 + 本报告（壳方案经 Tauri 2 → WinUI 3 → GPUI 三轮迭代，最终落地纯 Rust GPUI，见 `apps/desktop-gpui`）。
+
+## 四、运行时注意事项（Windows 特有）
+
+- **防火墙**：入站 UDP 5353（mDNS）与动态端口（KCP/Express/控制通道均在 127.0.0.1
+  或局域网口）需放行；首次运行会触发 Windows 防火墙弹窗。
+- **剪贴板并发**：Win32 剪贴板是全局独占资源，单线程串行访问（测试已按此约束串行）。
+- **剪贴板敏感判定**：检测 ExcludeClipboardContentFromMonitorProcessing 与
+  CanIncludeInClipboardHistory / CanUploadToCloudClipboard 三个注册格式的零值 DWORD，
+  与 1Password/Bitwarden 的 Windows 行为对齐。
+- **自启语义降级**：Run 键只做登录启动，无 launchd KeepAlive 等价物；需要守护时
+  用 GPUI 托盘壳常驻或计划任务。
+- **CLI 输出编码**：中文路径/输出在旧控制台需 chcp 65001；Windows Terminal 无碍。
+
+## 五、桌面壳最终方案（GPUI 纯 Rust）
+
+> **方案迭代记录**：曾先后评估过 Tauri 2（web 壳，被否决）、WinUI 3（C# 双语言成本）与
+> GPUI，最终选择 **GPUI 纯 Rust 路线**——仓库保持单语言，托盘/面板/登录闭环已在
+> `apps/desktop-gpui` 落地，早期骨架均已删除。
+
+## 六、桌面壳能力（apps/desktop-gpui）
+
+**形态**：托盘常驻的悬浮面板（PopUp 工具窗口，不进任务栏），420×680 DIP 设计尺寸，
+按系统 DPI 缩放；浅/深色主题跟随系统即时切换。
+
+- **托盘**：Win32 NotifyIcon（左键切换面板、右键菜单显示/退出、关窗收起到托盘）；
+  启动时窗口隐藏，呼出前先按工作区右下角定位再显示，无跳变闪烁
+- **弹出/关闭动效**：Win11 浮出控件同款——200ms 淡入 + 自托盘上升 12px（ease-out），
+  关闭 130ms 淡出下沉后再 `SW_HIDE`；淡入淡出依赖 DirectComposition 的预乘 alpha 合成
+  （根元素透明时透出桌面）；隐藏期间根元素保持全透明，下次显示不会闪出旧内容；
+  系统关闭动画效果时退化为即时显示/隐藏。托盘点击的显示/隐藏请求由 60ms 轮询接管
+  （原 150ms 会让动效晚起）。
+- **标题栏**：自绘 Win11 紧凑标题栏（32px，状态点 + 标题 + UDP 端口 + 关闭按钮），拖拽/关闭走
+  `window_control_area` 原生命中；关闭按钮 hover 只提亮叉叉（状态驱动，非样式级联）
+- **品牌图标**：按 macOS `scripts/generate-app-icon.swift` 的几何，由
+  `scripts/generate-windows-icon.py` 生成 `assets/logo.png`（面板头部）与
+  `assets/icon.ico`（exe / 托盘）——橙色渐变圆角方块 + 白色双向箭头
+- **组件库** `src/ui.rs`（逐组件对齐 WinUI 3 / Fluent 2，规格来源见壳 README）：
+  调色板取 `Common_themeresources_any.xaml` 原值；字阶 Caption 12 / Body 14 /
+  BodyStrong 14 / Subtitle 20；页面标签页按 `NavigationView` 顶栏（14px 文字 +
+  16×3 指示条）；按钮 32px/4px 圆角三变体；卡片 4px 圆角；InfoBar 横幅（48px 高、
+  状态圆 + 标题 + 正文 + 38px 关闭键）；Win11 空状态；底部状态栏（36px 条 + 版本号
+  + 电源键）；开关行按 WinUI `ToggleSwitch`：40×20 轨道 + 12px 滑块（悬停 14px、按下 17×14，167ms，距活动边 3px）；悬浮淡入 110ms
+- **主题安全**：所有 token 以 `0xAARRGGBB` 存储、经 `argb()` 转换；`#RRGGBB`
+  字面量必须走 `opaque()`——`argb(0xffffff)` 曾把 logo 图形、停止按钮文字和登录
+  二维码全部变成 alpha 0（透明）。单测 `rgb_literals_never_go_through_argb` 与
+  `text_stays_readable_on_every_background` 锁死两类回归
+- **动效**：页面切换淡入、指示条 220ms 滑动、开关滑块滑动、悬浮淡入淡出、
+  拖拽悬停虚线变实线、发现/发送中的 `arrow_clockwise` 旋转指示
+- **进程内接收服务**：`receive_probe` 后台线程驱动，UDP 广播 + 自动收文件 + 剪贴板通道，零子进程
+- **进程内扫码登录**：Passport QR 会话真实网络拉取 → 二维码本地栅格化 → 手机确认后
+  自动签发 Cert2/Cert3 存入 identity.json → 服务自动以签发 did + 同账号身份重启广播；
+  登录页含分步操作引导（设置→小米账号 / 扫一扫 / 扫描 / 确认）
+- **稳定性**：登录代际标记（取消/重试后旧轮询不抢占界面）、服务重启有界等待线程退出、
+  渲染期设计尺寸守卫（Aero Snap 拉伸后自动复位）、单实例互斥锁（SetLastError 归零后判定）
+- **手机锁屏通知同步（v0.2.0 同步自 macOS）**：`mc-core::notification` 同一套 Rust
+  协议（`notifi_trans` 订阅/对账/过滤/去重/验证码提取）；Windows 侧只负责呈现——
+  以 WinRT Toast 显示，验证码经 `mc-clipboard` 的 `write_text_local_only` 写入剪贴板
+  并打 `ExcludeClipboardContentFromMonitorProcessing` 标记（防回环、不进剪贴板历史）。
+  设置页开关通过 `ServiceCommand::SetNotificationSync` 运行时生效，不重启服务
+- **登录时自动启动**：设置页写 `HKCU\...\Run\MiConnectLite`（与 `mcl install` 共用
+  `mc-daemon` 导出的键名/值名常量），读取以注册表为准
+- **关于**：版本号 0.2.0 与上游对齐；GitHub 链接
+- **构建**：`apps/desktop-gpui/build.ps1`（MSVC 环境初始化、产物固定到 ASCII 路径
+  `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编、构建前自动停旧实例）
+- **门禁**：仓库根 `gate.ps1` 一键跑主工作区 + 壳的 fmt/clippy/test
+- **本机身份**：Windows 构建上报给手机的身份按平台取值——Hello hardware `Windows`、sdk
+  `windows`；同账号可信设备信息（手机「同账号设备/互传」列表的数据源）型号 `Windows PC`、
+  系统 `Windows`、名称 = 壳里的「本机广播名称」（空则 `COMPUTERNAME` → `MiConnectLite`）；
+  CLI `--name` / FFI 缺省名同样不再用 `MacBook (mcl)`。macOS 的协议取值保持不变。
+  见 `mc_proto::platform` 与 `mc_daemon::platform`
+- **✕ 关闭**：标题栏关闭按钮走 Win32 非客户区命中（`WindowControlArea::Close` → `WM_CLOSE`），
+  gpui 的 `on_window_should_close` 回调里窗口仍在更新栈上，重入 `WindowHandle::update` 会
+  报 "window not found"（导致点 ✕ 无反应）；现在回调里用 `App::defer` 延到本次更新结束再
+  调 `request_close`，并给按钮加了客户端 `on_click` 兜底；`request_close` 在视图已自认隐藏时
+  也会直接 `hide_panel()`，避免窗口「可见却关不掉」
+- **开场动画只有一层**：进程第一帧的页面淡入与窗口弹出动效同时起播会让内容看起来「慢半拍
+  飞出来」；`tab_epoch == 0` 的首帧页面直接静态绘制，只有窗口本身淡入上滑，切页仍淡入
+- **投屏（妙享桌面）阶段 1**：设备卡片「投屏」→ 可缩放窗口；`MirrorController` 与接收器并存；
+  Media Foundation 软解 H.264 → NV12 → BGRA → 框滤波缩放（解码线程）→ `canvas`+`paint_image`，
+  每帧 `drop_image` 回收；鼠标/滚轮经 `mc_mirror::input` 映射转发。键盘/导航/音频/远程解锁未做，
+  等待真机验收（手机侧确认弹窗、实际帧率、HEVC 出现与否）
+- **README 截图**：`mcl-desktop-gpui --screenshot <dir>` 离屏渲染——面板停在虚拟屏幕外、`SW_SHOWNA`
+  不激活、跳过单实例/托盘/接收服务，每页铺演示场景后 `PrintWindow` 抓图并自行退出
+- **通知同步跟随上游**：Windows 壳不另写一套逻辑——协议、分批订阅、残留对账退订、名单过滤与验证码
+  提取全在共享 crate（`mc_core::notification` / `mc_daemon::receive_probe`），与 macOS 端同一条路径；
+  壳只做三件事：开关（`ServiceCommand::SetNotificationSync` 运行时生效，不重启服务）、「打开订阅名单」
+  （`%APPDATA%\mcl\notification-apps.json`，文件不存在时先按上游模板生成，可先编辑再开启）、
+  「重新加载名单」（`ReloadNotificationConfig`：退订已移除的包并重新订阅）。验证码复制仍由 JSON 的
+  `auto_copy_verify_code` 控制：守护进程在剪贴板同步开启时自己写剪贴板，事件里的 `verify_code` 也只在
+  开启时携带，壳据此写 Windows 剪贴板并提示。二次启动实例改为向常驻实例的托盘窗口投递消息，由它
+  定位并播放开场动画（原先只翻转了本进程的请求标志，常驻实例毫无反应）
+- **日志浮层**：日志不再是一条挤占页面的抽屉，而是状态栏上方居中的 Win11 flyout 卡片（宽
+  面板 − 24px、8px 圆角、细微描边、环境 + 键两层阴影、160ms 淡入上浮）；页面高度不变，
+  点卡片外任意处关闭（点状态栏「日志」仍是开关，不重复触发）
+- **滚动条**：自绘 Win11 覆盖式滚动条（gpui 0.2.2 没有内置滚动条）——右侧 12px 栏、静止
+  8px 圆角滑块（距边 2px、最小 30px、圆角 3px，填充 `ControlStrongFillColorDefault`）、
+  悬停 400ms 后 167ms 增到 12px 贴边、离开 500ms 缩回、无操作 2s 淡出（Win11 自动隐藏）；
+  点轨道翻页、拖滑块 1:1 跟手；只有内容超出视口才存在，不占内容宽度
+- **无头布局测试**：`cargo test --features headless-tests` 用 gpui TestAppContext
+  绘制真实 `RootView`（不弹窗），断言 logo/按钮/标签页/指示条/状态栏的 WinUI 固定几何、
+  页面区恰好夹在标签页与状态栏之间，并模拟点击/滚动验证命中（切页、日志抽屉、设置开关、
+  登录页居中与取消）。9 个场景覆盖两主题四分页；测试进程把 `APPDATA` 指到临时目录，
+  不会碰用户真实 settings.json，也不会拉起原生文件对话框或绑定端口
+  （轮询与关闭延迟使用执行器计时器，测试时钟可推进；面板之间串行，避免进程级的托盘
+  请求原子量被别的测试的轮询吃掉）
+
+## 七、验收层级声明（诚实边界）
+
+- ✅ 已做：Windows 本机单元测试、真实本地 socket 双端集成测试、release 构建与 CLI 冒烟、
+  GPUI 壳的托盘/面板/主题/DPI/扫码渲染在本机截图验证；2026-12-14 轮：逐组件对齐
+  WinUI 3 规格、修复透明色事故（logo/停止按钮/二维码）、修复 `gpui::img` 相对路径
+  被当成 URI 导致 logo 空白、重绘品牌图标、同步上游强推后的 main（通知白名单过滤与
+  残留订阅对账退订、README 免责声明）并合入手机锁屏通知到 Windows Toast。
+  上述改动通过 `cargo fmt --check`、`clippy -D warnings`、主工作区与壳的全部单元测试
+  （壳 15 项，含颜色/字阶/导航几何/嵌入资源回归）与 release 构建。
+  随后补齐 9 项无头布局测试（真实视图绘制 + 点击命中），并把传输记录「在资源管理器中显示」
+  按钮的元素 id 从文件名改为行号——同名文件出现两次（macOS 截图里就有两条 hqline.mp4）
+  时两者会共享悬停状态。
+- ⚠️ 部分：扫码登录的**网络链路**已用真实 Passport 会话验证（会话创建、二维码载荷、
+  长轮询端点），但**手机端确认到证书签发**的完整闭环尚未在 PR 提交前完成真机验收。
+- ❌ 未做：与真实 Xiaomi 手机在同一局域网的发现/互传/剪贴板/锁屏通知/投屏现场验收；
+  本轮界面改动尚未经用户截图确认。键盘焦点环与可编辑文本框（IME）尚未实现。
+  （需真机操作验证后，本报告的互操作结论才可升级为「真机通过」。）

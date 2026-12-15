@@ -60,12 +60,22 @@
 
 > 体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用，随窗口与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
 
+**Windows 11 托盘面板（GPUI 纯 Rust，开发中）**
+
+| 互传 | 设置 |
+| --- | --- |
+| <img src="pic/windows-share.png" alt="Windows 面板：互传页" width="280"> | <img src="pic/windows-settings.png" alt="Windows 面板：设置页" width="280"> |
+| **剪贴板** | **账号** |
+| <img src="pic/windows-clipboard.png" alt="Windows 面板：剪贴板页" width="280"> | <img src="pic/windows-account.png" alt="Windows 面板：账号页" width="280"> |
+
+> 同一套 Rust 协议栈驱动的 Windows 托盘面板（`apps/desktop-gpui`，GPUI 纯 Rust 壳，Win11 Fluent 风格，浅/深主题）：进程内驱动互传（拖拽即发送、同账号免确认）、跨设备剪贴板、扫码登录与设备证书签发、手机锁屏通知同步（Windows 通知 + 短信验证码自动复制）；无 WebView、无 XAML、无子进程，Win32 托盘常驻。无头布局测试（`cargo test --features headless-tests`）用 gpui TestAppContext 绘制真实面板断言几何与点击命中；`--screenshot` 离屏渲染 README 截图。妙享桌面投屏已在壳内实现第一阶段（设备卡片「投屏」→ 独立窗口显示手机画面，Media Foundation 软解 H.264，鼠标点击/拖动/滚轮转发回手机），键盘、底部导航与音频尚未提供，等待真机验收；详见 [docs/windows-port.md](docs/windows-port.md)。
+
 ## 平台
 
 | 平台 | 状态 |
 | --- | --- |
 | macOS 14+（Apple Silicon / Intel） | 完整客户端，主要功能已实现并有部分真机验证 |
-| Windows | Rust 核心按跨平台设计；客户端尚未实现 |
+| Windows 11（`apps/desktop-gpui`，GPUI） | 🧪 互传 / 剪贴板 / 扫码登录 / 锁屏通知同步已在真机使用；浅深主题、Win11 滚动条与动效按 WinUI 源码对齐；壳有 43 项无头测试。投屏阶段 1（窗口 + 画面 + 鼠标/滚轮）已实现，待真机验收；键盘、底部导航与音频尚未提供 |
 | 命令行 `mcl` | 与 macOS 客户端共用 Rust 核心 |
 
 完整功能、验证状态与限制见 [macOS 功能清单](docs/macos-features.md)。
@@ -84,6 +94,7 @@ open target/macos/MiConnectLite.app
 ## 文档
 
 - [macOS 功能清单](docs/macos-features.md) — 全部功能、验证状态与已知限制
+- [Windows 端口：协议移植与 GPUI 托盘面板](docs/windows-port.md) — Windows 端构建、当前进度与验收层级
 - [跨平台职责与迁移](docs/cross-platform.md)
 - [小米互传设备卡片：名称、图标与设备类型](docs/mishare-device-identity.md)
 - [开发者 / Agent 指南](AGENTS.md)
@@ -92,7 +103,7 @@ open target/macos/MiConnectLite.app
 
 - 剪贴板同步目前只支持短文本；超长文本与图片的按需拉取尚未完善。
 - 使用 `MiConnectLite.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
-- Windows 客户端尚未实现。
+- Windows 客户端仍在开发中：妙享桌面投屏阶段 1 已实现但待真机验收，键盘、底部导航与音频尚未提供。
 
 ## License
 

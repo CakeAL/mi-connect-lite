@@ -54,6 +54,25 @@ pub const VERSION: u8 = 4;
 /// A field carried through without being interpreted.
 pub type RawField = pb::Field;
 
+/// Hardware family reported in device field 15.
+///
+/// The peer uses this to pick the right device icon and label, so it must
+/// describe the platform we actually run on rather than the one the protocol
+/// was first captured from.
+#[must_use]
+pub const fn platform_hardware() -> &'static str {
+    crate::platform::hardware_family()
+}
+
+/// SDK version reported in device field 11.
+///
+/// The phone surfaces this next to the device name, so it carries the
+/// platform rather than the empty string the capture left behind.
+#[must_use]
+pub const fn platform_sdk_version() -> &'static str {
+    crate::platform::sdk_version()
+}
+
 /// The device block.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeviceInfo {
@@ -383,7 +402,7 @@ mod tests {
                 name: "Mi Phone Laptop".to_owned(),
                 app_version: "27.3.0".to_owned(),
                 sdk_version: "6.0.452.10.6081320".to_owned(),
-                hardware: "MacBookPro18,1".to_owned(),
+                hardware: "TestHardware".to_owned(),
                 extras: Vec::new(),
             },
             advert: vec![0xAB; 44],

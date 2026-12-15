@@ -1,0 +1,263 @@
+//! MiConnect Lite - Windows desktop shell built on GPUI.
+//!
+//! The shell drives the pure-Rust Lyra protocol stack in-process: the receiver
+//! runs on a worker thread, the QR login runs on another, and every control is
+//! rendered by GPUI with no WebView, no XAML and no child process. A Win32
+//! tray icon keeps the shell resident; closing the panel hides it.
+
+// Release builds run windowed (no console window pops up next to the panel);
+// debug keeps the console so eprintln! diagnostics stay visible.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod autostart;
+mod login;
+mod mirror;
+mod screenshot;
+mod service;
+mod settings;
+mod tray;
+mod ui;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use app::RootView;
+use gpui::{
+    App, AppContext, Application, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
+};
+
+/// The shell's embedded icon assets, served to gpui's SVG element.
+///
+/// Assets are baked into the binary with `include_bytes!` so the shell stays a
+/// single exe with no resource directory to install alongside it.
+struct Icons;
+
+impl gpui::AssetSource for Icons {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        // Paths come from `ui::Icon::path`, so the match is exhaustive.
+        let bytes: &'static [u8] = match path {
+            ui::BRAND_LOGO_PATH => include_bytes!("../assets/logo.png"),
+            "icons/checkmark-regular.svg" => {
+                include_bytes!("../assets/icons/checkmark-regular.svg")
+            }
+            "icons/checkmark-filled.svg" => include_bytes!("../assets/icons/checkmark-filled.svg"),
+            "icons/power-regular.svg" => include_bytes!("../assets/icons/power-regular.svg"),
+            "icons/power-filled.svg" => include_bytes!("../assets/icons/power-filled.svg"),
+            "icons/document-text-regular.svg" => {
+                include_bytes!("../assets/icons/document-text-regular.svg")
+            }
+            "icons/document-text-filled.svg" => {
+                include_bytes!("../assets/icons/document-text-filled.svg")
+            }
+            "icons/arrow-sync-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-sync-regular.svg")
+            }
+            "icons/arrow-sync-filled.svg" => {
+                include_bytes!("../assets/icons/arrow-sync-filled.svg")
+            }
+            "icons/arrow-clockwise-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-clockwise-regular.svg")
+            }
+            "icons/add-regular.svg" => include_bytes!("../assets/icons/add-regular.svg"),
+            "icons/add-filled.svg" => include_bytes!("../assets/icons/add-filled.svg"),
+            "icons/dismiss-regular.svg" => include_bytes!("../assets/icons/dismiss-regular.svg"),
+            "icons/dismiss-filled.svg" => include_bytes!("../assets/icons/dismiss-filled.svg"),
+            "icons/phone-regular.svg" => include_bytes!("../assets/icons/phone-regular.svg"),
+            "icons/phone-filled.svg" => include_bytes!("../assets/icons/phone-filled.svg"),
+
+            "icons/arrow-upload-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-upload-regular.svg")
+            }
+            "icons/arrow-upload-filled.svg" => {
+                include_bytes!("../assets/icons/arrow-upload-filled.svg")
+            }
+            "icons/arrow-download-regular.svg" => {
+                include_bytes!("../assets/icons/arrow-download-regular.svg")
+            }
+            "icons/folder-open-regular.svg" => {
+                include_bytes!("../assets/icons/folder-open-regular.svg")
+            }
+            "icons/history-regular.svg" => include_bytes!("../assets/icons/history-regular.svg"),
+            "icons/warning-regular.svg" => include_bytes!("../assets/icons/warning-regular.svg"),
+            "icons/cast-regular.svg" => include_bytes!("../assets/icons/cast-regular.svg"),
+            _ => return Ok(None),
+        };
+        Ok(Some(std::borrow::Cow::Borrowed(bytes)))
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+/// `AppUserModelID` the shell registers with Windows.
+///
+/// Windows 11 drops WinRT toasts from processes that have no AUMID, so it is
+/// set once at startup and reused when creating the toast notifier.
+pub const APP_USER_MODEL_ID: &str = "CakeAL.MiConnectLite";
+
+/// Set while a graceful quit is in progress.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Named mutex guard: a second launch activates the existing panel instead.
+struct SingleInstance(#[allow(dead_code)] windows::Win32::Foundation::HANDLE);
+
+impl SingleInstance {
+    /// Creates the mutex; returns None when another instance already holds it.
+    fn acquire() -> Option<Self> {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::core::w;
+        // GetLastError is only meaningful right after the call, and a stale
+        // ERROR_ALREADY_ERRORS from earlier APIs would misread as "already
+        // running" — reset it before creating.
+        unsafe { SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
+        let handle = unsafe { CreateMutexW(None, false, w!("MiConnectLiteSingleInstance")).ok()? };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        Some(Self(handle))
+    }
+}
+
+/// Handle to the panel window, shared with the tray thread via the poller.
+static PANEL_HANDLE: std::sync::OnceLock<gpui::WindowHandle<app::RootView>> =
+    std::sync::OnceLock::new();
+
+fn main() {
+    // Documentation screenshots: park the panel off-screen, stage it, capture,
+    // quit. Skips the single-instance check (the resident instance may be
+    // running), the tray and the receiver, and never activates the window.
+    let screenshot_dir = screenshot::parse_args(std::env::args());
+    if screenshot_dir.is_some() {
+        app::disable_service_for_screenshots();
+    } else if SingleInstance::acquire().is_none() {
+        // Second instance: tell the resident one to open its panel and leave.
+        tray::show_resident_panel();
+        return;
+    }
+
+    // Windows 11 requires an explicit AUMID before any toast can be shown.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        let _ = SetCurrentProcessExplicitAppUserModelID(&windows::core::HSTRING::from(
+            APP_USER_MODEL_ID,
+        ));
+    }
+
+    Application::new().with_assets(Icons).run(|cx: &mut App| {
+        // Create the panel already at its resting place (bottom-right of the
+        // work area) so the very first show does not jump across the screen.
+        let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));
+        let bounds = Bounds::new(
+            point(px(panel_x), px(panel_y)),
+            size(px(ui::PANEL_W), px(ui::PANEL_H)),
+        );
+        let panel = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(360.), px(520.))),
+                    is_resizable: false,
+                    show: false,
+                    kind: WindowKind::PopUp,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from("MiConnect Lite")),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window.on_window_should_close(cx, |_window, cx| {
+                        if tray::quit_requested() || QUITTING.load(Ordering::SeqCst) {
+                            return true;
+                        }
+                        // ✕ plays the close animation and hides when it ends.
+                        // This callback runs with the window itself on the
+                        // update stack, so re-entering it through
+                        // `WindowHandle::update` fails ("window not found") and
+                        // the panel would stay open — the close button read as
+                        // dead. Defer to the end of the effect cycle, once the
+                        // window is back in the app.
+                        if let Some(panel) = PANEL_HANDLE.get() {
+                            cx.defer(move |cx| {
+                                let started = panel
+                                    .update(cx, |view, _window, cx| view.request_close(cx))
+                                    .is_ok();
+                                if !started {
+                                    // Nothing else would hide the window then.
+                                    tray::hide_panel();
+                                }
+                            });
+                        } else {
+                            tray::hide_panel();
+                        }
+                        false
+                    });
+                    cx.new(|cx| RootView::new(window, cx))
+                },
+            )
+            .expect("open the MiConnect Lite panel");
+        let _ = PANEL_HANDLE.set(panel);
+
+        if let Some(dir) = screenshot_dir {
+            tray::bind_process_id();
+            screenshot::spawn(dir);
+            return;
+        }
+        if let Err(error) = tray::start() {
+            eprintln!("<- 托盘图标不可用：{error}");
+        }
+        // 面板初始隐藏；托盘左键呼出时才定位到托盘上方（隐藏状态下
+        // SetWindowPos 的尺寸变更不会触发 gpui 渲染管线跟随）
+    });
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use gpui::AssetSource;
+
+    use super::Icons;
+    use crate::ui::{BRAND_LOGO_PATH, Icon};
+
+    #[test]
+    fn embedded_logo_and_every_icon_load() {
+        let logo = Icons
+            .load(BRAND_LOGO_PATH)
+            .expect("load brand logo")
+            .expect("brand logo must be embedded");
+        assert!(
+            logo.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "brand logo must be a valid PNG"
+        );
+        for glyph in [
+            Icon::Checkmark,
+            Icon::Power,
+            Icon::DocumentText,
+            Icon::ArrowClockwise,
+            Icon::Dismiss,
+            Icon::Phone,
+            Icon::ArrowUpload,
+            Icon::ArrowDownload,
+            Icon::FolderOpen,
+            Icon::History,
+            Icon::Warning,
+        ] {
+            for filled in [false, true] {
+                let path = glyph.path(filled);
+                let bytes = Icons
+                    .load(path)
+                    .expect("load icon")
+                    .unwrap_or_else(|| panic!("missing embedded icon: {path}"));
+                let text = std::str::from_utf8(&bytes).expect("icon SVG must be UTF-8");
+                assert!(
+                    text.trim_start().starts_with("<svg") && text.trim_end().ends_with("</svg>"),
+                    "malformed SVG asset: {path}"
+                );
+            }
+        }
+    }
+}

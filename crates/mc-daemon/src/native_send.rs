@@ -18,7 +18,7 @@ use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as SERVICE_CLIPBOARD,
     decode_message_center_clipboard, encode_message_center_clipboard,
 };
-use mc_clipboard::pasteboard::{MacPasteboard, Pasteboard};
+use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::browser::Browser;
 use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataClient};
@@ -291,6 +291,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     if options.files.is_empty() {
         return Err("at least one file path is required".into());
     }
+    let device_name = crate::platform::effective_device_name(&options.name);
     let mut file_specs = Vec::with_capacity(options.files.len());
     for (idx, path) in options.files.iter().enumerate() {
         let meta = std::fs::metadata(path)
@@ -325,11 +326,11 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         .identity_bundle
         .as_ref()
         .map_or("0000", |b| b.uid_hash_hex.as_str());
-    let hello = HelloRole::Initiator.build(options.identity, &options.name, account_hash);
+    let hello = HelloRole::Initiator.build(options.identity, &device_name, account_hash);
     primary.send(&hello.to_bytes())?;
     println!(
         "-> hello to {} ({}, account {account_hash})",
-        options.peer, options.name
+        options.peer, device_name
     );
 
     let hello_deadline = started + Duration::from_secs(6).min(options.timeout);
@@ -505,7 +506,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     let task_id = random_uuid()?;
     let request = FileSendRequest {
         version: 1,
-        device_name: options.name.clone(),
+        device_name: device_name.clone(),
         task_id: task_id.clone(),
         thumbnail: Vec::new(),
         files: file_specs.iter().map(|(_, info)| info.clone()).collect(),
@@ -649,7 +650,7 @@ pub fn sync_clipboard_with_events(
     stop: &AtomicBool,
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bridge = ClipboardBridge::new(options.identity.to_text(), MacPasteboard::new())?;
+    let bridge = ClipboardBridge::new(options.identity.to_text(), SystemPasteboard::new())?;
     sync_clipboard_with_bridge_and_events(options, bridge, stop, on_event)
 }
 
@@ -672,6 +673,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let handshake_deadline = started + options.timeout;
+    let device_name = crate::platform::effective_device_name(&options.name);
 
     // When enrolled for same-account trust, try opening the native 00150323 MessageCenter
     // mesh link directly (used by HyperOS phones for topic.name:universalClipboard).
@@ -680,7 +682,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
     if let Some(bundle) = &options.identity_bundle {
         match open_mesh_initiator(
             options.identity,
-            &options.name,
+            &device_name,
             options.peer,
             bundle,
             started,
@@ -708,7 +710,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                         if let Err(error) = mesh.handle_message(
                             &mut primary,
                             &msg,
-                            &options.name,
+                            &device_name,
                             Some(bundle),
                             &mut bridge,
                             on_event,
@@ -753,7 +755,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
 
     let (mut primary, mut channel, _peer_hello, _tx) = negotiate_service_channel(
         options.identity,
-        &options.name,
+        &device_name,
         options.peer,
         SERVICE_CLIPBOARD,
         options.identity_bundle.as_ref(),
@@ -770,7 +772,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         let _ = mesh.handle_message(
             &mut primary,
             &msg,
-            &options.name,
+            &device_name,
             options.identity_bundle.as_ref(),
             &mut bridge,
             on_event,
@@ -789,7 +791,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
             if let Err(error) = mesh.handle_message(
                 &mut primary,
                 &msg,
-                &options.name,
+                &device_name,
                 options.identity_bundle.as_ref(),
                 &mut bridge,
                 on_event,
@@ -1401,6 +1403,12 @@ fn encode_trusted_device_info(
 ) -> Vec<u8> {
     use sha2::{Digest as _, Sha256};
 
+    // Fields 1 and 37 are the peer-visible device name. Fields 20 and 24 are
+    // the hardware model and field 34 is the OS name; the vendor Mac payload
+    // carries `MacBook`/`macOS` there, which made the phone's same-account
+    // device list label a Windows host as a Mac.
+    let local_name = crate::platform::effective_device_name(local_name);
+
     let uid_sha = Sha256::digest(bundle.user_id.as_bytes());
     let mut uid_hex = String::with_capacity(64);
     for b in uid_sha {
@@ -1416,7 +1424,7 @@ fn encode_trusted_device_info(
     };
 
     let mut dev = mc_proto::pb::Encoder::new();
-    dev.text(1, local_name)
+    dev.text(1, &local_name)
         .varint(2, device_type)
         .text(3, &full_did)
         .text(4, &uid_hex)
@@ -1484,17 +1492,17 @@ fn encode_trusted_device_info(
     dev.varint(16, 1) // screen_state = 1 (on)
         .varint(18, 16383)
         .text(19, "cn")
-        .text(20, "MacBook")
+        .text(20, mc_proto::platform::model_name())
         .text(23, &bundle.did_short)
-        .text(24, "MacBook")
+        .text(24, mc_proto::platform::model_name())
         .varint(26, 1)
         .varint(27, 1)
         .varint(28, 1)
         .varint(29, 1)
         .text(32, &bundle.uni_did)
         .varint(33, 1000)
-        .text(34, "macOS")
-        .text(37, local_name)
+        .text(34, mc_proto::platform::os_name())
+        .text(37, &local_name)
         .text(39, &bundle.user_id)
         .varint(40, 1);
     dev.into_vec()
@@ -2627,7 +2635,7 @@ mod tests {
         // Run the full native sender against the live receiver thread.
         let report = send_files(&SendOptions {
             identity: DidShort::parse("0F1E2D3C").unwrap(),
-            name: "MacBook Pro".to_owned(),
+            name: "Test Sender".to_owned(),
             peer: recv_addr,
             files: vec![photo_path, note_path],
             timeout: Duration::from_secs(15),
@@ -3060,7 +3068,7 @@ mod tests {
 
         let peer = probe_peer_hello(
             DidShort::parse("0F1E2D3C").unwrap(),
-            "MacBook Pro",
+            "Test Computer",
             recv_addr,
             None,
             Duration::from_secs(3),
@@ -3089,6 +3097,79 @@ mod tests {
             Some("com.milink.service")
         );
         assert_eq!(mc_proto::pb::varint(&fields, 4), Some(1));
+    }
+
+    fn test_identity_bundle() -> IdentityCertBundle {
+        IdentityCertBundle {
+            user_id: "100001".to_owned(),
+            uid_hash_hex: "A1B2".to_owned(),
+            did_long: "AAAAAAAA".to_owned(),
+            did_short: "0F1E2D3C".to_owned(),
+            uni_did: "test-unidid".to_owned(),
+            device_type: 14,
+            private_key_hex: "00".to_owned(),
+            cert2_pem: String::new(),
+            cert3_pem: String::new(),
+            enrolled_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn trusted_device_info_reports_platform_model_os_and_caller_name() {
+        let bundle = test_identity_bundle();
+        let bytes = encode_trusted_device_info("MiConnectLite-Windows", &bundle, false);
+        let fields = mc_proto::pb::decode(&bytes).expect("decode device info");
+        assert_eq!(
+            mc_proto::pb::text(&fields, 1).as_deref(),
+            Some("MiConnectLite-Windows")
+        );
+        assert_eq!(
+            mc_proto::pb::text(&fields, 37).as_deref(),
+            Some("MiConnectLite-Windows")
+        );
+        let model_20 = mc_proto::pb::text(&fields, 20).unwrap_or_default();
+        let model_24 = mc_proto::pb::text(&fields, 24).unwrap_or_default();
+        let os = mc_proto::pb::text(&fields, 34).unwrap_or_default();
+        assert_eq!(model_20, model_24);
+        if cfg!(windows) {
+            assert_eq!(model_20, "Windows PC");
+            assert_eq!(os, "Windows");
+            for field in [1, 20, 24, 34, 37] {
+                let text = mc_proto::pb::text(&fields, field).unwrap_or_default();
+                assert!(
+                    !text.contains("MacBook"),
+                    "field {field} leaked MacBook: {text}"
+                );
+                assert!(
+                    !text.contains("macOS"),
+                    "field {field} leaked macOS: {text}"
+                );
+            }
+            let frame = build_mesh_sync_frame_with_options("MiConnectLite-Windows", &bundle, false);
+            let frame_text = String::from_utf8_lossy(&frame);
+            assert!(!frame_text.contains("MacBook"));
+            assert!(!frame_text.contains("macOS"));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(model_20, "MacBook");
+            assert_eq!(os, "macOS");
+        }
+    }
+
+    #[test]
+    fn trusted_device_info_blank_name_falls_back_on_windows() {
+        let bundle = test_identity_bundle();
+        let bytes = encode_trusted_device_info("", &bundle, false);
+        let fields = mc_proto::pb::decode(&bytes).expect("decode device info");
+        let name = mc_proto::pb::text(&fields, 1).unwrap_or_default();
+        let alias = mc_proto::pb::text(&fields, 37).unwrap_or_default();
+        assert_eq!(name, alias);
+        if cfg!(windows) {
+            let expected = crate::platform::effective_device_name("");
+            assert_eq!(name, expected);
+            assert_ne!(name, "");
+        } else {
+            assert_eq!(name, "");
+        }
     }
 
     #[test]

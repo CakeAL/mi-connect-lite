@@ -1,8 +1,11 @@
-//! System pasteboard abstraction and macOS implementation.
+//! System pasteboard abstraction with macOS and Windows implementations.
 //!
-//! Uses `/usr/bin/pbpaste` and `/usr/bin/pbcopy` with `LC_CTYPE=UTF-8` (zero
-//! `unsafe` code) and checks `NSPasteboard` marker types via JXA when content
-//! changes so concealed/transient items (e.g. password managers) are skipped.
+//! macOS uses `/usr/bin/pbpaste` and `/usr/bin/pbcopy` with `LC_CTYPE=UTF-8`
+//! (zero `unsafe` code) and checks `NSPasteboard` marker types via JXA when
+//! content changes so concealed/transient items (e.g. password managers) are
+//! skipped. Windows talks to the Win32 clipboard through the safe
+//! `clipboard-win` wrapper and mirrors the sensitivity check through the
+//! clipboard-history exclusion formats password managers publish.
 
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
@@ -26,6 +29,17 @@ pub trait Pasteboard {
 
     /// Replaces the clipboard content with plain UTF-8 text.
     fn write_text(&self, text: &str) -> io::Result<()>;
+
+    /// Replaces the clipboard content with text that must stay on this
+    /// device: the sync bridge treats the result as sensitive and never
+    /// broadcasts it. Used for a verification code lifted from a phone
+    /// notification, which must not be echoed back to the phone it came from.
+    ///
+    /// The default is a plain write; platforms with a marker format that
+    /// excludes content from clipboard sync override it.
+    fn write_text_local_only(&self, text: &str) -> io::Result<()> {
+        self.write_text(text)
+    }
 
     /// Returns `true` when the current pasteboard carries a concealed,
     /// transient, or remote-origin marker and must not be synced outward.
@@ -170,5 +184,147 @@ impl Pasteboard for NoopPasteboard {
 
     fn is_sensitive(&self) -> bool {
         false
+    }
+}
+
+/// The live system pasteboard for the current platform: the macOS pbpaste/
+/// pbcopy/JXA bridge on macOS, the Win32 clipboard on Windows, and a no-op
+/// backend elsewhere so an external host (e.g. a GUI) can own the clipboard.
+#[cfg(target_os = "macos")]
+pub type SystemPasteboard = MacPasteboard;
+
+/// The live system pasteboard for the current platform (Windows).
+#[cfg(windows)]
+pub type SystemPasteboard = WindowsPasteboard;
+
+/// The live system pasteboard for the current platform (other platforms).
+#[cfg(not(any(target_os = "macos", windows)))]
+pub type SystemPasteboard = NoopPasteboard;
+
+/// Live Windows clipboard backed by the Win32 clipboard API through the safe
+/// `clipboard-win` wrapper.
+///
+/// Sensitivity mirrors the macOS Concealed/Transient marker check: password
+/// managers and privacy-aware applications publish
+/// `ExcludeClipboardContentFromMonitorProcessing` (or a zero-valued
+/// `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` DWORD), and
+/// such content must not be broadcast to other devices.
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowsPasteboard;
+
+#[cfg(windows)]
+impl WindowsPasteboard {
+    /// Creates a handle to the Windows clipboard.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Pasteboard for WindowsPasteboard {
+    fn read_text(&self) -> io::Result<Option<String>> {
+        use clipboard_win::{Clipboard, Getter, formats};
+        let _clip = Clipboard::new_attempts(10)
+            .map_err(|error| io::Error::other(format!("cannot open the clipboard: {error}")))?;
+        let mut text = String::new();
+        match formats::Unicode.read_clipboard(&mut text) {
+            Ok(_) if text.is_empty() => Ok(None),
+            Ok(_) => Ok(Some(text)),
+            // A non-text clipboard (image, file list) reads as empty.
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn write_text(&self, text: &str) -> io::Result<()> {
+        use clipboard_win::{Clipboard, Setter, formats};
+        let _clip = Clipboard::new_attempts(10)
+            .map_err(|error| io::Error::other(format!("cannot open the clipboard: {error}")))?;
+        formats::Unicode
+            .write_clipboard(&text)
+            .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))
+    }
+
+    fn write_text_local_only(&self, text: &str) -> io::Result<()> {
+        use clipboard_win::{Clipboard, Setter, formats, raw};
+        const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
+        let _clip = Clipboard::new_attempts(10)
+            .map_err(|error| io::Error::other(format!("cannot open the clipboard: {error}")))?;
+        formats::Unicode
+            .write_clipboard(&text)
+            .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))?;
+        // The clipboard is still open, so the marker can be added beside the
+        // text. Windows and clipboard-history-aware apps honour this format by
+        // keeping the content out of history and cloud sync; `is_sensitive`
+        // reads it back as "do not broadcast".
+        if let Some(format) = raw::register_format(EXCLUDE) {
+            let _ = raw::set_without_clear(format.get(), &1_u32.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn is_sensitive(&self) -> bool {
+        use clipboard_win::{Clipboard, Getter, formats, raw};
+        const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
+        const INCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
+        const UPLOAD_CLOUD: &str = "CanUploadToCloudClipboard";
+        let Ok(_clip) = Clipboard::new_attempts(10) else {
+            return false;
+        };
+        if let Some(format) = raw::register_format(EXCLUDE) {
+            if raw::is_format_avail(format.get()) {
+                return true;
+            }
+        }
+        for name in [INCLUDE_HISTORY, UPLOAD_CLOUD] {
+            let Some(format) = raw::register_format(name) else {
+                continue;
+            };
+            if !raw::is_format_avail(format.get()) {
+                continue;
+            }
+            let mut data = Vec::new();
+            if formats::RawData(format.get())
+                .read_clipboard(&mut data)
+                .is_ok()
+            {
+                // A zero DWORD means "keep this out of history / cloud sync".
+                let value =
+                    u32::from_le_bytes(data.first_chunk::<4>().copied().unwrap_or([0, 0, 0, 0]));
+                if value == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// The Windows clipboard is a global exclusive resource, so both checks
+    /// run inside one sequential test: parallel tests opening the clipboard
+    /// concurrently corrupt the process heap.
+    #[test]
+    fn the_real_clipboard_round_trips_and_reads_never_error() {
+        let pasteboard = WindowsPasteboard::new();
+        let marker = format!("mcl-windows-clipboard-{}", std::process::id());
+        pasteboard.write_text(&marker).expect("write clipboard");
+        let read = pasteboard.read_text().expect("read clipboard");
+        assert_eq!(read.as_deref(), Some(marker.as_str()));
+        assert!(!pasteboard.is_sensitive());
+
+        // Local-only text reads back normally but is flagged as sensitive so
+        // the sync bridge never broadcasts it (a verification code copied from
+        // a phone notification must not be echoed to that phone).
+        pasteboard
+            .write_text_local_only(&marker)
+            .expect("write local-only clipboard");
+        let read = pasteboard.read_text().expect("read clipboard");
+        assert_eq!(read.as_deref(), Some(marker.as_str()));
+        assert!(pasteboard.is_sensitive());
     }
 }

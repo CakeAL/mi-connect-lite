@@ -1,0 +1,173 @@
+# MiConnect Lite 桌面壳（GPUI，Windows）
+
+纯 Rust 的 GPUI 托盘壳：进程内直接驱动 `crates/*` 协议栈——接收服务跑在后台线程、
+扫码登录跑在另一个线程，二维码本地栅格化渲染在窗口里。没有 WebView、没有 XAML、
+没有子进程、没有命令行窗口。
+
+## 与 macOS 版的对应关系
+
+| macOS（SwiftUI 壳 + mc-ffi） | Windows（本壳） |
+| --- | --- |
+| 菜单栏图标 + 弹出面板 | 托盘图标 + 右下角悬浮面板 |
+| `NSPasteboard` 进程内剪贴板 | `clipboard-win` 剪贴板后端 |
+| `mc-ffi` C-ABI 静态库 | 直接进程内调用（无需 FFI） |
+| launchd 自启 | 设置页「登录时自动启动」写 HKCU Run 键（与 `mcl install` 同一值） |
+| SwiftUI 面板 / 系统通知 | 自绘 Win11 Fluent 面板 / WinRT Toast |
+| 手机锁屏通知（`notifi_trans`） | 同一套 Rust 通道，以 WinRT Toast 展示，验证码复制到本机剪贴板 |
+| 手机投屏 / 相机 / 跨端解锁 | 未移植（`mc-mirror` 协议层已就绪，缺渲染与窗口） |
+
+## 界面规范（WinUI 3 / Fluent 2）
+
+所有尺寸、颜色与字阶都抄自 WinUI 3 的 theme resource，而不是凭观感调：
+
+| 元素 | 规格 | 来源 |
+| --- | --- | --- |
+| 字阶 | Caption 12/16 · Body 14/20 · BodyStrong 14/20 · Subtitle 20/28 SemiLight | `TextBlock_themeresources.xaml` |
+| 页面标签页 | 48px 条 + 40px 项、14px 文字（选中 SemiBold）、16×3 强调色指示条 | `NavigationView_themeresources.xaml`（Win11 设置页顶栏同款） |
+| 按钮 | 32px 高、11px 左右内边距、4px 圆角；Accent / Standard / Critical | `Button_themeresources.xaml` |
+| 卡片 | 4px 圆角、`CardStrokeColorDefault` 描边、`LayerFillColorDefault` 底 | `Card.xaml` |
+| InfoBar 横幅 | 48px 最小高、16px 状态圆、`BodyStrong` 标题 + `Body` 正文、38px 关闭键 | `InfoBar.xaml` |
+| 底部状态栏 | 36px `SolidBackgroundFillColorSecondary` 条、28px 条目、Captions 版本号、1×14 分隔线 | 紧凑 `CommandBar` 规格 |
+| 空状态 | 48px 圆底图标 + `BodyStrong` 标题 + `Caption` 说明 | Win11 设置页空状态 |
+| 滚动条 | 右侧 12px 覆盖式栏、静止 8px 宽圆角滑块（距边 2px、最小 30px、圆角 3px，填充 `ControlStrongFillColorDefault`）、悬停 400ms 后 167ms 变 12px 贴边、离开 500ms 缩回；无操作 2s 后整条淡出；点轨道翻页、拖滑块 1:1 跟手 | `ScrollBar_themeresources.xaml` |
+| 开关 | 40×20 轨道、10px 圆角；滑块静止 12px、悬停 14px、按下 17×14（167ms），始终距活动边 3px；关=ControlAlt 系列 + ControlStrongStroke 细线，开=Accent 系列 | `ToggleSwitch_themeresources.xaml` |
+| 调色板 | `Common_themeresources_any.xaml` 的 Light / Default 字典原值（`0xAARRGGBB`） | `Common_themeresources_any.xaml` |
+
+颜色一律以 `0xAARRGGBB` 存、经 `ui::argb()` 转成 gpui 的 `0xRRGGBBAA`；
+`#RRGGBB` 字面量必须走 `ui::opaque()`，否则 `argb(0xffffff)` 会变成 alpha 0
+（历史上曾导致 logo 图形、停止按钮文字和登录二维码全部透明）。单测
+`rgb_literals_never_go_through_argb` 与 `text_stays_readable_on_every_background`
+把这两类事故钉死。
+
+品牌图标（橙色渐变圆角方块 + 白色双向箭头 + 右下信号弧）由
+`scripts/generate-windows-icon.py` 按 `scripts/generate-app-icon.swift` 的几何
+生成：`assets/logo.png` 用于面板头部，`assets/icon.ico` 用于 exe 与托盘。
+
+## 构建与运行
+
+依赖：Rust MSVC 工具链、CMake；release 构建额外需要 NASM（aws-lc-sys 用）。
+
+### 常用命令
+
+```powershell
+# debug 构建（无需 NASM，aws-lc-sys 走 C 回退）
+powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1
+
+# release 构建（需要 NASM 在 PATH）
+powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
+
+# 构建并跑单元测试
+powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Test
+
+# 清理构建产物
+powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Clean
+```
+
+产物固定输出到 `C:\mcl-target\debug\` 或 `C:\mcl-target\release\` 下的
+`mcl-desktop-gpui.exe`。
+
+### 为什么需要 build.ps1
+
+1. **MSVC 环境**：`vcvars64.bat` 导出的 `INCLUDE`/`LIB`/`PATH` 必须注入，
+   否则 `aws-lc-sys` 的 C 构建找不到头文件。
+2. **非 ASCII 路径**：本仓库路径含中文，NASM/CMake 会失败；脚本把全部 C
+   工具链产物固定到纯 ASCII 的 `C:\mcl-target`。
+3. **aws-lc-sys 汇编开关**：debug 走 C 回退（`AWS_LC_SYS_NO_ASM=1`），
+   release 必须真汇编（需要 NASM），脚本按 profile 自动切换。
+
+### 全量门禁
+
+在仓库根目录运行（覆盖主工作区 + 本壳的 fmt/clippy/test）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File gate.ps1
+```
+
+### 离屏截图（`--screenshot`）
+
+```powershell
+C:\mcl-target\release\mcl-desktop-gpui.exe --screenshot pic
+```
+
+生成 `windows-{share,clipboard,account,settings}.png`：面板在虚拟屏幕之外创建并以 `SW_SHOWNA` 显示
+（不激活、不抢焦点，可在游戏前台时运行），每页先铺一层演示场景（运行中、同账号手机、几条传输记录、
+通知同步已激活），再以 `PrintWindow(PW_RENDERFULLCONTENT)` 抓图，最后自行退出。跳过单实例检查、
+托盘与接收服务，可与常驻实例并存；README 的 Windows 截图即由此生成。
+
+### 投屏（妙享桌面，阶段 1）
+
+互传页每张设备卡片右侧有「投屏」：点开一个可缩放的独立窗口显示手机画面。
+
+- **链路**：复用 macOS 端同一套协议——`mc_daemon::native_mirror::MirrorController`（Lyra 控制通道 + WFD RTSP），
+  与接收器并存（投屏是出站客户端，临时端口）。同账号登录时用设备证书；未登录也可尝试，手机可能弹「允许投屏」
+- **解码**：Media Foundation 系统自带 H.264 软解（`CLSID_CMSH264DecoderMFT`）→ NV12 → 纯 Rust BT.709 转 BGRA
+  → 整数框滤波缩放到不超过窗口尺寸（1080×2400 在 420×880 窗口下输出 540×1200），全部在解码线程完成；
+  不引入任何第三方编解码库。HEVC 没有系统内置软解，遇到会提示安装「HEVC 视频扩展」
+- **渲染**：`canvas` + `window.paint_image`（gpui 0.2.2 在 Windows 唯一的视频路径），每帧新纹理、旧帧
+  `drop_image` 回收；33ms 定时器发现新帧才 `notify`
+- **输入**：鼠标按下/拖动/松开 → `Touch{Down/Move/Up}`，滚轮按行数累计成整次 → `Mouse{Wheel*}`；坐标用
+  `mc_mirror::input`（与 macOS 端同一规则）做 letterbox 映射，黑边上的点击不转发
+- **未做**：键盘、底部导航/置顶、音频、Touch ID 远程解锁（Windows 无生物识别桥）
+- 无头测试：Media Foundation 端到端（系统 H.264 编码器合成流 → 解码出帧）、NV12→BGRA、缩放因子、
+  视图状态覆盖层、点击/拖动/滚轮到手机坐标、黑边拒绝、窗口尺寸回传
+
+### 无头布局测试（不弹窗）
+
+```powershell
+cargo test --locked --features headless-tests
+```
+
+通过 gpui 的 `TestAppContext` 把真实的 `RootView` 画出来（没有任何窗口显示），
+用 `debug_selector` 断言 WinUI 固定几何——logo 40×40、头部按钮 32px 贴右边距、
+标签页 98×40、指示条 16×3、状态栏 36px 贴底、页面正好夹在标签页与状态栏之间——
+并模拟真实输入验证命中：点标签页表头必须切到那一页、点「日志」必须在状态栏上方居中弹出浮层
+（页面不被挤压、点外部关闭）、滚动设置页后点开关必须翻转设置、登录页二维码必须水平居中且取消后回到面板、
+模拟 Explorer 文件拖拽（`FileDropEvent`）落到发送区必须触达处理函数、比视口更长的页面必须
+滚动而不是被压扁。
+浅/深两主题、四个分页、空状态/横幅/重复文件名的传输记录都画一遍。
+
+为什么需要它：「编译通过」已经两次交付过看不见的面板（文字透明、logo 空白），
+而弹出真实窗口截图会打断用户。测试替身会用近似的字形宽度排版，所以断言只针对
+固定尺寸与命中，不断文字宽度。默认 `cargo test` 不启用它：`gpui/test-support`
+会拖进 Linux 后端 crate，显著拖慢普通测试。测试进程把 `APPDATA` 指到临时目录、
+停用接收服务与原生文件对话框，不会碰用户真实设置。
+
+## 首次联网放行
+
+以管理员身份运行一次：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
+```
+
+## 行为说明
+
+- 启动后只有托盘图标；左键单击在托盘上方弹出面板，再点收起。弹出按 Win11 浮出控件的动效：
+  200ms 淡入并从托盘方向上升 12px；关闭 130ms 淡出下沉后再隐藏窗口。系统关闭了
+  「动画效果」时直接显示/隐藏，不做动效
+- ✕ 关闭按钮把面板收起到托盘；托盘右键菜单「退出」才结束进程
+- 「扫码登录」：面板内直接显示小米 Passport 二维码，扫码确认后自动签发
+  Cert2/Cert3 并重启接收服务，手机侧立即显示为同账号可信设备
+- 互传页：点击发送框选文件（或把文件拖进去）→ 点设备卡片发送；单台设备时拖入即发。
+  发送框是唯一的选文件入口，标题右侧不再有第二个「选择文件」按钮；选了文件后标题右侧
+  才出现「清除」
+- 发送框的悬停/拖拽反馈：始终是虚线框；鼠标悬停时 150ms 渐变为强调色虚线 + 极淡强调底色，
+  Explorer 拖着文件经过时底色更浓（两个叠加的渐变层）；都不会突变实线。拖拽位置由
+  `on_drag_move` 判定——gpui 在拖拽期间会刻意抑制 hover，靠 hover 猜是错的
+- 发送框外壳**不画边框也不留内边距**：绝对定位的覆盖层从内容盒原点起算，边框/内边距会让
+  虚线外框与两个渐变层各缩进 1px、错位成「歪的双层框」；静止虚线改为独立的 size_full 层，
+  三层与外壳像素级重合（`hover_tints_align_with_their_surfaces` 断言）
+- 渐变层的动画 id 必须按状态区分（显示 / 离开各一个）：共用一个 id 时再次悬停会沿用上一段
+  已播完的动画状态（delta=1），颜色直接跳变、不再渐变
+- 悬停/拖拽的渐变层必须放在**没有内边距**的外壳里，内边距放在内容 div 上：Taffy 把绝对
+  定位子元素放在内容盒原点，层会被内边距顶偏并悬出边缘（曾表现为「阴影对歪」）；
+  `hover_tints_align_with_the_surfaces` 测试钉死
+- 滚动条只在该页内容超出视口时存在（Win11 覆盖式，不占内容宽度），静止时隐藏：滚轮/拖动/点轨道或悬停右缘 12px 列时淡入，2s 无操作淡出；延迟（悬停展开 400ms、离开收缩 500ms、隐藏 2s）用执行器计时器以便测试时钟驱动
+- 悬停/拖拽渐变用三态（静止 / 显示 / 离开）——只有两态的话，新出现的层会从「离开」动画起播（满不透明）闪一下；开关首帧同理会从「关」位滑入，所以开关记忆上一帧状态、首帧直接画目标位
+- 设置页「同步手机锁屏通知」：默认关闭；开启后同账号手机在锁屏时推送的通知以
+  Windows Toast 显示（首次需在手机上点允许），短信验证码自动复制到本机剪贴板且
+  带 `ExcludeClipboardContentFromMonitorProcessing` 标记，不会回传手机；订阅名单在
+  `%APPDATA%\mcl\notification-apps.json`，可打开编辑后「重新加载名单」
+- 设置页「登录时自动启动」写 `HKCU\...\Run\MiConnectLite`，与 `mcl install` 共用同一值
+- 开关状态持久化在 `%APPDATA%\MiConnectLite\settings.json`
+- 地址粘贴/编辑与键盘焦点环尚未实现：本机广播名称目前只读，可在 settings.json 中修改

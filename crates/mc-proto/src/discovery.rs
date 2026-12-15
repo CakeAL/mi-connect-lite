@@ -764,8 +764,8 @@ mod tests {
     #[test]
     fn computer_advert_with_account_round_trips_00_41_0e_layout() {
         let did = crate::did::DidShort::parse("0F1E2D3C").unwrap();
-        let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "MacBook (mcl)", 60_868);
-        let bytes = advert.rebadge(did, "MacBook (mcl)");
+        let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "MiConnectLite Test", 60_868);
+        let bytes = advert.rebadge(did, "MiConnectLite Test");
         assert_eq!(&bytes[..3], &[0x00, 0x41, TYPE_COMPUTER]);
         assert_eq!(&bytes[3..7], &[0x0F, 0x1E, 0x2D, 0x3C]);
         assert_eq!(&bytes[7..9], &[0xA1, 0xB2]);
