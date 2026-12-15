@@ -20,6 +20,7 @@ pub mod control;
 pub mod native_camera;
 pub mod native_mirror;
 pub mod native_send;
+pub mod platform;
 pub mod receive_probe;
 
 /// Registry Run key that launches user processes at logon (Windows).
@@ -175,6 +176,7 @@ impl HelloRole {
             Self::Responder => (2, 4),
         };
         let now = now_millis();
+        let name = crate::platform::effective_device_name(name);
         Hello {
             message_id: now & u64::from(u32::MAX),
             role,
@@ -185,7 +187,7 @@ impl HelloRole {
                 marker: 1,
                 account_hash: account_hash.to_owned(),
                 device_type: u64::from(TYPE_COMPUTER),
-                name: name.to_owned(),
+                name,
                 app_version: VERSION.to_owned(),
                 // Field 15 identifies the hardware family to the peer. Left at the
                 // default it is empty, and the phone then guesses from the oldest
@@ -236,8 +238,9 @@ pub fn computer_txt(
 /// Builds a TXT record from a [`ComputerAdvert`], device ID, and advertised name.
 #[must_use]
 pub fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> TxtRecord {
+    let name = crate::platform::effective_device_name(name);
     let mut record = TxtRecord {
-        appdata_base64: Some(computer.to_base64(did, name)),
+        appdata_base64: Some(computer.to_base64(did, &name)),
         medium_type: Some(MEDIUM_TYPE_OBSERVED),
         ..TxtRecord::default()
     };
@@ -290,4 +293,77 @@ pub fn install_signal_flag() -> Result<std::sync::Arc<std::sync::atomic::AtomicB
             .map_err(|error| format!("cannot install the signal handler: {error}"))?;
     }
     Ok(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use mc_proto::discovery::ComputerAdvert;
+    use mc_proto::hello::Hello;
+
+    #[test]
+    fn hello_reports_platform_identity_and_caller_name() {
+        let did = DidShort::parse("0F1E2D3C").expect("literal did");
+        let hello = HelloRole::Initiator.build(did, "MiConnectLite-Windows", "A1B2");
+        assert_eq!(hello.device.name, "MiConnectLite-Windows");
+        assert_eq!(hello.device.device_type, u64::from(TYPE_COMPUTER));
+        let parsed = Hello::parse(&hello.to_bytes()).expect("round trip");
+        assert_eq!(parsed.device.name, "MiConnectLite-Windows");
+        if cfg!(windows) {
+            assert_eq!(hello.device.hardware, "Windows");
+            assert_eq!(hello.device.sdk_version, "windows");
+            let raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
+            assert!(!raw.contains("MacBook"));
+            assert!(!raw.contains("macOS"));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(hello.device.hardware, "Mac");
+            assert_eq!(hello.device.sdk_version, "macos");
+        }
+    }
+
+    #[test]
+    fn hello_and_txt_fall_back_to_a_non_mac_name_on_windows() {
+        let did = DidShort::parse("0F1E2D3C").expect("literal did");
+        let hello = HelloRole::Responder.build(did, "", "A1B2");
+        let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "", 60_562);
+        let record = computer_record(&advert, did, "");
+        let encoded = record.appdata_base64.expect("appdata");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let parsed = ComputerAdvert::parse(&raw).expect("advert");
+        if cfg!(windows) {
+            let expected = crate::platform::effective_device_name("");
+            assert_ne!(expected, "");
+            assert_eq!(hello.device.name, expected);
+            assert_eq!(parsed.name, expected);
+            assert_eq!(hello.device.hardware, "Windows");
+            assert_eq!(hello.device.sdk_version, "windows");
+            let hello_raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
+            assert!(!hello_raw.contains("macOS"));
+            if crate::platform::host_name().is_none() {
+                assert!(!expected.contains("MacBook"));
+            }
+        } else {
+            assert_eq!(hello.device.name, "");
+            assert_eq!(parsed.name, "");
+        }
+    }
+
+    #[test]
+    fn txt_advert_carries_the_caller_name() {
+        let did = DidShort::parse("0F1E2D3C").expect("literal did");
+        let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "ignored", 60_562);
+        let record = computer_record(&advert, did, "MiConnectLite-Windows");
+        let encoded = record.appdata_base64.expect("appdata");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let parsed = ComputerAdvert::parse(&raw).expect("advert");
+        assert_eq!(parsed.name, "MiConnectLite-Windows");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("MacBook"));
+        assert!(!text.contains("macOS"));
+    }
 }

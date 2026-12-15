@@ -346,7 +346,7 @@ mod tests {
     fn round_trips_file_send_request() {
         let req = FileSendRequest {
             version: 2,
-            device_name: "MacBook Pro".to_owned(),
+            device_name: "Test Computer".to_owned(),
             task_id: "task-123".to_owned(),
             thumbnail: vec![0xff, 0xd8, 0xff],
             files: vec![FileInfo {

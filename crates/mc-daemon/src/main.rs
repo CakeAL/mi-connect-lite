@@ -930,11 +930,12 @@ fn dm_probe(bind_dummy: bool) -> Result<(), mc_identity::dm::client::SessionErro
         // real credential.
         println!("bind        sending CBIND with an invalid token");
         let mut connection = connection;
+        let (model, os) = dm::bind_identity();
         match connection.bind(
             "invalid-token-for-encoding-check",
             "",
-            "mcl",
-            "macOS",
+            model,
+            os,
             "0F1E2D3C",
             "zh_CN",
         ) {
@@ -1006,14 +1007,8 @@ fn bind(
     .map_err(|error| convert(&error))?;
     println!("connected   {:?}", connection.protocol_version());
 
-    match connection.bind(
-        &token,
-        &ssecurity,
-        "mcl",
-        "macOS",
-        &material.device_id,
-        "zh_CN",
-    ) {
+    let (model, os) = dm::bind_identity();
+    match connection.bind(&token, &ssecurity, model, os, &material.device_id, "zh_CN") {
         Ok(reply) => {
             println!("bind        accepted");
             println!("challenge   {}", reply.challenge.unwrap_or_default());
@@ -1550,7 +1545,7 @@ fn probe_link(args: &[String]) -> Result<(), String> {
             name: "mcl".to_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             sdk_version: "0".to_owned(),
-            hardware: "Mac".to_owned(),
+            hardware: mc_proto::hello::platform_hardware().to_owned(),
             extras: vec![
                 (9, mc_proto::pb::Field::Varint(262_274)),
                 (
@@ -1984,7 +1979,7 @@ fn answer(args: &[String]) -> Result<(), String> {
             name: "mcl".to_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             sdk_version: "0".to_owned(),
-            hardware: "Mac".to_owned(),
+            hardware: mc_proto::hello::platform_hardware().to_owned(),
             extras: Vec::new(),
         },
         advert: Vec::new(),
@@ -2167,7 +2162,8 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let peer = flag_value(args, "--peer")
         .map(|value| value.parse::<std::net::Ipv4Addr>())
         .transpose()?
@@ -2244,7 +2240,8 @@ fn native_send_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let target = flag_value(args, "--to");
     let timeout = Duration::from_secs(
         flag_value(args, "--timeout")
@@ -2307,7 +2304,8 @@ fn native_clipboard_command(args: &[String]) -> Result<(), Box<dyn std::error::E
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let target = flag_value(args, "--to");
     let duration = flag_value(args, "--seconds")
         .map(|raw| raw.parse::<u64>())
@@ -2342,7 +2340,8 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             None => config.device_id()?,
         },
     };
-    let name = flag_value(args, "--name").unwrap_or_else(|| "MacBook (mcl)".to_owned());
+    let name =
+        flag_value(args, "--name").unwrap_or_else(mc_daemon::platform::cli_default_device_name);
     let target = flag_value(args, "--to");
     let duration = flag_value(args, "--seconds")
         .map(|raw| raw.parse::<u64>())
@@ -2653,7 +2652,7 @@ fn device(args: &[String]) -> Result<(), String> {
                 name: "mcl".to_owned(),
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 sdk_version: "0".to_owned(),
-                hardware: "Mac".to_owned(),
+                hardware: mc_proto::hello::platform_hardware().to_owned(),
                 extras: Vec::new(),
             },
             // Field 8 of the app's greeting is a 44-byte block: eight bytes and

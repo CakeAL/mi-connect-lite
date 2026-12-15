@@ -186,7 +186,7 @@ struct ServiceConfigRequest {
 }
 
 fn default_device_name() -> String {
-    "MacBook (MiConnectLite)".to_owned()
+    mc_daemon::platform::ffi_default_device_name()
 }
 
 fn default_send_timeout_secs() -> u64 {
