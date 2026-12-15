@@ -59,6 +59,16 @@ enum Tab {
 }
 
 impl Tab {
+    /// The tab at a strip index (out of range wraps to Share).
+    const fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::Clipboard,
+            2 => Self::Account,
+            3 => Self::Settings,
+            _ => Self::Share,
+        }
+    }
+
     /// Index into the tab strip.
     const fn index(self) -> u8 {
         match self {
@@ -288,6 +298,12 @@ static FILES_DONE: AtomicBool = AtomicBool::new(false);
 /// clear it so that exercising the start/stop button never binds a socket.
 static SERVICE_ENABLED: AtomicBool = AtomicBool::new(true);
 
+/// Keeps the receiver from binding a port: the screenshot mode runs next to
+/// the resident instance and must not touch the network or the user's files.
+pub fn disable_service_for_screenshots() {
+    SERVICE_ENABLED.store(false, Ordering::SeqCst);
+}
+
 /// Panel view model.
 pub struct RootView {
     appearance: gpui::WindowAppearance,
@@ -349,6 +365,9 @@ pub struct RootView {
     scroll_handles: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::ScrollHandle>>,
     /// Bumped whenever the log tooltip opens, so its flyout motion replays.
     log_epoch: u32,
+    /// Set by the screenshot mode: a staged demo scene is on screen and the
+    /// panel reports itself online regardless of the (disabled) receiver.
+    demo: bool,
     /// An in-flight scrollbar thumb drag: which page, where the pointer went
     /// down and the offset at that moment.
     scroll_drag: Option<ScrollDrag>,
@@ -426,6 +445,7 @@ impl RootView {
             closing: false,
             close_epoch: 0,
             log_epoch: 0,
+            demo: false,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll_drag: None,
             scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -463,6 +483,15 @@ impl RootView {
                 let _ = this.update(cx, |view, cx| {
                     let mut changed = view.poll();
                     changed |= view.tick_scrollbars(cx);
+                    if let Some(tab) = crate::screenshot::take_tab_request() {
+                        view.stage_screenshot(tab, cx);
+                        changed = true;
+                    }
+                    if crate::screenshot::finished() {
+                        crate::tray::hide_panel();
+                        cx.quit();
+                        return;
+                    }
                     if crate::tray::take_show_request() {
                         // Position and size the window *before* it becomes
                         // visible: showing it first paints one frame at the
@@ -542,7 +571,15 @@ impl RootView {
             self.settings.listen_port,
             self.settings.notification_sync,
         ) {
-            Ok(()) => self.log.push(LogEntry::info("正在启动互传接收服务…")),
+            Ok(()) => {
+                self.log.push(LogEntry::info("正在启动互传接收服务…"));
+                // The receiver starts in `waiting_mesh` when sync is on (its
+                // own words), but only reports on the next transition; say so
+                // now rather than showing the generic "turn on" hint.
+                if self.settings.notification_sync {
+                    self.notification_sync.state = "waiting_mesh".to_owned();
+                }
+            }
             Err(error) => self.log.push(LogEntry::error(format!("启动失败：{error}"))),
         }
     }
@@ -904,11 +941,16 @@ impl RootView {
     }
 
     /// Opens the notification subscription list in the default JSON editor.
+    ///
+    /// Creates the file with the common-apps template first when it does not
+    /// exist yet (the same `ensure_config_file` the receiver uses), so the list
+    /// can be edited *before* turning sync on; 「重新加载名单」 then applies it.
     fn open_notification_config(&mut self) {
         let path = mc_daemon::receive_probe::notification_config_path();
+        let _ = mc_core::notification::ensure_config_file(&path);
         if !path.exists() {
             self.log.push(LogEntry::warn(
-                "订阅名单尚未生成：请先开启「同步手机锁屏通知」",
+                "无法创建订阅名单文件，请检查 %APPDATA%\\mcl 目录权限",
             ));
             return;
         }
@@ -942,13 +984,75 @@ impl RootView {
         }
     }
 
+    /// Whether the panel presents itself as online: the receiver is running,
+    /// or the screenshot mode staged its demo scene.
+    fn online(&self) -> bool {
+        self.demo || self.service.is_running()
+    }
+
+    /// Stages the README scene on `tab` for the off-screen screenshot mode.
+    ///
+    /// The first call replaces the live state with a representative one — a
+    /// running receiver, a same-account phone, a few transfers, sync active —
+    /// so the pictures show the panel as it looks in use, without needing a
+    /// real device. Later calls only switch tabs (with the usual fade).
+    pub fn stage_screenshot(&mut self, tab: u8, cx: &mut Context<Self>) {
+        if !self.demo {
+            self.demo = true;
+            self.status = Status::Running(60562);
+            self.did = "1A2B3C4D".to_owned();
+            self.account_hash = "8888".to_owned();
+            self.account_name = Some("138****8888".to_owned());
+            self.peers = vec![Peer {
+                did: "28DD5FF0".to_owned(),
+                name: "Xiaomi 16".to_owned(),
+                ip: "192.168.1.2".to_owned(),
+                port: 288,
+                same_account: true,
+            }];
+            self.transfers = vec![
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "IMG_20241215_083012.jpg".to_owned(),
+                    size: "3.4 MB".to_owned(),
+                    peer: None,
+                },
+                Transfer {
+                    direction: Direction::Outbound,
+                    name: "年度总结.pdf".to_owned(),
+                    size: "1.2 MB".to_owned(),
+                    peer: Some("Xiaomi 16".to_owned()),
+                },
+                Transfer {
+                    direction: Direction::Inbound,
+                    name: "会议纪要.docx".to_owned(),
+                    size: "86 KB".to_owned(),
+                    peer: None,
+                },
+            ];
+            self.settings.inbox_dir = Some(r"C:\Users\you\Downloads".to_owned());
+            self.settings.notification_sync = true;
+            self.notification_sync = NotificationSync {
+                state: "active".to_owned(),
+                subscribed_count: 12,
+                message: String::new(),
+            };
+            self.reveal();
+        }
+        let next = Tab::from_index(tab);
+        self.tab_previous = self.tab;
+        self.tab = next;
+        self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
     /// The shared titlebar strip (from `ui`), fed with live status.
     fn render_titlebar(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let status = match self.status {
             Status::Running(port) => format!("运行中 · UDP {port}"),
             Status::Stopped => "未运行".to_owned(),
         };
-        let running = self.service.is_running();
+        let running = self.online();
 
         let on_close_hover = cx.listener(|this, hovered: &bool, _window, cx| {
             if this.close_hovered != *hovered {
@@ -1109,7 +1213,7 @@ impl RootView {
         });
         ui::status_header(
             &self.settings.device_name,
-            running,
+            self.online(),
             &detail,
             running,
             p,
@@ -2074,10 +2178,10 @@ impl RootView {
             let offset = f32::from(self.scroll_handle(key).offset().y);
             let moved = {
                 let mut last = self.scroll_last_offset.borrow_mut();
-                let moved = last.get(key).copied() != Some(offset);
-                if moved {
-                    last.insert(key, offset);
-                }
+                // The first look at a page only records its offset; treating
+                // it as movement lit the scrollbar for 2s on every fresh page.
+                let moved = last.get(key).is_some_and(|prev| *prev != offset);
+                last.insert(key, offset);
                 moved
             };
             if !moved {

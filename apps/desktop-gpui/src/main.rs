@@ -12,6 +12,7 @@
 mod app;
 mod autostart;
 mod login;
+mod screenshot;
 mod service;
 mod settings;
 mod tray;
@@ -123,10 +124,15 @@ static PANEL_HANDLE: std::sync::OnceLock<gpui::WindowHandle<app::RootView>> =
     std::sync::OnceLock::new();
 
 fn main() {
-    // Second instance: raise the existing panel and leave. Routed through the
-    // tray's request so the panel is positioned for the click and animates open.
-    if SingleInstance::acquire().is_none() {
-        tray::show_panel();
+    // Documentation screenshots: park the panel off-screen, stage it, capture,
+    // quit. Skips the single-instance check (the resident instance may be
+    // running), the tray and the receiver, and never activates the window.
+    let screenshot_dir = screenshot::parse_args(std::env::args());
+    if screenshot_dir.is_some() {
+        app::disable_service_for_screenshots();
+    } else if SingleInstance::acquire().is_none() {
+        // Second instance: tell the resident one to open its panel and leave.
+        tray::show_resident_panel();
         return;
     }
 
@@ -195,6 +201,11 @@ fn main() {
             .expect("open the MiConnect Lite panel");
         let _ = PANEL_HANDLE.set(panel);
 
+        if let Some(dir) = screenshot_dir {
+            tray::bind_process_id();
+            screenshot::spawn(dir);
+            return;
+        }
         if let Err(error) = tray::start() {
             eprintln!("<- 托盘图标不可用：{error}");
         }

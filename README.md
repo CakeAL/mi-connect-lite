@@ -8,6 +8,16 @@
 
 > 上图展示了 `MiConnectLite.app` 原生菜单栏面板（互传 / 剪贴板 / 账号 / 设置）以及「妙享桌面」投屏窗口（支持触控 ID 解锁手机、底部快捷导航与窗口置顶）。
 
+### Windows 11 托盘面板（GPUI 纯 Rust，开发中）
+
+| 互传 | 设置 |
+| --- | --- |
+| <img src="pic/windows-share.png" alt="Windows 面板：互传页" width="280"> | <img src="pic/windows-settings.png" alt="Windows 面板：设置页" width="280"> |
+| **剪贴板** | **账号** |
+| <img src="pic/windows-clipboard.png" alt="Windows 面板：剪贴板页" width="280"> | <img src="pic/windows-account.png" alt="Windows 面板：账号页" width="280"> |
+
+> 同一套 Rust 协议栈驱动的 Windows 托盘面板（`apps/desktop-gpui`，Win11 Fluent 风格，浅/深主题）：互传、剪贴板、扫码登录、设置与手机锁屏通知同步；无 WebView、无 XAML、无子进程。截图由 `mcl-desktop-gpui --screenshot <dir>` 在屏幕外离屏渲染生成，不弹窗、不抢焦点。妙享桌面投屏尚未在 Windows 上提供（协议层 `mc-mirror` / `native-mirror` 已就绪，壳侧窗口与解码待实现），详见 [docs/windows-port.md](docs/windows-port.md)。
+
 ---
 
 ## 核心功能
@@ -40,6 +50,10 @@
 6. **低资源占用**
    - 全原生 Rust + SwiftUI 架构，告别官方 Electron 多渲染进程的高内存与高 CPU 占用，常驻内存仅数 MB 级。
 
+7. **Windows 11 原生托盘面板（`apps/desktop-gpui`，GPUI）**
+   - 纯 Rust GPUI 壳，进程内驱动同一套协议栈：互传（拖拽即发送、同账号免确认）、跨设备剪贴板、扫码登录与设备证书签发、手机锁屏通知同步（Windows 通知 + 短信验证码自动复制）、Win11 Fluent 风格的浅/深主题面板，Win32 托盘常驻。
+   - 无头布局测试（`cargo test --features headless-tests`）用 gpui TestAppContext 绘制真实面板断言几何与点击命中；`--screenshot` 离屏渲染 README 截图。
+
 ---
 
 ## 能力状态
@@ -55,6 +69,7 @@
 | 纯 Rust 原生文件发送（Mac → 手机，`mcl native-send`） | ✅ 真机实测：同账号免确认发送至手机 `Download/MiShare/`，SHA-256 一致 |
 | 手机锁屏通知 | 真机已验证分批订阅、QQ 锁屏消息横幅与点击打开独立窗口；JSON 自定义名单与短信验证码自动提取已通过 Rust / Swift 单元测试与本地 Socket 闭环测试 |
 | 纯 Rust 原生跨设备剪贴板（`mcl native-clipboard` / `native-serve`） | ✅ 真机实测 Mac → 手机 `UniClipClient` 接收；双端真实 Socket 双向回环测试通过 |
+| Windows 11 托盘面板（`apps/desktop-gpui`，GPUI） | ✅ 互传 / 剪贴板 / 扫码登录 / 锁屏通知同步已在真机使用；浅深主题、Win11 滚动条与动效按 WinUI 源码对齐；壳有 35 项无头布局测试。投屏 ⏳ 协议层就绪、壳侧未实现 |
 
 ---
 
