@@ -352,7 +352,7 @@ pub fn listen(path: &Path) -> Result<(Listener, Receiver<Incoming>), String> {
     #[cfg(windows)]
     let expected = Some(endpoint.token.clone());
     #[cfg(unix)]
-    let expected = None;
+    let expected: Option<String> = None;
     let (sender, receiver) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
