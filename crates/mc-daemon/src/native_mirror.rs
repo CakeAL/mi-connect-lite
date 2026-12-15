@@ -468,6 +468,11 @@ fn run_mirror_with_audio(
 
     let mut child: Option<Subscreen> = None;
     let mut drag_tracker = DragSessionTracker::default();
+    let (synergy_upload_tx, synergy_upload_rx) = mpsc::channel::<SynergyEvent>();
+    let synergy_ctx = SynergyUploadContext {
+        identity_bundle: options.identity_bundle.clone(),
+        tx: synergy_upload_tx,
+    };
     while !stop.load(Ordering::Relaxed)
         && options
             .duration
@@ -501,10 +506,28 @@ fn run_mirror_with_audio(
                 });
             }
         }
-        for synergy_ev in primary_bridge.drain_synergy_events() {
+        for synergy_ev in primary_bridge
+            .drain_synergy_events()
+            .into_iter()
+            .chain(synergy_upload_rx.try_iter())
+        {
             handle_synergy_event(synergy_ev, &mut drag_tracker, &mut |screen_id, ev| {
                 emit_to_screen(screen_id, child.as_ref(), &mut on_state, ev);
             });
+        }
+        for (session_id, screen_id) in
+            drag_tracker.drain_expired_awaiting_finish(Duration::from_secs(10))
+        {
+            emit_to_screen(
+                screen_id,
+                child.as_ref(),
+                &mut on_state,
+                MirrorStateEvent::DragStatus {
+                    session_id,
+                    phase: "failed".to_owned(),
+                    message: "手机未接受该文件投放".to_owned(),
+                },
+            );
         }
 
         let retry_wait = if reopen_attempts == 0 {
@@ -565,6 +588,7 @@ fn run_mirror_with_audio(
             };
             let bytes = match payload {
                 ChannelPayload::Bytes(b) | ChannelPayload::Message { payload: b, .. } => b,
+                ChannelPayload::StreamEvent { .. } | ChannelPayload::StreamData { .. } => continue,
             };
             let Ok((msg_type, body)) = wire::decode_envelope(&bytes) else {
                 continue;
@@ -800,6 +824,7 @@ fn run_mirror_with_audio(
                             &drag,
                             &mut primary_bridge,
                             &mut drag_tracker,
+                            &synergy_ctx,
                             &mut |screen_id, ev| {
                                 emit_to_screen(screen_id, child.as_ref(), &mut on_state, ev);
                             },
@@ -1059,6 +1084,13 @@ fn dispatch_input(
                 files,
                 text.as_deref(),
             );
+            if *action != DragAction::Move {
+                println!(
+                    "-> mirror drag action={action:?} session={session_id} screen={screen_id} pos=({x},{y}) files={} text_len={}",
+                    files.len(),
+                    text.as_deref().map_or(0, str::len)
+                );
+            }
             send_control(channel, MSG_DRAG, &msg.encode())
         }
         MirrorInputCommand::ResizeApplication { .. }
@@ -1095,11 +1127,39 @@ pub(super) fn drag_bridge_op_for(
     }
 }
 
+struct PendingDragUpload {
+    screen_id: u32,
+    paths: Vec<PathBuf>,
+    enqueued_at: Instant,
+}
+
+#[derive(Clone)]
+struct SynergyUploadContext {
+    identity_bundle: Option<IdentityCertBundle>,
+    tx: mpsc::Sender<SynergyEvent>,
+}
+
 #[derive(Default)]
 struct DragSessionTracker {
+    awaiting_finish: HashMap<u64, PendingDragUpload>,
     outgoing: HashMap<u64, (usize, usize, u32)>,
     incoming_screens: HashMap<u64, u32>,
     last_incoming_screen: Option<u32>,
+}
+
+impl DragSessionTracker {
+    fn drain_expired_awaiting_finish(&mut self, timeout: Duration) -> Vec<(u64, u32)> {
+        let mut expired = Vec::new();
+        self.awaiting_finish.retain(|&session_id, pending| {
+            if pending.enqueued_at.elapsed() >= timeout {
+                expired.push((session_id, pending.screen_id));
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
 }
 
 fn emit_to_screen(
@@ -1126,39 +1186,67 @@ fn handle_drag_bridge_op(
             screen_id,
             session_id,
             paths,
-        } => match primary_bridge.enqueue_drag_files(session_id, &paths) {
-            Ok(count) => {
-                tracker
-                    .outgoing
-                    .insert(session_id, (count, count, screen_id));
-                let message = if count == 1 {
-                    "正在投放文件到手机…".to_owned()
-                } else {
-                    format!("正在投放 {count} 个文件到手机…")
-                };
-                emit(
-                    screen_id,
-                    MirrorStateEvent::DragStatus {
-                        session_id,
-                        phase: "sending".to_owned(),
-                        message,
-                    },
-                );
+        } => {
+            let mut valid_paths = Vec::with_capacity(paths.len());
+            for path in paths {
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => valid_paths.push(path),
+                    Ok(_) => {}
+                    Err(err) => {
+                        emit(
+                            screen_id,
+                            MirrorStateEvent::DragStatus {
+                                session_id,
+                                phase: "failed".to_owned(),
+                                message: format!("无法读取拖入文件 {}: {err}", path.display()),
+                            },
+                        );
+                        return;
+                    }
+                }
             }
-            Err(error) => {
+            let count = valid_paths.len();
+            if count == 0 {
                 emit(
                     screen_id,
                     MirrorStateEvent::DragStatus {
                         session_id,
                         phase: "failed".to_owned(),
-                        message: error,
+                        message: "没有可发送的常规文件".to_owned(),
                     },
                 );
+                return;
             }
-        },
+            tracker.awaiting_finish.insert(
+                session_id,
+                PendingDragUpload {
+                    screen_id,
+                    paths: valid_paths,
+                    enqueued_at: Instant::now(),
+                },
+            );
+            let message = if count == 1 {
+                "正在投放文件到手机…".to_owned()
+            } else {
+                format!("正在投放 {count} 个文件到手机…")
+            };
+            emit(
+                screen_id,
+                MirrorStateEvent::DragStatus {
+                    session_id,
+                    phase: "sending".to_owned(),
+                    message,
+                },
+            );
+        }
         DragBridgeOp::Cancel { session_id } => {
             primary_bridge.cancel_drag_session(session_id);
-            if let Some((_, _, screen_id)) = tracker.outgoing.remove(&session_id) {
+            let cancelled_screen = tracker
+                .awaiting_finish
+                .remove(&session_id)
+                .map(|p| p.screen_id)
+                .or_else(|| tracker.outgoing.remove(&session_id).map(|(_, _, s)| s));
+            if let Some(screen_id) = cancelled_screen {
                 emit(
                     screen_id,
                     MirrorStateEvent::DragStatus {
@@ -1253,6 +1341,7 @@ fn handle_incoming_drag(
     drag: &ProtoDrag,
     primary_bridge: &mut MirrorPrimaryBridge,
     tracker: &mut DragSessionTracker,
+    synergy_ctx: &SynergyUploadContext,
     emit: &mut impl FnMut(u32, MirrorStateEvent),
 ) {
     let file_count = drag.data.as_ref().map_or(0, |d| d.files.len());
@@ -1337,19 +1426,94 @@ fn handle_incoming_drag(
                 );
             }
         }
-        DragAction::Cancel | DragAction::Finish | DragAction::Clean => {
-            if matches!(drag.action, DragAction::Cancel | DragAction::Clean) {
-                primary_bridge.cancel_drag_session(drag.session_id);
-                tracker.outgoing.remove(&drag.session_id);
+        DragAction::Finish => {
+            if let Some(pending) = tracker.awaiting_finish.remove(&drag.session_id) {
+                let count = pending.paths.len();
+                let screen_id = pending.screen_id;
+                match primary_bridge.start_outbound_synergy(
+                    drag.session_id,
+                    pending.paths,
+                    synergy_ctx.identity_bundle.as_ref(),
+                    synergy_ctx.tx.clone(),
+                ) {
+                    Ok(()) => {
+                        tracker
+                            .outgoing
+                            .insert(drag.session_id, (count, count, screen_id));
+                    }
+                    Err(error) => {
+                        emit(
+                            screen_id,
+                            MirrorStateEvent::DragStatus {
+                                session_id: drag.session_id,
+                                phase: "failed".to_owned(),
+                                message: format!("发起协同传输失败: {error}"),
+                            },
+                        );
+                    }
+                }
+                return;
             }
             let screen_id = tracker
                 .incoming_screens
                 .remove(&drag.session_id)
                 .unwrap_or(drag.screen_id);
-            let action = match drag.action {
-                DragAction::Finish => "finish",
-                DragAction::Clean => "clean",
-                _ => "cancel",
+            emit(
+                screen_id,
+                MirrorStateEvent::DragFromPhone {
+                    session_id: drag.session_id,
+                    screen_id,
+                    action: "finish".to_owned(),
+                    files: Vec::new(),
+                    text: None,
+                    shadow_base64: None,
+                },
+            );
+        }
+        DragAction::Cancel | DragAction::Clean => {
+            primary_bridge.cancel_drag_session(drag.session_id);
+            if drag.session_id == 0 {
+                let mut cancelled: Vec<(u64, u32)> = tracker
+                    .awaiting_finish
+                    .drain()
+                    .map(|(sid, p)| (sid, p.screen_id))
+                    .collect();
+                cancelled.extend(tracker.outgoing.drain().map(|(sid, (_, _, s))| (sid, s)));
+                for (sid, s) in cancelled {
+                    emit(
+                        s,
+                        MirrorStateEvent::DragStatus {
+                            session_id: sid,
+                            phase: "cancelled".to_owned(),
+                            message: "手机已取消文件投放".to_owned(),
+                        },
+                    );
+                }
+            } else {
+                let cancelled_screen = tracker
+                    .awaiting_finish
+                    .remove(&drag.session_id)
+                    .map(|p| p.screen_id)
+                    .or_else(|| tracker.outgoing.remove(&drag.session_id).map(|(_, _, s)| s));
+                if let Some(s) = cancelled_screen {
+                    emit(
+                        s,
+                        MirrorStateEvent::DragStatus {
+                            session_id: drag.session_id,
+                            phase: "cancelled".to_owned(),
+                            message: "手机已取消文件投放".to_owned(),
+                        },
+                    );
+                }
+            }
+            let screen_id = tracker
+                .incoming_screens
+                .remove(&drag.session_id)
+                .unwrap_or(drag.screen_id);
+            let action = if drag.action == DragAction::Clean {
+                "clean"
+            } else {
+                "cancel"
             };
             emit(
                 screen_id,

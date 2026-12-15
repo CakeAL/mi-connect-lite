@@ -762,3 +762,28 @@ func mirrorDragStateEventsDecodeCleanly() throws {
             == .dragFileReceived(sessionId: 88, filename: "photo.jpg", path: "/tmp/photo.jpg", bytes: 4096)
     )
 }
+
+@MainActor
+@Test
+func mirrorStatusPillDoesNotWidenWindowAndHidesSentToast() {
+    let controller = MirrorWindowController(peerLabel: "Xiaomi 15") {}
+    guard let window = controller.window else {
+        Issue.record("MirrorWindowController should create a window")
+        return
+    }
+    window.layoutIfNeeded()
+    let initialWidth = window.frame.width
+
+    controller.showDragToast(
+        phase: "failed",
+        message: "投放 Camera_XHS_17972431087191040g008328olfh0ej8005ps67j423pm7sf7qlug_extra_long_filename.jpg 失败: 手机未建立协同传输通道（超时）"
+    )
+    window.layoutIfNeeded()
+    #expect(!controller.statusPill.isHidden)
+    #expect(abs(window.frame.width - initialWidth) < 0.5)
+    #expect(controller.statusPill.frame.width <= window.contentLayoutRect.width - 35)
+
+    controller.showDragToast(phase: "sent", message: "已投放 photo.jpg")
+    window.layoutIfNeeded()
+    #expect(controller.statusPill.isHidden)
+}
