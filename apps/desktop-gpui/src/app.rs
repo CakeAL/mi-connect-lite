@@ -147,6 +147,17 @@ impl Banner {
     }
 }
 
+/// A scrollbar thumb being dragged.
+#[derive(Debug, Clone, Copy)]
+struct ScrollDrag {
+    /// Page whose scrollbar is dragged.
+    key: &'static str,
+    /// Pointer y when the drag started.
+    pointer_y: f32,
+    /// Scroll offset y (negative) when the drag started.
+    offset_y: f32,
+}
+
 /// The panel's visibility as the render saw it; see [`RootView::animate_reveal`].
 #[derive(Debug, Clone, Copy)]
 struct RevealState {
@@ -299,6 +310,12 @@ pub struct RootView {
     banner: Option<Banner>,
     /// Notification subscription state reported by the receiver.
     notification_sync: NotificationSync,
+    /// One scroll handle per page, kept so the overlay scrollbar can read the
+    /// offset and total range back and drive them on drag or track press.
+    scroll_handles: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::ScrollHandle>>,
+    /// An in-flight scrollbar thumb drag: which page, where the pointer went
+    /// down and the offset at that moment.
+    scroll_drag: Option<ScrollDrag>,
 }
 
 impl RootView {
@@ -366,6 +383,8 @@ impl RootView {
             revealed: false,
             closing: false,
             close_epoch: 0,
+            scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scroll_drag: None,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -1197,9 +1216,9 @@ impl RootView {
         let send_drag_over = ui::hover_flag();
         send_drag_over.set(self.hover_flag_by("send-box").get() && cx.has_active_drag());
 
-        ui::scroll_page(
+        self.scroll_page(
             "share-scroll",
-            [
+            vec![
                 ui::section_header(
                     "附近小米设备",
                     [ui::hyperlink_button(
@@ -1251,6 +1270,8 @@ impl RootView {
                 transfer_list,
             ],
             None,
+            p,
+            cx,
         )
     }
 
@@ -1390,9 +1411,9 @@ impl RootView {
             .w_full()
             .bg(argb(p.divider))
             .into_any_element();
-        ui::scroll_page(
+        self.scroll_page(
             "clipboard-scroll",
-            [
+            vec![
                 ui::section_header("跨设备剪贴板", []),
                 ui::card(
                     "card-clipboard",
@@ -1412,6 +1433,8 @@ impl RootView {
                 ),
             ],
             None,
+            p,
+            cx,
         )
     }
 
@@ -1516,10 +1539,12 @@ impl RootView {
             ),
         };
         // The sign-out / login button stays pinned under the scrolling part.
-        ui::scroll_page(
+        self.scroll_page(
             "account-scroll",
-            [ui::section_header("小米账号", []), body],
+            vec![ui::section_header("小米账号", []), body],
             Some(footer.into_any_element()),
+            p,
+            cx,
         )
     }
 
@@ -1588,9 +1613,9 @@ impl RootView {
         };
         let notif_on = self.settings.notification_sync;
 
-        ui::scroll_page(
+        self.scroll_page(
             "settings-scroll",
-            [
+            vec![
                 ui::section_header("常规", []),
                 ui::card(
                     "card-name",
@@ -1747,7 +1772,124 @@ impl RootView {
                 ),
             ],
             None,
+            p,
+            cx,
         )
+    }
+
+    /// The persistent scroll handle for a page.
+    fn scroll_handle(&self, key: &'static str) -> gpui::ScrollHandle {
+        self.scroll_handles
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
+    /// Builds a scrolling page with its Win11 overlay scrollbar.
+    ///
+    /// The scrollbar's interactions live here because they need the view's
+    /// state and a repaint: paging, thumb dragging (offset follows the
+    /// pointer), and the hover flag that widens the thumb.
+    fn scroll_page(
+        &self,
+        key: &'static str,
+        children: Vec<gpui::AnyElement>,
+        footer: Option<gpui::AnyElement>,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let handle = self.scroll_handle(key);
+        let expanded = self.hover_flag_by(&format!("scrollbar-{key}"));
+
+        let hover = {
+            let expanded = expanded.clone();
+            cx.listener(move |_, hovered: &bool, _window, cx| {
+                if expanded.get() != *hovered {
+                    expanded.set(*hovered);
+                    cx.notify();
+                }
+            })
+        };
+        let track_press = {
+            let handle = handle.clone();
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                // Page up when the click is above the thumb, down below it.
+                let Some(metrics) = ui::scrollbar_metrics(&handle) else {
+                    return;
+                };
+                let local_y = f32::from(event.position.y) - f32::from(handle.bounds().origin.y);
+                let offset = f32::from(handle.offset().y);
+                let step = (metrics.viewport_h * 0.9).min(metrics.max);
+                let target = if local_y < metrics.thumb_top {
+                    offset + step
+                } else if local_y > metrics.thumb_top + metrics.thumb_h {
+                    offset - step
+                } else {
+                    return;
+                };
+                let target = target.clamp(-metrics.max, 0.0);
+                if (target - offset).abs() > 0.5 {
+                    handle.set_offset(gpui::point(px(0.), px(target)));
+                    this.scroll_drag = None;
+                    cx.notify();
+                }
+            })
+        };
+        let thumb_press = {
+            let handle = handle.clone();
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                // Do not also page: the press belongs to the thumb.
+                cx.stop_propagation();
+                this.scroll_drag = Some(ScrollDrag {
+                    key,
+                    pointer_y: f32::from(event.position.y),
+                    offset_y: f32::from(handle.offset().y),
+                });
+            })
+        };
+        let drag_move = {
+            let handle = handle.clone();
+            cx.listener(move |this, event: &gpui::MouseMoveEvent, _window, cx| {
+                let Some(drag) = this.scroll_drag.filter(|drag| drag.key == key) else {
+                    return;
+                };
+                let Some(metrics) = ui::scrollbar_metrics(&handle) else {
+                    return;
+                };
+                // The thumb follows the pointer one-to-one: a pointer delta of
+                // dy moves the thumb by dy, which is a scroll delta of
+                // dy * max / travel.
+                let travel = (metrics.viewport_h - metrics.thumb_h).max(1.0);
+                let dy = f32::from(event.position.y) - drag.pointer_y;
+                let target = (drag.offset_y - dy * metrics.max / travel).clamp(-metrics.max, 0.0);
+                handle.set_offset(gpui::point(px(0.), px(target)));
+                cx.notify();
+            })
+        };
+        let drag_end = cx.listener(|this, _event: &gpui::MouseUpEvent, _window, _cx| {
+            this.scroll_drag = None;
+        });
+        let drag_end_out = cx.listener(|this, _event: &gpui::MouseUpEvent, _window, _cx| {
+            this.scroll_drag = None;
+        });
+
+        ui::scroll_page(ui::ScrollPage {
+            key,
+            handle,
+            expanded,
+            handlers: ui::ScrollbarHandlers {
+                hover: Box::new(hover),
+                track_press: Box::new(track_press),
+                thumb_press: Box::new(thumb_press),
+                drag_move: Box::new(drag_move),
+                drag_end: Box::new(drag_end),
+                drag_end_out: Box::new(drag_end_out),
+            },
+            children,
+            footer,
+            p,
+        })
     }
 
     /// The collapsible log drawer above the status bar.
@@ -2526,6 +2668,155 @@ mod headless {
         panel.draw();
         assert!(panel.read(|view| !view.revealed && !view.closing));
         assert_fixed_frame(&mut panel);
+    }
+
+    /// Win11 overlay scrollbar: only on pages whose content overflows, a 12px
+    /// column at the right edge of the viewport, an 8px thumb (30px minimum)
+    /// parked at the top at offset zero, moving with the scroll offset and
+    /// with the thumb size, ending flush with the viewport bottom at the end.
+    #[test]
+    fn scrollbar_appears_only_when_the_page_overflows() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        // The share page at rest is taller than the panel, so it scrolls.
+        let share = panel.bounds("scrollbar-share-scroll");
+        assert!(
+            close(right(share), ui::PANEL_W) && close(width(share), ui::SCROLLBAR_W),
+            "{share:?}"
+        );
+        // The clipboard page fits: no scrollbar.
+        panel.open_tab(Tab::Clipboard);
+        assert!(panel.find("scrollbar-clipboard-scroll").is_none());
+        panel.open_tab(Tab::Settings);
+        let bar = panel.bounds("scrollbar-settings-scroll");
+        let page = panel.bounds(page_selector(Tab::Settings));
+        assert!(
+            close(width(bar), ui::SCROLLBAR_W)
+                && close(right(bar), ui::PANEL_W)
+                && close(top(bar), top(page))
+                && close(bottom(bar), bottom(page)),
+            "scrollbar {bar:?} on page {page:?}"
+        );
+        let thumb = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(
+            close(width(thumb), ui::SCROLLBAR_THUMB_W)
+                && height(thumb) >= ui::SCROLLBAR_THUMB_MIN
+                && close(top(thumb), top(page)),
+            "thumb {thumb:?} at the top"
+        );
+        // A long history turns the share page into a scrolling one.
+        panel.open_tab(Tab::Share);
+        panel.with(|view, _| {
+            view.transfers = (0..10)
+                .map(|n| Transfer {
+                    direction: Direction::Inbound,
+                    name: format!("clip-{n}.mp4"),
+                    size: "1.0 MB".to_owned(),
+                    peer: None,
+                })
+                .collect();
+        });
+        assert!(panel.find("scrollbar-share-scroll").is_some());
+        let bar = panel.bounds("scrollbar-share-scroll");
+        assert!(close(right(bar), ui::PANEL_W) && close(width(bar), ui::SCROLLBAR_W));
+    }
+
+    #[test]
+    fn scrollbar_thumb_follows_scroll_paging_and_dragging() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Settings);
+        let page = panel.bounds(page_selector(Tab::Settings));
+        let thumb0 = panel.bounds("scroll-thumb-settings-scroll");
+        let bar = panel.bounds("scrollbar-settings-scroll");
+        // Hovering the scrollbar raises the expand flag (the thumb widens).
+        panel
+            .cx
+            .simulate_mouse_move(bar.center(), None, Modifiers::none());
+        panel.draw();
+        assert!(panel.read(|view| view.hover_flag_by("scrollbar-settings-scroll").get()));
+        panel
+            .cx
+            .simulate_mouse_move(page.center(), None, Modifiers::none());
+        panel.draw();
+        assert!(!panel.read(|view| view.hover_flag_by("scrollbar-settings-scroll").get()));
+
+        // The wheel scrolls, and the thumb follows while staying the same size.
+        panel.scroll(page_selector(Tab::Settings), -3.0);
+        let thumb1 = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(top(thumb1) > top(thumb0), "{thumb0:?} -> {thumb1:?}");
+        assert!(close(height(thumb1), height(thumb0)));
+        let offset1 = panel.read(|view| view.scroll_handle("settings-scroll").offset().y);
+        assert!(offset1 < px(0.));
+
+        // Dragging the thumb down scrolls, one-to-one with the pointer;
+        // releasing ends the drag.
+        let start = thumb1.center();
+        panel.cx.simulate_mouse_move(start, None, Modifiers::none());
+        panel
+            .cx
+            .simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        let dragged = gpui::Point {
+            x: start.x,
+            y: start.y + px(40.),
+        };
+        panel
+            .cx
+            .simulate_mouse_move(dragged, Some(gpui::MouseButton::Left), Modifiers::none());
+        panel.draw();
+        let offset2 = panel.read(|view| view.scroll_handle("settings-scroll").offset().y);
+        assert!(
+            offset2 < offset1,
+            "dragging down scrolls: {offset1:?} -> {offset2:?}"
+        );
+        assert!(panel.read(|view| view.scroll_drag.is_some()));
+        let thumb2 = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(
+            close(top(thumb2) - top(thumb1), 40.0),
+            "the thumb follows the pointer: {thumb1:?} -> {thumb2:?}"
+        );
+        panel
+            .cx
+            .simulate_mouse_up(dragged, gpui::MouseButton::Left, Modifiers::none());
+        panel.draw();
+        assert!(panel.read(|view| view.scroll_drag.is_none()));
+        // Moving after release no longer scrolls.
+        panel.cx.simulate_mouse_move(
+            gpui::Point {
+                x: start.x,
+                y: start.y + px(90.),
+            },
+            None,
+            Modifiers::none(),
+        );
+        panel.draw();
+        assert_eq!(
+            panel.read(|view| view.scroll_handle("settings-scroll").offset().y),
+            offset2
+        );
+
+        // Pressing the track below the thumb pages down.
+        let below = gpui::Point {
+            x: bar.center().x,
+            y: px(bottom(thumb2) + 12.0),
+        };
+        panel.cx.simulate_mouse_move(below, None, Modifiers::none());
+        panel.cx.simulate_click(below, Modifiers::none());
+        panel.draw();
+        let offset3 = panel.read(|view| view.scroll_handle("settings-scroll").offset().y);
+        assert!(
+            offset3 < offset2,
+            "paging down scrolls: {offset2:?} -> {offset3:?}"
+        );
+        let thumb3 = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(top(thumb3) > top(thumb2));
+
+        // Scrolled to the end, the thumb sits flush with the viewport bottom.
+        panel.with(|view, _| {
+            let handle = view.scroll_handle("settings-scroll");
+            handle.set_offset(gpui::point(px(0.), -handle.max_offset().height));
+        });
+        let page = panel.bounds(page_selector(Tab::Settings));
+        let thumb = panel.bounds("scroll-thumb-settings-scroll");
+        assert!(close(bottom(thumb), bottom(page)), "{thumb:?} in {page:?}");
     }
 
     #[test]
