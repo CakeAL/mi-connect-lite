@@ -20,7 +20,7 @@
 //! takes the transcript as arguments.
 
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 use x25519_dalek::x25519;
 
@@ -139,7 +139,7 @@ pub fn confirmation_tag(
     label_b: &[u8],
 ) -> [u8; KEY_LEN] {
     let mut mac =
-        <Hmac<Sha512> as Mac>::new_from_slice(mac_key).expect("HMAC takes any key length");
+        <Hmac<Sha512> as KeyInit>::new_from_slice(mac_key).expect("HMAC takes any key length");
     for value in values {
         mac.update(value);
     }
@@ -470,7 +470,7 @@ pub fn vendor_tag(
     associated_data: &str,
 ) -> [u8; KEY_LEN] {
     let mut mac =
-        <Hmac<Sha512> as Mac>::new_from_slice(mac_key).expect("HMAC takes any key length");
+        <Hmac<Sha512> as KeyInit>::new_from_slice(mac_key).expect("HMAC takes any key length");
     mac.update(own_public);
     mac.update(peer_public);
     mac.update(session_id);

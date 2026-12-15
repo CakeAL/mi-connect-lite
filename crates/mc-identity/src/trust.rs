@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use aes::Aes128;
 use aes::Aes256;
-use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -407,16 +407,16 @@ pub fn aes_ecb_pkcs7_encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, Tr
         16 => {
             let cipher =
                 Aes128::new_from_slice(key).map_err(|_| TrustError::InvalidAesKeyLen(key.len()))?;
-            for chunk in buf.chunks_exact_mut(16) {
-                cipher.encrypt_block(chunk.into());
+            for block in buf.as_chunks_mut::<16>().0 {
+                cipher.encrypt_block(block.into());
             }
             Ok(buf)
         }
         32 => {
             let cipher =
                 Aes256::new_from_slice(key).map_err(|_| TrustError::InvalidAesKeyLen(key.len()))?;
-            for chunk in buf.chunks_exact_mut(16) {
-                cipher.encrypt_block(chunk.into());
+            for block in buf.as_chunks_mut::<16>().0 {
+                cipher.encrypt_block(block.into());
             }
             Ok(buf)
         }
@@ -427,7 +427,7 @@ pub fn aes_ecb_pkcs7_encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, Tr
 /// Computes lowercase hex `HMAC-SHA256(key, data)` matching `MiTrustService::hmacSha256`.
 pub fn hmac_sha256_hex(data: &[u8], key: &[u8]) -> Result<String, TrustError> {
     type HmacSha256 = Hmac<Sha256>;
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key)
         .map_err(|_| TrustError::InvalidAesKeyLen(key.len()))?;
     mac.update(data);
     let result = mac.finalize().into_bytes();
@@ -518,7 +518,7 @@ pub fn bytes_to_hex_lower(bytes: &[u8]) -> String {
 /// Decodes a hex string into bytes, rejecting odd lengths and non-hex characters.
 pub fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, TrustError> {
     let s = hex.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(TrustError::InvalidHex("odd hex length".to_owned()));
     }
     let mut out = Vec::with_capacity(s.len() / 2);

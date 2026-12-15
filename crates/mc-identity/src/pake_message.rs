@@ -80,7 +80,7 @@ pub enum MessageError {
 pub const FIELD_LEN: usize = 32;
 
 fn hex_decode(name: &'static str, text: &str) -> Result<Vec<u8>, MessageError> {
-    if text.len() % 2 != 0 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !text.len().is_multiple_of(2) || !text.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(MessageError::NotHex(name));
     }
     Ok((0..text.len())
@@ -141,10 +141,10 @@ impl PakeMessage {
             ("ChallengeM", &self.challenge_m),
             ("ChallengeN", &self.challenge_n),
         ] {
-            if let Some(bytes) = field {
-                if bytes.len() != FIELD_LEN {
-                    return Err(MessageError::Length(name, bytes.len(), FIELD_LEN));
-                }
+            if let Some(bytes) = field
+                && bytes.len() != FIELD_LEN
+            {
+                return Err(MessageError::Length(name, bytes.len(), FIELD_LEN));
             }
         }
         Ok(())

@@ -20,7 +20,6 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/cakeal/mi-connect-lite"
-rust-version = "1.85"
 
 [workspace.dependencies]
 # Internal crates
@@ -38,27 +37,28 @@ mc-daemon = { path = "crates/mc-daemon" }
 
 # Shared third-party dependencies. Crates opt in to what they need; entries
 # are added per milestone as the protocol surface grows.
-aes = "0.8"
+aes = "0.9"
 base64 = "0.23"
-cbc = { version = "0.1", features = ["alloc"] }
-p256 = { version = "0.13", features = ["ecdsa", "arithmetic", "ecdh"] }
+cbc = { version = "0.2", features = ["alloc"] }
+p256 = { version = "0.14", features = ["ecdsa", "arithmetic", "ecdh"] }
+rand = "0.10"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
-hkdf = "0.12"
-hmac = "0.12"
-x25519-dalek = "2"
-sha2 = "0.10"
-signal-hook = "0.3"
+hkdf = "0.13"
+hmac = "0.13"
+x25519-dalek = "3"
+sha2 = "0.11"
+signal-hook = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.9"
+toml = "1.2"
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 sha1 = "0.11"
 hickory-proto = "0.26"
-if-addrs = "0.15"
+if-addrs = "0.16"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 

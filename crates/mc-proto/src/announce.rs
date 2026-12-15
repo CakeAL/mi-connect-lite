@@ -283,8 +283,7 @@ fn parse_file_auth(
                         .and_then(|b| pb::decode(b).ok())
                         .and_then(|cf| {
                             let encrypted_cred = pb::bytes(&cf, 1)?.to_vec();
-                            let private_data =
-                                pb::bytes(&cf, 2).map(<[u8]>::to_vec).unwrap_or_default();
+                            let private_data = pb::bytes(&cf, 2).map_or_default(<[u8]>::to_vec);
                             Some(AccountPairMessage::ClientFinished {
                                 encrypted_cred,
                                 private_data,
@@ -297,8 +296,7 @@ fn parse_file_auth(
                         .and_then(|b| pb::decode(b).ok())
                         .and_then(|sf| {
                             let session_proof = pb::bytes(&sf, 1)?.to_vec();
-                            let private_data =
-                                pb::bytes(&sf, 2).map(<[u8]>::to_vec).unwrap_or_default();
+                            let private_data = pb::bytes(&sf, 2).map_or_default(<[u8]>::to_vec);
                             Some(AccountPairMessage::ServerFinished {
                                 session_proof,
                                 private_data,

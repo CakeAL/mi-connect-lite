@@ -1894,8 +1894,7 @@ impl ChannelSocket {
                 .and_then(serde_json::Value::as_i64);
             let keys: Vec<&str> = parsed
                 .as_object()
-                .map(|m| m.keys().map(String::as_str).collect())
-                .unwrap_or_default();
+                .map_or_default(|m| m.keys().map(String::as_str).collect());
             if let Some(err) = parsed.get("error_code").and_then(serde_json::Value::as_i64) {
                 println!(
                     "<- MiTrustService event={ev} override={ov:?} error_code={err} keys={keys:?}"

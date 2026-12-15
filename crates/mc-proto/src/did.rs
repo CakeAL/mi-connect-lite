@@ -198,7 +198,7 @@ fn hex_value(byte: u8) -> Result<u8, DidError> {
 
 fn pad(text: &str) -> String {
     let mut owned = text.to_owned();
-    while owned.len() % 4 != 0 {
+    while !owned.len().is_multiple_of(4) {
         owned.push('=');
     }
     owned

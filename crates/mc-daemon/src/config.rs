@@ -256,10 +256,10 @@ pub fn home_dir() -> PathBuf {
 /// Expands a leading `~` to the home directory.
 #[must_use]
 pub fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some() {
-            return home_dir().join(rest);
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && (std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some())
+    {
+        return home_dir().join(rest);
     }
     if path == "~"
         && (std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some())

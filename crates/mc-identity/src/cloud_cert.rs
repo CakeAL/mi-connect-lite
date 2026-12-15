@@ -34,7 +34,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use mc_proto::did::{DidLong, DidShort};
 use mc_proto::discovery::TYPE_COMPUTER;
-use rand_core::RngCore as _;
+use rand::Rng as _;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest as _, Sha256};
 
@@ -473,7 +473,7 @@ pub fn post_miot_json(
 
     let nonce_raw = generate_miot_nonce();
     let mut gcm_nonce = [0_u8; 12];
-    rand_core::OsRng.fill_bytes(&mut gcm_nonce);
+    rand::rng().fill_bytes(&mut gcm_nonce);
     let rc4_hash = generate_rc4_hash();
 
     let encrypted = miot_encrypt_request(
@@ -656,7 +656,7 @@ fn extract_cert_pem(reply: &serde_json::Value, endpoint: &str) -> Result<String,
 
 fn generate_miot_nonce() -> [u8; 12] {
     let mut nonce = [0_u8; 12];
-    rand_core::OsRng.fill_bytes(&mut nonce[..8]);
+    rand::rng().fill_bytes(&mut nonce[..8]);
     let minutes = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() / 60);
@@ -667,7 +667,7 @@ fn generate_miot_nonce() -> [u8; 12] {
 
 fn generate_rc4_hash() -> String {
     let mut raw = [0_u8; 10];
-    rand_core::OsRng.fill_bytes(&mut raw);
+    rand::rng().fill_bytes(&mut raw);
     raw.iter()
         .map(|byte| RC4_ALPHABET[usize::from(*byte) % RC4_ALPHABET.len()] as char)
         .collect()
@@ -675,7 +675,7 @@ fn generate_rc4_hash() -> String {
 
 fn generate_did_long() -> DidLong {
     let mut bytes = [0_u8; 6];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     if bytes[..4] == [0, 0, 0, 0] {
         bytes[0] = 0x4d;
     }
@@ -684,7 +684,7 @@ fn generate_did_long() -> DidLong {
 
 fn generate_uni_did() -> String {
     let mut bytes = [0_u8; 16];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
@@ -783,7 +783,10 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if text.is_empty() || text.len() % 2 != 0 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+    if text.is_empty()
+        || !text.len().is_multiple_of(2)
+        || !text.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return None;
     }
     Some(

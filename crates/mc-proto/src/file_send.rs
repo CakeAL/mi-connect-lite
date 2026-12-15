@@ -307,9 +307,7 @@ impl FileSendComplete {
 }
 
 fn text_field(fields: &[pb::DecodedField], number: u32) -> String {
-    pb::bytes(fields, number)
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        .unwrap_or_default()
+    pb::bytes(fields, number).map_or_default(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
 #[cfg(test)]

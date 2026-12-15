@@ -409,8 +409,7 @@ fn run_mirror_with_audio(
     let user_id = options
         .identity_bundle
         .as_ref()
-        .map(|b| b.user_id.clone())
-        .unwrap_or_default();
+        .map_or_default(|b| b.user_id.clone());
     let mut primary_bridge = MirrorPrimaryBridge::from_primary(
         primary,
         &peer_hello,

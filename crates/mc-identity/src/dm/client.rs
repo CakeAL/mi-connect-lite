@@ -107,6 +107,10 @@ impl Connection {
         Self::from_socket(socket, host, user_id, resource, domain)
     }
 
+    // rustls is built with the ring provider only. ring's default_provider is
+    // deprecated upstream because it offers no post-quantum key exchange yet;
+    // rustls 0.23.49 has no non-deprecated ring-only constructor.
+    #[allow(deprecated)]
     fn from_socket(
         socket: TcpStream,
         host: &str,
@@ -116,9 +120,13 @@ impl Connection {
     ) -> Result<Self, SessionError> {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| SessionError::Tls(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| SessionError::BadServerName(host.to_owned()))?;
         let connection = rustls::ClientConnection::new(Arc::new(config), server_name)

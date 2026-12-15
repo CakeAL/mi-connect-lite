@@ -669,7 +669,7 @@ impl LocalTsBroadcaster {
     }
 
     fn cache_psi_packets(state: &mut LocalTsState, bytes: &[u8]) {
-        for chunk in bytes.chunks_exact(TS_PACKET_LEN) {
+        for chunk in bytes.as_chunks::<TS_PACKET_LEN>().0 {
             if chunk[0] != TS_SYNC_BYTE {
                 continue;
             }

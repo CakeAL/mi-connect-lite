@@ -77,10 +77,10 @@ impl Encoder {
     /// Appends nothing if `value` is empty, which keeps optional fields absent
     /// rather than present-but-empty.
     pub fn opt_text(&mut self, field: u32, value: Option<&str>) -> &mut Self {
-        if let Some(value) = value {
-            if !value.is_empty() {
-                self.text(field, value);
-            }
+        if let Some(value) = value
+            && !value.is_empty()
+        {
+            self.text(field, value);
         }
         self
     }

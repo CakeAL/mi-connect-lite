@@ -16,7 +16,8 @@
 use std::path::{Path, PathBuf};
 
 use p256::SecretKey;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::Generate as _;
+use p256::elliptic_curve::sec1::ToSec1Point;
 
 /// Length of an uncompressed point: one marker byte and two 32-byte coordinates.
 pub const PUBLIC_LEN: usize = 65;
@@ -53,7 +54,7 @@ impl DeviceKey {
     #[must_use]
     pub fn generate() -> Self {
         Self {
-            secret: SecretKey::random(&mut rand_core::OsRng),
+            secret: SecretKey::generate_from_rng(&mut rand::rng()),
         }
     }
 
@@ -72,7 +73,7 @@ impl DeviceKey {
     /// The public key as the 65-byte uncompressed point a peer expects.
     #[must_use]
     pub fn public_point(&self) -> [u8; PUBLIC_LEN] {
-        let point = self.secret.public_key().to_encoded_point(false);
+        let point = self.secret.public_key().to_sec1_point(false);
         let bytes = point.as_bytes();
         let mut out = [0_u8; PUBLIC_LEN];
         out.copy_from_slice(&bytes[..PUBLIC_LEN]);
@@ -104,10 +105,8 @@ impl DeviceKey {
     /// matters is that an untrusted device has no pre-shared material to fall back on.
     pub fn shared_secret(&self, peer_point: &[u8]) -> Result<[u8; 32], KeyError> {
         use p256::elliptic_curve::PublicKey;
-        use p256::elliptic_curve::sec1::FromEncodedPoint;
-        let point = p256::EncodedPoint::from_bytes(peer_point).map_err(|_| KeyError::Invalid)?;
-        let peer = Option::<PublicKey<p256::NistP256>>::from(PublicKey::from_encoded_point(&point))
-            .ok_or(KeyError::Invalid)?;
+        let peer = PublicKey::<p256::NistP256>::from_sec1_bytes(peer_point)
+            .map_err(|_| KeyError::Invalid)?;
         let shared = p256::ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), peer.as_affine());
         Ok(shared
             .raw_secret_bytes()
@@ -200,7 +199,10 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if text.is_empty() || text.len() % 2 != 0 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+    if text.is_empty()
+        || !text.len().is_multiple_of(2)
+        || !text.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return None;
     }
     Some(

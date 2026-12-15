@@ -78,7 +78,7 @@ pub(crate) fn decode_wfd_pcm(
         return None;
     }
     let mut data = samples.to_vec();
-    for sample in data.chunks_exact_mut(2) {
+    for sample in data.as_chunks_mut::<2>().0 {
         sample.swap(0, 1);
     }
     Some(AudioAccessUnit {

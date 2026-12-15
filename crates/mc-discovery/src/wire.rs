@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn ignores_txt_records_without_known_keys() {
-        let txt = TXT::from_bytes(vec![b"other=value".as_slice()]);
+        let txt = TXT::try_new([b"other=value".as_slice()].into_iter()).expect("valid TXT");
         assert_eq!(txt_from_record(&txt), TxtRecord::default());
     }
 

@@ -1067,7 +1067,7 @@ fn decode_kcp(hex_text: &str) -> Result<(), String> {
     use mc_transport::link::{Envelope, KIND_ENCRYPTED, KIND_KEEPALIVE, parse_keepalive};
 
     let cleaned: String = hex_text.chars().filter(char::is_ascii_hexdigit).collect();
-    if cleaned.len() % 2 != 0 {
+    if !cleaned.len().is_multiple_of(2) {
         return Err("hex datagram has an odd number of digits".to_owned());
     }
     let bytes: Vec<u8> = (0..cleaned.len())
@@ -1535,10 +1535,7 @@ fn probe_link(args: &[String]) -> Result<(), String> {
         body_field: 3,
         sent_at_ms: now_millis(),
         device: mc_proto::hello::DeviceInfo {
-            device_id: config
-                .device_id()
-                .map(|did| did.to_text())
-                .unwrap_or_default(),
+            device_id: config.device_id().map_or_default(|did| did.to_text()),
             marker: 1,
             account_hash: "A1B2".to_owned(),
             device_type: 14,
@@ -1663,10 +1660,10 @@ fn probe_link(args: &[String]) -> Result<(), String> {
                 }
                 let received = endpoint.receive(&buffer[..length], now);
                 // Acknowledge immediately; without this the peer retransmits.
-                if let Ok(reply) = endpoint.flush(now) {
-                    if !reply.is_empty() {
-                        let _ = socket.send_to(&reply, address);
-                    }
+                if let Ok(reply) = endpoint.flush(now)
+                    && !reply.is_empty()
+                {
+                    let _ = socket.send_to(&reply, address);
                 }
                 match received {
                     Ok(messages) => {
@@ -1900,10 +1897,10 @@ fn auth_probe(args: &[String]) -> Result<(), String> {
                     length,
                     hex_head(&buffer[..length], 80)
                 );
-                if let Ok(reply) = endpoint.flush(1) {
-                    if !reply.is_empty() {
-                        let _ = socket.send_to(&reply, address);
-                    }
+                if let Ok(reply) = endpoint.flush(1)
+                    && !reply.is_empty()
+                {
+                    let _ = socket.send_to(&reply, address);
                 }
             }
             Err(error)
@@ -1969,10 +1966,7 @@ fn answer(args: &[String]) -> Result<(), String> {
         body_field: 3,
         sent_at_ms: now_millis(),
         device: mc_proto::hello::DeviceInfo {
-            device_id: config
-                .device_id()
-                .map(|id| id.to_text())
-                .unwrap_or_default(),
+            device_id: config.device_id().map_or_default(|id| id.to_text()),
             marker: 1,
             account_hash: "A1B2".to_owned(),
             device_type: 14,
@@ -2005,10 +1999,10 @@ fn answer(args: &[String]) -> Result<(), String> {
                 let Ok(messages) = endpoint.receive(&buffer[..length], now) else {
                     continue;
                 };
-                if let Ok(reply) = endpoint.flush(now) {
-                    if !reply.is_empty() {
-                        let _ = socket.send_to(&reply, from);
-                    }
+                if let Ok(reply) = endpoint.flush(now)
+                    && !reply.is_empty()
+                {
+                    let _ = socket.send_to(&reply, from);
                 }
                 // Announce unprompted once the peer has spoken: waiting for an offer
                 // means waiting for the phone to decide, which it does only sometimes.
@@ -2551,8 +2545,7 @@ fn listen(args: &[String]) -> Result<(), String> {
                 accepted
                     .stored_at
                     .as_ref()
-                    .map(|path| format!(" -> {}", path.display()))
-                    .unwrap_or_default()
+                    .map_or_default(|path| format!(" -> {}", path.display()))
             ),
             Ok(_) => println!("connection contained no records"),
             Err(error) => println!("accept failed: {error}"),
@@ -2610,11 +2603,11 @@ fn device(args: &[String]) -> Result<(), String> {
             while start.elapsed() < Duration::from_secs(4) {
                 browser.query_if_due().ok()?;
                 browser.poll().ok()?;
-                if let Some(peer) = browser.peers().iter().find(|peer| peer.did == did) {
-                    if let Some(advert) = peer.advert() {
-                        let bytes = advert.account_hash();
-                        return Some(format!("{:02X}{:02X}", bytes[0], bytes[1]));
-                    }
+                if let Some(peer) = browser.peers().iter().find(|peer| peer.did == did)
+                    && let Some(advert) = peer.advert()
+                {
+                    let bytes = advert.account_hash();
+                    return Some(format!("{:02X}{:02X}", bytes[0], bytes[1]));
                 }
             }
             None
@@ -2628,10 +2621,7 @@ fn device(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     println!(
         "device listening on {} as {:?}, peer {did} at {address}",
-        socket
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_default(),
+        socket.local_addr().map_or_default(|a| a.to_string()),
         "mcl",
     );
     println!("public key {}…", hex_head(&point, 4));
@@ -2716,10 +2706,10 @@ fn device(args: &[String]) -> Result<(), String> {
                 };
                 heard_from_peer = true;
                 last_heard = Instant::now();
-                if let Ok(reply) = endpoint.flush(now) {
-                    if !reply.is_empty() {
-                        let _ = socket.send_to(&reply, from);
-                    }
+                if let Ok(reply) = endpoint.flush(now)
+                    && !reply.is_empty()
+                {
+                    let _ = socket.send_to(&reply, from);
                 }
                 // Announce unprompted once the peer speaks. Waiting for an offer means
                 // waiting for the phone to decide, and it only sometimes does.
@@ -2788,56 +2778,56 @@ fn device(args: &[String]) -> Result<(), String> {
                             hex_head(&message.bytes, 32)
                         );
                     }
-                    if kind == mc_proto::announce::KIND && !answered_offer {
-                        if let Ok(advert) = mc_proto::announce::Announcement::parse(&message.bytes)
-                        {
-                            let offers = advert.names();
-                            if let Some(peer_key) = advert.device_key() {
-                                println!("phone published a point: {}", hex_head(&peer_key, 16));
-                                match key.shared_secret(&peer_key) {
-                                    Ok(secret) => println!(
-                                        "ecdh shared secret {}… ({} bytes)",
-                                        hex_head(&secret, 8),
-                                        secret.len()
-                                    ),
-                                    Err(error) => println!("cannot agree a secret: {error}"),
-                                }
-                            } else {
-                                println!("phone's announcement carried no point");
+                    if kind == mc_proto::announce::KIND
+                        && !answered_offer
+                        && let Ok(advert) = mc_proto::announce::Announcement::parse(&message.bytes)
+                    {
+                        let offers = advert.names();
+                        if let Some(peer_key) = advert.device_key() {
+                            println!("phone published a point: {}", hex_head(&peer_key, 16));
+                            match key.shared_secret(&peer_key) {
+                                Ok(secret) => println!(
+                                    "ecdh shared secret {}… ({} bytes)",
+                                    hex_head(&secret, 8),
+                                    secret.len()
+                                ),
+                                Err(error) => println!("cannot agree a secret: {error}"),
                             }
-                            if !offers.is_empty() {
-                                println!("<- offer {offers:?}");
-                                // The app answers with several messages in order: a
-                                // short acknowledgement, its login status and finally
-                                // the key. Sending only the key left the phone with
-                                // nothing to act on.
-                                let replies = [
-                                    ("ack", mc_proto::announce::build_offer_ack(now_millis())),
-                                    (
-                                        "status",
-                                        mc_proto::announce::build_status_reply(now_millis(), false),
+                        } else {
+                            println!("phone's announcement carried no point");
+                        }
+                        if !offers.is_empty() {
+                            println!("<- offer {offers:?}");
+                            // The app answers with several messages in order: a
+                            // short acknowledgement, its login status and finally
+                            // the key. Sending only the key left the phone with
+                            // nothing to act on.
+                            let replies = [
+                                ("ack", mc_proto::announce::build_offer_ack(now_millis())),
+                                (
+                                    "status",
+                                    mc_proto::announce::build_status_reply(now_millis(), false),
+                                ),
+                                (
+                                    "key",
+                                    mc_proto::announce::build_key_reply(
+                                        &key.public_digest(),
+                                        &point,
+                                        now_millis(),
                                     ),
-                                    (
-                                        "key",
-                                        mc_proto::announce::build_key_reply(
-                                            &key.public_digest(),
-                                            &point,
-                                            now_millis(),
-                                        ),
-                                    ),
-                                ];
-                                for (label, reply) in replies {
-                                    match endpoint.send(&reply, now) {
-                                        Ok(datagram) => {
-                                            let _ = socket.send_to(&datagram, from);
-                                            println!("-> {label} ({} bytes)", reply.len());
-                                        }
-                                        Err(error) => println!("   cannot send {label}: {error}"),
+                                ),
+                            ];
+                            for (label, reply) in replies {
+                                match endpoint.send(&reply, now) {
+                                    Ok(datagram) => {
+                                        let _ = socket.send_to(&datagram, from);
+                                        println!("-> {label} ({} bytes)", reply.len());
                                     }
-                                    std::thread::sleep(Duration::from_millis(20));
+                                    Err(error) => println!("   cannot send {label}: {error}"),
                                 }
-                                answered_offer = true;
+                                std::thread::sleep(Duration::from_millis(20));
                             }
+                            answered_offer = true;
                         }
                     }
                 }
@@ -2849,10 +2839,10 @@ fn device(args: &[String]) -> Result<(), String> {
             Err(error) => return Err(error.to_string()),
         }
         // Drive retransmissions even when recv_from timed out.
-        if let Ok(datagram) = endpoint.flush(link_tick(started)) {
-            if !datagram.is_empty() {
-                let _ = socket.send_to(&datagram, address);
-            }
+        if let Ok(datagram) = endpoint.flush(link_tick(started))
+            && !datagram.is_empty()
+        {
+            let _ = socket.send_to(&datagram, address);
         }
         // A fresh greeting resets the peer's side. Wait for a period of silence.
         let idle = if heard_from_peer {

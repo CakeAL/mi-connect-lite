@@ -101,7 +101,7 @@ tools/
 
 ## 5. 代码规范与验证命令
 
-- **Rust 工具链**：Edition 2024，MSRV 1.85。
+- **Rust 工具链**：Edition 2024，使用最新 stable，不设 `rust-version` 下限。
 - **Workspace Lints**（见根目录 `Cargo.toml`）：
   - `missing_docs = "warn"`（所有 `pub` 项必须写文档注释）
   - `unsafe_code = "warn"`（默认避免新增 `unsafe`）
@@ -141,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File gate.ps1
 
 ### macOS App 构建与打包
 
-发布版在 Apple Silicon 上使用 macOS 27 与 Xcode 27 构建，在 Intel 上使用 macOS 26 与 Xcode 26 构建。应用可运行于 macOS 14.0 及以上，原生 Liquid Glass 界面需要 macOS 26 及以上。本地构建另需 Rust 1.85 或更新版本。
+发布版在 Apple Silicon 上使用 macOS 27 与 Xcode 27 构建，在 Intel 上使用 macOS 26 与 Xcode 26 构建。应用可运行于 macOS 14.0 及以上，原生 Liquid Glass 界面需要 macOS 26 及以上。本地构建另需最新稳定版 Rust。
 
 ```sh
 ./scripts/build-macos-app.sh

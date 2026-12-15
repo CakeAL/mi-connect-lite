@@ -22,7 +22,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 
 /// Where the passport endpoints live.
 pub const PASSPORT_ORIGIN: &str = "https://account.xiaomi.com";
@@ -221,10 +221,10 @@ pub fn encrypt_param(plaintext: &str, ssecurity: &str) -> Result<String, Passpor
     let cipher = match key.len() {
         16 => cbc::Encryptor::<aes::Aes128>::new_from_slices(&key, PARAM_IV)
             .map_err(|_| PassportError::BadSecretLength(key.len()))?
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext.as_bytes()),
+            .encrypt_padded_vec::<Pkcs7>(plaintext.as_bytes()),
         32 => cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, PARAM_IV)
             .map_err(|_| PassportError::BadSecretLength(key.len()))?
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext.as_bytes()),
+            .encrypt_padded_vec::<Pkcs7>(plaintext.as_bytes()),
         other => return Err(PassportError::BadSecretLength(other)),
     };
     Ok(BASE64.encode(cipher))
@@ -241,10 +241,10 @@ pub fn decrypt_param(ciphertext: &str, ssecurity: &str) -> Result<String, Passpo
     let plain = match key.len() {
         16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(&key, PARAM_IV)
             .map_err(|_| PassportError::BadSecretLength(key.len()))?
-            .decrypt_padded_vec_mut::<Pkcs7>(&data),
+            .decrypt_padded_vec::<Pkcs7>(&data),
         32 => cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, PARAM_IV)
             .map_err(|_| PassportError::BadSecretLength(key.len()))?
-            .decrypt_padded_vec_mut::<Pkcs7>(&data),
+            .decrypt_padded_vec::<Pkcs7>(&data),
         other => return Err(PassportError::BadSecretLength(other)),
     }
     .map_err(|_| PassportError::Decrypt)?;
@@ -802,11 +802,11 @@ pub fn parse_qr_login_result(body: &str) -> Result<QrLoginResult, PassportError>
 /// Generates a standalone Passport device id (`wb_<32 hex chars>`).
 #[must_use]
 pub fn generate_passport_device_id() -> String {
-    use rand_core::RngCore as _;
+    use rand::Rng as _;
     use std::fmt::Write as _;
 
     let mut bytes = [0_u8; 16];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let mut out = String::with_capacity(35);
     out.push_str("wb_");
     for b in bytes {

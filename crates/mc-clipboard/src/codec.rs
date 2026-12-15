@@ -305,7 +305,7 @@ impl BroadcastMessage {
         {
             return Ok(text.clone());
         }
-        Ok(items.into_iter().next().map(|(_, t)| t).unwrap_or_default())
+        Ok(items.into_iter().next().map_or_default(|(_, t)| t))
     }
 }
 
@@ -350,9 +350,8 @@ impl ClipPacket {
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let fields = pb::decode(bytes)?;
         let sequence = pb::varint(&fields, 1).unwrap_or(0);
-        let source_did = pb::bytes(&fields, 2)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
+        let source_did =
+            pb::bytes(&fields, 2).map_or_default(|b| String::from_utf8_lossy(b).into_owned());
         let base = pb::bytes(&fields, 3).unwrap_or_default().to_vec();
         let extend = pb::bytes(&fields, 4).unwrap_or_default().to_vec();
         let full_text = pb::bytes(&fields, 5)

@@ -60,7 +60,7 @@
 
 > 体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用，随窗口与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
 
-**Windows 11 托盘面板（GPUI 纯 Rust，开发中）**
+**Windows 11 托盘面板（Rust + GPUI）**
 
 | 互传 | 设置 |
 | --- | --- |
@@ -82,7 +82,7 @@
 
 ## 构建
 
-需要 macOS 14+ 与 Rust 1.85+。在 Apple Silicon 上发布构建使用 macOS 27 / Xcode 27，Intel 使用 macOS 26 / Xcode 26。
+需要 macOS 14+ 与最新稳定版 Rust。在 Apple Silicon 上发布构建使用 macOS 27 / Xcode 27，Intel 使用 macOS 26 / Xcode 26。
 
 ```sh
 ./scripts/build-macos-app.sh

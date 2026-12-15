@@ -21,7 +21,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hkdf::Hkdf;
 use mc_proto::announce::{AccountCredMessage, EC_POINT_LEN, EC_UNCOMPRESSED, FileKeyMaterial};
-use rand_core::RngCore as _;
+use rand::Rng as _;
 use sha2::{Digest as _, Sha256};
 
 use crate::cloud_cert::{IdentityCertBundle, pem_to_der};
@@ -52,7 +52,7 @@ const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 
 #[must_use]
 pub fn build_uid_feature(user_id: &str) -> Vec<u8> {
     let mut random = [0_u8; 8];
-    rand_core::OsRng.fill_bytes(&mut random);
+    rand::rng().fill_bytes(&mut random);
     build_uid_feature_with_random(user_id, &random)
 }
 
@@ -80,7 +80,7 @@ pub fn build_same_account_trusted_group_info(
         .cert3_der()
         .map_err(|error| AccountPairError::Malformed(error.to_string()))?;
     let mut random = [0_u8; 32];
-    rand_core::OsRng.fill_bytes(&mut random);
+    rand::rng().fill_bytes(&mut random);
     let signature = cert3_key
         .sign_ecdsa_sha256_der(&random)
         .map_err(|error| AccountPairError::Key(error.to_string()))?;
@@ -149,7 +149,7 @@ impl AccountPairInitiator {
             .map_err(|error| AccountPairError::Key(error.to_string()))?;
         let local_eph = DeviceKey::generate();
         let mut client_random = [0_u8; 32];
-        rand_core::OsRng.fill_bytes(&mut client_random);
+        rand::rng().fill_bytes(&mut client_random);
         let km = FileKeyMaterial {
             random: client_random,
             point: local_eph.public_point(),
@@ -271,7 +271,7 @@ impl AccountPairResponder {
         let server_eph = DeviceKey::generate();
         let server_eph_pub = server_eph.public_point();
         let mut server_random = [0_u8; 32];
-        rand_core::OsRng.fill_bytes(&mut server_random);
+        rand::rng().fill_bytes(&mut server_random);
 
         let ecdh_secret = server_eph
             .shared_secret(&client_key.point)

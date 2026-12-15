@@ -990,7 +990,7 @@ pub fn decode_inbound(extend_bytes: &[u8]) -> Result<InboundNotifTrans, serde_js
                 .get("result")
                 .or_else(|| entity.data.get("app_list"))
                 .and_then(Value::as_array)
-                .map(|arr| {
+                .map_or_default(|arr| {
                     arr.iter()
                         .filter_map(|v| {
                             v.as_str().or_else(|| {
@@ -1008,8 +1008,7 @@ pub fn decode_inbound(extend_bytes: &[u8]) -> Result<InboundNotifTrans, serde_js
                         .filter(|pkg| !pkg.is_empty())
                         .map(str::to_owned)
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             Ok(InboundNotifTrans::QueryCallback { code, packages })
         }
         _ => Ok(InboundNotifTrans::Unknown {

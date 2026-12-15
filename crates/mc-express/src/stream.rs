@@ -85,10 +85,10 @@ impl<'a> Streamlet<'a> {
         let mut known = [None; 4];
         for field in body.ok_or(AssemblyError::Streamlet)?.fields() {
             let field = field?;
-            if let Some(slot) = known.get_mut(usize::from(field.tag)) {
-                if slot.replace(field).is_some() {
-                    return Err(AssemblyError::Streamlet);
-                }
+            if let Some(slot) = known.get_mut(usize::from(field.tag))
+                && slot.replace(field).is_some()
+            {
+                return Err(AssemblyError::Streamlet);
             }
         }
 
