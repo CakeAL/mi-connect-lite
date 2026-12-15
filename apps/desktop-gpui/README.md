@@ -94,6 +94,23 @@ C:\mcl-target\release\mcl-desktop-gpui.exe --screenshot pic
 通知同步已激活），再以 `PrintWindow(PW_RENDERFULLCONTENT)` 抓图，最后自行退出。跳过单实例检查、
 托盘与接收服务，可与常驻实例并存；README 的 Windows 截图即由此生成。
 
+### 投屏（妙享桌面，阶段 1）
+
+互传页每张设备卡片右侧有「投屏」：点开一个可缩放的独立窗口显示手机画面。
+
+- **链路**：复用 macOS 端同一套协议——`mc_daemon::native_mirror::MirrorController`（Lyra 控制通道 + WFD RTSP），
+  与接收器并存（投屏是出站客户端，临时端口）。同账号登录时用设备证书；未登录也可尝试，手机可能弹「允许投屏」
+- **解码**：Media Foundation 系统自带 H.264 软解（`CLSID_CMSH264DecoderMFT`）→ NV12 → 纯 Rust BT.709 转 BGRA
+  → 整数框滤波缩放到不超过窗口尺寸（1080×2400 在 420×880 窗口下输出 540×1200），全部在解码线程完成；
+  不引入任何第三方编解码库。HEVC 没有系统内置软解，遇到会提示安装「HEVC 视频扩展」
+- **渲染**：`canvas` + `window.paint_image`（gpui 0.2.2 在 Windows 唯一的视频路径），每帧新纹理、旧帧
+  `drop_image` 回收；33ms 定时器发现新帧才 `notify`
+- **输入**：鼠标按下/拖动/松开 → `Touch{Down/Move/Up}`，滚轮按行数累计成整次 → `Mouse{Wheel*}`；坐标用
+  `mc_mirror::input`（与 macOS 端同一规则）做 letterbox 映射，黑边上的点击不转发
+- **未做**：键盘、底部导航/置顶、音频、Touch ID 远程解锁（Windows 无生物识别桥）
+- 无头测试：Media Foundation 端到端（系统 H.264 编码器合成流 → 解码出帧）、NV12→BGRA、缩放因子、
+  视图状态覆盖层、点击/拖动/滚轮到手机坐标、黑边拒绝、窗口尺寸回传
+
 ### 无头布局测试（不弹窗）
 
 ```powershell

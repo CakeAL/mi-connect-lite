@@ -12,6 +12,7 @@
 mod app;
 mod autostart;
 mod login;
+mod mirror;
 mod screenshot;
 mod service;
 mod settings;
@@ -79,6 +80,7 @@ impl gpui::AssetSource for Icons {
             }
             "icons/history-regular.svg" => include_bytes!("../assets/icons/history-regular.svg"),
             "icons/warning-regular.svg" => include_bytes!("../assets/icons/warning-regular.svg"),
+            "icons/cast-regular.svg" => include_bytes!("../assets/icons/cast-regular.svg"),
             _ => return Ok(None),
         };
         Ok(Some(std::borrow::Cow::Borrowed(bytes)))
