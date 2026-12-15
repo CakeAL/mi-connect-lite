@@ -20,9 +20,9 @@ check_suppressions() {
   fi
 }
 
-check_suppressions '^[[:space:]]*#\[allow\(clippy::too_many_lines\)\]' 28 \
+check_suppressions 'clippy::too_many_lines' 34 \
   'clippy::too_many_lines suppressions'
-check_suppressions '^[[:space:]]*#\[allow\(clippy::struct_excessive_bools\)\]' 7 \
+check_suppressions 'clippy::struct_excessive_bools' 7 \
   'clippy::struct_excessive_bools suppressions'
 
 if ! cmp -s \

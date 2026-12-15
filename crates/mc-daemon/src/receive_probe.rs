@@ -2649,7 +2649,7 @@ impl Link {
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     fn advance_outbound_mesh(
         &mut self,
         socket: &UdpSocket,
@@ -2675,76 +2675,28 @@ impl Link {
         let stage = self.outbound_mesh.take().expect("checked Some above");
         match stage {
             OutboundMeshStage::OfferAck { tx, local_seq } if frame.category == 5 => {
-                let Some(bundle) = identity_bundle else {
-                    return Ok(true);
-                };
-                let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
-                let (initiator, client_km) = AccountPairInitiator::start(bundle)?;
-                let notify = announce::build_account_client_notify_with_seq(
-                    &client_km.random,
-                    &client_km.point,
-                    tx,
-                    local_seq,
-                    u64::from(peer_seq),
-                );
-                send(
+                self.advance_outbound_mesh_offer_ack(
                     socket,
-                    self.remote,
-                    self.endpoint.send_datagrams(&notify, now)?,
-                )?;
-                println!(
-                    "-> account pair client notify (uid_hash {})",
-                    bundle.uid_hash_hex
-                );
-                self.outbound_mesh = Some(OutboundMeshStage::ServerNotify {
+                    now,
+                    frame,
                     tx,
                     local_seq,
-                    peer_seq,
-                    initiator: Box::new(initiator),
-                });
+                    identity_bundle,
+                )?;
             }
             OutboundMeshStage::ServerNotify {
                 tx,
                 local_seq,
                 peer_seq,
-                mut initiator,
+                initiator,
             } => {
-                if let Some(AccountPairMessage::ServerNotify {
-                    key,
-                    encrypted_cred,
-                }) = &frame.account_pair
-                {
-                    let enc_client_cred = initiator.handle_server_notify(key, encrypted_cred)?;
-                    let finished = announce::build_account_client_finished_with_seq(
-                        &enc_client_cred,
-                        tx,
-                        local_seq,
-                        u64::from(peer_seq),
-                    );
-                    send(
-                        socket,
-                        self.remote,
-                        self.endpoint.send_datagrams(&finished, now)?,
-                    )?;
-                    println!("-> account pair client finished");
-                    self.outbound_mesh = Some(OutboundMeshStage::ServerFinished {
-                        tx,
-                        local_seq,
-                        peer_seq,
-                        initiator,
-                    });
-                } else if let Some(announce::FileAuthResponse::Status(code)) =
-                    frame.file_auth_response
-                {
-                    return Err(format!("peer rejected 00150323 account pair status {code}").into());
-                } else {
-                    self.outbound_mesh = Some(OutboundMeshStage::ServerNotify {
-                        tx,
-                        local_seq,
-                        peer_seq,
-                        initiator,
-                    });
-                }
+                self.advance_outbound_mesh_server_notify(
+                    socket,
+                    now,
+                    frame,
+                    (tx, local_seq, peer_seq),
+                    initiator,
+                )?;
             }
             OutboundMeshStage::ServerFinished {
                 tx,
@@ -2752,51 +2704,13 @@ impl Link {
                 peer_seq,
                 initiator,
             } => {
-                if let Some(AccountPairMessage::ServerFinished { session_proof, .. }) =
-                    &frame.account_pair
-                {
-                    let (record_key, peer_did) = initiator.finish(session_proof)?;
-                    // The certificate subject can carry a 43-character account identifier.
-                    // Keep the Hello short DID for discovery and window routing.
-                    println!(
-                        "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
-                    );
-                    let logi_req = ConnectionRequest {
-                        service: super::native_send::SERVICE_LYRA_MESH.to_owned(),
-                        private_data: Vec::new(),
-                    }
-                    .encode_with_confirm(false);
-                    let wrapped = announce::wrap_protected_with_seq(
-                        tx,
-                        &record_key.seal(&logi_req)?,
-                        local_seq,
-                        u64::from(peer_seq),
-                    );
-                    send(
-                        socket,
-                        self.remote,
-                        self.endpoint.send_datagrams(&wrapped, now)?,
-                    )?;
-                    self.outbound_mesh = Some(OutboundMeshStage::LogiResp {
-                        tx,
-                        local_seq,
-                        peer_seq,
-                        key: Box::new(record_key),
-                    });
-                } else if let Some(announce::FileAuthResponse::Status(code)) =
-                    frame.file_auth_response
-                {
-                    return Err(
-                        format!("peer rejected ClientFinished with alert status {code}").into(),
-                    );
-                } else {
-                    self.outbound_mesh = Some(OutboundMeshStage::ServerFinished {
-                        tx,
-                        local_seq,
-                        peer_seq,
-                        initiator,
-                    });
-                }
+                self.advance_outbound_mesh_server_finished(
+                    socket,
+                    now,
+                    frame,
+                    (tx, local_seq, peer_seq),
+                    initiator,
+                )?;
             }
             OutboundMeshStage::LogiResp {
                 tx,
@@ -2804,74 +2718,19 @@ impl Link {
                 peer_seq,
                 key,
             } => {
-                if let Some(body) = frame.protected_body.as_deref()
-                    && let Ok(plain) = key.open(body)
-                    && let Ok((status, _)) = logical::connection_response_status(&plain)
-                {
-                    if status != 0 {
-                        return Err(format!(
-                            "peer rejected 00150323 mesh connection (status {status})"
-                        )
-                        .into());
-                    }
-                    let ack = announce::wrap_protected_with_seq(
-                        tx,
-                        &key.seal(&logical::response_ack(0))?,
-                        local_seq,
-                        u64::from(peer_seq),
-                    );
-                    send(
-                        socket,
-                        self.remote,
-                        self.endpoint.send_datagrams(&ack, now)?,
-                    )?;
-                    if let Some(bundle) = identity_bundle {
-                        let sync = super::native_send::build_mesh_sync_frame_with_options(
-                            local_name,
-                            bundle,
-                            notif_state.enabled,
-                        );
-                        let mut body = vec![peer_seq, 1];
-                        body.extend_from_slice(&key.seal(&sync)?);
-                        let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-                        send(
-                            socket,
-                            self.remote,
-                            self.endpoint.send_datagrams(&packet, now)?,
-                        )?;
-                        println!(
-                            "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} (notification_sync={}, {} bytes plaintext)",
-                            notif_state.enabled,
-                            sync.len()
-                        );
-                    }
-                    self.mesh = Some(MeshChannel {
-                        app_query: None,
-                        subscription: Subscription::default(),
-                        notifications_denied: false,
-                        reactive_unsub_sent: HashSet::new(),
-                        peer_seq,
-                        mc_seq: 1,
-                        key,
-                        account_peer: DidShort::parse(&self.peer_did).ok(),
-                        synced: true,
-                    });
-                    if let Some(cb) = on_event {
-                        cb(crate::NativeEvent::MeshSynced {
-                            peer_did: self.peer_did.clone(),
-                        });
-                    }
-                    if notif_state.enabled {
-                        notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
-                    }
-                } else {
-                    self.outbound_mesh = Some(OutboundMeshStage::LogiResp {
-                        tx,
-                        local_seq,
-                        peer_seq,
-                        key,
-                    });
-                }
+                self.advance_outbound_mesh_logi_resp(
+                    socket,
+                    now,
+                    frame,
+                    tx,
+                    local_seq,
+                    peer_seq,
+                    key,
+                    local_name,
+                    identity_bundle,
+                    notif_state,
+                    on_event,
+                )?;
             }
             other => {
                 self.outbound_mesh = Some(other);
@@ -2879,6 +2738,228 @@ impl Link {
             }
         }
         Ok(true)
+    }
+
+    fn advance_outbound_mesh_offer_ack(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        frame: &Announcement,
+        tx: u64,
+        local_seq: u64,
+        identity_bundle: Option<&IdentityCertBundle>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(bundle) = identity_bundle else {
+            return Ok(());
+        };
+        let peer_seq = u8::try_from(frame.sequence).unwrap_or(1);
+        let (initiator, client_km) = AccountPairInitiator::start(bundle)?;
+        let notify = announce::build_account_client_notify_with_seq(
+            &client_km.random,
+            &client_km.point,
+            tx,
+            local_seq,
+            u64::from(peer_seq),
+        );
+        send(
+            socket,
+            self.remote,
+            self.endpoint.send_datagrams(&notify, now)?,
+        )?;
+        println!(
+            "-> account pair client notify (uid_hash {})",
+            bundle.uid_hash_hex
+        );
+        self.outbound_mesh = Some(OutboundMeshStage::ServerNotify {
+            tx,
+            local_seq,
+            peer_seq,
+            initiator: Box::new(initiator),
+        });
+        Ok(())
+    }
+
+    fn advance_outbound_mesh_server_notify(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        frame: &Announcement,
+        progress: (u64, u64, u8),
+        mut initiator: Box<AccountPairInitiator>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, local_seq, peer_seq) = progress;
+        if let Some(AccountPairMessage::ServerNotify {
+            key,
+            encrypted_cred,
+        }) = &frame.account_pair
+        {
+            let enc_client_cred = initiator.handle_server_notify(key, encrypted_cred)?;
+            let finished = announce::build_account_client_finished_with_seq(
+                &enc_client_cred,
+                tx,
+                local_seq,
+                u64::from(peer_seq),
+            );
+            send(
+                socket,
+                self.remote,
+                self.endpoint.send_datagrams(&finished, now)?,
+            )?;
+            println!("-> account pair client finished");
+            self.outbound_mesh = Some(OutboundMeshStage::ServerFinished {
+                tx,
+                local_seq,
+                peer_seq,
+                initiator,
+            });
+        } else if let Some(announce::FileAuthResponse::Status(code)) = frame.file_auth_response {
+            return Err(format!("peer rejected 00150323 account pair status {code}").into());
+        } else {
+            self.outbound_mesh = Some(OutboundMeshStage::ServerNotify {
+                tx,
+                local_seq,
+                peer_seq,
+                initiator,
+            });
+        }
+        Ok(())
+    }
+
+    fn advance_outbound_mesh_server_finished(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        frame: &Announcement,
+        progress: (u64, u64, u8),
+        initiator: Box<AccountPairInitiator>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, local_seq, peer_seq) = progress;
+        if let Some(AccountPairMessage::ServerFinished { session_proof, .. }) = &frame.account_pair
+        {
+            let (record_key, peer_did) = initiator.finish(session_proof)?;
+            // The certificate subject can carry a 43-character account identifier.
+            // Keep the Hello short DID for discovery and window routing.
+            println!(
+                "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
+            );
+            let logi_req = ConnectionRequest {
+                service: super::native_send::SERVICE_LYRA_MESH.to_owned(),
+                private_data: Vec::new(),
+            }
+            .encode_with_confirm(false);
+            let wrapped = announce::wrap_protected_with_seq(
+                tx,
+                &record_key.seal(&logi_req)?,
+                local_seq,
+                u64::from(peer_seq),
+            );
+            send(
+                socket,
+                self.remote,
+                self.endpoint.send_datagrams(&wrapped, now)?,
+            )?;
+            self.outbound_mesh = Some(OutboundMeshStage::LogiResp {
+                tx,
+                local_seq,
+                peer_seq,
+                key: Box::new(record_key),
+            });
+        } else if let Some(announce::FileAuthResponse::Status(code)) = frame.file_auth_response {
+            return Err(format!("peer rejected ClientFinished with alert status {code}").into());
+        } else {
+            self.outbound_mesh = Some(OutboundMeshStage::ServerFinished {
+                tx,
+                local_seq,
+                peer_seq,
+                initiator,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_outbound_mesh_logi_resp(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        frame: &Announcement,
+        tx: u64,
+        local_seq: u64,
+        peer_seq: u8,
+        key: Box<RecordKey>,
+        local_name: &str,
+        identity_bundle: Option<&IdentityCertBundle>,
+        notif_state: &mut NotificationRuntimeState,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(body) = frame.protected_body.as_deref()
+            && let Ok(plain) = key.open(body)
+            && let Ok((status, _)) = logical::connection_response_status(&plain)
+        {
+            if status != 0 {
+                return Err(
+                    format!("peer rejected 00150323 mesh connection (status {status})").into(),
+                );
+            }
+            let ack = announce::wrap_protected_with_seq(
+                tx,
+                &key.seal(&logical::response_ack(0))?,
+                local_seq,
+                u64::from(peer_seq),
+            );
+            send(
+                socket,
+                self.remote,
+                self.endpoint.send_datagrams(&ack, now)?,
+            )?;
+            if let Some(bundle) = identity_bundle {
+                let sync = super::native_send::build_mesh_sync_frame_with_options(
+                    local_name,
+                    bundle,
+                    notif_state.enabled,
+                );
+                let mut body = vec![peer_seq, 1];
+                body.extend_from_slice(&key.seal(&sync)?);
+                let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+                send(
+                    socket,
+                    self.remote,
+                    self.endpoint.send_datagrams(&packet, now)?,
+                )?;
+                println!(
+                    "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} (notification_sync={}, {} bytes plaintext)",
+                    notif_state.enabled,
+                    sync.len()
+                );
+            }
+            self.mesh = Some(MeshChannel {
+                app_query: None,
+                subscription: Subscription::default(),
+                notifications_denied: false,
+                reactive_unsub_sent: HashSet::new(),
+                peer_seq,
+                mc_seq: 1,
+                key,
+                account_peer: DidShort::parse(&self.peer_did).ok(),
+                synced: true,
+            });
+            if let Some(cb) = on_event {
+                cb(crate::NativeEvent::MeshSynced {
+                    peer_did: self.peer_did.clone(),
+                });
+            }
+            if notif_state.enabled {
+                notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
+            }
+        } else {
+            self.outbound_mesh = Some(OutboundMeshStage::LogiResp {
+                tx,
+                local_seq,
+                peer_seq,
+                key,
+            });
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
