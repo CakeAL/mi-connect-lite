@@ -15,6 +15,7 @@
 //! * [`pb`] — the protobuf subset the cloud device-messaging channel uses.
 //! * [`checksum`] — Adler-32, the checksum that channel appends to every packet.
 //! * [`kcp`] — the KCP segment format the link layer uses over UDP.
+//! * [`platform`] — the compile-time platform strings peers see on the wire.
 //! * [`trust`] — the trust levels carried in frames.
 //!
 //! ```
@@ -37,6 +38,7 @@ pub mod kcp;
 pub mod logical;
 pub mod message_center;
 pub mod pb;
+pub mod platform;
 pub mod trust;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.

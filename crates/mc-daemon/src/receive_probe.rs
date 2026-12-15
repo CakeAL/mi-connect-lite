@@ -419,6 +419,11 @@ pub fn run_with_stop_and_commands(
     commands: Option<&Receiver<ServiceCommand>>,
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) -> Result<LoopSummary, Box<dyn std::error::Error>> {
+    // Resolve the advertised name once so mDNS, Hello, file responses and the
+    // same-account mesh all report the same identity. Windows falls back to the
+    // real computer name when the caller left it blank; macOS keeps the input.
+    let effective_name = crate::platform::effective_device_name(options.name);
+    let options = with_effective_name(options, &effective_name);
     let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
     socket.set_read_timeout(Some(IDLE_POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
@@ -479,7 +484,7 @@ pub fn run_with_stop_and_commands(
         run_udp_loop_with_clipboard_and_events(
             &socket,
             Some(&mut responder),
-            options,
+            &options,
             Some(&mut bridge),
             stop,
             commands,
@@ -497,7 +502,7 @@ pub fn run_with_stop_and_commands(
         run_udp_loop_with_clipboard_and_events(
             &socket,
             Some(&mut responder),
-            options,
+            &options,
             bridge.as_mut(),
             stop,
             commands,
@@ -510,6 +515,25 @@ pub fn run_with_stop_and_commands(
         summary.greeted, summary.control, summary.saved_total
     );
     Ok(summary)
+}
+
+/// Clones the runtime options with the resolved device name substituted.
+fn with_effective_name<'a>(options: &'a ReceiveOptions<'_>, name: &'a str) -> ReceiveOptions<'a> {
+    ReceiveOptions {
+        name,
+        template: options.template,
+        identity: options.identity,
+        phone: options.phone,
+        port: options.port,
+        duration: options.duration,
+        offer_mode: options.offer_mode,
+        inbox_dir: options.inbox_dir.clone(),
+        auto_accept: options.auto_accept,
+        clipboard: options.clipboard,
+        external_clipboard: options.external_clipboard,
+        notification_sync: options.notification_sync,
+        identity_bundle: options.identity_bundle.clone(),
+    }
 }
 
 /// Summary counters returned by the native receiver loop.
@@ -4909,7 +4933,7 @@ mod tests {
             let options = ReceiveOptions {
                 template: None,
                 identity: mac_did,
-                name: "MacBook",
+                name: "Test Computer",
                 phone: None,
                 port: 0,
                 duration: Some(Duration::from_secs(12)),

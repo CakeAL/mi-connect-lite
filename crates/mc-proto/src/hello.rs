@@ -61,15 +61,7 @@ pub type RawField = pb::Field;
 /// was first captured from.
 #[must_use]
 pub const fn platform_hardware() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Mac"
-    } else if cfg!(windows) {
-        "Windows"
-    } else if cfg!(target_os = "linux") {
-        "Linux"
-    } else {
-        "Unknown"
-    }
+    crate::platform::hardware_family()
 }
 
 /// SDK version reported in device field 11.
@@ -78,15 +70,7 @@ pub const fn platform_hardware() -> &'static str {
 /// platform rather than the empty string the capture left behind.
 #[must_use]
 pub const fn platform_sdk_version() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        "unknown"
-    }
+    crate::platform::sdk_version()
 }
 
 /// The device block.
@@ -418,7 +402,7 @@ mod tests {
                 name: "Mi Phone Laptop".to_owned(),
                 app_version: "27.3.0".to_owned(),
                 sdk_version: "6.0.452.10.6081320".to_owned(),
-                hardware: "MacBookPro18,1".to_owned(),
+                hardware: "TestHardware".to_owned(),
                 extras: Vec::new(),
             },
             advert: vec![0xAB; 44],

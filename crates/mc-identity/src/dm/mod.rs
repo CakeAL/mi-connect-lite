@@ -61,6 +61,24 @@ pub const METHOD: &str = "XIAOMI-PASS";
 /// Heartbeat interval in milliseconds.
 pub const PING_INTERVAL_MS: u64 = 180_000;
 
+/// Device model and OS strings to report in [`BindPayload`] on this platform.
+///
+/// macOS keeps the historical `mcl` probe model so existing CLI bind behaviour is
+/// unchanged; Windows reports a plain PC model and `Windows` so the relay and
+/// the account's device list never label a Windows host as a Mac. Linux keeps
+/// the historical probe model with its own OS name.
+#[must_use]
+pub const fn bind_identity() -> (&'static str, &'static str) {
+    if cfg!(windows) {
+        (
+            mc_proto::platform::model_name(),
+            mc_proto::platform::os_name(),
+        )
+    } else {
+        ("mcl", mc_proto::platform::os_name())
+    }
+}
+
 /// Commands carried in `CRequest::cmd` and `CResponse::cmd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -541,10 +559,11 @@ mod tests {
 
     #[test]
     fn bind_payload_uses_the_documented_field_numbers() {
+        let (model, os) = bind_identity();
         let payload = BindPayload {
             version: CLIENT_VERSION,
-            model: "MacBookPro18,3".to_owned(),
-            os: "macOS".to_owned(),
+            model: model.to_owned(),
+            os: os.to_owned(),
             udid: "0F1E2D3C".to_owned(),
             sdk: SDK_VERSION,
             connection_point: None,
@@ -560,8 +579,8 @@ mod tests {
         };
         let fields = pb::decode(&payload.encode()).expect("decode");
         assert_eq!(pb::varint(&fields, 1), Some(CLIENT_VERSION));
-        assert_eq!(pb::text(&fields, 2).as_deref(), Some("MacBookPro18,3"));
-        assert_eq!(pb::text(&fields, 3).as_deref(), Some("macOS"));
+        assert_eq!(pb::text(&fields, 2).as_deref(), Some(model));
+        assert_eq!(pb::text(&fields, 3).as_deref(), Some(os));
         assert_eq!(pb::text(&fields, 4).as_deref(), Some("0F1E2D3C"));
         assert_eq!(pb::varint(&fields, 5), Some(SDK_VERSION));
         assert_eq!(pb::text(&fields, 7).as_deref(), Some(DOMAIN));
@@ -573,6 +592,20 @@ mod tests {
         // Optional fields left as None must be absent, not empty.
         assert_eq!(pb::text(&fields, 6), None);
         assert_eq!(pb::varint(&fields, 10), None);
+    }
+
+    #[test]
+    fn bind_identity_matches_the_build_target() {
+        let (model, os) = bind_identity();
+        if cfg!(windows) {
+            assert_eq!(model, "Windows PC");
+            assert_eq!(os, "Windows");
+            assert!(!model.contains("MacBook"));
+            assert!(!os.contains("macOS"));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(model, "mcl");
+            assert_eq!(os, "macOS");
+        }
     }
 
     #[test]
