@@ -67,7 +67,7 @@ pub fn autostart_command(binary: &Path, inbox: &Path) -> String {
     )
 }
 
-/// Renders the LaunchAgent plist (macOS).
+/// Renders the `LaunchAgent` plist (macOS).
 ///
 /// `binary` is the executable to run, `config` is passed through so a moved or
 /// edited configuration is picked up on the next start.
