@@ -1,4 +1,4 @@
-# MiConnect Lite gate: main workspace + GPUI shell.
+﻿# MiConnect Lite gate: main workspace + GPUI shell.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File gate.ps1
 #
@@ -34,9 +34,9 @@ Set-Location $shell
 
 Step "shell: cargo fmt --all --check" { cargo fmt --all --check }
 Step "shell: cargo clippy -D warnings" {
-    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo clippy --locked --workspace --all-targets --features headless-tests -- -D warnings
 }
-Step "shell: cargo test" { cargo test --locked }
+Step "shell: cargo test (headless)" { cargo test --locked --features headless-tests }
 
 Set-Location $PSScriptRoot
 if ($fail -gt 0) {

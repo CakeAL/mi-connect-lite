@@ -1,4 +1,4 @@
-# MiConnect Lite GPUI shell build script (Windows).
+﻿# MiConnect Lite GPUI shell build script (Windows).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File build.ps1           # debug build
@@ -19,9 +19,23 @@ param(
 $ErrorActionPreference = "Stop"
 
 # --- MSVC 环境初始化（INCLUDE/LIB/PATH）---
-$vsRoot = "C:\Program Files\Microsoft Visual Studio\18\Enterprise"
-$vcvars = Join-Path $vsRoot "VC\Auxiliary\Build\vcvars64.bat"
-if (-not (Test-Path $vcvars)) { throw "vcvars not found: $vcvars" }
+# Prefer vswhere so both local Visual Studio installs and GitHub's windows
+# runners work; keep the 18 Enterprise path as a fallback.
+$vcvars = $null
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vswhere) {
+    $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+    if ($vsRoot) {
+        $candidate = Join-Path $vsRoot.Trim() "VC\Auxiliary\Build\vcvars64.bat"
+        if (Test-Path $candidate) { $vcvars = $candidate }
+    }
+}
+if (-not $vcvars) {
+    $candidate = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+    if (Test-Path $candidate) { $vcvars = $candidate }
+}
+if (-not $vcvars) { throw "vcvars64.bat not found; install the Visual Studio C++ x64 build tools" }
+Write-Host ("Using " + $vcvars)
 $marker = [System.IO.Path]::GetTempFileName()
 $q = [char]34
 $cmdline = $q + $vcvars + $q + " && set > " + $q + $marker + $q
@@ -68,7 +82,7 @@ Get-Process mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 $profileArg = if ($Release) { "--release" } else { "" }
 if ($Test) {
-    cmd /c "cargo test --locked $profileArg 2>&1" | Select-Object -Last 20
+    cmd /c "cargo test --locked --features headless-tests $profileArg 2>&1" | Select-Object -Last 20
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 cmd /c "cargo build --locked $profileArg 2>&1" | Select-Object -Last 8
