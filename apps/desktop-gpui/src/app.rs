@@ -24,6 +24,17 @@ const REPO_URL: &str = "https://github.com/CakeAL/mi-connect-lite";
 
 /// How often the view folds worker and tray events.
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Top edge of the status bar, i.e. the bottom edge of the page.
+const STATUS_TOP: f32 = ui::PANEL_H - ui::STATUS_BAR_H;
+/// The log tooltip's inset from the panel's left and right edges.
+const LOG_MARGIN: f32 = 12.0;
+/// Gap between the log tooltip and the status bar.
+const LOG_GAP: f32 = 8.0;
+/// Maximum height of the log tooltip.
+const LOG_MAX_H: f32 = 220.0;
+/// How many recent log entries the tooltip shows.
+const LOG_ROWS: usize = 8;
 /// The Win11 flyout motion: fade in while rising 12px from the tray.
 const OPEN_ANIMATION: Duration = Duration::from_millis(200);
 const OPEN_SLIDE: f32 = 12.0;
@@ -336,6 +347,8 @@ pub struct RootView {
     /// One scroll handle per page, kept so the overlay scrollbar can read the
     /// offset and total range back and drive them on drag or track press.
     scroll_handles: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::ScrollHandle>>,
+    /// Bumped whenever the log tooltip opens, so its flyout motion replays.
+    log_epoch: u32,
     /// An in-flight scrollbar thumb drag: which page, where the pointer went
     /// down and the offset at that moment.
     scroll_drag: Option<ScrollDrag>,
@@ -412,6 +425,7 @@ impl RootView {
             revealed: false,
             closing: false,
             close_epoch: 0,
+            log_epoch: 0,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll_drag: None,
             scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -1239,7 +1253,7 @@ impl RootView {
         let drag_move = cx.listener(
             |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
                 let over = event.bounds.contains(&event.event.position);
-                let flag = this.hover_flag_by("send-box");
+                let flag = this.hover_flag_by("send-box-drag");
                 if flag.get() != over {
                     flag.set(over);
                     cx.notify();
@@ -1247,7 +1261,18 @@ impl RootView {
             },
         );
         let send_drag_over = ui::hover_flag();
-        send_drag_over.set(self.hover_flag_by("send-box").get() && cx.has_active_drag());
+        send_drag_over.set(self.hover_flag_by("send-box-drag").get() && cx.has_active_drag());
+        // Hover feedback: the dashed frame fades to accent while the pointer is
+        // over the box. gpui suppresses hover during a drag, which is why the
+        // drag state is tracked separately above.
+        let send_hover = self.hover_flag_by("send-box-hover");
+        let send_hover_listener = cx.listener(|this, hovered: &bool, _window, cx| {
+            let flag = this.hover_flag_by("send-box-hover");
+            if flag.get() != *hovered {
+                flag.set(*hovered);
+                cx.notify();
+            }
+        });
 
         self.scroll_page(
             "share-scroll",
@@ -1273,16 +1298,18 @@ impl RootView {
                 ui::send_box(
                     &picked,
                     busy,
+                    &send_hover,
                     &send_drag_over,
                     p,
                     ui::SendBoxHandlers {
                         pick: Box::new(pick_files),
+                        hover: Box::new(send_hover_listener),
                         drag_move: Box::new(drag_move),
                         // The platform registers an OLE IDropTarget on the
                         // window and hands the CF_HDROP file list here.
                         drop: Box::new(cx.listener(
                             |this, paths: &gpui::ExternalPaths, _window, cx| {
-                                this.hover_flag_by("send-box").set(false);
+                                this.hover_flag_by("send-box-drag").set(false);
                                 this.handle_drop(paths.paths(), cx);
                             },
                         )),
@@ -2175,31 +2202,69 @@ impl RootView {
         )
     }
 
-    /// The collapsible log drawer above the status bar.
-    fn render_log_drawer(&self, p: &ui::Palette) -> gpui::AnyElement {
+    /// The log as a Win11 flyout: a centred floating card above the status
+    /// bar, a little narrower than the panel, with a two-layer shadow. It
+    /// floats over the page instead of shrinking it; clicking outside
+    /// dismisses it (light dismiss, except over the status bar, whose 日志
+    /// item is the toggle) while clicks inside the card do nothing.
+    fn render_log_tooltip(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let rows: Vec<_> = self
             .log
             .iter()
             .rev()
-            .take(12)
+            .take(LOG_ROWS)
             .map(|entry| ui::log_row(entry.level, &entry.message, p))
             .collect();
+        // Win11 flyout elevation: a soft ambient shadow under a tight key
+        // shadow; deepens in dark theme where the surface needs the lift.
+        let dark = matches!(
+            self.appearance,
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let (ambient, key) = if dark { (0.48, 0.30) } else { (0.14, 0.10) };
+        let shadow = |alpha: f32, blur: f32, y: f32| gpui::BoxShadow {
+            color: gpui::hsla(0., 0., 0., alpha),
+            offset: gpui::point(px(0.), px(y)),
+            blur_radius: px(blur),
+            spread_radius: px(0.),
+        };
         div()
-            .debug_selector(|| "log-drawer".into())
-            .max_h(px(190.))
-            .flex_shrink_0()
+            .id("log-tooltip")
+            .debug_selector(|| "log-tooltip".into())
+            .absolute()
+            .left(px(LOG_MARGIN))
+            .bottom(px(ui::STATUS_BAR_H + LOG_GAP))
+            .w(px(ui::PANEL_W - 2.0 * LOG_MARGIN))
+            .max_h(px(LOG_MAX_H))
+            .rounded(px(8.))
+            .bg(argb(p.bg_tertiary))
+            .border_1()
+            .border_color(argb(p.card_stroke))
+            .shadow(vec![shadow(ambient, 16., 8.), shadow(key, 2., 0.)])
+            .overflow_hidden()
             .px(px(12.))
             .py(px(8.))
-            .border_t_1()
-            .border_color(argb(p.divider))
             .flex()
             .flex_col()
             .gap(px(4.))
+            .on_mouse_down_out(
+                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                    // The status bar is the toggle: closing here first would make
+                    // the click on 日志 re-open the card.
+                    if this.log_open && f32::from(event.position.y) < STATUS_TOP {
+                        this.log_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .children(rows)
             .with_animation(
-                ("log-drawer", self.reveal_epoch),
+                ("log-tooltip", self.log_epoch),
                 Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta),
+                |el, delta| {
+                    el.opacity(delta)
+                        .bottom(px(ui::STATUS_BAR_H + LOG_GAP + 6. * (1. - delta)))
+                },
             )
             .into_any_element()
     }
@@ -2245,6 +2310,7 @@ impl Render for RootView {
         });
         let toggle_log = cx.listener(|this, _, _window, cx| {
             this.log_open = !this.log_open;
+            this.log_epoch = this.log_epoch.wrapping_add(1);
             cx.notify();
         });
         let quit = cx.listener(|this, _, _window, cx| {
@@ -2294,8 +2360,18 @@ impl Render for RootView {
                 ))
         });
 
+        // The log tooltip floats over the panel as a Win11 flyout: an absolute
+        // card above the status bar, so the page keeps its height instead of
+        // being pushed up by a drawer.
+        let log_overlay: Vec<gpui::AnyElement> = if self.log_open {
+            vec![self.render_log_tooltip(p, cx)]
+        } else {
+            Vec::new()
+        };
+
         let reveal = self.reveal_state();
         let root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2319,18 +2395,14 @@ impl Render for RootView {
             )))
             .children(banner)
             .child(content)
-            .children(if self.log_open {
-                vec![self.render_log_drawer(p)]
-            } else {
-                Vec::new()
-            })
             .child(ui::status_bar(
                 env!("CARGO_PKG_VERSION"),
                 self.log_open,
                 p,
                 toggle_log,
                 quit,
-            ));
+            ))
+            .children(log_overlay);
         Self::animate_reveal(root, reveal)
     }
 }
@@ -2561,7 +2633,6 @@ mod headless {
     /// Plus the 48px tab strip.
     const TABS_BOTTOM: f32 = HEADER_BOTTOM + ui::NAV_PANE_H;
     /// The 36px status bar sits at the bottom of the panel.
-    const STATUS_TOP: f32 = ui::PANEL_H - 36.0;
     const CONTENT_W: f32 = ui::PANEL_W - 2.0 * ui::PAGE_PAD;
 
     /// Everything that must hold on every page in every state.
@@ -2732,7 +2803,8 @@ mod headless {
     fn hover_tints_align_with_their_surfaces() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         let send = panel.bounds("send-box");
-        assert_same_box(panel.bounds("fade-send-box"), send, "send box");
+        assert_same_box(panel.bounds("fade-send-box-hover"), send, "send box hover");
+        assert_same_box(panel.bounds("fade-send-box-drag"), send, "send box drag");
         panel.with(|view, _| {
             view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
             view.picked = vec![std::path::PathBuf::from("C:/tmp/a.jpg")];
@@ -2741,26 +2813,64 @@ mod headless {
         assert_same_box(panel.bounds("fade-peer-28DD5FF0"), card, "device card");
     }
 
+    /// The log opens as a Win11 flyout, not a drawer: a centred card above the
+    /// status bar, a little narrower than the panel, floating over the page
+    /// (which keeps its full height), dismissed by a click outside it — except
+    /// on the status bar, whose 日志 item is the toggle.
     #[test]
-    fn log_drawer_opens_between_page_and_status_bar() {
+    fn log_tooltip_floats_centered_above_the_status_bar() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
-        // Closed at rest: the page reaches the status bar.
+        // Closed at rest: the page reaches the status bar, no card.
         assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert!(panel.find("log-tooltip").is_none());
+
         panel.click("status-log");
         assert!(
             panel.read(|view| view.log_open),
-            "clicking 日志 opens the drawer"
+            "clicking 日志 opens the card"
         );
-        let drawer = panel.bounds("log-drawer");
+        settle(&mut panel);
+        let tip = panel.bounds("log-tooltip");
         assert!(
-            close(bottom(drawer), STATUS_TOP) && height(drawer) > 20.0,
-            "{drawer:?}"
+            close(width(tip), ui::PANEL_W - 2.0 * LOG_MARGIN)
+                && close(left(tip), LOG_MARGIN)
+                && close(right(tip), ui::PANEL_W - LOG_MARGIN),
+            "the card is centred and a little narrower than the panel: {tip:?}"
         );
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, top(drawer));
+        assert!(
+            close(bottom(tip), STATUS_TOP - LOG_GAP)
+                && height(tip) > 20.0
+                && height(tip) <= LOG_MAX_H,
+            "the card floats LOG_GAP above the status bar: {tip:?}"
+        );
+        // It floats over the page: nothing gets pushed up.
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_fixed_frame(&mut panel);
+        // Clicking inside the card leaves it open.
+        panel.click("log-tooltip");
+        assert!(panel.read(|view| view.log_open));
+        // Clicking the page outside it dismisses the card (light dismiss) and
+        // the page keeps its geometry.
+        let page = panel.bounds(page_selector(Tab::Share));
+        panel
+            .cx
+            .simulate_mouse_move(page.center(), None, Modifiers::none());
+        panel.cx.simulate_click(page.center(), Modifiers::none());
+        panel.draw();
+        assert!(
+            !panel.read(|view| view.log_open),
+            "a click outside the card dismisses it"
+        );
+        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+
+        // The status bar item toggles: open, then closed (the click on it is
+        // not treated as an outside click that would reopen the card).
+        panel.click("status-log");
+        assert!(panel.read(|view| view.log_open));
         let item = panel.bounds("status-log");
         assert!(close(height(item), 28.0), "{item:?}");
         panel.click("status-log");
-        assert!(panel.read(|view| !view.log_open));
+        assert!(!panel.read(|view| view.log_open));
         assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
     }
 
@@ -2800,15 +2910,32 @@ mod headless {
             "the header must not carry a second pick button"
         );
         let send = panel.bounds("send-box");
+        // Hovering the box drives the fade to the accent dashed frame.
         panel
             .cx
             .simulate_mouse_move(send.center(), None, Modifiers::none());
         panel.draw();
         assert!(
-            !panel.read(|view| view.hover_flag_by("send-box").get()),
+            panel.read(|view| view.hover_flag_by("send-box-hover").get()),
+            "hovering the box lights the accent dashed frame"
+        );
+        assert!(
+            !panel.read(|view| view.hover_flag_by("send-box-drag").get()),
             "a plain pointer pass is not a drag-over"
         );
         assert!(!panel.cx.read(|app| app.has_active_drag()));
+        let away = panel.bounds("status-bar").center();
+        panel.cx.simulate_mouse_move(away, None, Modifiers::none());
+        panel.draw();
+        assert!(
+            !panel.read(|view| view.hover_flag_by("send-box-hover").get()),
+            "leaving the box fades the accent back out"
+        );
+        panel
+            .cx
+            .simulate_mouse_move(send.center(), None, Modifiers::none());
+        panel.draw();
+        assert!(panel.read(|view| view.hover_flag_by("send-box-hover").get()));
 
         // What the platform sends for an Explorer drag: enter, then positions.
         panel.cx.simulate_event(gpui::FileDropEvent::Entered {
@@ -2820,7 +2947,7 @@ mod headless {
         });
         panel.draw();
         assert!(
-            panel.read(|view| view.hover_flag_by("send-box").get()),
+            panel.read(|view| view.hover_flag_by("send-box-drag").get()),
             "the drag is over the box"
         );
         // Moving the drag off the box clears it again.
@@ -2829,12 +2956,12 @@ mod headless {
             position: elsewhere,
         });
         panel.draw();
-        assert!(!panel.read(|view| view.hover_flag_by("send-box").get()));
+        assert!(!panel.read(|view| view.hover_flag_by("send-box-drag").get()));
         panel.cx.simulate_event(gpui::FileDropEvent::Pending {
             position: send.center(),
         });
         panel.draw();
-        assert!(panel.read(|view| view.hover_flag_by("send-box").get()));
+        assert!(panel.read(|view| view.hover_flag_by("send-box-drag").get()));
 
         panel.cx.simulate_event(gpui::FileDropEvent::Submit {
             position: send.center(),
@@ -2844,7 +2971,7 @@ mod headless {
             !panel.cx.read(|app| app.has_active_drag()),
             "the drop ends the drag"
         );
-        assert!(!panel.read(|view| view.hover_flag_by("send-box").get()));
+        assert!(!panel.read(|view| view.hover_flag_by("send-box-drag").get()));
         // The drop reached the handler (the test double carries no paths, so
         // it is reported as "nothing droppable").
         let last = panel.read(|view| view.log.last().map(|entry| entry.message.clone()));
@@ -2951,6 +3078,14 @@ mod headless {
         panel.draw();
         assert!(panel.read(|view| !view.revealed && !view.closing));
         assert_fixed_frame(&mut panel);
+    }
+
+    /// Lets a real-time animation (switch knob, log flyout) finish: draw so
+    /// the animation starts, wait past its duration, draw again.
+    fn settle(panel: &mut Panel) {
+        panel.draw();
+        std::thread::sleep(Duration::from_millis(220));
+        panel.draw();
     }
 
     /// Advances the test clock in one step and lets the poller and any
@@ -3166,13 +3301,6 @@ mod headless {
                 && close(right(knob), right(track) - 3.0),
             "on knob {knob:?} in track {track:?}"
         );
-
-        // The knob storyboards take 167ms of real time; draw, wait, draw.
-        fn settle(panel: &mut Panel) {
-            panel.draw();
-            std::thread::sleep(Duration::from_millis(220));
-            panel.draw();
-        }
 
         // Hover: 14x14, still 3px in from the right edge.
         panel

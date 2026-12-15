@@ -104,6 +104,14 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **构建**：`apps/desktop-gpui/build.ps1`（MSVC 环境初始化、产物固定到 ASCII 路径
   `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编、构建前自动停旧实例）
 - **门禁**：仓库根 `gate.ps1` 一键跑主工作区 + 壳的 fmt/clippy/test
+- **本机身份**：Windows 构建上报给手机的身份按平台取值——Hello hardware `Windows`、sdk
+  `windows`；同账号可信设备信息（手机「同账号设备/互传」列表的数据源）型号 `Windows PC`、
+  系统 `Windows`、名称 = 壳里的「本机广播名称」（空则 `COMPUTERNAME` → `MiConnectLite`）；
+  CLI `--name` / FFI 缺省名同样不再用 `MacBook (mcl)`。macOS 的协议取值保持不变。
+  见 `mc_proto::platform` 与 `mc_daemon::platform`
+- **日志浮层**：日志不再是一条挤占页面的抽屉，而是状态栏上方居中的 Win11 flyout 卡片（宽
+  面板 − 24px、8px 圆角、细微描边、环境 + 键两层阴影、160ms 淡入上浮）；页面高度不变，
+  点卡片外任意处关闭（点状态栏「日志」仍是开关，不重复触发）
 - **滚动条**：自绘 Win11 覆盖式滚动条（gpui 0.2.2 没有内置滚动条）——右侧 12px 栏、静止
   8px 圆角滑块（距边 2px、最小 30px、圆角 3px，填充 `ControlStrongFillColorDefault`）、
   悬停 400ms 后 167ms 增到 12px 贴边、离开 500ms 缩回、无操作 2s 淡出（Win11 自动隐藏）；
