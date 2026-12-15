@@ -1187,7 +1187,6 @@ pub fn fade_layer(
     radius: f32,
 ) -> gpui::AnyElement {
     let state = flag.state();
-    let visible = u8::from(state != HoverState::Rest);
     // Element ids must be stable across frames for the animation to be
     // tracked; hash the key so callers can pass borrowed strings.
     let id = stable_hash(key);
@@ -1208,19 +1207,35 @@ pub fn fade_layer(
         HoverState::Rest => layer.opacity(0.0).into_any_element(),
         HoverState::Shown => layer
             .with_animation(
-                ("fade", id ^ usize::from(visible)),
+                fade_animation_id(key, HoverState::Shown),
                 Animation::new(duration).with_easing(ease_out_quint()),
                 |el, delta| el.opacity(delta),
             )
             .into_any_element(),
         HoverState::Leaving => layer
             .with_animation(
-                ("fade", id ^ usize::from(visible)),
+                fade_animation_id(key, HoverState::Leaving),
                 Animation::new(duration).with_easing(ease_out_quint()),
                 |el, delta| el.opacity(1.0 - delta),
             )
             .into_any_element(),
     }
+}
+
+/// Animation id for a [`fade_layer`] in `Shown` or `Leaving`.
+///
+/// The direction has to live in the id: with one id for both states a
+/// re-hover or a leave kept the finished animation state (delta = 1) and the
+/// tint snapped instead of fading. Each state's id also drops out of the
+/// element tree while the *other* state is on screen, so returning to it
+/// later restarts from delta 0; `Rest` renders no animation element at all.
+fn fade_animation_id(key: &str, state: HoverState) -> (&'static str, usize) {
+    let code = match state {
+        HoverState::Rest => 0,
+        HoverState::Shown => 1,
+        HoverState::Leaving => 2,
+    };
+    ("fade", stable_hash(key).wrapping_mul(3) + code)
 }
 
 /// [`fade_layer`] with a fill only — a hover tint.
@@ -1849,17 +1864,28 @@ pub fn send_box(
         .min_h(px(84.))
         .rounded(px(BTN_RADIUS))
         .bg(argb(p.control_alt))
-        .border_1()
-        .border_dashed()
-        .border_color(argb(p.control_strong_stroke))
         .cursor_pointer()
         .on_hover(on_hover)
         .on_click(pick)
         .on_drag_move(drag_move)
         .on_drop(drop)
-        // The fade layers are absolutely placed: the shell has no padding and
-        // the content below carries it. Hover first, drag on top: both draw
-        // the accent dashed outline, the drag adds a stronger tint.
+        // No border and no padding on the shell: absolutely placed children
+        // are positioned from the shell's content-box origin, so either would
+        // shrink and shift every overlay below by that amount. The resting
+        // dashed outline is therefore its own full-size layer, and the two
+        // fade layers stack on top of it, aligned to the pixel. Hover first,
+        // drag on top: both draw the accent dashed outline, the drag adds a
+        // stronger tint.
+        .child(
+            div()
+                .debug_selector(|| "send-box-outline".into())
+                .absolute()
+                .size_full()
+                .rounded(px(BTN_RADIUS))
+                .border_1()
+                .border_dashed()
+                .border_color(argb(p.control_strong_stroke)),
+        )
         .child(fade_layer(
             "send-box-hover",
             hover,
@@ -2301,6 +2327,19 @@ pub fn icon(glyph: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyEleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fade layer must play a fresh animation on every transition: the
+    /// animation direction is part of the id, so showing and leaving cannot
+    /// share one (which kept the finished state and snapped the tint).
+    #[test]
+    fn fade_animation_ids_differ_per_state() {
+        let shown = fade_animation_id("send-box-hover", HoverState::Shown);
+        let leaving = fade_animation_id("send-box-hover", HoverState::Leaving);
+        let other = fade_animation_id("send-box-drag", HoverState::Shown);
+        assert_ne!(shown, leaving, "showing and leaving must use different ids");
+        assert_ne!(shown, other, "different layers must not share an id");
+        assert_ne!(leaving, other);
+    }
 
     /// The WinUI `ToggleSwitch` knob storyboards: 12x12 at rest, 14x14 on
     /// hover, 17x14 while pressed, always 3px in from its active edge inside
