@@ -17,6 +17,7 @@ use serde::Serialize;
 
 pub mod config;
 pub mod control;
+mod mesh_initiator;
 pub mod native_camera;
 pub mod native_mirror;
 pub mod native_send;

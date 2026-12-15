@@ -20,9 +20,9 @@ check_suppressions() {
   fi
 }
 
-check_suppressions 'clippy::too_many_lines' 34 \
+check_suppressions 'clippy::too_many_lines' 32 \
   'clippy::too_many_lines suppressions'
-check_suppressions 'clippy::too_many_arguments' 12 \
+check_suppressions 'clippy::too_many_arguments' 11 \
   'clippy::too_many_arguments suppressions'
 check_suppressions 'clippy::struct_excessive_bools' 7 \
   'clippy::struct_excessive_bools suppressions'

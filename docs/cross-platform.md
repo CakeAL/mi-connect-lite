@@ -55,7 +55,7 @@ Windows 迁移时可按 `device_type=21`（`isOtherPc()`）上报：手机端会
 
 每次迁移同时删除平台端对应算法，保留 Rust 单元测试和平台接口回归测试。跨平台规则变更时同步更新本表。
 
-2026-12-16：删除未被生产代码引用的 `mc-channel` 占位 crate。实际服务通道协商走 `mc-daemon` 的 `ChannelSocket` 实测路径；等该路径稳定后从真实调用提取共用状态机，不再保留与实现脱节的空模型。
+2026-12-16：删除未被生产代码引用的 `mc-channel` 占位 crate。实际服务通道协商走 `mc-daemon` 的 `ChannelSocket` 实测路径；等该路径稳定后从真实调用提取共用状态机，不再保留与实现脱节的空模型。同账号 `AccountPair` 发起方状态机已从阻塞的 `native_send` 路径和事件驱动的 `receive_probe` 路径合并到 `mc-daemon/src/mesh_initiator.rs`：mesh 与 synergy 共用 `AccountPairFlow`，阻塞的 CLI 路径与事件驱动的服务路径共用 `MeshInitiator`，不再分别维护 OfferAck、ClientNotify、ServerNotify、ClientFinished、ServerFinished 的迁移逻辑。
 
 ### 原生相机验收记录
 

@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::HelloRole;
+pub(crate) use crate::mesh_initiator::SERVICE_LYRA_MESH;
+use crate::mesh_initiator::{
+    AccountPairFlow, AccountPairRejectStage, AccountPairStep, MeshInitiator, MeshInitiatorStep,
+};
 use mc_clipboard::codec::{
     BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as SERVICE_CLIPBOARD,
     decode_message_center_clipboard, encode_message_center_clipboard,
@@ -22,7 +26,7 @@ use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
 use mc_clipboard::sync::ClipboardBridge;
 use mc_discovery::browser::Browser;
 use mc_express::live::{DEFAULT_CHUNK_SIZE, ExpressDataClient};
-use mc_identity::account_pair::{AccountPairInitiator, AccountPairResponder};
+use mc_identity::account_pair::AccountPairResponder;
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_identity::device_key::DeviceKey;
 use mc_identity::logical_crypto::RecordKey;
@@ -931,7 +935,6 @@ pub(crate) fn sync_camera_peer(
 
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
 /// initial `SyncFrame` so `MessageCenter` clipboard topics can flow immediately in both directions.
-#[allow(clippy::too_many_lines)]
 fn open_mesh_initiator(
     identity: DidShort,
     name: &str,
@@ -956,74 +959,49 @@ fn open_mesh_initiator(
         return Err("peer account hash does not match local enrolled bundle".into());
     }
 
-    let uid_feature = mc_identity::account_pair::build_uid_feature(&bundle.user_id);
     let tx = random_tx_id()?;
-    primary.send(&announce::build_service_offer_with_trust(
-        SERVICE_LYRA_MESH,
-        announce::TRUST_LEVEL_SAME_ACCOUNT,
-        Some(&uid_feature),
-        tx,
-    ))?;
-    let peer_seq = primary.wait_until(deadline, |msg| {
-        if msg.kind != Some(announce::KIND) {
-            return None;
+    let (mut handshake, offer) = MeshInitiator::start(bundle, tx, 1);
+    primary.send(&offer)?;
+
+    let (key, peer_seq) = loop {
+        let frame = primary.wait_until(deadline, |msg| {
+            if msg.kind != Some(announce::KIND) {
+                return None;
+            }
+            let ann = Announcement::parse(&msg.bytes).ok()?;
+            handshake.accepts(&ann).then_some(ann)
+        })?;
+        match handshake.advance(&frame, Some(bundle))? {
+            MeshInitiatorStep::Pending => {}
+            MeshInitiatorStep::Reply(bytes) => primary.send(&bytes)?,
+            MeshInitiatorStep::Rejected { code, .. } => {
+                return Err(format!("peer rejected 00150323 account pair status {code}").into());
+            }
+            MeshInitiatorStep::Connected {
+                key,
+                peer_seq,
+                tx,
+                local_seq,
+            } => {
+                let ack = crate::mesh_initiator::connection_ack(tx, local_seq, peer_seq, &key)?;
+                primary.send(&ack)?;
+                let sync = build_mesh_sync_frame(name, bundle);
+                let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
+                primary.send(&packet)?;
+                println!(
+                    "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} ({} bytes plaintext)",
+                    sync.len()
+                );
+                break (key, peer_seq);
+            }
         }
-        let ann = Announcement::parse(&msg.bytes).ok()?;
-        (ann.sent_at == tx && ann.category == 5).then(|| u8::try_from(ann.sequence).unwrap_or(1))
-    })?;
-
-    let record_key =
-        authenticate_primary_link(&mut primary, &peer_hello, tx, 1, 0, Some(bundle), deadline)?;
-
-    let logi_req = ConnectionRequest {
-        service: SERVICE_LYRA_MESH.to_owned(),
-        private_data: Vec::new(),
-    }
-    .encode_with_confirm(false);
-    primary.send(&announce::wrap_protected_initiator(
-        tx,
-        &record_key.seal(&logi_req)?,
-    ))?;
-
-    let logi_status = primary.wait_until(deadline, |msg| {
-        if msg.kind != Some(announce::KIND) {
-            return None;
-        }
-        let ann = Announcement::parse(&msg.bytes).ok()?;
-        if ann.sent_at != tx {
-            return None;
-        }
-        let body = ann.protected_body.as_deref()?;
-        let plain = record_key.open(body).ok()?;
-        let (status, _) = logical::connection_response_status(&plain).ok()?;
-        Some(status)
-    })?;
-    if logi_status != 0 {
-        return Err(
-            format!("peer rejected 00150323 mesh connection (status {logi_status})").into(),
-        );
-    }
-
-    primary.send(&announce::wrap_protected_initiator(
-        tx,
-        &record_key.seal(&logical::response_ack(0))?,
-    ))?;
-
-    // Send our initial SyncFrame (module_id = 0, type = 1, field 5 = SyncFrame)
-    let sync = build_mesh_sync_frame(name, bundle);
-    let mut body = vec![peer_seq, 1];
-    body.extend_from_slice(&record_key.seal(&sync)?);
-    primary.send(&Envelope::new(KIND_ENCRYPTED, body).to_vec())?;
-    println!(
-        "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} ({} bytes plaintext)",
-        sync.len()
-    );
+    };
 
     let mesh = MeshSession {
         stage: MeshStage::Protected {
             tx,
             peer_seq,
-            key: Box::new(record_key),
+            key,
             response_sent: true,
             synced: true,
         },
@@ -1032,8 +1010,6 @@ fn open_mesh_initiator(
     };
     Ok((primary, mesh))
 }
-
-pub(crate) const SERVICE_LYRA_MESH: &str = "00150323";
 
 enum MeshStage {
     Idle,
@@ -1530,7 +1506,6 @@ fn encode_trusted_device_info(
     dev.into_vec()
 }
 
-#[allow(clippy::too_many_lines)]
 fn authenticate_primary_link(
     primary: &mut PrimaryClient,
     peer_hello: &Hello,
@@ -1540,115 +1515,63 @@ fn authenticate_primary_link(
     identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
 ) -> Result<RecordKey, Box<dyn std::error::Error>> {
-    enum Step2 {
-        ServerNotify {
-            key: announce::FileKeyMaterial,
-            encrypted_cred: Vec<u8>,
-        },
-        FallbackStatus(u64),
-    }
-    enum Step4 {
-        ServerFinished(Vec<u8>),
-        Alert(u64),
-    }
-
+    let mut request_status = true;
     if let Some(bundle) = identity_bundle
         && peer_hello
             .device
             .account_hash
             .eq_ignore_ascii_case(&bundle.uid_hash_hex)
     {
-        let (mut initiator, client_km) = AccountPairInitiator::start(bundle)?;
-        primary.send(&announce::build_account_client_notify_with_seq(
-            &client_km.random,
-            &client_km.point,
-            tx,
-            local_seq,
-            peer_seq,
-        ))?;
+        let (mut flow, notify) =
+            AccountPairFlow::start(bundle, tx, local_seq, u8::try_from(peer_seq).unwrap_or(1))?;
+        primary.send(&notify)?;
         println!(
             "-> account pair client notify (uid_hash {})",
             bundle.uid_hash_hex
         );
 
-        let step2 = primary.wait_until(deadline, |msg| {
-            if msg.kind != Some(announce::KIND) {
-                return None;
-            }
-            let ann = Announcement::parse(&msg.bytes).ok()?;
-            if ann.sent_at != tx {
-                return None;
-            }
-            if let Some(AccountPairMessage::ServerNotify {
-                key,
-                encrypted_cred,
-            }) = ann.account_pair
-            {
-                return Some(Step2::ServerNotify {
-                    key,
-                    encrypted_cred,
-                });
-            }
-            if let Some(FileAuthResponse::Status(code)) = ann.file_auth_response {
-                return Some(Step2::FallbackStatus(code));
-            }
-            None
-        })?;
-
-        match step2 {
-            Step2::ServerNotify {
-                key,
-                encrypted_cred,
-            } => {
-                let enc_client_cred = initiator.handle_server_notify(&key, &encrypted_cred)?;
-                primary.send(&announce::build_account_client_finished_with_seq(
-                    &enc_client_cred,
-                    tx,
-                    local_seq,
-                    peer_seq,
-                ))?;
-                println!("-> account pair client finished");
-
-                let step4 = primary.wait_until(deadline, |msg| {
-                    if msg.kind != Some(announce::KIND) {
-                        return None;
-                    }
-                    let ann = Announcement::parse(&msg.bytes).ok()?;
-                    if ann.sent_at != tx {
-                        return None;
-                    }
-                    if let Some(AccountPairMessage::ServerFinished { session_proof, .. }) =
-                        ann.account_pair
-                    {
-                        return Some(Step4::ServerFinished(session_proof));
-                    }
-                    if let Some(FileAuthResponse::Status(code)) = ann.file_auth_response {
-                        return Some(Step4::Alert(code));
-                    }
-                    None
-                })?;
-
-                let session_proof = match step4 {
-                    Step4::ServerFinished(proof) => proof,
-                    Step4::Alert(code) => {
-                        return Err(format!(
-                            "peer rejected AccountPairHandshake ClientFinished with alert status {code}"
-                        )
-                        .into());
-                    }
-                };
-
-                let (record_key, peer_did) = initiator.finish(&session_proof)?;
-                println!(
-                    "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
-                );
-                return Ok(record_key);
-            }
-            Step2::FallbackStatus(code) => {
-                println!("<- peer returned auth status {code}; falling back to key agreement");
+        loop {
+            let ann = primary.wait_until(deadline, |msg| {
+                if msg.kind != Some(announce::KIND) {
+                    return None;
+                }
+                let ann = Announcement::parse(&msg.bytes).ok()?;
+                flow.accepts(&ann).then_some(ann)
+            })?;
+            match flow.advance(&ann)? {
+                AccountPairStep::Pending => {}
+                AccountPairStep::Reply(bytes) => {
+                    primary.send(&bytes)?;
+                    println!("-> account pair client finished");
+                }
+                AccountPairStep::Authorized { key, peer_did } => {
+                    println!(
+                        "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
+                    );
+                    return Ok(*key);
+                }
+                AccountPairStep::Rejected {
+                    code,
+                    stage: AccountPairRejectStage::ServerNotify,
+                } => {
+                    println!("<- peer returned auth status {code}; falling back to key agreement");
+                    request_status = false;
+                    break;
+                }
+                AccountPairStep::Rejected {
+                    code,
+                    stage: AccountPairRejectStage::ServerFinished,
+                } => {
+                    return Err(format!(
+                        "peer rejected AccountPairHandshake ClientFinished with alert status {code}"
+                    )
+                    .into());
+                }
             }
         }
-    } else {
+    }
+
+    if request_status {
         primary.send(&announce::build_file_status_request(tx))?;
         let status_code = primary.wait_until(deadline, |msg| {
             if msg.kind != Some(announce::KIND) {
