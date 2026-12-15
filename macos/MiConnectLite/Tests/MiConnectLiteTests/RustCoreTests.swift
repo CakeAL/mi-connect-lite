@@ -45,6 +45,41 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
 }
 
 @Test
+func clipboardRetryPolicyStaysInRust() throws {
+    let now = Date()
+    let initial = ClipboardRetryState(backoffSecs: 8, nextRetryAt: .distantPast)
+    let failed = try RustCore.applyClipboardRetry(initial, event: .connectFailed, now: now)
+    #expect(failed.backoffSecs == 16)
+    #expect(failed.nextRetryAt == now.addingTimeInterval(8))
+
+    let conditions = ClipboardAutoConnectConditions(
+        clipboardEnabled: true,
+        notificationSync: false,
+        serviceRunning: true,
+        mirrorOpen: false,
+        connectingClipboard: false,
+        userDisconnected: false,
+        useAccount: true,
+        certEnrolled: true,
+        clipboardActive: false,
+        meshSynced: false
+    )
+    let early = try RustCore.shouldAutoConnectClipboard(
+        state: failed, conditions: conditions, now: now.addingTimeInterval(7.9)
+    )
+    #expect(!early)
+    let due = try RustCore.shouldAutoConnectClipboard(
+        state: failed, conditions: conditions, now: now.addingTimeInterval(8)
+    )
+    #expect(due)
+
+    let resumed = try RustCore.applyClipboardRetry(
+        failed, event: .resumeAfterMirror, now: now
+    )
+    #expect(resumed.nextRetryAt == now.addingTimeInterval(1))
+}
+
+@Test
 func expandsDroppedFilesAndSkipsHiddenEntries() throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("mcl-drop-expand-\(UUID().uuidString)")
@@ -528,6 +563,12 @@ func nativeEventAndMirrorStateDecodeTrustPayloads() throws {
     } else {
         Issue.record("Expected .trustAuthRequest, got \(event)")
     }
+
+    let droppedJson = #"{"kind":"events_dropped","count":7}"#
+    #expect(
+        try decoder.decode(NativeEvent.self, from: Data(droppedJson.utf8))
+            == .eventsDropped(count: 7)
+    )
 
     let statusJson = """
     {"kind":"trust_status","locked":true,"bound":false,"enable_status":1,"authenticating":true,"message":"等待绑定确认"}

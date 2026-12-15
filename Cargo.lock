@@ -742,14 +742,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mc-channel"
-version = "0.2.0"
-dependencies = [
- "mc-proto",
- "thiserror",
-]
-
-[[package]]
 name = "mc-clipboard"
 version = "0.2.0"
 dependencies = [
@@ -774,7 +766,6 @@ version = "0.2.0"
 dependencies = [
  "base64",
  "mc-ble",
- "mc-channel",
  "mc-clipboard",
  "mc-core",
  "mc-discovery",

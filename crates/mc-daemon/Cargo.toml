@@ -21,7 +21,6 @@ toml.workspace = true
 mc-discovery.workspace = true
 mc-identity.workspace = true
 mc-transport.workspace = true
-mc-channel.workspace = true
 mc-express.workspace = true
 mc-clipboard.workspace = true
 mc-ble.workspace = true

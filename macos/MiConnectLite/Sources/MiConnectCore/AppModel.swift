@@ -45,6 +45,10 @@ public enum QrLoginState: Sendable, Equatable {
     case failed(String)
 }
 
+private func logSwiftFailure(_ operation: String, _ error: Error) {
+    print("<- Swift \(operation) failed: \(error.localizedDescription)")
+}
+
 /// Merges newly discovered peers into a short-TTL cache so transient mDNS misses
 /// do not wipe the active peer list and disable UI controls.
 public func mergeDiscoveredPeers(
@@ -54,11 +58,16 @@ public func mergeDiscoveredPeers(
     now: Date = Date(),
     ttl: TimeInterval? = nil
 ) -> [DiscoveredPeer] {
-    guard let result = try? RustCore.refreshPeers(
-        snapshot: .init(peers: existing, lastSeen: lastSeen), discovered: discovered, now: now, ttl: ttl
-    ) else { return existing }
-    lastSeen = result.lastSeen
-    return result.peers
+    do {
+        let result = try RustCore.refreshPeers(
+            snapshot: .init(peers: existing, lastSeen: lastSeen), discovered: discovered, now: now, ttl: ttl
+        )
+        lastSeen = result.lastSeen
+        return result.peers
+    } catch {
+        logSwiftFailure("refreshPeers", error)
+        return existing
+    }
 }
 
 public enum RememberedPeerStore {
@@ -75,12 +84,14 @@ public enum RememberedPeerStore {
         from defaults: UserDefaults = .standard,
         key: String = defaultKey
     ) -> [DiscoveredPeer] {
-        guard let data = defaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([DiscoveredPeer].self, from: data)
-        else {
+        guard let data = defaults.data(forKey: key) else { return [] }
+        do {
+            let decoded = try JSONDecoder().decode([DiscoveredPeer].self, from: data)
+            return merge(existing: decoded, fresh: [])
+        } catch {
+            logSwiftFailure("decode remembered peers from defaults", error)
             return []
         }
-        return merge(existing: decoded, fresh: [])
     }
 
     public static func save(
@@ -88,28 +99,38 @@ public enum RememberedPeerStore {
         to defaults: UserDefaults = .standard,
         key: String = defaultKey
     ) {
-        guard let normalized = try? RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil) else { return }
-        guard let data = try? JSONEncoder().encode(normalized) else { return }
-        defaults.set(data, forKey: key)
+        do {
+            let normalized = try RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil)
+            defaults.set(try JSONEncoder().encode(normalized), forKey: key)
+        } catch {
+            logSwiftFailure("save remembered peers to defaults", error)
+        }
     }
 
     public static func loadFile(at url: URL = sharedCacheURL) -> [DiscoveredPeer] {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([DiscoveredPeer].self, from: data)
-        else {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = try JSONDecoder().decode([DiscoveredPeer].self, from: data)
+            return merge(existing: decoded, fresh: [])
+        } catch {
+            logSwiftFailure("load remembered peers from \(url.path)", error)
             return []
         }
-        return merge(existing: decoded, fresh: [])
     }
 
     public static func saveFile(_ peers: [DiscoveredPeer], to url: URL = sharedCacheURL) {
-        guard let normalized = try? RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil) else { return }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(normalized) else { return }
-        let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        do {
+            let normalized = try RustCore.rememberedPeers(existing: peers, fresh: [], limit: nil)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(normalized)
+            let dir = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            logSwiftFailure("save remembered peers to \(url.path)", error)
+        }
     }
 
     public static func loadCombined(
@@ -136,7 +157,12 @@ public enum RememberedPeerStore {
         fresh: [DiscoveredPeer],
         limit: Int? = nil
     ) -> [DiscoveredPeer] {
-        (try? RustCore.rememberedPeers(existing: existing, fresh: fresh, limit: limit)) ?? existing
+        do {
+            return try RustCore.rememberedPeers(existing: existing, fresh: fresh, limit: limit)
+        } catch {
+            logSwiftFailure("rememberedPeers merge", error)
+            return existing
+        }
     }
 }
 
@@ -272,9 +298,18 @@ public final class AppModel: ObservableObject {
     private var lastBackgroundPeerRefreshAt = Date.distantPast
     private var peerLastSeen: [String: Date] = [:]
     private var lastObservedServiceError: String?
-    private var nextClipboardRetryAt = Date.distantPast
-    private var clipboardBackoffSecs: TimeInterval = 8
+    private var clipboardRetry = ClipboardRetryState()
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+
+    private func applyClipboardRetry(_ event: ClipboardRetryEvent, now: Date = Date()) {
+        do {
+            clipboardRetry = try RustCore.applyClipboardRetry(
+                clipboardRetry, event: event, now: now
+            )
+        } catch {
+            logSwiftFailure("update clipboard retry state", error)
+        }
+    }
 
     private static let sensitivePasteboardTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
@@ -432,15 +467,18 @@ public final class AppModel: ObservableObject {
             // Do not probe or pre-touch TCC-protected folders on startup; files write on demand.
             return
         }
-        try? FileManager.default.createDirectory(atPath: inboxDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(atPath: inboxDir, withIntermediateDirectories: true)
+        } catch {
+            logSwiftFailure("create inbox folder", error)
+        }
     }
 
     public func startService() {
         guard !isServiceTransitioning else { return }
         isServiceTransitioning = true
         ensureWritableInbox()
-        nextClipboardRetryAt = Date.distantPast
-        clipboardBackoffSecs = 8
+        applyClipboardRetry(.serviceStarted)
 
         let config = ServiceConfig(
             deviceName: deviceName,
@@ -470,7 +508,12 @@ public final class AppModel: ObservableObject {
                 switch started {
                 case let .success(handle):
                     self.service = handle
-                    self.serviceStatus = try? handle.status()
+                    do {
+                        self.serviceStatus = try handle.status()
+                    } catch {
+                        self.serviceStatus = nil
+                        self.showBanner("读取原生服务状态失败: \(error.localizedDescription)", isError: true)
+                    }
                     self.lastObservedServiceError = nil
                     self.touchIdAvailable = cap.touchIdAvailable
                     self.hasLocalTrustKey = cap.hasStoredKey
@@ -522,7 +565,14 @@ public final class AppModel: ObservableObject {
             )
 
             let (mdnsResult, bleHints) = await (mdnsTask, bleTask)
-            let mdnsPeers = (try? mdnsResult.get()) ?? []
+            let mdnsPeers: [DiscoveredPeer]
+            switch mdnsResult {
+            case let .success(peers):
+                mdnsPeers = peers
+            case let .failure(error):
+                logSwiftFailure("mDNS discovery", error)
+                mdnsPeers = []
+            }
             let plan: RustCore.ProbePlan
             do {
                 plan = try RustCore.probePlan(
@@ -540,11 +590,16 @@ public final class AppModel: ObservableObject {
             let probedPeers: [DiscoveredPeer] = await withTaskGroup(of: DiscoveredPeer?.self) { group in
                 for address in plan.targets {
                     group.addTask {
-                        try? RustCore.probePeer(
-                            address: address,
-                            deviceName: localName,
-                            timeoutMs: 1500
-                        )
+                        do {
+                            return try RustCore.probePeer(
+                                address: address,
+                                deviceName: localName,
+                                timeoutMs: 1500
+                            )
+                        } catch {
+                            logSwiftFailure("probe \(address)", error)
+                            return nil
+                        }
                     }
                 }
                 var collected: [DiscoveredPeer] = []
@@ -704,7 +759,7 @@ public final class AppModel: ObservableObject {
 
         if !silent {
             userDisconnectedClipboard = false
-            clipboardBackoffSecs = 8
+            applyClipboardRetry(.manualConnect)
         }
         guard !isConnectingClipboard else { return }
         isConnectingClipboard = true
@@ -716,14 +771,18 @@ public final class AppModel: ObservableObject {
                 switch result {
                 case let .success(status):
                     self.serviceStatus = status
-                    self.clipboardBackoffSecs = 8
+                    self.applyClipboardRetry(.connectSucceeded)
                     if !silent {
                         self.showBanner("已连接剪贴板同步通道至 \(targetLabel)", isError: false)
                     }
                 case let .failure(error):
-                    self.nextClipboardRetryAt = Date().addingTimeInterval(self.clipboardBackoffSecs)
-                    self.clipboardBackoffSecs = min(60, self.clipboardBackoffSecs * 2)
-                    self.serviceStatus = try? service.status()
+                    self.applyClipboardRetry(.connectFailed)
+                    do {
+                        self.serviceStatus = try service.status()
+                    } catch {
+                        self.serviceStatus = nil
+                        logSwiftFailure("refresh status after clipboard connect failure", error)
+                    }
                     if !silent {
                         self.showBanner("连接剪贴板失败: \(error.localizedDescription)", isError: true)
                     }
@@ -823,7 +882,11 @@ public final class AppModel: ObservableObject {
     public func openInboxFolder() {
         let url = URL(fileURLWithPath: inboxDir)
         if !FileManager.default.fileExists(atPath: url.path) {
-            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            } catch {
+                logSwiftFailure("create inbox folder from menu", error)
+            }
         }
         NSWorkspace.shared.open(url)
     }
@@ -835,7 +898,11 @@ public final class AppModel: ObservableObject {
             NSWorkspace.shared.activateFileViewerSelecting([logURL])
         } else {
             let dir = logURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            } catch {
+                logSwiftFailure("create log folder", error)
+            }
             NSWorkspace.shared.open(dir)
         }
     }
@@ -902,7 +969,11 @@ public final class AppModel: ObservableObject {
             // The status snapshot can lag an in-flight mesh reconnect.
             if let service = self?.service {
                 await Task.detached {
-                    _ = try? service.disconnectClipboard()
+                    do {
+                        _ = try service.disconnectClipboard()
+                    } catch {
+                        logSwiftFailure("disconnect clipboard before mirror", error)
+                    }
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
             }
@@ -1009,7 +1080,7 @@ public final class AppModel: ObservableObject {
     }
 
     private func resumeClipboardAfterMirror() {
-        nextClipboardRetryAt = Date().addingTimeInterval(1.0)
+        applyClipboardRetry(.resumeAfterMirror)
         if service != nil {
             startPollingLoop()
             maybeAutoConnectClipboard()
@@ -1090,17 +1161,26 @@ public final class AppModel: ObservableObject {
     }
 
     private func maybeAutoConnectClipboard() {
-        guard clipboardEnabled || notificationSync,
-              isServiceRunning,
-              !isMirrorOpen,
-              !isConnectingClipboard,
-              !userDisconnectedClipboard,
-              useAccount,
-              accountStatus?.certEnrolled == true,
-              serviceStatus?.clipboardActive != true,
-              serviceStatus?.meshSynced != true,
-              Date() >= nextClipboardRetryAt
-        else {
+        let conditions = ClipboardAutoConnectConditions(
+            clipboardEnabled: clipboardEnabled,
+            notificationSync: notificationSync,
+            serviceRunning: isServiceRunning,
+            mirrorOpen: isMirrorOpen,
+            connectingClipboard: isConnectingClipboard,
+            userDisconnected: userDisconnectedClipboard,
+            useAccount: useAccount,
+            certEnrolled: accountStatus?.certEnrolled == true,
+            clipboardActive: serviceStatus?.clipboardActive == true,
+            meshSynced: serviceStatus?.meshSynced == true
+        )
+        do {
+            guard try RustCore.shouldAutoConnectClipboard(
+                state: clipboardRetry, conditions: conditions
+            ) else {
+                return
+            }
+        } catch {
+            logSwiftFailure("evaluate clipboard auto-connect policy", error)
             return
         }
         if let peer = selectedPeer, peer.sameAccount {
@@ -1145,7 +1225,11 @@ public final class AppModel: ObservableObject {
             return
         }
         Task.detached {
-            try? service.pushClipboardText(text)
+            do {
+                try service.pushClipboardText(text)
+            } catch {
+                logSwiftFailure("push clipboard text", error)
+            }
         }
     }
 
@@ -1198,7 +1282,13 @@ public final class AppModel: ObservableObject {
 
         if needsSnapshot {
             let snapshot: (ServiceStatus?, [NativeEvent]) = await Task.detached {
-                let st = try? activeService.status()
+                let st: ServiceStatus?
+                do {
+                    st = try activeService.status()
+                } catch {
+                    logSwiftFailure("service status snapshot", error)
+                    st = nil
+                }
                 let evs: [NativeEvent]
                 do {
                     evs = try activeService.pollEvents()
@@ -1352,9 +1442,11 @@ public final class AppModel: ObservableObject {
             )
         case let .peerConnected(peerDid, peerAddr, sameAccount):
             upsertObservedPeer(did: peerDid, socketAddress: peerAddr, sameAccount: sameAccount)
+        case let .eventsDropped(count):
+            print("<- Swift event queue dropped \(count) older event(s)")
+            showBanner("事件队列积压：已丢弃 \(count) 条旧事件，请查看日志或重试", isError: true)
         case .peerDisconnected:
-            clipboardBackoffSecs = 3
-            nextClipboardRetryAt = Date().addingTimeInterval(2)
+            applyClipboardRetry(.peerDisconnected)
             maybeAutoConnectClipboard()
             if selectedPeer == nil {
                 refreshPeers(timeoutMs: 1500)

@@ -48,7 +48,6 @@ crates/
   mc-discovery/     _lyra-mdns._udp 多网卡广播（Responder）与浏览（Browser）
   mc-identity/      设备密钥（P-256）、ECDH + HKDF-SHA256、RecordKey、二级通道加密（81 04 / 82 58）
   mc-transport/     UDP/KCP 可靠传输、分片重组（frg 递减）、保活 v5 应答
-  mc-channel/       服务通道生命周期与状态模型
   mc-express/       ExpressChannel 多连接 AES-GCM TCP 实时数据面（ExpressDataServer / ExpressDataClient）
   mc-clipboard/     dist_clipboard BroadcastCodec / MimeMapper 与零 unsafe macOS 剪贴板桥接
   mc-ble/           FC66 蓝牙广播解析，扫描由平台提供

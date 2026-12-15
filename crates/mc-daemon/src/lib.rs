@@ -162,6 +162,15 @@ pub enum NativeEvent {
         /// Optional detail / error message.
         message: String,
     },
+    /// The FFI host's bounded event queue discarded older events before delivery.
+    ///
+    /// Native daemon loops never emit this themselves; it is inserted by the in-process
+    /// event bridge so a stalled host does not lose failures without a trace.
+    EventsDropped {
+        /// Number of older queued events this notice accounts for, including any
+        /// unread notice it replaces.
+        count: u64,
+    },
 }
 
 enum HelloRole {

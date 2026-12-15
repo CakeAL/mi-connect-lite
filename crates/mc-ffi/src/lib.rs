@@ -408,6 +408,45 @@ fn peer_request_value(input: &str) -> Result<Value, String> {
     .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum ClipboardPolicyRequest {
+    Apply {
+        state: mc_core::clipboard::ClipboardRetryState,
+        event: mc_core::clipboard::ClipboardRetryEvent,
+        now: f64,
+    },
+    AutoConnect {
+        state: mc_core::clipboard::ClipboardRetryState,
+        conditions: mc_core::clipboard::AutoConnectConditions,
+        now: f64,
+    },
+}
+
+fn clipboard_policy_request_value(input: &str) -> Result<Value, String> {
+    let request: ClipboardPolicyRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        ClipboardPolicyRequest::Apply {
+            mut state,
+            event,
+            now,
+        } => {
+            state.apply(event, now);
+            serde_json::to_value(state).map_err(|e| e.to_string())
+        }
+        ClipboardPolicyRequest::AutoConnect {
+            state,
+            conditions,
+            now,
+        } => serde_json::to_value(mc_core::clipboard::should_auto_connect(
+            &state,
+            &conditions,
+            now,
+        ))
+        .map_err(|e| e.to_string()),
+    }
+}
+
 fn discover_peers_value(timeout_ms: u32) -> Result<Value, String> {
     let (did, bundle) = resolve_local_identity(true)?;
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
@@ -603,16 +642,42 @@ fn push_event(
             | NativeEvent::ClipboardSent { .. }
             | NativeEvent::TrustAuthRequest { .. }
             | NativeEvent::PhoneNotificationReceived { .. }
-            | NativeEvent::NotificationSyncStateChanged { .. } => {}
+            | NativeEvent::NotificationSyncStateChanged { .. }
+            | NativeEvent::EventsDropped { .. } => {}
         }
     }
     if let Ok(mut queue) = events.lock() {
-        if queue.len() >= MAX_QUEUED_EVENTS {
-            queue.pop_front();
-        }
-        queue.push_back(event);
+        enqueue_event(&mut queue, event);
+    } else {
+        eprintln!("mc-ffi: event queue lock poisoned; event dropped");
     }
     event_seq.fetch_add(1, Ordering::Release);
+}
+
+/// Appends an event while keeping one spare queue slot for an [`NativeEvent::EventsDropped`]
+/// notice. Without that reserved slot, overflow would remove the oldest event without
+/// telling the host that anything was lost.
+fn enqueue_event(queue: &mut VecDeque<NativeEvent>, event: NativeEvent) {
+    const REGULAR_CAPACITY: usize = MAX_QUEUED_EVENTS - 1;
+
+    let mut dropped = 0_u64;
+    if let Some(NativeEvent::EventsDropped { count }) = queue.back() {
+        dropped = dropped.saturating_add(*count);
+        queue.pop_back();
+    }
+    while queue.len() >= REGULAR_CAPACITY {
+        match queue.pop_front() {
+            Some(NativeEvent::EventsDropped { count }) => {
+                dropped = dropped.saturating_add(count);
+            }
+            Some(_) => dropped = dropped.saturating_add(1),
+            None => break,
+        }
+    }
+    queue.push_back(event);
+    if dropped > 0 {
+        queue.push_back(NativeEvent::EventsDropped { count: dropped });
+    }
 }
 
 fn nudge_service_socket(handle: &McServiceHandle) {
@@ -1151,6 +1216,18 @@ mod capi {
         into_c_char(run_json(|| {
             // SAFETY: the caller supplies a valid C string for this call.
             super::peer_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Applies shared clipboard retry or automatic-connect policy to a JSON request.
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_clipboard_policy_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::clipboard_policy_request_value(unsafe { read_c_str(request, "request") }?)
         }))
     }
 
@@ -2423,6 +2500,128 @@ mod tests {
         assert_eq!(ok["ok"]["count"], 3);
         let err: Value = serde_json::from_str(&wrap_err("boom")).unwrap();
         assert_eq!(err["error"], "boom");
+    }
+
+    #[test]
+    fn clipboard_policy_changes_retry_state_and_gates_auto_connect() {
+        let failed = clipboard_policy_request_value(
+            &json!({
+                "operation": "apply",
+                "state": {"backoffSecs": 8.0, "nextRetryAt": 0.0},
+                "event": "connectFailed",
+                "now": 100.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(failed["backoffSecs"], 16.0);
+        assert_eq!(failed["nextRetryAt"], 108.0);
+
+        let request = json!({
+            "operation": "auto_connect",
+            "state": {"backoffSecs": 16.0, "nextRetryAt": 108.0},
+            "conditions": {
+                "connectionDemand": "clipboardOnly",
+                "serviceRunning": true,
+                "mirrorOpen": false,
+                "attempt": {
+                    "connecting": false,
+                    "userDisconnected": false
+                },
+                "account": {
+                    "useAccount": true,
+                    "certEnrolled": true
+                },
+                "serviceLink": {
+                    "clipboardActive": false,
+                    "meshSynced": false
+                }
+            },
+            "now": 107.9
+        });
+        assert_eq!(
+            clipboard_policy_request_value(&request.to_string()).unwrap(),
+            json!(false)
+        );
+        let request_now_allowed = json!({
+            "operation": "auto_connect",
+            "state": {"backoffSecs": 16.0, "nextRetryAt": 108.0},
+            "conditions": {
+                "connectionDemand": "clipboardOnly",
+                "serviceRunning": true,
+                "mirrorOpen": false,
+                "attempt": {
+                    "connecting": false,
+                    "userDisconnected": false
+                },
+                "account": {
+                    "useAccount": true,
+                    "certEnrolled": true
+                },
+                "serviceLink": {
+                    "clipboardActive": false,
+                    "meshSynced": false
+                }
+            },
+            "now": 108.0
+        });
+        assert_eq!(
+            clipboard_policy_request_value(&request_now_allowed.to_string()).unwrap(),
+            json!(true)
+        );
+    }
+
+    fn queued_clipboard_event(sequence: u64) -> NativeEvent {
+        NativeEvent::ClipboardSent {
+            sequence,
+            channel: "test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn event_queue_reserves_a_slot_for_the_loss_notice() {
+        let mut queue = VecDeque::new();
+        for sequence in 0..(MAX_QUEUED_EVENTS as u64 - 1) {
+            enqueue_event(&mut queue, queued_clipboard_event(sequence));
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS - 1);
+        assert!(!matches!(
+            queue.back(),
+            Some(NativeEvent::EventsDropped { .. })
+        ));
+
+        enqueue_event(&mut queue, queued_clipboard_event(1_000));
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        assert!(matches!(
+            queue.front(),
+            Some(NativeEvent::ClipboardSent { sequence: 1, .. })
+        ));
+        assert_eq!(
+            queue.back(),
+            Some(&NativeEvent::EventsDropped { count: 1 }),
+            "the dropped oldest event must be accounted for"
+        );
+    }
+
+    #[test]
+    fn event_queue_merges_unread_loss_notices() {
+        let mut queue = VecDeque::new();
+        for sequence in 0..(MAX_QUEUED_EVENTS as u64 + 3) {
+            enqueue_event(&mut queue, queued_clipboard_event(sequence));
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        assert_eq!(queue.back(), Some(&NativeEvent::EventsDropped { count: 4 }));
+        assert_eq!(
+            queue.front(),
+            Some(&queued_clipboard_event(4)),
+            "only the four oldest events may be replaced by the notice"
+        );
+
+        let dropped_notices = queue
+            .iter()
+            .filter(|event| matches!(event, NativeEvent::EventsDropped { .. }))
+            .count();
+        assert_eq!(dropped_notices, 1, "a burst must coalesce into one notice");
     }
 
     #[test]

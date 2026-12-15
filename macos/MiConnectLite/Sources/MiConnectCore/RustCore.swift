@@ -133,6 +133,93 @@ public struct SendReport: Codable, Sendable, Equatable {
     }
 }
 
+public struct ClipboardRetryState: Codable, Sendable, Equatable {
+    public var backoffSecs: TimeInterval
+    public var nextRetryAt: Date
+
+    public init(backoffSecs: TimeInterval = 8, nextRetryAt: Date = .distantPast) {
+        self.backoffSecs = backoffSecs
+        self.nextRetryAt = nextRetryAt
+    }
+}
+
+public enum ClipboardRetryEvent: String, Codable, Sendable {
+    case serviceStarted
+    case connectSucceeded
+    case connectFailed
+    case peerDisconnected
+    case resumeAfterMirror
+    case manualConnect
+}
+
+public enum ClipboardConnectionDemand: String, Codable, Sendable {
+    case none
+    case clipboardOnly
+    case notificationOnly
+    case both
+}
+
+public struct ClipboardConnectionAttempt: Codable, Sendable {
+    public let connecting: Bool
+    public let userDisconnected: Bool
+}
+
+public struct ClipboardAccountPrerequisites: Codable, Sendable {
+    public let useAccount: Bool
+    public let certEnrolled: Bool
+}
+
+public struct ClipboardServiceLinkState: Codable, Sendable {
+    public let clipboardActive: Bool
+    public let meshSynced: Bool
+}
+
+public struct ClipboardAutoConnectConditions: Codable, Sendable {
+    public let connectionDemand: ClipboardConnectionDemand
+    public let serviceRunning: Bool
+    public let mirrorOpen: Bool
+    public let attempt: ClipboardConnectionAttempt
+    public let account: ClipboardAccountPrerequisites
+    public let serviceLink: ClipboardServiceLinkState
+
+    public init(
+        clipboardEnabled: Bool,
+        notificationSync: Bool,
+        serviceRunning: Bool,
+        mirrorOpen: Bool,
+        connectingClipboard: Bool,
+        userDisconnected: Bool,
+        useAccount: Bool,
+        certEnrolled: Bool,
+        clipboardActive: Bool,
+        meshSynced: Bool
+    ) {
+        if clipboardEnabled && notificationSync {
+            connectionDemand = .both
+        } else if clipboardEnabled {
+            connectionDemand = .clipboardOnly
+        } else if notificationSync {
+            connectionDemand = .notificationOnly
+        } else {
+            connectionDemand = .none
+        }
+        self.serviceRunning = serviceRunning
+        self.mirrorOpen = mirrorOpen
+        attempt = ClipboardConnectionAttempt(
+            connecting: connectingClipboard,
+            userDisconnected: userDisconnected
+        )
+        account = ClipboardAccountPrerequisites(
+            useAccount: useAccount,
+            certEnrolled: certEnrolled
+        )
+        serviceLink = ClipboardServiceLinkState(
+            clipboardActive: clipboardActive,
+            meshSynced: meshSynced
+        )
+    }
+}
+
 public struct ServiceConfig: Codable, Sendable, Equatable {
     public let deviceName: String
     public let inboxDir: String
@@ -215,6 +302,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
     case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
     case clipboardSent(sequence: UInt64, channel: String)
     case trustAuthRequest(requestId: UInt64, operation: String, peerDid: String, payloadHex: String)
+    case eventsDropped(count: UInt64)
     case unknown(kind: String)
 
     enum CodingKeys: String, CodingKey {
@@ -244,6 +332,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case requestId = "request_id"
         case operation
         case payloadHex = "payload_hex"
+        case count
     }
 
     public init(from decoder: Decoder) throws {
@@ -315,6 +404,8 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
                 peerDid: try container.decode(String.self, forKey: .peerDid),
                 payloadHex: try container.decode(String.self, forKey: .payloadHex)
             )
+        case "events_dropped":
+            self = .eventsDropped(count: try container.decode(UInt64.self, forKey: .count))
         default:
             self = .unknown(kind: kind)
         }
@@ -387,6 +478,45 @@ public enum RustCore {
     private static func peerRequest<Input: Encodable, Output: Decodable>(_ request: Input) throws -> Output {
         let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         return try json.withCString { try decodeResult(mc_peer_request($0), as: Output.self) }
+    }
+
+    private static func clipboardPolicyRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_clipboard_policy_request($0), as: Output.self)
+        }
+    }
+
+    public static func applyClipboardRetry(
+        _ state: ClipboardRetryState,
+        event: ClipboardRetryEvent,
+        now: Date = Date()
+    ) throws -> ClipboardRetryState {
+        struct Request: Encodable {
+            let operation = "apply"
+            let state: ClipboardRetryState
+            let event: ClipboardRetryEvent
+            let now: Date
+        }
+        return try clipboardPolicyRequest(Request(state: state, event: event, now: now))
+    }
+
+    public static func shouldAutoConnectClipboard(
+        state: ClipboardRetryState,
+        conditions: ClipboardAutoConnectConditions,
+        now: Date = Date()
+    ) throws -> Bool {
+        struct Request: Encodable {
+            let operation = "auto_connect"
+            let state: ClipboardRetryState
+            let conditions: ClipboardAutoConnectConditions
+            let now: Date
+        }
+        return try clipboardPolicyRequest(
+            Request(state: state, conditions: conditions, now: now)
+        )
     }
 
     static func rememberedPeers(

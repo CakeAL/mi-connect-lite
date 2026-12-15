@@ -1362,20 +1362,23 @@ fn run_receiver<P: Pasteboard>(
                     continue;
                 }
             };
+            let ctx = InboundContext {
+                socket,
+                now,
+                local_name: options.name,
+                offer_mode: options.offer_mode,
+                inbox_dir: &options.inbox_dir,
+                auto_accept: options.auto_accept,
+                identity_bundle: options.identity_bundle.as_ref(),
+                trust_state: &trust_state,
+                on_event,
+            };
             for message in messages {
                 summary.control += u32::from(session.handle_message(
-                    socket,
-                    now,
                     &message,
-                    options.name,
-                    options.offer_mode,
-                    &options.inbox_dir,
-                    options.auto_accept,
-                    options.identity_bundle.as_ref(),
-                    &trust_state,
+                    &ctx,
                     &mut notif_state,
                     clipboard.as_deref_mut(),
-                    on_event,
                 )?);
             }
             session.last_seen = Instant::now();
@@ -1560,6 +1563,139 @@ struct ChannelSocket {
     hardware_inbox: std::collections::VecDeque<Vec<u8>>,
     synergy_incoming: HashMap<i32, SynergyIncomingStream>,
     synergy_events: std::collections::VecDeque<SynergyEvent>,
+}
+
+struct InboundContext<'a> {
+    socket: &'a UdpSocket,
+    now: u32,
+    local_name: &'a str,
+    offer_mode: OfferMode,
+    inbox_dir: &'a Path,
+    auto_accept: bool,
+    identity_bundle: Option<&'a IdentityCertBundle>,
+    trust_state: &'a TrustRuntimeState,
+    on_event: Option<&'a dyn Fn(crate::NativeEvent)>,
+}
+
+struct NotificationRoute<'a> {
+    peer_did: &'a str,
+    peer_addr: &'a str,
+    identity_bundle: Option<&'a IdentityCertBundle>,
+    on_event: Option<&'a dyn Fn(crate::NativeEvent)>,
+}
+
+fn handle_phone_notification<P: Pasteboard>(
+    mesh: &mut MeshChannel,
+    msg: mc_core::notification::PhoneNotification,
+    notif_state: &mut NotificationRuntimeState,
+    clipboard: Option<&mut ClipboardBridge<P>>,
+    pending_notif_payloads: &mut Vec<Vec<u8>>,
+    route: &NotificationRoute<'_>,
+    account_peer: DidShort,
+) {
+    let peer_did = account_peer.to_text();
+    let identity_ok = !mesh.notifications_denied
+        && (msg.sender_device_id.is_empty() || msg.sender_device_id == peer_did)
+        && (msg.target_device_id.is_empty()
+            || route
+                .identity_bundle
+                .is_some_and(|id| id.did_short == msg.target_device_id));
+    if !identity_ok {
+        return;
+    }
+    if !is_package_allowed(
+        &msg.package_name,
+        &mesh.subscription.packages,
+        &notif_state.config,
+    ) {
+        let pkg = msg.package_name.trim();
+        println!(
+            "<= notifi_trans dropped unlisted package (has_package={})",
+            !pkg.is_empty()
+        );
+        if (!mesh.subscription.packages.is_empty() || !notif_state.config.include_recent_apps)
+            && is_valid_package_name(pkg)
+            && mesh.reactive_unsub_sent.len() < MAX_REACTIVE_UNSUB
+            && mesh.reactive_unsub_sent.insert(pkg.to_owned())
+        {
+            pending_notif_payloads.push(encode_unsubscribe_request(&[pkg.to_owned()]));
+            println!(
+                "-> mesh 00150323 queued reactive notifi_trans un_sub on {}",
+                route.peer_did
+            );
+        }
+        return;
+    }
+    if notif_state.dedup.accept(&msg, crate::now_millis()) {
+        let verify_code = notif_state
+            .config
+            .auto_copy_verify_code
+            .then(|| msg.extract_verify_code())
+            .flatten();
+        if let Some(code) = verify_code.as_deref()
+            && let Some(bridge) = clipboard
+        {
+            let _ = bridge.apply_local_text_without_echo(code);
+        }
+        let Some(cb) = route.on_event else {
+            println!(
+                "<= phone notification received (content hidden, has_verify_code={})",
+                verify_code.is_some()
+            );
+            return;
+        };
+        println!(
+            "<= notifi_trans accepted (has_package={}, has_verify_code={})",
+            !msg.package_name.is_empty(),
+            verify_code.is_some()
+        );
+        let app_name = notif_state.config.display_name_for(&msg.package_name);
+        cb(crate::NativeEvent::PhoneNotificationReceived {
+            peer_did,
+            peer_addr: route.peer_addr.to_owned(),
+            device_name: msg.device_name,
+            package_name: msg.package_name,
+            app_name,
+            notification_id: msg.notification_id,
+            notification_key: msg.notification_key,
+            category: msg.category,
+            title: msg.title,
+            content: msg.content,
+            timestamp: msg.timestamp,
+            verify_code,
+        });
+    }
+}
+
+fn handle_notification_query(
+    mesh: &mut MeshChannel,
+    code: i32,
+    packages: &[String],
+    notif_state: &NotificationRuntimeState,
+    pending_notif_payloads: &mut Vec<Vec<u8>>,
+    peer_did: &str,
+) {
+    println!(
+        "<= notifi_trans query_callback from {peer_did}: code={code} ({} apps)",
+        packages.len()
+    );
+    if code == CODE_SUCCESS {
+        let desired = if mesh.subscription.packages.is_empty() {
+            notif_state.config.enabled_packages()
+        } else {
+            mesh.subscription.packages.clone()
+        };
+        let stale = stale_subscribed_packages(packages, &desired);
+        if !stale.is_empty() {
+            println!(
+                "-> mesh 00150323 unsubscribing {} stale notification app(s) on {peer_did}",
+                stale.len()
+            );
+            for batch in stale.chunks(NOTIFICATION_BATCH) {
+                pending_notif_payloads.push(encode_unsubscribe_request(batch));
+            }
+        }
+    }
 }
 
 impl ChannelSocket {
@@ -3068,69 +3204,20 @@ impl Link {
         true
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_message<P: Pasteboard>(
         &mut self,
-        socket: &UdpSocket,
-        now: u32,
         message: &Message,
-        local_name: &str,
-        offer_mode: OfferMode,
-        inbox_dir: &Path,
-        auto_accept: bool,
-        identity_bundle: Option<&IdentityCertBundle>,
-        trust_state: &TrustRuntimeState,
+        ctx: &InboundContext<'_>,
         notif_state: &mut NotificationRuntimeState,
         clipboard: Option<&mut ClipboardBridge<P>>,
-        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let InboundContext { socket, now, .. } = *ctx;
         if matches!(self.outbound_mesh, Some(OutboundMeshStage::Hello))
             && let Ok(peer_hello) = Hello::parse(&message.bytes)
             && peer_hello.role == 2
             && peer_hello.body_field == 4
         {
-            self.outbound_mesh = None;
-            let Some(bundle) = identity_bundle else {
-                return Ok(false);
-            };
-            if !peer_hello
-                .device
-                .account_hash
-                .eq_ignore_ascii_case(&bundle.uid_hash_hex)
-            {
-                if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::ClipboardFailed {
-                        error: "对端账号哈希与本地登录凭据不一致，无法建立同账号剪贴板通道"
-                            .to_owned(),
-                    });
-                }
-                return Ok(false);
-            }
-            self.peer_did.clone_from(&peer_hello.device.device_id);
-            if let Some(cb) = on_event {
-                cb(crate::NativeEvent::PeerConnected {
-                    peer_did: self.peer_did.clone(),
-                    peer_addr: self.remote.to_string(),
-                    same_account: true,
-                });
-            }
-            let uid_feature = mc_identity::account_pair::build_uid_feature(&bundle.user_id);
-            let tx = super::native_send::random_tx_id()?;
-            let local_seq = self.alloc_local_seq();
-            let offer = announce::build_service_offer_with_seq(
-                super::native_send::SERVICE_LYRA_MESH,
-                announce::TRUST_LEVEL_SAME_ACCOUNT,
-                Some(&uid_feature),
-                tx,
-                local_seq,
-            );
-            send(
-                socket,
-                self.remote,
-                self.endpoint.send_datagrams(&offer, now)?,
-            )?;
-            self.outbound_mesh = Some(OutboundMeshStage::OfferAck { tx, local_seq });
-            return Ok(true);
+            return self.handle_outbound_hello(ctx, &peer_hello);
         }
         if let Some(keepalive) = message.keepalive_body() {
             if let Some(counter) = keepalive_request_counter(&keepalive) {
@@ -3143,345 +3230,10 @@ impl Link {
                 )?;
             }
         } else if message.kind == Some(announce::KIND) {
-            if let Ok(frame) = Announcement::parse(&message.bytes) {
-                match self.advance_outbound_mesh(
-                    socket,
-                    now,
-                    &frame,
-                    local_name,
-                    identity_bundle,
-                    notif_state,
-                    on_event,
-                ) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!("<- outbound mesh 00150323 error: {error}");
-                        if let Some(cb) = on_event {
-                            cb(crate::NativeEvent::ClipboardFailed {
-                                error: error.to_string(),
-                            });
-                        }
-                        return Ok(true);
-                    }
-                }
-                if self.advance_outbound_synergy(socket, now, &frame, identity_bundle)? {
-                    return Ok(true);
-                }
-                if let Some(body) = &frame.protected_body {
-                    println!("<- kind 17 protected body, {} bytes", body.len());
-                } else {
-                    println!(
-                        "<- kind 17 category={} services={:?}",
-                        frame.category,
-                        frame.names()
-                    );
-                }
-                if offer_mode != OfferMode::Observe {
-                    self.advance_offer(
-                        socket,
-                        now,
-                        &frame,
-                        offer_mode,
-                        inbox_dir,
-                        auto_accept,
-                        identity_bundle,
-                        trust_state,
-                    )?;
-                }
-            } else {
-                println!("<- kind 17 control, {} bytes", message.bytes.len());
-            }
+            self.handle_announcement(message, ctx, notif_state)?;
             return Ok(true);
         } else if message.kind == Some(KIND_ENCRYPTED) {
-            if self.try_handle_outbound_synergy_port_response(&message.bytes) {
-                return Ok(true);
-            }
-            let mut pending_notif_payloads: Vec<Vec<u8>> = Vec::new();
-            if let Some(mesh) = &mut self.mesh
-                && let Ok((env, _)) = Envelope::parse(&message.bytes)
-                && let Ok(plain) = super::native_send::decode_kind41_payload(&mesh.key, &env.body)
-            {
-                let module_id = plain.first().copied().unwrap_or(0xff);
-                if module_id == MODULE_ID_MESSAGE_CENTER {
-                    if let Ok(items) = decode_topics(&plain) {
-                        let mut clipboard_ref = clipboard;
-                        for item in items {
-                            if (item.static_topic_id == Some(STATIC_TOPIC_ID_CLIPBOARD)
-                                || item.topic_name == CLIPBOARD_TOPIC_NAME)
-                                && let Ok(clip) = BroadcastMessage::decode(&item.base, &item.extend)
-                                && let Some(bridge) = clipboard_ref.as_deref_mut()
-                            {
-                                let (base, extend) = clip.encode();
-                                let pkt = ClipPacket {
-                                    sequence: u64::from(item.seq),
-                                    source_did: self.peer_did.clone(),
-                                    base,
-                                    extend,
-                                    full_text: None,
-                                };
-                                if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
-                                    if let Some(cb) = on_event {
-                                        cb(crate::NativeEvent::ClipboardReceived {
-                                            source_did: self.peer_did.clone(),
-                                            preview: truncate_preview(&text, 120),
-                                            char_count: text.chars().count(),
-                                            text: text.clone(),
-                                        });
-                                    }
-                                    println!(
-                                        "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
-                                        self.peer_did,
-                                        text.chars().count()
-                                    );
-                                }
-                            } else if notif_state.enabled
-                                && mesh.synced
-                                && let Some(account_peer) = mesh.account_peer
-                                && item.topic_name == TOPIC_NOTIFI_TRANS
-                            {
-                                match decode_notif_trans(&item.extend) {
-                                    Ok(InboundNotifTrans::Notification(msg)) => {
-                                        let identity_ok = !mesh.notifications_denied
-                                            && (msg.sender_device_id.is_empty()
-                                                || msg.sender_device_id == account_peer.to_text())
-                                            && (msg.target_device_id.is_empty()
-                                                || identity_bundle.is_some_and(|id| {
-                                                    id.did_short == msg.target_device_id
-                                                }));
-                                        if !identity_ok {
-                                            continue;
-                                        }
-                                        if !is_package_allowed(
-                                            &msg.package_name,
-                                            &mesh.subscription.packages,
-                                            &notif_state.config,
-                                        ) {
-                                            let pkg = msg.package_name.trim();
-                                            println!(
-                                                "<= notifi_trans dropped unlisted package (has_package={})",
-                                                !pkg.is_empty()
-                                            );
-                                            if (!mesh.subscription.packages.is_empty()
-                                                || !notif_state.config.include_recent_apps)
-                                                && is_valid_package_name(pkg)
-                                                && mesh.reactive_unsub_sent.len()
-                                                    < MAX_REACTIVE_UNSUB
-                                                && mesh.reactive_unsub_sent.insert(pkg.to_owned())
-                                            {
-                                                pending_notif_payloads.push(
-                                                    encode_unsubscribe_request(&[pkg.to_owned()]),
-                                                );
-                                                println!(
-                                                    "-> mesh 00150323 queued reactive notifi_trans un_sub on {}",
-                                                    self.peer_did
-                                                );
-                                            }
-                                            continue;
-                                        }
-                                        if notif_state.dedup.accept(&msg, crate::now_millis()) {
-                                            let verify_code = notif_state
-                                                .config
-                                                .auto_copy_verify_code
-                                                .then(|| msg.extract_verify_code())
-                                                .flatten();
-                                            if let Some(code) = verify_code.as_deref()
-                                                && let Some(bridge) = clipboard_ref.as_deref_mut()
-                                            {
-                                                let _ = bridge.apply_local_text_without_echo(code);
-                                            }
-                                            let Some(cb) = on_event else {
-                                                println!(
-                                                    "<= phone notification received (content hidden, has_verify_code={})",
-                                                    verify_code.is_some()
-                                                );
-                                                continue;
-                                            };
-                                            println!(
-                                                "<= notifi_trans accepted (has_package={}, has_verify_code={})",
-                                                !msg.package_name.is_empty(),
-                                                verify_code.is_some()
-                                            );
-                                            let app_name = notif_state
-                                                .config
-                                                .display_name_for(&msg.package_name);
-                                            cb(crate::NativeEvent::PhoneNotificationReceived {
-                                                peer_did: account_peer.to_text(),
-                                                peer_addr: self.remote.to_string(),
-                                                device_name: msg.device_name,
-                                                package_name: msg.package_name,
-                                                app_name,
-                                                notification_id: msg.notification_id,
-                                                notification_key: msg.notification_key,
-                                                category: msg.category,
-                                                title: msg.title,
-                                                content: msg.content,
-                                                timestamp: msg.timestamp,
-                                                verify_code,
-                                            });
-                                        }
-                                    }
-                                    Ok(InboundNotifTrans::SubscribeCallback { code, results }) => {
-                                        let Some(next) =
-                                            mesh.subscription.acknowledge(code, &results)
-                                        else {
-                                            continue;
-                                        };
-                                        if matches!(next, NotificationSyncState::Subscribing) {
-                                            notif_state
-                                                .schedule_subscribe(Duration::from_millis(100));
-                                        } else if matches!(
-                                            next,
-                                            NotificationSyncState::Active { .. }
-                                        ) && !mesh.subscription.query_sent
-                                        {
-                                            mesh.subscription.query_sent = true;
-                                            pending_notif_payloads.push(encode_query_request());
-                                            println!(
-                                                "-> mesh 00150323 queued notifi_trans query for reconciliation on {}",
-                                                self.peer_did
-                                            );
-                                        }
-                                        println!(
-                                            "<= notifi_trans sub_callback from {}: code={code} -> {next:?}",
-                                            self.peer_did
-                                        );
-                                        mesh.notifications_denied = !matches!(
-                                            next,
-                                            NotificationSyncState::Active { .. }
-                                                | NotificationSyncState::Subscribing
-                                        );
-                                        notif_state.state = next;
-                                        match &notif_state.state {
-                                            NotificationSyncState::Active { .. }
-                                            | NotificationSyncState::SwitchOff
-                                            | NotificationSyncState::Error { .. }
-                                            | NotificationSyncState::Disabled => {
-                                                notif_state.next_subscribe_at = None;
-                                            }
-                                            NotificationSyncState::AwaitingPhonePermission => {
-                                                if notif_state.retry_attempts < NOTIFY_MAX_RETRIES {
-                                                    notif_state.next_subscribe_at = Some(
-                                                        Instant::now() + NOTIFY_RETRY_INTERVAL,
-                                                    );
-                                                }
-                                            }
-                                            NotificationSyncState::WaitingMesh
-                                            | NotificationSyncState::Subscribing => {}
-                                        }
-                                        notif_state.emit_state(&self.peer_did, on_event);
-                                    }
-                                    Ok(InboundNotifTrans::UnsubscribeCallback { code, .. }) => {
-                                        println!(
-                                            "<= notifi_trans un_sub_callback from {}: code={code}",
-                                            self.peer_did
-                                        );
-                                    }
-                                    Ok(InboundNotifTrans::QueryCallback { code, packages }) => {
-                                        println!(
-                                            "<= notifi_trans query_callback from {}: code={code} ({} apps)",
-                                            self.peer_did,
-                                            packages.len()
-                                        );
-                                        if code == CODE_SUCCESS {
-                                            let desired = if mesh.subscription.packages.is_empty() {
-                                                notif_state.config.enabled_packages()
-                                            } else {
-                                                mesh.subscription.packages.clone()
-                                            };
-                                            let stale =
-                                                stale_subscribed_packages(&packages, &desired);
-                                            if !stale.is_empty() {
-                                                println!(
-                                                    "-> mesh 00150323 unsubscribing {} stale notification app(s) on {}",
-                                                    stale.len(),
-                                                    self.peer_did
-                                                );
-                                                for batch in stale.chunks(NOTIFICATION_BATCH) {
-                                                    pending_notif_payloads
-                                                        .push(encode_unsubscribe_request(batch));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Ok(InboundNotifTrans::Unknown {
-                                        class_name,
-                                        method_name,
-                                    }) => {
-                                        println!(
-                                            "<- notifi_trans unknown {class_name}.{method_name}"
-                                        );
-                                    }
-                                    Err(err) => {
-                                        eprintln!("<- notifi_trans JSON decode error: {err}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if module_id == 0
-                    && let Ok(outer) = mc_proto::pb::decode(&plain[1..])
-                {
-                    let sync_type = mc_proto::pb::varint(&outer, 1);
-                    if sync_type == Some(1)
-                        && let Some(bundle) = identity_bundle
-                    {
-                        let reply = super::native_send::build_mesh_reply_sync_frame_with_options(
-                            local_name,
-                            bundle,
-                            notif_state.enabled && mesh.account_peer.is_some(),
-                        );
-                        let mut body = vec![mesh.peer_seq, 1];
-                        body.extend_from_slice(&mesh.key.seal(&reply)?);
-                        let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-                        send(
-                            socket,
-                            self.remote,
-                            self.endpoint.send_datagrams(&packet, now)?,
-                        )?;
-                        mesh.synced = true;
-                        if let Some(cb) = on_event {
-                            cb(crate::NativeEvent::MeshSynced {
-                                peer_did: self.peer_did.clone(),
-                            });
-                        }
-                        if notif_state.enabled
-                            && !matches!(notif_state.state, NotificationSyncState::Active { .. })
-                        {
-                            notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
-                        }
-                        println!(
-                            "-> mesh 00150323 sent ReplySyncFrame to peer_seq={} (notification_sync={})",
-                            mesh.peer_seq, notif_state.enabled
-                        );
-                    } else if sync_type == Some(2) {
-                        println!(
-                            "<- mesh 00150323 received ReplySyncFrame ({} bytes plaintext)",
-                            plain.len()
-                        );
-                        if notif_state.enabled
-                            && !matches!(notif_state.state, NotificationSyncState::Active { .. })
-                        {
-                            notif_state.schedule_subscribe(Duration::from_millis(100));
-                        }
-                    }
-                }
-            } else {
-                println!(
-                    "<- kind 41 encrypted control, {} bytes",
-                    message.bytes.len()
-                );
-            }
-            if !pending_notif_payloads.is_empty()
-                && let Some(local_did) = identity_bundle.and_then(|b| b.parsed_did_short().ok())
-            {
-                for payload in pending_notif_payloads {
-                    if let Err(err) = self.send_notification_topic(socket, now, local_did, &payload)
-                    {
-                        eprintln!("-> mesh 00150323 send notifi_trans follow-up failed: {err}");
-                    }
-                }
-            }
+            return self.handle_encrypted_message(message, ctx, notif_state, clipboard);
         } else {
             println!(
                 "<- link message kind={:?}, {} bytes",
@@ -3490,6 +3242,399 @@ impl Link {
             );
         }
         Ok(false)
+    }
+
+    fn handle_encrypted_message<P: Pasteboard>(
+        &mut self,
+        message: &Message,
+        ctx: &InboundContext<'_>,
+        notif_state: &mut NotificationRuntimeState,
+        clipboard: Option<&mut ClipboardBridge<P>>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if self.try_handle_outbound_synergy_port_response(&message.bytes) {
+            return Ok(true);
+        }
+        let decoded = self.mesh.as_ref().and_then(|mesh| {
+            let (env, _) = Envelope::parse(&message.bytes).ok()?;
+            super::native_send::decode_kind41_payload(&mesh.key, &env.body).ok()
+        });
+        let Some(plain) = decoded else {
+            println!(
+                "<- kind 41 encrypted control, {} bytes",
+                message.bytes.len()
+            );
+            return Ok(false);
+        };
+        let module_id = plain.first().copied().unwrap_or(0xff);
+        if module_id == MODULE_ID_MESSAGE_CENTER {
+            if let Ok(items) = decode_topics(&plain) {
+                self.handle_message_center(items, ctx, notif_state, clipboard);
+            }
+        } else if module_id == 0 {
+            self.handle_mesh_sync(&plain, ctx, notif_state)?;
+        }
+        Ok(false)
+    }
+
+    fn handle_message_center<P: Pasteboard>(
+        &mut self,
+        items: Vec<mc_proto::message_center::TopicItem>,
+        ctx: &InboundContext<'_>,
+        notif_state: &mut NotificationRuntimeState,
+        clipboard: Option<&mut ClipboardBridge<P>>,
+    ) {
+        let InboundContext {
+            socket,
+            now,
+            identity_bundle,
+            on_event,
+            ..
+        } = *ctx;
+        let mut clipboard_ref = clipboard;
+        let mut pending_notif_payloads: Vec<Vec<u8>> = Vec::new();
+        for item in items {
+            if (item.static_topic_id == Some(STATIC_TOPIC_ID_CLIPBOARD)
+                || item.topic_name == CLIPBOARD_TOPIC_NAME)
+                && let Ok(clip) = BroadcastMessage::decode(&item.base, &item.extend)
+                && let Some(bridge) = clipboard_ref.as_deref_mut()
+            {
+                let (base, extend) = clip.encode();
+                let pkt = ClipPacket {
+                    sequence: u64::from(item.seq),
+                    source_did: self.peer_did.clone(),
+                    base,
+                    extend,
+                    full_text: None,
+                };
+                if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::ClipboardReceived {
+                            source_did: self.peer_did.clone(),
+                            preview: truncate_preview(&text, 120),
+                            char_count: text.chars().count(),
+                            text: text.clone(),
+                        });
+                    }
+                    println!(
+                        "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
+                        self.peer_did,
+                        text.chars().count()
+                    );
+                }
+            } else if notif_state.enabled
+                && self
+                    .mesh
+                    .as_ref()
+                    .is_some_and(|mesh| mesh.synced && mesh.account_peer.is_some())
+                && item.topic_name == TOPIC_NOTIFI_TRANS
+            {
+                self.handle_notification_message(
+                    &item.extend,
+                    notif_state,
+                    clipboard_ref.as_deref_mut(),
+                    identity_bundle,
+                    on_event,
+                    &mut pending_notif_payloads,
+                );
+            }
+        }
+        if !pending_notif_payloads.is_empty()
+            && let Some(local_did) = identity_bundle.and_then(|b| b.parsed_did_short().ok())
+        {
+            for payload in pending_notif_payloads {
+                if let Err(err) = self.send_notification_topic(socket, now, local_did, &payload) {
+                    eprintln!("-> mesh 00150323 send notifi_trans follow-up failed: {err}");
+                }
+            }
+        }
+    }
+
+    fn handle_notification_message<P: Pasteboard>(
+        &mut self,
+        extend: &[u8],
+        notif_state: &mut NotificationRuntimeState,
+        clipboard: Option<&mut ClipboardBridge<P>>,
+        identity_bundle: Option<&IdentityCertBundle>,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
+        pending_notif_payloads: &mut Vec<Vec<u8>>,
+    ) {
+        let peer_did = self.peer_did.clone();
+        let peer_addr = self.remote.to_string();
+        let Some(mesh) = self.mesh.as_mut() else {
+            return;
+        };
+        let Some(account_peer) = mesh.account_peer else {
+            return;
+        };
+        match decode_notif_trans(extend) {
+            Ok(InboundNotifTrans::Notification(msg)) => {
+                let route = NotificationRoute {
+                    peer_did: &peer_did,
+                    peer_addr: &peer_addr,
+                    identity_bundle,
+                    on_event,
+                };
+                handle_phone_notification(
+                    mesh,
+                    *msg,
+                    notif_state,
+                    clipboard,
+                    pending_notif_payloads,
+                    &route,
+                    account_peer,
+                );
+            }
+            Ok(InboundNotifTrans::SubscribeCallback { code, results }) => {
+                let Some(next) = mesh.subscription.acknowledge(code, &results) else {
+                    return;
+                };
+                if matches!(next, NotificationSyncState::Subscribing) {
+                    notif_state.schedule_subscribe(Duration::from_millis(100));
+                } else if matches!(next, NotificationSyncState::Active { .. })
+                    && !mesh.subscription.query_sent
+                {
+                    mesh.subscription.query_sent = true;
+                    pending_notif_payloads.push(encode_query_request());
+                    println!(
+                        "-> mesh 00150323 queued notifi_trans query for reconciliation on {peer_did}"
+                    );
+                }
+                println!("<= notifi_trans sub_callback from {peer_did}: code={code} -> {next:?}");
+                mesh.notifications_denied = !matches!(
+                    next,
+                    NotificationSyncState::Active { .. } | NotificationSyncState::Subscribing
+                );
+                notif_state.state = next;
+                match &notif_state.state {
+                    NotificationSyncState::Active { .. }
+                    | NotificationSyncState::SwitchOff
+                    | NotificationSyncState::Error { .. }
+                    | NotificationSyncState::Disabled => {
+                        notif_state.next_subscribe_at = None;
+                    }
+                    NotificationSyncState::AwaitingPhonePermission => {
+                        if notif_state.retry_attempts < NOTIFY_MAX_RETRIES {
+                            notif_state.next_subscribe_at =
+                                Some(Instant::now() + NOTIFY_RETRY_INTERVAL);
+                        }
+                    }
+                    NotificationSyncState::WaitingMesh | NotificationSyncState::Subscribing => {}
+                }
+                notif_state.emit_state(&peer_did, on_event);
+            }
+            Ok(InboundNotifTrans::UnsubscribeCallback { code, .. }) => {
+                println!("<= notifi_trans un_sub_callback from {peer_did}: code={code}");
+            }
+            Ok(InboundNotifTrans::QueryCallback { code, packages }) => {
+                handle_notification_query(
+                    mesh,
+                    code,
+                    &packages,
+                    notif_state,
+                    pending_notif_payloads,
+                    &peer_did,
+                );
+            }
+            Ok(InboundNotifTrans::Unknown {
+                class_name,
+                method_name,
+            }) => {
+                println!("<- notifi_trans unknown {class_name}.{method_name}");
+            }
+            Err(err) => {
+                eprintln!("<- notifi_trans JSON decode error: {err}");
+            }
+        }
+    }
+
+    fn handle_mesh_sync(
+        &mut self,
+        plain: &[u8],
+        ctx: &InboundContext<'_>,
+        notif_state: &mut NotificationRuntimeState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let InboundContext {
+            socket,
+            now,
+            local_name,
+            identity_bundle,
+            on_event,
+            ..
+        } = *ctx;
+        let Some(mesh) = self.mesh.as_mut() else {
+            return Ok(());
+        };
+        let Ok(outer) = mc_proto::pb::decode(&plain[1..]) else {
+            return Ok(());
+        };
+        let sync_type = mc_proto::pb::varint(&outer, 1);
+        if sync_type == Some(1)
+            && let Some(bundle) = identity_bundle
+        {
+            let reply = super::native_send::build_mesh_reply_sync_frame_with_options(
+                local_name,
+                bundle,
+                notif_state.enabled && mesh.account_peer.is_some(),
+            );
+            let mut body = vec![mesh.peer_seq, 1];
+            body.extend_from_slice(&mesh.key.seal(&reply)?);
+            let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+            send(
+                socket,
+                self.remote,
+                self.endpoint.send_datagrams(&packet, now)?,
+            )?;
+            mesh.synced = true;
+            if let Some(cb) = on_event {
+                cb(crate::NativeEvent::MeshSynced {
+                    peer_did: self.peer_did.clone(),
+                });
+            }
+            if notif_state.enabled
+                && !matches!(notif_state.state, NotificationSyncState::Active { .. })
+            {
+                notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
+            }
+            println!(
+                "-> mesh 00150323 sent ReplySyncFrame to peer_seq={} (notification_sync={})",
+                mesh.peer_seq, notif_state.enabled
+            );
+        } else if sync_type == Some(2) {
+            println!(
+                "<- mesh 00150323 received ReplySyncFrame ({} bytes plaintext)",
+                plain.len()
+            );
+            if notif_state.enabled
+                && !matches!(notif_state.state, NotificationSyncState::Active { .. })
+            {
+                notif_state.schedule_subscribe(Duration::from_millis(100));
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_announcement(
+        &mut self,
+        message: &Message,
+        ctx: &InboundContext<'_>,
+        notif_state: &mut NotificationRuntimeState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let InboundContext {
+            socket,
+            now,
+            local_name,
+            offer_mode,
+            inbox_dir,
+            auto_accept,
+            identity_bundle,
+            trust_state,
+            on_event,
+        } = *ctx;
+        let Ok(frame) = Announcement::parse(&message.bytes) else {
+            println!("<- kind 17 control, {} bytes", message.bytes.len());
+            return Ok(());
+        };
+        match self.advance_outbound_mesh(
+            socket,
+            now,
+            &frame,
+            local_name,
+            identity_bundle,
+            notif_state,
+            on_event,
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("<- outbound mesh 00150323 error: {error}");
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::ClipboardFailed {
+                        error: error.to_string(),
+                    });
+                }
+                return Ok(());
+            }
+        }
+        if self.advance_outbound_synergy(socket, now, &frame, identity_bundle)? {
+            return Ok(());
+        }
+        if let Some(body) = &frame.protected_body {
+            println!("<- kind 17 protected body, {} bytes", body.len());
+        } else {
+            println!(
+                "<- kind 17 category={} services={:?}",
+                frame.category,
+                frame.names()
+            );
+        }
+        if offer_mode != OfferMode::Observe {
+            self.advance_offer(
+                socket,
+                now,
+                &frame,
+                offer_mode,
+                inbox_dir,
+                auto_accept,
+                identity_bundle,
+                trust_state,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn handle_outbound_hello(
+        &mut self,
+        ctx: &InboundContext<'_>,
+        peer_hello: &Hello,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let InboundContext {
+            socket,
+            now,
+            identity_bundle,
+            on_event,
+            ..
+        } = *ctx;
+        self.outbound_mesh = None;
+        let Some(bundle) = identity_bundle else {
+            return Ok(false);
+        };
+        if !peer_hello
+            .device
+            .account_hash
+            .eq_ignore_ascii_case(&bundle.uid_hash_hex)
+        {
+            if let Some(cb) = on_event {
+                cb(crate::NativeEvent::ClipboardFailed {
+                    error: "对端账号哈希与本地登录凭据不一致，无法建立同账号剪贴板通道".to_owned(),
+                });
+            }
+            return Ok(false);
+        }
+        self.peer_did.clone_from(&peer_hello.device.device_id);
+        if let Some(cb) = on_event {
+            cb(crate::NativeEvent::PeerConnected {
+                peer_did: self.peer_did.clone(),
+                peer_addr: self.remote.to_string(),
+                same_account: true,
+            });
+        }
+        let uid_feature = mc_identity::account_pair::build_uid_feature(&bundle.user_id);
+        let tx = super::native_send::random_tx_id()?;
+        let local_seq = self.alloc_local_seq();
+        let offer = announce::build_service_offer_with_seq(
+            super::native_send::SERVICE_LYRA_MESH,
+            announce::TRUST_LEVEL_SAME_ACCOUNT,
+            Some(&uid_feature),
+            tx,
+            local_seq,
+        );
+        send(
+            socket,
+            self.remote,
+            self.endpoint.send_datagrams(&offer, now)?,
+        )?;
+        self.outbound_mesh = Some(OutboundMeshStage::OfferAck { tx, local_seq });
+        Ok(true)
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -4007,21 +4152,24 @@ impl MirrorPrimaryBridge {
 
         let mut clipboard: Option<&mut ClipboardBridge<NoopPasteboard>> = None;
         let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
+        let ctx = InboundContext {
+            socket: &self.socket,
+            now,
+            local_name: &self.local_name,
+            offer_mode: OfferMode::ConfirmLink,
+            inbox_dir: &self.drag_staging_dir,
+            auto_accept: false,
+            identity_bundle,
+            trust_state: &self.trust_state,
+            on_event: Some(on_event),
+        };
         for message in std::mem::take(&mut self.pending_messages) {
             self.session.last_seen = Instant::now();
             let _ = self.session.handle_message(
-                &self.socket,
-                now,
                 &message,
-                &self.local_name,
-                OfferMode::ConfirmLink,
-                &self.drag_staging_dir,
-                false,
-                identity_bundle,
-                &self.trust_state,
+                &ctx,
                 &mut notif_state,
                 clipboard.as_deref_mut(),
-                Some(on_event),
             )?;
         }
 
@@ -4034,18 +4182,10 @@ impl MirrorPrimaryBridge {
                     let _ = self.session.flush(&self.socket, self.started);
                     for message in messages {
                         let _ = self.session.handle_message(
-                            &self.socket,
-                            now,
                             &message,
-                            &self.local_name,
-                            OfferMode::ConfirmLink,
-                            &self.drag_staging_dir,
-                            false,
-                            identity_bundle,
-                            &self.trust_state,
+                            &ctx,
                             &mut notif_state,
                             clipboard.as_deref_mut(),
-                            Some(on_event),
                         )?;
                     }
                 }
@@ -4578,19 +4718,22 @@ mod tests {
                         let incoming = link.endpoint.receive(&buf[..n], *now).unwrap();
                         let mut notif_state =
                             NotificationRuntimeState::new(false, notification_config_path());
+                        let ctx = InboundContext {
+                            socket: &mac_sock,
+                            now: *now,
+                            local_name: "MCL Native",
+                            offer_mode: OfferMode::ReceiveFiles,
+                            inbox_dir: &inbox,
+                            auto_accept: true,
+                            identity_bundle: None,
+                            trust_state: &trust_state,
+                            on_event: None,
+                        };
                         for msg in incoming {
                             link.handle_message::<SystemPasteboard>(
-                                &mac_sock,
-                                *now,
                                 &msg,
-                                "MCL Native",
-                                OfferMode::ReceiveFiles,
-                                &inbox,
-                                true,
-                                None,
-                                &trust_state,
+                                &ctx,
                                 &mut notif_state,
-                                None,
                                 None,
                             )
                             .unwrap();
@@ -4937,23 +5080,21 @@ mod tests {
         let mut pump = |payload: &[u8], now: &mut u32| -> Vec<Message> {
             *now += 10;
             let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
+            let ctx = InboundContext {
+                socket: &mac_sock,
+                now: *now,
+                local_name: "Mac",
+                offer_mode: OfferMode::ReceiveFiles,
+                inbox_dir: &inbox,
+                auto_accept: true,
+                identity_bundle: None,
+                trust_state: &trust_state,
+                on_event: None,
+            };
             for dgram in phone_ep.send_datagrams(payload, *now).unwrap() {
                 for msg in link.endpoint.receive(&dgram, *now).unwrap() {
-                    link.handle_message::<SystemPasteboard>(
-                        &mac_sock,
-                        *now,
-                        &msg,
-                        "Mac",
-                        OfferMode::ReceiveFiles,
-                        &inbox,
-                        true,
-                        None,
-                        &trust_state,
-                        &mut notif_state,
-                        None,
-                        None,
-                    )
-                    .unwrap();
+                    link.handle_message::<SystemPasteboard>(&msg, &ctx, &mut notif_state, None)
+                        .unwrap();
                 }
             }
             let mut replies = Vec::new();
