@@ -475,6 +475,11 @@ public enum RustCore {
         let hasFallback: Bool
     }
 
+    struct PeerProbeBatch: Decodable, Sendable {
+        let peers: [DiscoveredPeer]
+        let failures: [String]
+    }
+
     private static func peerRequest<Input: Encodable, Output: Decodable>(_ request: Input) throws -> Output {
         let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         return try json.withCString { try decodeResult(mc_peer_request($0), as: Output.self) }
@@ -558,6 +563,20 @@ public enum RustCore {
         }
         return try peerRequest(Request(
             mdns: mdns, hints: hints, cached: cached, local_did: localDid, local_hash: localHash
+        ))
+    }
+
+    static func probePeers(
+        targets: [String], deviceName: String, timeoutMs: UInt32 = 1500
+    ) throws -> PeerProbeBatch {
+        struct Request: Encodable {
+            let operation = "probe"
+            let targets: [String]
+            let device_name: String
+            let timeout_ms: UInt32
+        }
+        return try peerRequest(Request(
+            targets: targets, device_name: deviceName, timeout_ms: timeoutMs
         ))
     }
 

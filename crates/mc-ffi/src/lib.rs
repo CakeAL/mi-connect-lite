@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -378,6 +378,11 @@ enum PeerRequest {
         path: String,
         peers: Vec<mc_core::peers::DiscoveredPeer>,
     },
+    Probe {
+        targets: Vec<String>,
+        device_name: String,
+        timeout_ms: u32,
+    },
 }
 
 fn peer_request_value(input: &str) -> Result<Value, String> {
@@ -422,6 +427,11 @@ fn peer_request_value(input: &str) -> Result<Value, String> {
                 .map_err(|error| error.to_string())?;
             Value::Bool(true)
         }
+        PeerRequest::Probe {
+            targets,
+            device_name,
+            timeout_ms,
+        } => probe_peers_value(&targets, &device_name, timeout_ms)?,
     };
     Ok(value)
 }
@@ -481,10 +491,7 @@ fn probe_peer_value(
     device_name: &str,
     timeout_ms: u32,
 ) -> Result<Value, String> {
-    let peer: SocketAddr = peer_addr_raw
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid peer socket address {peer_addr_raw:?}: {e}"))?;
+    let peer = parse_peer_socket_address(peer_addr_raw)?;
     let (did, bundle) = resolve_local_identity(true)?;
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
@@ -496,6 +503,78 @@ fn probe_peer_value(
     let peer = probe_peer_hello(did, name, peer, local_hash, timeout).map_err(|e| e.to_string())?;
     let _ = save_cached_peers(&default_peer_cache_path(), std::slice::from_ref(&peer));
     serde_json::to_value(peer).map_err(|e| e.to_string())
+}
+
+fn parse_peer_socket_address(raw: &str) -> Result<SocketAddr, String> {
+    raw.trim()
+        .parse()
+        .map_err(|error| format!("invalid peer socket address {raw:?}: {error}"))
+}
+
+fn probe_peers_value(
+    targets: &[String],
+    device_name: &str,
+    timeout_ms: u32,
+) -> Result<Value, String> {
+    if targets.is_empty() {
+        return Ok(json!({"peers": [], "failures": []}));
+    }
+    let (did, bundle) = resolve_local_identity(true)?;
+    let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
+    let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
+    let name = if device_name.trim().is_empty() {
+        "MiConnectLite"
+    } else {
+        device_name.trim()
+    };
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker_count = targets.len().min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(raw) = targets.get(index) else {
+                        break;
+                    };
+                    let outcome = parse_peer_socket_address(raw).and_then(|address| {
+                        probe_peer_hello(did, name, address, local_hash, timeout)
+                            .map_err(|error| format!("probe {raw}: {error}"))
+                    });
+                    if sender.send((index, outcome)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    drop(sender);
+
+    let mut outcomes: Vec<Option<Result<mc_core::peers::DiscoveredPeer, String>>> =
+        (0..targets.len()).map(|_| None).collect();
+    for (index, outcome) in receiver {
+        if let Some(slot) = outcomes.get_mut(index) {
+            *slot = Some(outcome);
+        }
+    }
+    let mut peers = Vec::new();
+    let mut failures = Vec::new();
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            Some(Ok(peer)) => peers.push(peer),
+            Some(Err(error)) => failures.push(error),
+            None => failures.push(format!("probe {} did not report a result", targets[index])),
+        }
+    }
+    if !peers.is_empty()
+        && let Err(error) = save_cached_peers(&default_peer_cache_path(), &peers)
+    {
+        failures.push(format!("save peer cache: {error}"));
+    }
+    Ok(json!({"peers": peers, "failures": failures}))
 }
 
 fn probe_cached_peer_fallback(
@@ -2634,6 +2713,28 @@ mod tests {
                 .expect_err("corrupt cache should be reported");
         assert!(error.contains("invalid peer cache"), "{error}");
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn probe_batch_reports_bad_addresses_and_accepts_an_empty_plan() {
+        assert!(parse_peer_socket_address("not-an-address").is_err());
+        assert_eq!(
+            parse_peer_socket_address(" 127.0.0.1:38911 ").unwrap(),
+            "127.0.0.1:38911".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            peer_request_value(
+                &json!({
+                    "operation": "probe",
+                    "targets": [],
+                    "device_name": "TestMac",
+                    "timeout_ms": 1500
+                })
+                .to_string()
+            )
+            .unwrap(),
+            json!({"peers": [], "failures": []})
+        );
     }
 
     #[test]

@@ -49,6 +49,10 @@ private func logSwiftFailure(_ operation: String, _ error: Error) {
     print("<- Swift \(operation) failed: \(error.localizedDescription)")
 }
 
+private func logSwiftFailure(_ operation: String, _ message: String) {
+    print("<- Swift \(operation) failed: \(message)")
+}
+
 /// Merges newly discovered peers into a short-TTL cache so transient mDNS misses
 /// do not wipe the active peer list and disable UI controls.
 public func mergeDiscoveredPeers(
@@ -578,28 +582,19 @@ public final class AppModel: ObservableObject {
                 return
             }
 
-            let probedPeers: [DiscoveredPeer] = await withTaskGroup(of: DiscoveredPeer?.self) { group in
-                for address in plan.targets {
-                    group.addTask {
-                        do {
-                            return try RustCore.probePeer(
-                                address: address,
-                                deviceName: localName,
-                                timeoutMs: 1500
-                            )
-                        } catch {
-                            logSwiftFailure("probe \(address)", error)
-                            return nil
-                        }
-                    }
+            var probedPeers: [DiscoveredPeer] = []
+            do {
+                let batch = try RustCore.probePeers(
+                    targets: plan.targets,
+                    deviceName: localName,
+                    timeoutMs: 1500
+                )
+                probedPeers = batch.peers
+                for failure in batch.failures {
+                    logSwiftFailure("probe", failure)
                 }
-                var collected: [DiscoveredPeer] = []
-                for await peer in group {
-                    if let peer {
-                        collected.append(peer)
-                    }
-                }
-                return collected
+            } catch {
+                logSwiftFailure("probe peers", error)
             }
 
             let finalResult: Result<[DiscoveredPeer], Error>
