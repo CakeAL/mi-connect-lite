@@ -170,7 +170,7 @@ fn capture(hwnd: windows::Win32::Foundation::HWND, path: &Path) -> Result<(u32, 
             &[]
         };
         let mut rgba = Vec::with_capacity(len);
-        for px in bgra.chunks_exact(4) {
+        for px in bgra.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
         SelectObject(hdc_mem, previous);

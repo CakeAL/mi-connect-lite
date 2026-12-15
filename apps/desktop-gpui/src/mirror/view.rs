@@ -282,6 +282,7 @@ impl Render for MirrorView {
                 // atlas never holds two copies of the stream.
                 let _ = window.paint_image(
                     target,
+                    target,
                     Corners::default(),
                     Arc::clone(&frame.image),
                     0,
@@ -387,8 +388,8 @@ impl Render for MirrorView {
                     }
                 }),
             )
-            .on_scroll_wheel(
-                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, _cx| {
+            .on_scroll(
+                cx.listener(|this, event: &gpui::ScrollEvent, _window, _cx| {
                     let Some((x, y)) = this.phone_point(event.position) else {
                         return;
                     };
@@ -618,11 +619,12 @@ mod tests {
         assert_eq!(h.commands().len(), 3);
 
         // Three lines of wheel = one forward click at the pointer.
-        h.cx.simulate_event(gpui::ScrollWheelEvent {
+        h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
             delta: ScrollDelta::Lines(gpui::point(0.0, 3.0)),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         assert_eq!(
             h.commands()[3],
@@ -634,11 +636,12 @@ mod tests {
             }
         );
         // A fractional scroll is carried, not sent.
-        h.cx.simulate_event(gpui::ScrollWheelEvent {
+        h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
             delta: ScrollDelta::Lines(gpui::point(-1.0, 0.4)),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         let commands = h.commands();
         assert_eq!(commands.len(), 5);

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use app::RootView;
 use gpui::{
-    App, AppContext, Application, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowKind,
+    App, AppContext, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowKind,
     WindowOptions, point, px, size,
 };
 
@@ -147,16 +147,17 @@ fn main() {
         ));
     }
 
-    Application::new().with_assets(Icons).run(|cx: &mut App| {
-        // Create the panel already at its resting place (bottom-right of the
-        // work area) so the very first show does not jump across the screen.
-        let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));
-        let bounds = Bounds::new(
-            point(px(panel_x), px(panel_y)),
-            size(px(ui::PANEL_W), px(ui::PANEL_H)),
-        );
-        let panel = cx
-            .open_window(
+    gpui_platform::application()
+        .with_assets(Icons)
+        .run(|cx: &mut App| {
+            // Create the panel already at its resting place (bottom-right of the
+            // work area) so the very first show does not jump across the screen.
+            let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));
+            let bounds = Bounds::new(
+                point(px(panel_x), px(panel_y)),
+                size(px(ui::PANEL_W), px(ui::PANEL_H)),
+            );
+            let panel = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(360.), px(520.))),
@@ -199,21 +200,27 @@ fn main() {
                     });
                     cx.new(|cx| RootView::new(window, cx))
                 },
-            )
-            .expect("open the MiConnect Lite panel");
-        let _ = PANEL_HANDLE.set(panel);
+            );
+            // Window creation is asynchronous since GPUI 0.3. Keep the startup
+            // sequence (tray/screenshot) behind the first panel so the handle is
+            // always installed before tray callbacks can look it up.
+            cx.spawn(async move |_cx| {
+                let panel = panel.await.expect("open the MiConnect Lite panel");
+                let _ = PANEL_HANDLE.set(panel);
 
-        if let Some(dir) = screenshot_dir {
-            tray::bind_process_id();
-            screenshot::spawn(dir);
-            return;
-        }
-        if let Err(error) = tray::start() {
-            eprintln!("<- 托盘图标不可用：{error}");
-        }
-        // 面板初始隐藏；托盘左键呼出时才定位到托盘上方（隐藏状态下
-        // SetWindowPos 的尺寸变更不会触发 gpui 渲染管线跟随）
-    });
+                if let Some(dir) = screenshot_dir {
+                    tray::bind_process_id();
+                    screenshot::spawn(dir);
+                    return;
+                }
+                if let Err(error) = tray::start() {
+                    eprintln!("<- 托盘图标不可用：{error}");
+                }
+                // 面板初始隐藏；托盘左键呼出时才定位到托盘上方（隐藏状态下
+                // SetWindowPos 的尺寸变更不会触发 gpui 渲染管线跟随）
+            })
+            .detach();
+        });
 }
 
 #[cfg(test)]

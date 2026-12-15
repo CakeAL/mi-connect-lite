@@ -563,7 +563,7 @@ impl RootView {
     /// Opens the mirror window for a phone, or raises it when already open.
     ///
     /// The window owns the session: closing it tears the control channel down.
-    fn start_mirror(&mut self, peer: Peer, cx: &mut gpui::App) {
+    fn start_mirror(&mut self, peer: Peer, cx: &mut Context<Self>) {
         if let Some((_, handle)) = self.mirror_windows.iter().find(|(did, _)| *did == peer.did) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             return;
@@ -622,17 +622,24 @@ impl RootView {
             },
             |_window, cx| cx.new(|cx| crate::mirror::view::MirrorView::with_session(session, cx)),
         );
-        match opened {
+        cx.spawn(async move |this, cx| match opened.await {
             Ok(handle) => {
-                self.mirror_windows.push((peer.did.clone(), handle));
-                self.log
-                    .push(LogEntry::info(format!("正在连接 {} 投屏…", peer.name)));
+                let message = format!("正在连接 {} 投屏…", peer.name);
+                let _ = this.update(cx, |this, cx| {
+                    this.mirror_windows.push((peer.did.clone(), handle));
+                    this.log.push(LogEntry::info(message));
+                    cx.notify();
+                });
             }
             Err(error) => {
-                self.log
-                    .push(LogEntry::error(format!("无法打开投屏窗口：{error}")));
+                let message = format!("无法打开投屏窗口：{error}");
+                let _ = this.update(cx, |this, cx| {
+                    this.log.push(LogEntry::error(message));
+                    cx.notify();
+                });
             }
-        }
+        })
+        .detach();
     }
 
     /// Starts the receiver with the current settings, logging the outcome.
@@ -2428,6 +2435,7 @@ impl RootView {
             offset: gpui::point(px(0.), px(y)),
             blur_radius: px(blur),
             spread_radius: px(0.),
+            inset: false,
         };
         div()
             .id("log-tooltip")
@@ -2786,11 +2794,12 @@ mod headless {
         /// Scrolls the element under `selector` by `lines` (negative = down).
         fn scroll(&mut self, selector: &'static str, lines: f32) {
             let centre = self.bounds(selector).center();
-            self.cx.simulate_event(gpui::ScrollWheelEvent {
+            self.cx.simulate_event(gpui::ScrollEvent {
                 position: centre,
                 delta: gpui::ScrollDelta::Lines(gpui::point(0.0, lines)),
                 modifiers: Modifiers::none(),
                 touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
             });
             self.draw();
         }
@@ -3399,7 +3408,7 @@ mod headless {
         // Scrolled to the end, the thumb sits flush with the viewport bottom.
         panel.with(|view, _| {
             let handle = view.scroll_handle("settings-scroll");
-            handle.set_offset(gpui::point(px(0.), -handle.max_offset().height));
+            handle.set_offset(gpui::point(px(0.), -handle.max_offset().y));
         });
         let page = panel.bounds(page_selector(Tab::Settings));
         let thumb = panel.bounds("scroll-thumb-settings-scroll");

@@ -325,13 +325,12 @@ impl MfH264 {
             // The Microsoft decoder advertises the asynchronous model. Unlocking it
             // is mandatory before any call, after which the synchronous
             // ProcessInput / ProcessOutput pair works as usual.
-            if let Ok(attributes) = transform.GetAttributes() {
-                if attributes
+            if let Ok(attributes) = transform.GetAttributes()
+                && attributes
                     .GetUINT32(&MF_TRANSFORM_ASYNC)
                     .is_ok_and(|value| value != 0)
-                {
-                    attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-                }
+            {
+                attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             }
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -426,10 +425,10 @@ impl MfH264 {
                 std::mem::drop(std::mem::ManuallyDrop::take(&mut buffers[0].pEvents));
                 match result {
                     Ok(()) => {
-                        if let Some(sample) = sample {
-                            if let Some(frame) = self.picture(&sample)? {
-                                out.push(frame);
-                            }
+                        if let Some(sample) = sample
+                            && let Some(frame) = self.picture(&sample)?
+                        {
+                            out.push(frame);
                         }
                     }
                     Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),

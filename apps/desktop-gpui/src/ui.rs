@@ -1502,7 +1502,7 @@ pub struct ScrollbarMetrics {
 #[must_use]
 pub fn scrollbar_metrics(handle: &gpui::ScrollHandle) -> Option<ScrollbarMetrics> {
     let viewport_h = f32::from(handle.bounds().size.height);
-    let max = f32::from(handle.max_offset().height);
+    let max = f32::from(handle.max_offset().y);
     if viewport_h <= 0.0 || max <= 0.0 {
         return None;
     }
