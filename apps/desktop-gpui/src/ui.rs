@@ -334,6 +334,7 @@ pub fn titlebar(
     p: &Palette,
     close_hovered: bool,
     on_close_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let dot = if running { p.success } else { p.text_secondary };
     let glyph = if close_hovered {
@@ -374,6 +375,7 @@ pub fn titlebar(
             // brightens under the pointer.
             div()
                 .id("caption-close")
+                .debug_selector(|| "caption-close".into())
                 .window_control_area(gpui::WindowControlArea::Close)
                 .w(px(CAPTION_W))
                 .h_full()
@@ -382,6 +384,10 @@ pub fn titlebar(
                 .justify_center()
                 .cursor_pointer()
                 .on_hover(on_close_hover)
+                // Fallback for the OS path: if the caption hit-test delivers
+                // the press as a client click, this still dismisses the panel
+                // (both paths end in `request_close`, which is guarded).
+                .on_click(on_close)
                 .child(icon(Icon::Dismiss, 12.0, glyph, false)),
         )
         .into_any_element()
