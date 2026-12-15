@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Timer, Window, div, ease_out_quint, px,
+    SharedString, Styled, Timer, Window, div, ease_out_quint, px,
 };
 
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
@@ -254,8 +254,6 @@ pub struct RootView {
     pending_send_name: String,
     /// While an mDNS discovery round is running.
     discovering: bool,
-    /// While files from Explorer are being dragged over the send box.
-    drag_hover: bool,
     /// Hover flags for Fluent fade transitions, keyed by element name.
     hovered: std::cell::RefCell<std::collections::HashMap<String, ui::HoverFlag>>,
 
@@ -332,7 +330,6 @@ impl RootView {
             picked: Vec::new(),
             pending_send_name: String::new(),
             discovering: false,
-            drag_hover: false,
             hovered: std::cell::RefCell::new(std::collections::HashMap::new()),
             tab_previous: Tab::Share,
             tab_epoch: 0,
@@ -1111,76 +1108,52 @@ impl RootView {
             )
         };
 
-        div()
-            .id("share-scroll")
-            .debug_selector(|| "share-scroll".into())
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .pt(px(4.))
-            .pb(px(ui::PAGE_PAD))
-            .px(px(ui::PAGE_PAD))
-            .overflow_y_scroll()
-            .child(ui::section_header(
-                "附近小米设备",
-                [ui::hyperlink_button(
-                    SharedString::from("refresh-peers"),
-                    Some(ui::Icon::ArrowClockwise),
-                    if self.discovering {
-                        "查找中…"
-                    } else {
-                        "刷新"
-                    },
-                    !self.discovering,
+        ui::scroll_page(
+            "share-scroll",
+            [
+                ui::section_header(
+                    "附近小米设备",
+                    [ui::hyperlink_button(
+                        SharedString::from("refresh-peers"),
+                        Some(ui::Icon::ArrowClockwise),
+                        if self.discovering {
+                            "查找中…"
+                        } else {
+                            "刷新"
+                        },
+                        !self.discovering,
+                        p,
+                        refresh,
+                    )],
+                ),
+                peer_list,
+                div().h(px(8.)).into_any_element(),
+                ui::section_header("发送文件", [pick_action]),
+                ui::send_box(
+                    &picked,
+                    busy,
                     p,
-                    refresh,
-                )],
-            ))
-            .child(peer_list)
-            .child(div().h(px(8.)))
-            .child(ui::section_header("发送文件", [pick_action]))
-            .child(
-                div()
-                    .id("drop-target")
-                    .debug_selector(|| "drop-target".into())
-                    .w_full()
-                    // Drop only. Picking is the 选择文件… button in the section
-                    // header, so the box does not need to be a second target.
-                    // Hover doubles as the drag-over signal: while Explorer drags
-                    // across the panel the pointer is over this element, and
-                    // gpui delivers no per-move event for external drags.
-                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                        if this.drag_hover != *hovered {
-                            this.drag_hover = *hovered;
-                            cx.notify();
-                        }
-                    }))
-                    // The platform registers an OLE IDropTarget on the window and
-                    // hands the CF_HDROP file list here as ExternalPaths.
-                    .on_drop(
-                        cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
-                            this.drag_hover = false;
-                            this.handle_drop(paths.paths(), cx);
-                        }),
-                    )
-                    .child(ui::send_box(&picked, busy, self.drag_hover, p)),
-            )
-            .child(div().h(px(8.)))
-            .child(ui::section_header(
-                "传输记录",
-                [ui::hyperlink_button(
-                    SharedString::from("open-inbox"),
-                    Some(ui::Icon::FolderOpen),
-                    "打开接收目录",
-                    true,
-                    p,
-                    open_inbox,
-                )],
-            ))
-            .child(transfer_list)
-            .into_any_element()
+                    // The platform registers an OLE IDropTarget on the window
+                    // and hands the CF_HDROP file list here as ExternalPaths.
+                    cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                        this.handle_drop(paths.paths(), cx);
+                    }),
+                ),
+                div().h(px(8.)).into_any_element(),
+                ui::section_header(
+                    "传输记录",
+                    [ui::hyperlink_button(
+                        SharedString::from("open-inbox"),
+                        Some(ui::Icon::FolderOpen),
+                        "打开接收目录",
+                        true,
+                        p,
+                        open_inbox,
+                    )],
+                ),
+                transfer_list,
+            ],
+        )
     }
 
     /// Opens the native multi-file picker; the result lands in `picked` via
@@ -1253,7 +1226,6 @@ impl RootView {
     /// exactly one device is known (the unambiguous case). With several
     /// devices the user picks the target by clicking a card.
     fn handle_drop(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        self.drag_hover = false;
         let files: Vec<std::path::PathBuf> = paths
             .iter()
             .filter(|path| path.is_file())
@@ -1526,173 +1498,165 @@ impl RootView {
         };
         let notif_on = self.settings.notification_sync;
 
-        div()
-            .id("settings-scroll")
-            .debug_selector(|| "settings-scroll".into())
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .pt(px(4.))
-            .pb(px(ui::PAGE_PAD))
-            .px(px(ui::PAGE_PAD))
-            .overflow_y_scroll()
-            .child(ui::section_header("常规", []))
-            .child(ui::card(
-                "card-name",
-                p,
-                [
-                    heading("本机广播名称"),
-                    caption("手机「小米互传」里显示的本机名称。", p.text_secondary),
-                    ui::text_field(&self.settings.device_name, p),
-                ],
-            ))
-            .child(ui::card(
-                "card-inbox",
-                p,
-                [
-                    heading("接收目录"),
-                    caption("手机发来的文件会自动保存到这里。", p.text_secondary),
-                    div()
+        ui::scroll_page(
+            "settings-scroll",
+            [
+                ui::section_header("常规", []),
+                ui::card(
+                    "card-name",
+                    p,
+                    [
+                        heading("本机广播名称"),
+                        caption("手机「小米互传」里显示的本机名称。", p.text_secondary),
+                        ui::text_field(&self.settings.device_name, p),
+                    ],
+                ),
+                ui::card(
+                    "card-inbox",
+                    p,
+                    [
+                        heading("接收目录"),
+                        caption("手机发来的文件会自动保存到这里。", p.text_secondary),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).child(ui::text_field(
+                                &self.settings.inbox_dir().to_string_lossy(),
+                                p,
+                            )))
+                            // Fit, not Grow: a secondary action should not take half
+                            // the row away from the path it acts on.
+                            .child(ui::button(
+                                "inbox-pick",
+                                "更改…",
+                                ui::ButtonVariant::Standard,
+                                p,
+                                pick_inbox,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .child(ui::hyperlink_button(
+                                SharedString::from("settings-open-inbox"),
+                                Some(ui::Icon::FolderOpen),
+                                "打开接收目录",
+                                true,
+                                p,
+                                open_inbox,
+                            ))
+                            .into_any_element(),
+                    ],
+                ),
+                div().h(px(4.)).into_any_element(),
+                ui::section_header("服务与通知", []),
+                ui::card(
+                    "card-service",
+                    p,
+                    [
+                        ui::switch_row(
+                            "launch-at-login",
+                            "登录时自动启动",
+                            "登录 Windows 时在后台启动 MiConnect Lite（写入当前用户的启动项）",
+                            self.settings.launch_at_login,
+                            p,
+                            toggle_launch,
+                        ),
+                        divider(),
+                        ui::switch_row(
+                            "autostart",
+                            "启动时自动开启接收服务",
+                            "MiConnect Lite 启动后立即广播并接收，不必再点「启动」",
+                            self.settings.autostart_service,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.autostart_service = !this.settings.autostart_service;
+                                this.settings.save();
+                                cx.notify();
+                            }),
+                        ),
+                        divider(),
+                        ui::switch_row(
+                            "notif-sync",
+                            "同步手机锁屏通知",
+                            "同账号手机锁屏时收到的通知，以 Windows 通知显示（手机需确认授权）",
+                            notif_on,
+                            p,
+                            toggle_notif,
+                        ),
+                        caption(
+                            &self.notification_sync.summary(),
+                            if notif_on {
+                                p.text_secondary
+                            } else {
+                                p.text_tertiary
+                            },
+                        ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .child(ui::hyperlink_button(
+                                SharedString::from("notif-open-config"),
+                                Some(ui::Icon::FolderOpen),
+                                "打开订阅名单 (JSON)",
+                                true,
+                                p,
+                                open_config,
+                            ))
+                            .child(ui::hyperlink_button(
+                                SharedString::from("notif-reload"),
+                                Some(ui::Icon::ArrowClockwise),
+                                "重新加载名单",
+                                true,
+                                p,
+                                reload_config,
+                            ))
+                            .into_any_element(),
+                    ],
+                ),
+                div().h(px(4.)).into_any_element(),
+                ui::section_header("关于", []),
+                ui::card(
+                    "card-about",
+                    p,
+                    [div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w(px(0.)).child(ui::text_field(
-                            &self.settings.inbox_dir().to_string_lossy(),
-                            p,
-                        )))
-                        // Fit, not Grow: a secondary action should not take half
-                        // the row away from the path it acts on.
-                        .child(ui::button(
-                            "inbox-pick",
-                            "更改…",
-                            ui::ButtonVariant::Standard,
-                            p,
-                            pick_inbox,
-                        ))
-                        .into_any_element(),
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
+                        .gap(px(12.))
+                        .child(ui::brand_logo("about-logo", 40.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(heading("MiConnect Lite"))
+                                .child(caption(
+                                    &format!(
+                                        "版本 {} · 非官方的跨平台互操作客户端",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                    p.text_secondary,
+                                )),
+                        )
                         .child(ui::hyperlink_button(
-                            SharedString::from("settings-open-inbox"),
-                            Some(ui::Icon::FolderOpen),
-                            "打开接收目录",
+                            SharedString::from("about-repo"),
+                            None,
+                            "GitHub",
                             true,
                             p,
-                            open_inbox,
+                            open_repo,
                         ))
-                        .into_any_element(),
-                ],
-            ))
-            .child(div().h(px(4.)))
-            .child(ui::section_header("服务与通知", []))
-            .child(ui::card(
-                "card-service",
-                p,
-                [
-                    ui::switch_row(
-                        "launch-at-login",
-                        "登录时自动启动",
-                        "登录 Windows 时在后台启动 MiConnect Lite（写入当前用户的启动项）",
-                        self.settings.launch_at_login,
-                        p,
-                        toggle_launch,
-                    ),
-                    divider(),
-                    ui::switch_row(
-                        "autostart",
-                        "启动时自动开启接收服务",
-                        "MiConnect Lite 启动后立即广播并接收，不必再点「启动」",
-                        self.settings.autostart_service,
-                        p,
-                        cx.listener(|this, _, _window, cx| {
-                            this.settings.autostart_service = !this.settings.autostart_service;
-                            this.settings.save();
-                            cx.notify();
-                        }),
-                    ),
-                    divider(),
-                    ui::switch_row(
-                        "notif-sync",
-                        "同步手机锁屏通知",
-                        "同账号手机锁屏时收到的通知，以 Windows 通知显示（手机需确认授权）",
-                        notif_on,
-                        p,
-                        toggle_notif,
-                    ),
-                    caption(
-                        &self.notification_sync.summary(),
-                        if notif_on {
-                            p.text_secondary
-                        } else {
-                            p.text_tertiary
-                        },
-                    ),
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(4.))
-                        .child(ui::hyperlink_button(
-                            SharedString::from("notif-open-config"),
-                            Some(ui::Icon::FolderOpen),
-                            "打开订阅名单 (JSON)",
-                            true,
-                            p,
-                            open_config,
-                        ))
-                        .child(ui::hyperlink_button(
-                            SharedString::from("notif-reload"),
-                            Some(ui::Icon::ArrowClockwise),
-                            "重新加载名单",
-                            true,
-                            p,
-                            reload_config,
-                        ))
-                        .into_any_element(),
-                ],
-            ))
-            .child(div().h(px(4.)))
-            .child(ui::section_header("关于", []))
-            .child(ui::card(
-                "card-about",
-                p,
-                [div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(ui::brand_logo("about-logo", 40.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(heading("MiConnect Lite"))
-                            .child(caption(
-                                &format!(
-                                    "版本 {} · 非官方的跨平台互操作客户端",
-                                    env!("CARGO_PKG_VERSION")
-                                ),
-                                p.text_secondary,
-                            )),
-                    )
-                    .child(ui::hyperlink_button(
-                        SharedString::from("about-repo"),
-                        None,
-                        "GitHub",
-                        true,
-                        p,
-                        open_repo,
-                    ))
-                    .into_any_element()],
-            ))
-            .into_any_element()
+                        .into_any_element()],
+                ),
+            ],
+        )
     }
 
     /// The collapsible log drawer above the status bar.
@@ -2206,6 +2170,104 @@ mod headless {
         assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
     }
 
+    /// The send box is a drop target, not a second 选择文件… button. Its
+    /// highlight is gpui's own `drag_over` styling (not observable through
+    /// bounds), so this pins the parts that are: a plain pointer pass starts
+    /// no drag, the platform's file drag becomes an active drag, and the drop
+    /// itself reaches the handler.
+    #[test]
+    fn explorer_drag_over_the_send_box_drops_and_clears() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let send = panel.bounds("send-box");
+        panel
+            .cx
+            .simulate_mouse_move(send.center(), None, Modifiers::none());
+        panel.draw();
+        assert!(
+            !panel.cx.read(|app| app.has_active_drag()),
+            "a plain pointer pass is not a drag"
+        );
+
+        // What the platform sends for an Explorer drag: enter, then positions.
+        panel.cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: send.center(),
+            paths: gpui::ExternalPaths::default(),
+        });
+        panel.cx.simulate_event(gpui::FileDropEvent::Pending {
+            position: send.center(),
+        });
+        panel.draw();
+        assert!(
+            panel.cx.read(|app| app.has_active_drag()),
+            "the platform's file drag becomes an active drag"
+        );
+
+        panel.cx.simulate_event(gpui::FileDropEvent::Submit {
+            position: send.center(),
+        });
+        panel.draw();
+        assert!(
+            !panel.cx.read(|app| app.has_active_drag()),
+            "the drop ends the drag"
+        );
+        // The drop reached the handler (the test double carries no paths, so
+        // it is reported as "nothing droppable").
+        let last = panel.read(|view| view.log.last().map(|entry| entry.message.clone()));
+        assert!(
+            last.as_deref()
+                .is_some_and(|m| m.contains("拖入的不是文件")),
+            "{last:?}"
+        );
+
+        // Leaving without a drop clears the drag as well.
+        panel.cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: send.center(),
+            paths: gpui::ExternalPaths::default(),
+        });
+        panel.cx.simulate_event(gpui::FileDropEvent::Exited);
+        assert!(!panel.cx.read(|app| app.has_active_drag()));
+    }
+
+    /// A page taller than the viewport must scroll, not squash: a flex child
+    /// of a scroll container is compressed to fit otherwise, which cut the
+    /// staged-file list down to its minimum height and squeezed long
+    /// histories.
+    #[test]
+    fn long_lists_scroll_instead_of_squashing() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| {
+            view.picked = (0..6)
+                .map(|n| std::path::PathBuf::from(format!("C:/tmp/photo-{n}.jpg")))
+                .collect();
+            view.transfers = (0..8)
+                .map(|n| Transfer {
+                    direction: Direction::Inbound,
+                    name: format!("clip-{n}.mp4"),
+                    size: "1.0 MB".to_owned(),
+                    peer: None,
+                })
+                .collect();
+        });
+        let page = panel.bounds(page_selector(Tab::Share));
+        let send = panel.bounds("send-box");
+        assert!(
+            height(send) > 84.0,
+            "staged list keeps its height: {send:?}"
+        );
+        // The last row's reveal button is laid out at full size below the fold.
+        let last = panel.bounds("transfer-open-7");
+        assert!(close(height(last), 28.0), "{last:?}");
+        assert!(top(last) > bottom(page), "{last:?} starts below {page:?}");
+        panel.scroll(page_selector(Tab::Share), -40.0);
+        let page = panel.bounds(page_selector(Tab::Share));
+        let last = panel.bounds("transfer-open-7");
+        assert!(
+            bottom(last) <= bottom(page),
+            "{last:?} scrolled into {page:?}"
+        );
+        assert!(close(height(last), 28.0), "{last:?}");
+    }
+
     #[test]
     fn start_stop_button_is_live_without_a_receiver() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
@@ -2284,7 +2346,8 @@ mod headless {
         );
         assert_fixed_frame(&mut panel);
         // Staged files turn the send box into a list taller than at rest.
-        assert!(height(panel.bounds("send-box")) > 84.0);
+        let send = panel.bounds("send-box");
+        assert!(height(send) > 84.0, "{send:?}");
     }
 
     #[test]
@@ -2403,10 +2466,7 @@ mod headless {
             });
             assert!(panel.find("info-bar").is_some());
             panel.open_tab(Tab::Share);
-            panel.with(|view, _| {
-                view.discovering = true;
-                view.drag_hover = true;
-            });
+            panel.with(|view, _| view.discovering = true);
             assert_fixed_frame(&mut panel);
         }
     }
