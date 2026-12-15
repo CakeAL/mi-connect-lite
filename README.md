@@ -91,6 +91,10 @@ open target/macos/MiConnectLite.app
 
 首次启动请允许「本地网络」与「蓝牙」权限；接管三指手势还需辅助功能 / 输入监控权限。构建参数、CLI 用法和排错说明见 [AGENTS.md](AGENTS.md)。
 
+Windows 11 桌面壳由 GitHub Actions 的 `Release MiConnectLite` 工作流构建：`build-windows`
+job 产出 `MiConnectLite-<version>-windows-x86_64.zip` 与对应的 `.sha256`，打 `v*` tag 时
+和 macOS 产物一起发布。本地构建说明见 [apps/desktop-gpui/README.md](apps/desktop-gpui/README.md)。
+
 ## 文档
 
 - [macOS 功能清单](docs/macos-features.md) — 全部功能、验证状态与已知限制

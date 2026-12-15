@@ -45,7 +45,13 @@
 
 ## 构建与运行
 
-依赖：Rust MSVC 工具链、CMake；release 构建额外需要 NASM（aws-lc-sys 用）。
+依赖：最新 stable Rust（MSVC 工具链）、CMake；release 构建额外需要 NASM（aws-lc-sys 用）。
+界面基于 gpui-fast 0.1.23（Cargo 中以 `gpui` / `gpui_platform` 包别名引入）。
+
+GitHub Actions 的 `Release MiConnectLite` 工作流包含 Windows job：在 `windows-latest`
+上跑格式、clippy、无头测试和 release 构建，上传
+`MiConnectLite-<version>-windows-x86_64.zip` 与 `.sha256`，打 `v*` tag 时随 macOS
+产物一起发布。
 
 ### 常用命令
 
@@ -71,7 +77,8 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Clean
 1. **MSVC 环境**：`vcvars64.bat` 导出的 `INCLUDE`/`LIB`/`PATH` 必须注入，
    否则 `aws-lc-sys` 的 C 构建找不到头文件。
 2. **非 ASCII 路径**：本仓库路径含中文，NASM/CMake 会失败；脚本把全部 C
-   工具链产物固定到纯 ASCII 的 `C:\mcl-target`。
+   工具链产物固定到纯 ASCII 的 `C:\mcl-target`。MSVC 位置优先用 `vswhere`
+   自动探测，找不到时回退到 VS 18 Enterprise 路径。
 3. **aws-lc-sys 汇编开关**：debug 走 C 回退（`AWS_LC_SYS_NO_ASM=1`），
    release 必须真汇编（需要 NASM），脚本按 profile 自动切换。
 
@@ -103,7 +110,7 @@ C:\mcl-target\release\mcl-desktop-gpui.exe --screenshot pic
 - **解码**：Media Foundation 系统自带 H.264 软解（`CLSID_CMSH264DecoderMFT`）→ NV12 → 纯 Rust BT.709 转 BGRA
   → 整数框滤波缩放到不超过窗口尺寸（1080×2400 在 420×880 窗口下输出 540×1200），全部在解码线程完成；
   不引入任何第三方编解码库。HEVC 没有系统内置软解，遇到会提示安装「HEVC 视频扩展」
-- **渲染**：`canvas` + `window.paint_image`（gpui 0.2.2 在 Windows 唯一的视频路径），每帧新纹理、旧帧
+- **渲染**：`canvas` + `window.paint_image`（gpui 在 Windows 上的视频渲染路径），每帧新纹理、旧帧
   `drop_image` 回收；33ms 定时器发现新帧才 `notify`
 - **输入**：鼠标按下/拖动/松开 → `Touch{Down/Move/Up}`，滚轮按行数累计成整次 → `Mouse{Wheel*}`；坐标用
   `mc_mirror::input`（与 macOS 端同一规则）做 letterbox 映射，黑边上的点击不转发

@@ -101,9 +101,14 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **登录时自动启动**：设置页写 `HKCU\...\Run\MiConnectLite`（与 `mcl install` 共用
   `mc-daemon` 导出的键名/值名常量），读取以注册表为准
 - **关于**：版本号 0.2.0 与上游对齐；GitHub 链接
-- **构建**：`apps/desktop-gpui/build.ps1`（MSVC 环境初始化、产物固定到 ASCII 路径
-  `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编、构建前自动停旧实例）
-- **门禁**：仓库根 `gate.ps1` 一键跑主工作区 + 壳的 fmt/clippy/test
+- **构建**：`apps/desktop-gpui/build.ps1`（通过 `vswhere` 初始化 MSVC 环境、产物固定到
+  ASCII 路径 `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编、构建前自动停旧实例）；
+  `.github/workflows/release.yml` 的 `build-windows` job 在 `windows-latest` 上跑
+  fmt/clippy/无头测试、release 构建、截图冒烟并上传
+  `MiConnectLite-<version>-windows-x86_64.zip` 与 SHA-256，打 `v*` tag 时与 macOS
+  产物一起发布
+- **门禁**：仓库根 `gate.ps1` 一键跑主工作区 + 壳的 fmt/clippy/test（壳的检查带
+  `--features headless-tests`）
 - **本机身份**：Windows 构建上报给手机的身份按平台取值——Hello hardware `Windows`、sdk
   `windows`；同账号可信设备信息（手机「同账号设备/互传」列表的数据源）型号 `Windows PC`、
   系统 `Windows`、名称 = 壳里的「本机广播名称」（空则 `COMPUTERNAME` → `MiConnectLite`）；
@@ -133,10 +138,13 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **日志浮层**：日志不再是一条挤占页面的抽屉，而是状态栏上方居中的 Win11 flyout 卡片（宽
   面板 − 24px、8px 圆角、细微描边、环境 + 键两层阴影、160ms 淡入上浮）；页面高度不变，
   点卡片外任意处关闭（点状态栏「日志」仍是开关，不重复触发）
-- **滚动条**：自绘 Win11 覆盖式滚动条（gpui 0.2.2 没有内置滚动条）——右侧 12px 栏、静止
+- **滚动条**：自绘 Win11 覆盖式滚动条——右侧 12px 栏、静止
   8px 圆角滑块（距边 2px、最小 30px、圆角 3px，填充 `ControlStrongFillColorDefault`）、
   悬停 400ms 后 167ms 增到 12px 贴边、离开 500ms 缩回、无操作 2s 淡出（Win11 自动隐藏）；
   点轨道翻页、拖滑块 1:1 跟手；只有内容超出视口才存在，不占内容宽度
+- **界面框架**：桌面壳使用 gpui-fast 0.1.23（以 `gpui` / `gpui_platform` 包别名引入），
+  保持 gpui 的 API，默认走其按需渲染路径。它要求最新 stable 工具链（仓库不再设
+  `rust-version` 下限）；Windows 目标的编译与 clippy 已在本地交叉检查。
 - **无头布局测试**：`cargo test --features headless-tests` 用 gpui TestAppContext
   绘制真实 `RootView`（不弹窗），断言 logo/按钮/标签页/指示条/状态栏的 WinUI 固定几何、
   页面区恰好夹在标签页与状态栏之间，并模拟点击/滚动验证命中（切页、日志抽屉、设置开关、
