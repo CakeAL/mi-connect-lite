@@ -1228,14 +1228,57 @@ pub fn spinner(size: f32, colour: u32) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// The send box: a native drop target that lists what is staged or being
-/// dragged, or explains how to pick files.
+/// A scrolling page body. The outer div is the viewport; everything inside
+/// lives in one column that never shrinks.
+///
+/// The inner column is the point: a flex child of a scroll container is
+/// compressed to fit the viewport otherwise, so once the content grew taller
+/// than the page — several devices, a long transfer history — every row was
+/// squashed instead of the page scrolling.
+pub fn scroll_page(
+    key: &'static str,
+    children: impl IntoIterator<Item = gpui::AnyElement>,
+) -> gpui::AnyElement {
+    div()
+        .id(key)
+        .debug_selector(move || key.into())
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .pt(px(4.))
+                .pb(px(PAGE_PAD))
+                .px(px(PAGE_PAD))
+                .children(children),
+        )
+        .into_any_element()
+}
+
+/// The send box: a native drop target that lists what is staged, or explains
+/// how to send.
 ///
 /// Rest is a 1px dashed `ControlStrongStroke` outline (Win11's drop-target
-/// convention) over `ControlAltFillColorSecondary`; `hover` is true while the
-/// pointer is over the box during an Explorer drag, when the outline turns
-/// solid accent over a faint accent tint.
-pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui::AnyElement {
+/// convention) over `ControlAltFillColorSecondary`. The box is not a button:
+/// picking files is the 选择文件… button in the section header, and a plain
+/// pointer pass changes nothing here. Only an Explorer drag of files over the
+/// box highlights it — through gpui's `drag_over`, which is active exactly
+/// while a drag is in flight over this element — turning the outline solid
+/// accent over a faint accent tint.
+///
+/// `on_drop` receives the CF_HDROP file list the platform hands over through
+/// its OLE drop target.
+pub fn send_box(
+    picked: &[String],
+    busy: bool,
+    p: &Palette,
+    on_drop: impl Fn(&gpui::ExternalPaths, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
     let accent_tint = (p.accent & 0x00FF_FFFF) | (0x14_u32 << 24);
     let body: gpui::AnyElement = if busy {
         div()
@@ -1260,7 +1303,7 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
             .child(
                 text(BODY)
                     .text_color(argb(p.text_secondary))
-                    .child("拖拽文件到这里，或点击「选择文件…」"),
+                    .child("拖拽文件到这里即可发送"),
             )
             .into_any_element()
     } else {
@@ -1295,24 +1338,25 @@ pub fn send_box(picked: &[String], busy: bool, hover: bool, p: &Palette) -> gpui
             .children(rows)
             .into_any_element()
     };
-    let mut box_el = div()
+    let accent = p.accent;
+    div()
+        .id("drop-target")
         .debug_selector(|| "send-box".into())
         .w_full()
         .min_h(px(84.))
         .py(px(12.))
         .px(px(12.))
         .rounded(px(BTN_RADIUS))
-        .bg(argb(if hover { accent_tint } else { p.control_alt }))
+        .bg(argb(p.control_alt))
         .border_1()
-        .border_color(argb(if hover {
-            p.accent
-        } else {
-            p.control_strong_stroke
-        }));
-    if !hover {
-        box_el = box_el.border_dashed();
-    }
-    box_el
+        .border_dashed()
+        .border_color(argb(p.control_strong_stroke))
+        .drag_over::<gpui::ExternalPaths>(move |mut style, _, _, _| {
+            // The dashed rest outline becomes a solid line while targeted.
+            style.border_style = Some(gpui::BorderStyle::Solid);
+            style.bg(argb(accent_tint)).border_color(argb(accent))
+        })
+        .on_drop(on_drop)
         .flex()
         .flex_col()
         .justify_center()
