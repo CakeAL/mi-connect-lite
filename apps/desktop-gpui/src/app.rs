@@ -1164,11 +1164,10 @@ impl RootView {
             })
             .collect();
 
-        // The pick action is the group's primary action (an Accent button);
-        // once files are staged it flips to a 清除 link. 刷新 and 打开接收目录
-        // are hyperlinks, the way Win11 Settings pairs a group header with
-        // secondary actions.
-        let pick_action: gpui::AnyElement = if has_files {
+        // The send box is the one place files come from (click it, or drop
+        // on it), so the header carries no 选择文件 button — that read as a
+        // duplicate of the box. Once files are staged the header offers 清除.
+        let clear_action: Option<gpui::AnyElement> = has_files.then(|| {
             ui::hyperlink_button(
                 SharedString::from("clear-picked"),
                 Some(ui::Icon::Dismiss),
@@ -1177,15 +1176,26 @@ impl RootView {
                 p,
                 clear_picked,
             )
-        } else {
-            ui::button(
-                "pick-files",
-                "选择文件…",
-                ui::ButtonVariant::Accent,
-                p,
-                pick_files,
-            )
-        };
+        });
+        let clear_actions: Vec<gpui::AnyElement> = clear_action.into_iter().collect();
+
+        // Drag-over state for the box: gpui reports every pointer move of a
+        // drag to this listener, inside the box or out, so containment is
+        // decided here rather than by hover (which gpui suppresses during
+        // drags). Rendered only while the drag is actually in flight, so a
+        // drag that leaves the window never leaves the box lit up.
+        let drag_move = cx.listener(
+            |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
+                let over = event.bounds.contains(&event.event.position);
+                let flag = this.hover_flag_by("send-box");
+                if flag.get() != over {
+                    flag.set(over);
+                    cx.notify();
+                }
+            },
+        );
+        let send_drag_over = ui::hover_flag();
+        send_drag_over.set(self.hover_flag_by("send-box").get() && cx.has_active_drag());
 
         ui::scroll_page(
             "share-scroll",
@@ -1207,16 +1217,24 @@ impl RootView {
                 ),
                 peer_list,
                 div().h(px(8.)).into_any_element(),
-                ui::section_header("发送文件", [pick_action]),
+                ui::section_header("发送文件", clear_actions),
                 ui::send_box(
                     &picked,
                     busy,
+                    &send_drag_over,
                     p,
-                    // The platform registers an OLE IDropTarget on the window
-                    // and hands the CF_HDROP file list here as ExternalPaths.
-                    cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
-                        this.handle_drop(paths.paths(), cx);
-                    }),
+                    ui::SendBoxHandlers {
+                        pick: Box::new(pick_files),
+                        drag_move: Box::new(drag_move),
+                        // The platform registers an OLE IDropTarget on the
+                        // window and hands the CF_HDROP file list here.
+                        drop: Box::new(cx.listener(
+                            |this, paths: &gpui::ExternalPaths, _window, cx| {
+                                this.hover_flag_by("send-box").set(false);
+                                this.handle_drop(paths.paths(), cx);
+                            },
+                        )),
+                    },
                 ),
                 div().h(px(8.)).into_any_element(),
                 ui::section_header(
@@ -2270,6 +2288,34 @@ mod headless {
         assert_indicator_on_strip(&mut panel, 0);
     }
 
+    fn assert_same_box(a: Bounds<Pixels>, b: Bounds<Pixels>, what: &str) {
+        // Within the 1px border: the fade layer fills the padding box.
+        assert!(
+            (left(a) - left(b)).abs() <= 1.1
+                && (top(a) - top(b)).abs() <= 1.1
+                && (right(a) - right(b)).abs() <= 1.1
+                && (bottom(a) - bottom(b)).abs() <= 1.1,
+            "{what}: {a:?} vs {b:?}"
+        );
+    }
+
+    /// The hover tint must sit exactly on its card. Taffy places an absolute
+    /// child at the content-box origin, so while the card carried its own
+    /// padding the tint came out shifted by the padding and hanging over the
+    /// edge — the "crooked shadow" in the user's screenshot.
+    #[test]
+    fn hover_tints_align_with_their_surfaces() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let send = panel.bounds("send-box");
+        assert_same_box(panel.bounds("fade-send-box"), send, "send box");
+        panel.with(|view, _| {
+            view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
+            view.picked = vec![std::path::PathBuf::from("C:/tmp/a.jpg")];
+        });
+        let card = panel.bounds("peer-28DD5FF0");
+        assert_same_box(panel.bounds("fade-peer-28DD5FF0"), card, "device card");
+    }
+
     #[test]
     fn log_drawer_opens_between_page_and_status_bar() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
@@ -2317,23 +2363,27 @@ mod headless {
         assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
     }
 
-    /// The send box is a drop target, not a second 选择文件… button. Its
-    /// highlight is gpui's own `drag_over` styling (not observable through
-    /// bounds), so this pins the parts that are: a plain pointer pass starts
-    /// no drag, the platform's file drag becomes an active drag, and the drop
-    /// itself reaches the handler.
+    /// The send box is the one place files come from: there is no second
+    /// 选择文件 button in the header, a plain pointer pass lights nothing up,
+    /// an Explorer drag lights the box while it is over it and only then, the
+    /// drop reaches the handler, and a click opens the picker.
     #[test]
-    fn explorer_drag_over_the_send_box_drops_and_clears() {
+    fn send_box_is_the_single_pick_and_drop_target() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        assert!(
+            panel.find("pick-files").is_none(),
+            "the header must not carry a second pick button"
+        );
         let send = panel.bounds("send-box");
         panel
             .cx
             .simulate_mouse_move(send.center(), None, Modifiers::none());
         panel.draw();
         assert!(
-            !panel.cx.read(|app| app.has_active_drag()),
-            "a plain pointer pass is not a drag"
+            !panel.read(|view| view.hover_flag_by("send-box").get()),
+            "a plain pointer pass is not a drag-over"
         );
+        assert!(!panel.cx.read(|app| app.has_active_drag()));
 
         // What the platform sends for an Explorer drag: enter, then positions.
         panel.cx.simulate_event(gpui::FileDropEvent::Entered {
@@ -2345,9 +2395,21 @@ mod headless {
         });
         panel.draw();
         assert!(
-            panel.cx.read(|app| app.has_active_drag()),
-            "the platform's file drag becomes an active drag"
+            panel.read(|view| view.hover_flag_by("send-box").get()),
+            "the drag is over the box"
         );
+        // Moving the drag off the box clears it again.
+        let elsewhere = panel.bounds("seg-1").center();
+        panel.cx.simulate_event(gpui::FileDropEvent::Pending {
+            position: elsewhere,
+        });
+        panel.draw();
+        assert!(!panel.read(|view| view.hover_flag_by("send-box").get()));
+        panel.cx.simulate_event(gpui::FileDropEvent::Pending {
+            position: send.center(),
+        });
+        panel.draw();
+        assert!(panel.read(|view| view.hover_flag_by("send-box").get()));
 
         panel.cx.simulate_event(gpui::FileDropEvent::Submit {
             position: send.center(),
@@ -2357,6 +2419,7 @@ mod headless {
             !panel.cx.read(|app| app.has_active_drag()),
             "the drop ends the drag"
         );
+        assert!(!panel.read(|view| view.hover_flag_by("send-box").get()));
         // The drop reached the handler (the test double carries no paths, so
         // it is reported as "nothing droppable").
         let last = panel.read(|view| view.log.last().map(|entry| entry.message.clone()));
@@ -2366,18 +2429,11 @@ mod headless {
             "{last:?}"
         );
 
-        // Leaving without a drop clears the drag as well.
-        panel.cx.simulate_event(gpui::FileDropEvent::Entered {
-            position: send.center(),
-            paths: gpui::ExternalPaths::default(),
-        });
-        panel.cx.simulate_event(gpui::FileDropEvent::Exited);
-        assert!(!panel.cx.read(|app| app.has_active_drag()));
+        // Clicking the box is the picker (disabled under the test seam, so it
+        // must simply be a no-op that leaves the frame intact).
+        panel.click("send-box");
+        assert_fixed_frame(&mut panel);
     }
-
-    /// A page taller than the viewport must scroll, not squash: a flex child
-    /// of a scroll container is compressed to fit otherwise, which cut the
-    /// staged-file list down to its minimum height and squeezed long
     /// histories.
     #[test]
     fn long_lists_scroll_instead_of_squashing() {

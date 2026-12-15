@@ -1003,36 +1003,57 @@ fn stable_hash(key: &str) -> usize {
     hasher.finish() as usize
 }
 
-/// A Fluent hover tint that *fades* in and out instead of snapping.
+/// A Fluent tint that *fades** in and out instead of snapping.
 ///
 /// gpui's `.hover()` pseudo-class applies instantly, which reads as a flicker
 /// next to Win11's ~100ms transitions. This paints a tinted layer and
-/// animates its opacity; the animation id includes the hover state, so
-/// entering plays the fade-in and leaving plays the fade-out.
+/// animates its opacity; the animation id includes the flag, so raising it
+/// plays the fade-in and clearing it the fade-out.
 ///
-/// Place it as the *first* child of a `relative()` container, before the
-/// content, so it sits underneath and never intercepts clicks. The caller
-/// owns the flag: set it from a `cx.listener` on the outer element (the
-/// ui layer has no view to notify on its own).
-pub fn hover_fill(key: &str, flag: &HoverFlag, colour: u32, radius: f32) -> gpui::AnyElement {
-    let hovered = flag.get();
+/// Place it as the *first* child of a `relative()` container that has **no
+/// padding**, before the content, so it sits underneath and never intercepts
+/// clicks. The padding rule matters: Taffy positions an absolutely placed
+/// child at the content-box origin, so inside a padded container the layer
+/// came out shifted by the padding and hanging over the edge — the "crooked
+/// shadow" on the device card. Put the padding on an inner content div
+/// instead. The caller owns the flag.
+pub fn fade_layer(
+    key: &str,
+    flag: &HoverFlag,
+    fill: u32,
+    border: Option<u32>,
+    radius: f32,
+) -> gpui::AnyElement {
+    let shown = flag.get();
     // Element ids must be stable across frames for the animation to be
     // tracked; hash the key so callers can pass borrowed strings.
     let id = stable_hash(key);
-    div()
-        .id(SharedString::from(format!("hover-{id}")))
+    let mut layer = div()
+        .id(SharedString::from(format!("fade-{id}")))
+        .debug_selector(move || format!("fade-{key}"))
         .absolute()
         .size_full()
         .rounded(px(radius))
-        .bg(argb(colour))
-        // Encode the hover state into the id: a new id restarts the
-        // animation, which is what makes leave play the reverse fade.
+        .bg(argb(fill));
+    if let Some(border) = border {
+        // A dashed outline in the same colour: drawn over the base dashed
+        // outline, so only the dash segments change colour.
+        layer = layer.border_1().border_dashed().border_color(argb(border));
+    }
+    layer
+        // Encode the state into the id: a new id restarts the animation,
+        // which is what makes leaving play the reverse fade.
         .with_animation(
-            ("hover", id ^ usize::from(hovered)),
-            Animation::new(Duration::from_millis(110)).with_easing(ease_out_quint()),
-            move |el, delta| el.opacity(if hovered { delta } else { 1.0 - delta }),
+            ("fade", id ^ usize::from(shown)),
+            Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+            move |el, delta| el.opacity(if shown { delta } else { 1.0 - delta }),
         )
         .into_any_element()
+}
+
+/// [`fade_layer`] with a fill only — a hover tint.
+pub fn hover_fill(key: &str, flag: &HoverFlag, colour: u32, radius: f32) -> gpui::AnyElement {
+    fade_layer(key, flag, colour, None, radius)
 }
 
 /// A Win11 `InfoBadge`: a fully rounded 16px pill in a `SystemFillColor*`
@@ -1079,8 +1100,9 @@ pub const CARD_RADIUS: f32 = 4.0;
 ///
 /// A Win11 `Card` with Microsoft's phone icon, the advertised model name in
 /// `BodyStrong`, the address in `Caption`, and an `InfoBadge` for
-/// same-account peers. Once files are staged the card shows a `发送` affordance
-/// and the whole card is the click target.
+/// same-account peers. Once files are staged the card shows a `发送` affordance,
+/// highlights under the pointer and the whole card is the click target; with
+/// nothing staged it is inert — no pointer cursor, no hover tint.
 pub fn peer_card(
     info: PeerCardInfo<'_>,
     p: &Palette,
@@ -1103,10 +1125,7 @@ pub fn peer_card(
     if same_account {
         title = title.child(info_badge("同账号", p.success_bg, p.success));
     }
-    let mut card = div()
-        .id(SharedString::from(format!("peer-{did}")))
-        .debug_selector(move || format!("peer-{did}"))
-        .relative()
+    let mut content = div()
         .w_full()
         .flex()
         .flex_row()
@@ -1114,20 +1133,6 @@ pub fn peer_card(
         .gap(px(12.))
         .px(px(12.))
         .py(px(10.))
-        .rounded(px(CARD_RADIUS))
-        .bg(argb(p.layer))
-        .border_1()
-        .border_color(argb(p.card_stroke))
-        // The listener lives on the container so it sees the pointer over any
-        // part of the card; the fade layer is painted first so the content
-        // above it keeps receiving clicks.
-        .on_hover(hover.1)
-        .child(hover_fill(
-            &format!("peer-{did}"),
-            hover.0,
-            p.subtle_hover,
-            CARD_RADIUS,
-        ))
         .child(icon(Icon::Phone, 20.0, p.text, false))
         .child(
             div()
@@ -1144,8 +1149,26 @@ pub fn peer_card(
                         .child(format!("{did} · {addr}")),
                 ),
         );
+    // The shell carries the chrome, the inner div the padding: the fade layer
+    // is absolutely placed and must not sit inside a padded container.
+    let mut card = div()
+        .id(SharedString::from(format!("peer-{did}")))
+        .debug_selector(move || format!("peer-{did}"))
+        .relative()
+        .w_full()
+        .rounded(px(CARD_RADIUS))
+        .bg(argb(p.layer))
+        .border_1()
+        .border_color(argb(p.card_stroke))
+        .on_hover(hover.1);
     if enabled {
-        card = card.cursor_pointer().child(
+        card = card.cursor_pointer().child(hover_fill(
+            &format!("peer-{did}"),
+            hover.0,
+            p.subtle_hover,
+            CARD_RADIUS,
+        ));
+        content = content.child(
             div()
                 .flex()
                 .flex_row()
@@ -1156,7 +1179,7 @@ pub fn peer_card(
                 .child(text(BODY).text_color(argb(p.accent_text)).child("发送")),
         );
     }
-    card.on_click(on_click).into_any_element()
+    card.on_click(on_click).child(content).into_any_element()
 }
 
 /// A Fluent empty state, the way Win11 Settings presents "nothing here yet":
@@ -1283,24 +1306,39 @@ pub fn scroll_page(
         .into_any_element()
 }
 
-/// The send box: a native drop target that lists what is staged, or explains
-/// how to send.
+/// Pointer movement while files are dragged from Explorer. gpui reports
+/// every move of the drag, inside or outside the element, so the receiver
+/// decides containment itself.
+pub type DragMoveHandler =
+    Box<dyn Fn(&gpui::DragMoveEvent<gpui::ExternalPaths>, &mut Window, &mut App) + 'static>;
+
+/// Files dropped from Explorer.
+pub type DropHandler = Box<dyn Fn(&gpui::ExternalPaths, &mut Window, &mut App) + 'static>;
+
+/// What the send box does when the user interacts with it.
+pub struct SendBoxHandlers {
+    /// The box was clicked: open the file picker.
+    pub pick: ClickHandler,
+    /// Tracks whether the dragged files are over the box.
+    pub drag_move: DragMoveHandler,
+    /// Files were dropped on the box.
+    pub drop: DropHandler,
+}
+
+/// The send box: the one place files come from. Click it to pick, or drop
+/// files on it.
 ///
 /// Rest is a 1px dashed `ControlStrongStroke` outline (Win11's drop-target
-/// convention) over `ControlAltFillColorSecondary`. The box is not a button:
-/// picking files is the 选择文件… button in the section header, and a plain
-/// pointer pass changes nothing here. Only an Explorer drag of files over the
-/// box highlights it — through gpui's `drag_over`, which is active exactly
-/// while a drag is in flight over this element — turning the outline solid
-/// accent over a faint accent tint.
-///
-/// `on_drop` receives the CF_HDROP file list the platform hands over through
-/// its OLE drop target.
+/// convention) over `ControlAltFillColorSecondary`. While files are being
+/// dragged over it, `drag_over` fades in an accent tint and an accent dashed
+/// outline — the same dashed frame, turning blue — rather than snapping to a
+/// solid border. A plain pointer pass changes nothing.
 pub fn send_box(
     picked: &[String],
     busy: bool,
+    drag_over: &HoverFlag,
     p: &Palette,
-    on_drop: impl Fn(&gpui::ExternalPaths, &mut Window, &mut App) + 'static,
+    handlers: SendBoxHandlers,
 ) -> gpui::AnyElement {
     let accent_tint = (p.accent & 0x00FF_FFFF) | (0x14_u32 << 24);
     let body: gpui::AnyElement = if busy {
@@ -1326,7 +1364,7 @@ pub fn send_box(
             .child(
                 text(BODY)
                     .text_color(argb(p.text_secondary))
-                    .child("拖拽文件到这里即可发送"),
+                    .child("拖拽文件到这里，或点击选择文件"),
             )
             .into_any_element()
     } else {
@@ -1361,30 +1399,47 @@ pub fn send_box(
             .children(rows)
             .into_any_element()
     };
-    let accent = p.accent;
+    let SendBoxHandlers {
+        pick,
+        drag_move,
+        drop,
+    } = handlers;
     div()
         .id("drop-target")
         .debug_selector(|| "send-box".into())
+        .relative()
         .w_full()
         .min_h(px(84.))
-        .py(px(12.))
-        .px(px(12.))
         .rounded(px(BTN_RADIUS))
         .bg(argb(p.control_alt))
         .border_1()
         .border_dashed()
         .border_color(argb(p.control_strong_stroke))
-        .drag_over::<gpui::ExternalPaths>(move |mut style, _, _, _| {
-            // The dashed rest outline becomes a solid line while targeted.
-            style.border_style = Some(gpui::BorderStyle::Solid);
-            style.bg(argb(accent_tint)).border_color(argb(accent))
-        })
-        .on_drop(on_drop)
-        .flex()
-        .flex_col()
-        .justify_center()
-        .items_center()
-        .child(body)
+        .cursor_pointer()
+        .on_click(pick)
+        .on_drag_move(drag_move)
+        .on_drop(drop)
+        // The fade layer is absolutely placed: the shell has no padding and
+        // the content below carries it.
+        .child(fade_layer(
+            "send-box",
+            drag_over,
+            accent_tint,
+            Some(p.accent),
+            BTN_RADIUS,
+        ))
+        .child(
+            div()
+                .w_full()
+                .min_h(px(84.))
+                .py(px(12.))
+                .px(px(12.))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .child(body),
+        )
         .into_any_element()
 }
 
