@@ -563,6 +563,7 @@ fn make_frame_sink(
         // mirror window then grows to landscape on the very next 4ms tick. Keep
         // the configured magnitude because Media Foundation may report macroblock
         // aligned coded edges (e.g. 1088 instead of 2400/1080).
+        let mut visible = None;
         if frame.source_width > 0
             && frame.source_height > 0
             && let Ok(mut current) = video_size.lock()
@@ -574,8 +575,29 @@ fn make_frame_sink(
             } else if source_landscape != current_landscape {
                 *current = size(current.height, current.width);
             }
+            visible = Some(*current);
         }
-        let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
+        // Some vendor MFTs report the macroblock-aligned frame size as the
+        // visible output type (and their GPU textures have no MFT aperture
+        // metadata usable above). The control-channel size is the authoritative
+        // phone display size, so derive the scaled visible extent from it and
+        // drop the right/bottom alignment gutter before the image reaches GPUI.
+        // Otherwise those gutter rows become the stretched strip under the
+        // video.
+        let mut width = frame.width;
+        let mut height = frame.height;
+        let mut bgra = frame.bgra;
+        if let Some(visible) = visible {
+            let visible_w = scaled_visible_extent(visible.width, width, frame.source_width);
+            let visible_h = scaled_visible_extent(visible.height, height, frame.source_height);
+            if let (Some(visible_w), Some(visible_h)) = (visible_w, visible_h)
+                && crop_bgra_top_left(&mut bgra, width, height, visible_w, visible_h)
+            {
+                width = visible_w;
+                height = visible_h;
+            }
+        }
+        let Some(buffer) = RgbaImage::from_raw(width, height, bgra) else {
             return;
         };
         let painted = Painted {
@@ -589,9 +611,111 @@ fn make_frame_sink(
     })
 }
 
+/// Maps a phone's visible display extent into a decoded frame that may still
+/// be padded by the same downscale factor on both edges.
+fn scaled_visible_extent(visible: u32, frame_edge: u32, source_edge: u32) -> Option<u32> {
+    if visible == 0 || frame_edge == 0 || source_edge < visible {
+        return None;
+    }
+    let scaled = (u64::from(visible) * u64::from(frame_edge) + u64::from(source_edge) / 2)
+        / u64::from(source_edge);
+    let scaled = u32::try_from(scaled).ok()?;
+    (scaled > 0 && scaled <= frame_edge).then_some(scaled)
+}
+
+/// Crops a top-down BGRA buffer to its top-left visible rectangle in place.
+fn crop_bgra_top_left(
+    bgra: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    out_width: u32,
+    out_height: u32,
+) -> bool {
+    if out_width == 0
+        || out_height == 0
+        || out_width > width
+        || out_height > height
+        || width == 0
+        || height == 0
+    {
+        return false;
+    }
+    let Some(src_stride) = usize::try_from(width).ok().and_then(|w| w.checked_mul(4)) else {
+        return false;
+    };
+    let Some(dst_stride) = usize::try_from(out_width)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+    else {
+        return false;
+    };
+    let Some(expected) = usize::try_from(height)
+        .ok()
+        .and_then(|h| src_stride.checked_mul(h))
+    else {
+        return false;
+    };
+    if bgra.len() != expected || dst_stride > src_stride {
+        return false;
+    }
+    if out_width == width && out_height == height {
+        return false;
+    }
+    let Some(rows) = usize::try_from(out_height).ok() else {
+        return false;
+    };
+    for row in 1..rows {
+        let Some(src) = row.checked_mul(src_stride) else {
+            return false;
+        };
+        let Some(dst) = row.checked_mul(dst_stride) else {
+            return false;
+        };
+        let Some(end) = src.checked_add(dst_stride) else {
+            return false;
+        };
+        bgra.copy_within(src..end, dst);
+    }
+    let Some(visible_bytes) = rows.checked_mul(dst_stride) else {
+        return false;
+    };
+    bgra.truncate(visible_bytes);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_gpu_gutter_rows_are_removed_before_painting() {
+        assert_eq!(scaled_visible_extent(1080, 1088, 1088), Some(1080));
+        assert_eq!(scaled_visible_extent(2400, 2432, 2432), Some(2400));
+        assert_eq!(scaled_visible_extent(1080, 544, 1088), Some(540));
+        assert_eq!(scaled_visible_extent(2400, 1216, 2432), Some(1200));
+        assert_eq!(scaled_visible_extent(1080, 544, 1000), None);
+
+        // 4×3 padded BGRA, visible top-left 2×2. Each pixel stores (x, y).
+        let mut source = Vec::new();
+        for y in 0_u8..3 {
+            for x in 0_u8..4 {
+                source.extend_from_slice(&[x, y, 0xAA, 0xFF]);
+            }
+        }
+        assert!(crop_bgra_top_left(&mut source, 4, 3, 2, 2));
+        assert_eq!(source.len(), 2 * 2 * 4);
+        assert_eq!(
+            source,
+            vec![
+                0, 0, 0xAA, 0xFF, 1, 0, 0xAA, 0xFF, 0, 1, 0xAA, 0xFF, 1, 1, 0xAA, 0xFF
+            ]
+        );
+        // Invalid geometry is rejected instead of producing a garbage image.
+        let mut untouched = vec![7; 4 * 3 * 4];
+        assert!(!crop_bgra_top_left(&mut untouched, 4, 3, 5, 2));
+        assert!(!crop_bgra_top_left(&mut untouched, 4, 3, 2, 4));
+        assert!(!crop_bgra_top_left(&mut untouched, 4, 3, 4, 3));
+    }
 
     #[test]
     fn app_host_waits_for_streaming_and_unlock_and_surfaces_hello_requests() {

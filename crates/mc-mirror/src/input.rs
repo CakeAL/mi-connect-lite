@@ -3,7 +3,7 @@
 //! Every host window showing a phone's screen faces the same three problems:
 //! fit the phone's aspect ratio into the viewport without distortion, turn a
 //! window coordinate into a phone pixel, and turn the host's scroll deltas
-//! into Android wheel actions. The macOS client solved them inside its Swift
+//! into touch gestures Android reliably scrolls. The macOS client solved them inside its Swift
 //! `MirrorWindowController`; these are the same rules as pure functions so the
 //! Windows shell (and later the Swift client) share one implementation.
 //!
@@ -11,7 +11,7 @@
 //! Android and the wire protocol use; a bottom-left host (`AppKit` flips `y`
 //! before calling in.
 
-use crate::wire::{CommandType, MouseAction, TouchAction};
+use crate::wire::{CommandType, TouchAction};
 
 /// An axis-aligned rectangle in view pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,46 +124,19 @@ fn pixel_index(value: f32, size: u32) -> i32 {
     value.round().min(size_f(size) - 1.0).max(0.0) as i32
 }
 
-/// `f32` for a signed click count.
-#[allow(clippy::cast_precision_loss)]
-fn int_f(value: i32) -> f32 {
-    value as f32
-}
-
-/// Carries sub-click scroll remainders between wheel events.
+/// Phone pixels travelled by a synthetic finger per macOS-style scroll line.
 ///
-/// Windows reports the wheel in lines (typically 3 per notch, and a fraction
-/// for smooth-scrolling mice), Android wants whole wheel clicks. The integer
-/// part is sent, the fraction is kept for the next event — the same scheme the
-/// macOS client uses for its precise deltas.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct ScrollRemainder {
-    x: f32,
-    y: f32,
-}
-
-impl ScrollRemainder {
-    /// Folds in a scroll delta and returns the whole clicks to send per axis.
-    pub fn take(&mut self, dx: f32, dy: f32) -> (i32, i32) {
-        self.x += dx;
-        self.y += dy;
-        let whole_x = trunc_toward_zero(self.x);
-        let whole_y = trunc_toward_zero(self.y);
-        self.x -= int_f(whole_x);
-        self.y -= int_f(whole_y);
-        (whole_x, whole_y)
-    }
-}
-
-/// Phone pixels travelled by a synthetic finger per configured wheel click.
-pub const WHEEL_TOUCH_PIXELS_PER_CLICK: i32 = 2;
+/// Windows normally reports three lines per detent, so one notch becomes a
+/// 48-DIP swipe. This matches the modest travel of the macOS mouse wheel
+/// instead of amplifying a notch into hundreds of pixels.
+pub const WHEEL_SWIPE_PIXELS_PER_LINE: f32 = 16.0;
 
 /// Builds a touch-drag path that scrolls the same direction as a mouse wheel.
 ///
 /// Raw Android wheel events are unreliable across `WebView` content: some
 /// pages ignore injected wheel ticks entirely while native lists accept them.
 /// A one-finger drag is handled by the normal touch pipeline everywhere, so a
-/// wheel click is converted to a bounded finger displacement. Positive wheel
+/// scroll line is converted to a bounded finger displacement. Positive wheel
 /// deltas scroll up/left, which means the finger moves down/right. The path
 /// starts below/left of the pointer for downward scrolling and ends symmetrically
 /// above/right, keeping the gesture centred under the cursor when space allows.
@@ -177,20 +150,23 @@ pub const WHEEL_TOUCH_PIXELS_PER_CLICK: i32 = 2;
 pub fn wheel_swipe_path(
     pointer_x: i32,
     pointer_y: i32,
-    clicks_x: i32,
-    clicks_y: i32,
+    delta_x: f32,
+    delta_y: f32,
     video_w: u32,
     video_h: u32,
 ) -> Vec<PhonePoint> {
-    if (clicks_x == 0 && clicks_y == 0) || video_w == 0 || video_h == 0 {
+    if !delta_x.is_finite() || !delta_y.is_finite() || video_w == 0 || video_h == 0 {
         return Vec::new();
     }
     let max_x = video_w.saturating_sub(1).min(i32::MAX as u32) as i32;
     let max_y = video_h.saturating_sub(1).min(i32::MAX as u32) as i32;
-    let px = i64::from(clicks_x.saturating_mul(WHEEL_TOUCH_PIXELS_PER_CLICK))
-        .clamp(-i64::from(max_x), i64::from(max_x)) as i32;
-    let py = i64::from(clicks_y.saturating_mul(WHEEL_TOUCH_PIXELS_PER_CLICK))
-        .clamp(-i64::from(max_y), i64::from(max_y)) as i32;
+    let pixels = |delta: f32, max: i32| {
+        (f64::from(delta) * f64::from(WHEEL_SWIPE_PIXELS_PER_LINE))
+            .round()
+            .clamp(-f64::from(max), f64::from(max)) as i32
+    };
+    let px = pixels(delta_x, max_x);
+    let py = pixels(delta_y, max_y);
     if px == 0 && py == 0 {
         return Vec::new();
     }
@@ -227,77 +203,43 @@ pub fn wheel_swipe_path(
     points
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn trunc_toward_zero(value: f32) -> i32 {
-    let truncated = if value >= 0.0 {
-        value.floor()
-    } else {
-        value.ceil()
-    };
-    // A wheel delta never reaches a billion clicks; the clamp keeps the cast
-    // defined for a hostile input.
-    truncated.clamp(-1e9, 1e9) as i32
-}
-
-/// One wheel action with its magnitude.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WheelAction {
-    /// Wheel action to send.
-    pub action: MouseAction,
-    /// Signed click count; the wire carries its absolute value.
-    pub delta: i32,
-}
-
-/// Number of Windows wheel lines in one standard mouse-wheel detent.
+/// Maps a precision-touchpad pixel delta to a touch drag that moves the phone
+/// content by the same visual distance as on the host.
 ///
-/// GPUI's Windows backend reports wheel input in lines using the system's
-/// "lines to scroll each time" setting, which defaults to three. A mirror
-/// client's user-facing wheel amount is defined per detent, so line deltas
-/// are normalized by this value.
-pub const WHEEL_LINES_PER_DETENT: f32 = 3.0;
-
-/// Converts line-based host scroll deltas into phone wheel clicks.
+/// macOS moves the synthetic finger in view points and converts that point to
+/// phone pixels through the fitted video rectangle. GPUI's Windows backend
+/// reports precision gestures as logical pixels, so scale by
+/// `video_width / view_width` and reuse the same bounded, interpolated swipe
+/// path as the mouse wheel. Line-based wheel events do not use this helper.
 ///
-/// `clicks_per_detent` is the configured amount for one standard Windows
-/// detent (three lines). The conversion scales proportionally, so fractional
-/// lines from smooth-scrolling devices are preserved for [`ScrollRemainder`].
-/// Positive values keep the host's sign convention: `dy > 0` scrolls
-/// up/forward and `dx > 0` scrolls left.
+/// Returns an empty path for non-finite input or a zero-sized view/video.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
-pub fn wheel_clicks_from_lines(dx: f32, dy: f32, clicks_per_detent: u32) -> (f32, f32) {
-    let per_line = clicks_per_detent as f32 / WHEEL_LINES_PER_DETENT;
-    (dx * per_line, dy * per_line)
-}
-
-/// Turns whole wheel clicks per axis into actions, in send order.
-///
-/// Sign convention (`gpui` on Windows and `AppKit` agree): positive `dy` scrolls
-/// up/forward, positive `dx` scrolls left.
-#[must_use]
-pub fn wheel_actions(dx: i32, dy: i32) -> Vec<WheelAction> {
-    let mut out = Vec::new();
-    if dx != 0 {
-        out.push(WheelAction {
-            action: if dx > 0 {
-                MouseAction::WheelLeft
-            } else {
-                MouseAction::WheelRight
-            },
-            delta: dx,
-        });
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn touchpad_swipe_path(
+    pointer_x: i32,
+    pointer_y: i32,
+    delta_x: f32,
+    delta_y: f32,
+    video_w: u32,
+    video_h: u32,
+    view_w: f32,
+) -> Vec<PhonePoint> {
+    if !delta_x.is_finite() || !delta_y.is_finite() || view_w <= 0.0 || video_w == 0 {
+        return Vec::new();
     }
-    if dy != 0 {
-        out.push(WheelAction {
-            action: if dy > 0 {
-                MouseAction::WheelForward
-            } else {
-                MouseAction::WheelBackward
-            },
-            delta: dy,
-        });
-    }
-    out
+    let phone_pixels_per_view_pixel = video_w as f32 / view_w;
+    wheel_swipe_path(
+        pointer_x,
+        pointer_y,
+        delta_x * phone_pixels_per_view_pixel / WHEEL_SWIPE_PIXELS_PER_LINE,
+        delta_y * phone_pixels_per_view_pixel / WHEEL_SWIPE_PIXELS_PER_LINE,
+        video_w,
+        video_h,
+    )
 }
 
 /// A key event to send to the phone.
@@ -428,109 +370,53 @@ mod tests {
     }
 
     #[test]
-    fn scroll_remainder_sends_whole_clicks_and_keeps_the_fraction() {
-        let mut rem = ScrollRemainder::default();
-        // Three lines per notch on Windows: one click per notch.
-        assert_eq!(rem.take(0.0, 3.0), (0, 3));
-        assert_eq!(rem.take(0.0, 0.4), (0, 0));
-        assert_eq!(rem.take(0.0, 0.6), (0, 1));
-        // Opposite directions cancel through the remainder.
-        assert_eq!(rem.take(0.0, -0.5), (0, 0));
-        assert_eq!(rem.take(0.0, -0.5), (0, -1));
-        assert_eq!(rem.take(1.5, 0.0), (1, 0));
-        assert_eq!(rem.take(-2.0, 0.0), (-1, 0));
-    }
-
-    #[test]
-    fn wheel_actions_follow_the_sign_convention() {
-        assert_eq!(
-            wheel_actions(0, 2),
-            vec![WheelAction {
-                action: MouseAction::WheelForward,
-                delta: 2
-            }]
-        );
-        assert_eq!(
-            wheel_actions(0, -1),
-            vec![WheelAction {
-                action: MouseAction::WheelBackward,
-                delta: -1
-            }]
-        );
-        assert_eq!(
-            wheel_actions(1, 0),
-            vec![WheelAction {
-                action: MouseAction::WheelLeft,
-                delta: 1
-            }]
-        );
-        assert_eq!(
-            wheel_actions(-1, 1),
-            vec![
-                WheelAction {
-                    action: MouseAction::WheelRight,
-                    delta: -1
-                },
-                WheelAction {
-                    action: MouseAction::WheelForward,
-                    delta: 1
-                },
-            ]
-        );
-        assert_eq!(wheel_actions(0, 0), Vec::new());
-    }
-
-    #[test]
-    fn windows_wheel_lines_are_amplified_and_keep_fractions() {
-        // A standard Windows detent is three lines and maps to the configured
-        // number of phone wheel clicks as a whole, in either direction.
-        assert_eq!(wheel_clicks_from_lines(0.0, 3.0, 30), (0.0, 30.0));
-        assert_eq!(wheel_clicks_from_lines(0.0, -3.0, 30), (0.0, -30.0));
-        assert_eq!(wheel_clicks_from_lines(0.0, 3.0, 60), (0.0, 60.0));
-
-        // Horizontal wheel events use the same per-detent scale.
-        assert_eq!(wheel_clicks_from_lines(3.0, 0.0, 30), (30.0, 0.0));
-
-        // Fractions of a line survive for smooth-scrolling devices; the
-        // remainder accumulator turns them into whole clicks later.
-        let mut rem = ScrollRemainder::default();
-        let (dx, dy) = wheel_clicks_from_lines(0.0, 0.05, 30);
-        assert_eq!((dx, dy), (0.0, 0.5));
-        assert_eq!(rem.take(dx, dy), (0, 0));
-        let (_, dy) = wheel_clicks_from_lines(0.0, 0.05, 30);
-        assert_eq!(rem.take(0.0, dy), (0, 1));
-    }
-
-    #[test]
-    fn wheel_clicks_become_a_centred_touch_swipe() {
-        // Default 120 clicks → 240px finger travel. Wheel down (negative)
-        // swipes the finger upward, so content scrolls down.
-        let down = wheel_swipe_path(540, 1200, 0, -120, 1080, 2400);
-        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1320 }));
-        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1080 }));
+    fn raw_scroll_lines_become_a_macos_speed_touch_swipe() {
+        // One standard Windows detent is three lines → 48 phone pixels at
+        // 16px/line. No user gain or click conversion is involved. Wheel down
+        // (negative) swipes the finger upward, so content scrolls down.
+        assert_eq!(WHEEL_SWIPE_PIXELS_PER_LINE, 16.0);
+        let down = wheel_swipe_path(540, 1200, 0.0, -3.0, 1080, 2400);
+        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1224 }));
+        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1176 }));
         assert!(down.windows(2).all(|pair| pair[0].y >= pair[1].y));
         assert!(down.len() >= 5);
 
         // Positive wheel scrolls forward/up: finger travels downward.
-        let up = wheel_swipe_path(540, 1200, 0, 80, 1080, 2400);
-        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1120 }));
-        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1280 }));
+        let up = wheel_swipe_path(540, 1200, 0.0, 2.0, 1080, 2400);
+        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1184 }));
+        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1216 }));
 
-        // Horizontal clicks keep their sign: scroll left moves finger right.
-        let sideways = wheel_swipe_path(540, 1200, 7, 0, 1080, 2400);
-        assert_eq!(sideways.first(), Some(&PhonePoint { x: 533, y: 1200 }));
-        assert_eq!(sideways.last(), Some(&PhonePoint { x: 547, y: 1200 }));
+        // Horizontal lines keep their sign: scroll left moves finger right.
+        let sideways = wheel_swipe_path(540, 1200, 1.5, 0.0, 1080, 2400);
+        assert_eq!(sideways.first(), Some(&PhonePoint { x: 528, y: 1200 }));
+        assert_eq!(sideways.last(), Some(&PhonePoint { x: 552, y: 1200 }));
 
-        // Even an extreme setting stays inside the phone and spans at most one screen.
-        let huge = wheel_swipe_path(540, 1200, 0, 1200, 1080, 2400);
+        // A hostile or high-resolution delta stays inside the phone and spans
+        // at most one screen.
+        let huge = wheel_swipe_path(540, 1200, 0.0, 200.0, 1080, 2400);
         assert_eq!(huge.first(), Some(&PhonePoint { x: 540, y: 0 }));
         assert_eq!(huge.last(), Some(&PhonePoint { x: 540, y: 2399 }));
         assert_eq!(
-            wheel_swipe_path(540, 1200, 0, 0, 1080, 2400),
+            wheel_swipe_path(540, 1200, 0.0, 0.0, 1080, 2400),
             Vec::<PhonePoint>::new()
         );
         assert_eq!(
-            wheel_swipe_path(540, 1200, 1, 0, 0, 2400),
+            wheel_swipe_path(540, 1200, 1.0, 0.0, 0, 2400),
+            Vec::<PhonePoint>::new()
+        );
+        assert_eq!(
+            wheel_swipe_path(540, 1200, f32::NAN, 0.0, 1080, 2400),
+            Vec::<PhonePoint>::new()
+        );
+
+        // Precision touchpads already speak view pixels. A 12px horizontal
+        // gesture in a 403-DIP canvas maps to 1080/403× travel on the phone,
+        // rather than going through line/wheel-click amplification.
+        let touchpad = touchpad_swipe_path(540, 1200, 12.0, 0.0, 1080, 2400, 403.0);
+        assert_eq!(touchpad.first(), Some(&PhonePoint { x: 524, y: 1200 }));
+        assert_eq!(touchpad.last(), Some(&PhonePoint { x: 556, y: 1200 }));
+        assert_eq!(
+            touchpad_swipe_path(540, 1200, 1.0, 0.0, 1080, 2400, 0.0),
             Vec::<PhonePoint>::new()
         );
     }

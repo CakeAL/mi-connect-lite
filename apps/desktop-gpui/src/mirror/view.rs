@@ -23,8 +23,8 @@ use mc_daemon::native_mirror::{
     DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
 };
 use mc_mirror::input::{
-    FitRect, PhonePoint, ScrollRemainder, android_key, escape_command, fit_rect, to_phone_point,
-    wheel_clicks_from_lines, wheel_swipe_path,
+    FitRect, PhonePoint, android_key, escape_command, fit_rect, to_phone_point,
+    touchpad_swipe_path, wheel_swipe_path,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -94,9 +94,6 @@ pub struct MirrorWindowConfig {
     pub peer_name: String,
     /// Initial local audio volume (`0.0` muted .. `1.0`).
     pub initial_volume: f32,
-    /// Shared wheel scroll amount for mirror windows (phone wheel units per
-    /// standard three-line Windows detent), updated live from Settings.
-    pub wheel_scroll_lines: Arc<AtomicU32>,
     /// Shared Settings volume (IEEE-754 bits of `0.0..=1.0`), applied live to
     /// every open mirror window and standalone-app window.
     pub default_volume: Arc<AtomicU32>,
@@ -124,9 +121,6 @@ impl Default for MirrorWindowConfig {
             title: "投屏".to_owned(),
             peer_name: "小米手机".to_owned(),
             initial_volume: crate::settings::DEFAULT_MIRROR_VOLUME,
-            wheel_scroll_lines: Arc::new(AtomicU32::new(
-                crate::settings::DEFAULT_MIRROR_WHEEL_LINES,
-            )),
             default_volume: Arc::new(AtomicU32::new(
                 crate::settings::DEFAULT_MIRROR_VOLUME.to_bits(),
             )),
@@ -295,7 +289,6 @@ pub struct MirrorView {
     painted_seq: Rc<Cell<u64>>,
     /// Whether the left button is down on the phone.
     pressed: bool,
-    scroll: ScrollRemainder,
     /// Whether the window is pinned always-on-top.
     pinned: bool,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
@@ -440,7 +433,6 @@ impl MirrorView {
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
-            scroll: ScrollRemainder::default(),
             pinned: false,
             volume: initial_volume,
             last_settings_volume: initial_volume,
@@ -964,7 +956,6 @@ impl MirrorView {
             title: title.clone(),
             peer_name: self.config.peer_name.clone(),
             initial_volume: volume,
-            wheel_scroll_lines: Arc::clone(&self.config.wheel_scroll_lines),
             default_volume: Arc::clone(&self.config.default_volume),
             inbox_dir: self.config.inbox_dir.clone(),
             is_app_window: true,
@@ -2094,30 +2085,47 @@ impl Render for MirrorView {
                     let Some((x, y)) = this.phone_point(event.position) else {
                         return;
                     };
-                    let wheel_lines = this.config.wheel_scroll_lines.load(Ordering::Relaxed);
-                    let (dx, dy) = match event.delta {
+                    // Use the host's raw delta, as macOS does. Mouse-wheel lines
+                    // and precision-touchpad pixels are scaled inside the shared
+                    // helper; Windows no longer applies its old amplified
+                    // lines-per-detent wheel setting.
+                    let points = match event.delta {
                         ScrollDelta::Lines(delta) => {
-                            wheel_clicks_from_lines(delta.x, delta.y, wheel_lines)
+                            if event.modifiers.control && delta.y.abs() > 0.05 {
+                                this.send_pinch_gesture(x, y, delta.y > 0.0);
+                                return;
+                            }
+                            wheel_swipe_path(
+                                x,
+                                y,
+                                delta.x,
+                                delta.y,
+                                this.video.width,
+                                this.video.height,
+                            )
                         }
                         ScrollDelta::Pixels(delta) => {
-                            (f32::from(delta.x) / 40.0, f32::from(delta.y) / 40.0)
+                            let dx = f32::from(delta.x);
+                            let dy = f32::from(delta.y);
+                            if event.modifiers.control && dy.abs() > 0.05 {
+                                this.send_pinch_gesture(x, y, dy > 0.0);
+                                return;
+                            }
+                            let Some(bounds) = this.canvas.get() else {
+                                return;
+                            };
+                            touchpad_swipe_path(
+                                x,
+                                y,
+                                dx,
+                                dy,
+                                this.video.width,
+                                this.video.height,
+                                f32::from(bounds.size.width),
+                            )
                         }
                     };
-                    // Precision Touchpad pinch-to-zoom arrives on Windows as Ctrl + Wheel.
-                    if event.modifiers.control && dy.abs() > 0.05 {
-                        this.send_pinch_gesture(x, y, dy > 0.0);
-                        return;
-                    }
-                    let (whole_x, whole_y) = this.scroll.take(dx, dy);
-                    if !this.pressed && (whole_x != 0 || whole_y != 0) {
-                        let points = wheel_swipe_path(
-                            x,
-                            y,
-                            whole_x,
-                            whole_y,
-                            this.video.width,
-                            this.video.height,
-                        );
+                    if !this.pressed {
                         this.send_scroll_swipe(&points);
                     }
                 }),
@@ -2627,10 +2635,11 @@ mod tests {
             }
         );
 
-        // A wheel tick becomes a normal touch swipe, centred under the cursor.
-        // This goes through the same Android touch pipeline as mouse dragging,
-        // so WebView article pages cannot ignore it as they do injected wheel
-        // events. Positive lines move the finger downward.
+        // A wheel tick passes its raw lines to the shared swipe helper and
+        // becomes a normal touch drag centred under the cursor. Positive lines
+        // move the finger downward. One ordinary 3-line Windows detent travels
+        // only 48 phone pixels, close to the macOS wheel feel, with no user
+        // gain or lines-per-detent conversion.
         let assert_swipe = |commands: &[MirrorInputCommand], from_y: i32, to_y: i32| {
             let touches: Vec<_> = commands
                 .iter()
@@ -2669,9 +2678,9 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_swipe(&h.commands(), 1120, 1280);
+        assert_swipe(&h.commands(), 1184, 1216);
 
-        // Three lines are one standard Windows detent: the default is 120.
+        // Three lines are one standard Windows detent: 3 × 16 = 48 pixels.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2680,24 +2689,21 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_swipe(&h.commands(), 1080, 1320);
+        assert_swipe(&h.commands(), 1176, 1224);
 
-        // A new Settings choice applies immediately to an already-open window.
-        let view = h.view.clone();
-        h.cx.update(|_, app| {
-            view.update(app, |view, _| {
-                view.config.wheel_scroll_lines.store(240, Ordering::Relaxed);
-            });
-        });
+        // Precision touchpad pixel deltas bypass line-based wheel scaling and
+        // are mapped from view pixels to phone pixels, like macOS trackpad
+        // scrolling. A 12-DIP vertical gesture at a 420-DIP canvas width moves
+        // the synthetic finger by 1080/420×12 ≈ 31 phone pixels.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
-            delta: ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            delta: ScrollDelta::Pixels(gpui::point(px(0.0), px(12.0))),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_swipe(&h.commands(), 960, 1440);
+        assert_swipe(&h.commands(), 1185, 1216);
     }
 
     #[test]

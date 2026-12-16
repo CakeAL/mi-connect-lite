@@ -53,11 +53,6 @@ pub struct Settings {
     /// Default local audio playback volume for mirror windows (`0.0` muted .. `1.0`).
     #[serde(default = "default_mirror_volume")]
     pub mirror_default_volume: f32,
-    /// Phone wheel-scroll units produced by one standard Windows wheel detent
-    /// in mirror windows. Larger values scroll faster; shown as「行/格」in
-    /// Settings. Kept clamped through [`Self::effective_mirror_wheel_lines`].
-    #[serde(default = "default_mirror_wheel_lines")]
-    pub mirror_wheel_lines: u32,
     /// Whether Windows Hello biometric unlock is advertised to the phone.
     #[serde(default = "default_true")]
     pub windows_hello_unlock: bool,
@@ -70,22 +65,12 @@ const fn default_true() -> bool {
     true
 }
 
-const fn default_mirror_wheel_lines() -> u32 {
-    DEFAULT_MIRROR_WHEEL_LINES
-}
-
 const fn default_mirror_volume() -> f32 {
     DEFAULT_MIRROR_VOLUME
 }
 
 /// Current settings schema revision.
 pub const SETTINGS_REVISION: u32 = 1;
-/// Default scroll amount per mouse-wheel detent in mirror windows.
-pub const DEFAULT_MIRROR_WHEEL_LINES: u32 = 120;
-/// Smallest scroll amount the Settings input accepts.
-pub const MIN_MIRROR_WHEEL_LINES: u32 = 1;
-/// Largest scroll amount the Settings input accepts.
-pub const MAX_MIRROR_WHEEL_LINES: u32 = 1000;
 /// Default local mirror volume: audible at full volume instead of the old mute.
 pub const DEFAULT_MIRROR_VOLUME: f32 = 1.0;
 /// Upper bound for the percent value accepted by the mirror-volume input.
@@ -120,7 +105,6 @@ impl Default for Settings {
             use_account: true,
             app_display_scale: default_app_display_scale(),
             mirror_default_volume: DEFAULT_MIRROR_VOLUME,
-            mirror_wheel_lines: DEFAULT_MIRROR_WHEEL_LINES,
             windows_hello_unlock: true,
             last_update_check_unix: None,
         }
@@ -180,13 +164,6 @@ impl Settings {
             .map_or_else(Self::default_inbox_dir, PathBuf::from)
     }
 
-    /// Mirror wheel scroll amount clamped to the range Settings offers.
-    #[must_use]
-    pub fn effective_mirror_wheel_lines(&self) -> u32 {
-        self.mirror_wheel_lines
-            .clamp(MIN_MIRROR_WHEEL_LINES, MAX_MIRROR_WHEEL_LINES)
-    }
-
     /// Mirror volume clamped to `0.0..=1.0`.
     #[must_use]
     pub fn effective_mirror_volume(&self) -> f32 {
@@ -207,7 +184,6 @@ impl Settings {
             self.settings_revision = SETTINGS_REVISION;
         }
         self.mirror_default_volume = self.effective_mirror_volume();
-        self.mirror_wheel_lines = self.effective_mirror_wheel_lines();
     }
 }
 
@@ -225,16 +201,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mirror_preferences_default_to_120_lines_and_full_volume() {
+    fn mirror_volume_defaults_to_full_and_clamps() {
         let mut settings = Settings::default();
-        assert_eq!(settings.mirror_wheel_lines, 120);
-        assert_eq!(settings.effective_mirror_wheel_lines(), 120);
         assert_eq!(settings.mirror_default_volume, 1.0);
 
-        settings.mirror_wheel_lines = 0;
-        assert_eq!(settings.effective_mirror_wheel_lines(), 1);
-        settings.mirror_wheel_lines = 9999;
-        assert_eq!(settings.effective_mirror_wheel_lines(), 1000);
         settings.mirror_default_volume = 1.5;
         assert_eq!(settings.effective_mirror_volume(), 1.0);
         settings.mirror_default_volume = -0.5;
@@ -242,9 +212,13 @@ mod tests {
     }
 
     #[test]
-    fn old_settings_without_the_wheel_field_still_get_the_new_default() {
-        let settings: Settings = serde_json::from_str("{}").expect("defaults fill every field");
-        assert_eq!(settings.mirror_wheel_lines, DEFAULT_MIRROR_WHEEL_LINES);
+    fn legacy_wheel_speed_setting_is_ignored_after_switching_to_raw_scroll() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"device_name":"old","mirror_wheel_lines":240,"mirror_default_volume":0.7}"#,
+        )
+        .expect("legacy settings still load");
+        assert_eq!(settings.device_name, "old");
+        assert_eq!(settings.mirror_default_volume, 0.7);
     }
 
     #[test]
@@ -257,8 +231,6 @@ mod tests {
         old.migrate();
         assert_eq!(old.settings_revision, SETTINGS_REVISION);
         assert_eq!(old.mirror_default_volume, 1.0);
-        // An explicit saved wheel value is a user choice, not a default to rewrite.
-        assert_eq!(old.mirror_wheel_lines, 30);
     }
 
     #[test]
