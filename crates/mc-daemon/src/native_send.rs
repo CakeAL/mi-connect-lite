@@ -918,7 +918,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         }
     }
 
-    let (mut primary, mut channel, _peer_hello, _tx) = negotiate_service_channel(
+    let (mut primary, mut channel, _peer_hello, _tx, _registration) = negotiate_service_channel(
         options.identity,
         &device_name,
         options.peer,
@@ -1787,7 +1787,23 @@ fn authenticate_primary_link(
 }
 
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
+/// The already-authenticated `00150323` mesh record established on a service
+/// primary link (for example the mirror pre-cast). It lets the session update
+/// the same device registration later without opening a second competing link.
+pub(crate) struct PrimaryMeshRegistration {
+    pub(crate) key: std::sync::Arc<RecordKey>,
+    pub(crate) peer_seq: u8,
+}
+
+type NegotiatedServiceChannel = (
+    PrimaryClient,
+    ChannelClient,
+    Hello,
+    u64,
+    Option<PrimaryMeshRegistration>,
+);
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn negotiate_service_channel(
     identity: DidShort,
     name: &str,
@@ -1797,7 +1813,7 @@ pub(crate) fn negotiate_service_channel(
     notification_sync: bool,
     started: Instant,
     deadline: Instant,
-) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
+) -> Result<NegotiatedServiceChannel, Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
     let hello =
@@ -1824,11 +1840,12 @@ pub(crate) fn negotiate_service_channel(
     // computer type here used to evict the live notification registration as
     // soon as the user opened a mirror window.
     let mut local_seq = 1_u64;
+    let mut mesh_registration = None;
     if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
         && let Some(bundle) = identity_bundle
         && let Some(feature) = uid_feature.as_deref()
     {
-        if let Err(err) = sync_computer_device_info_on_primary(
+        match sync_computer_device_info_on_primary(
             &mut primary,
             &peer_hello,
             name,
@@ -1838,7 +1855,10 @@ pub(crate) fn negotiate_service_channel(
             deadline,
             notification_sync,
         ) {
-            eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
+            Ok(registration) => mesh_registration = Some(registration),
+            Err(err) => {
+                eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
+            }
         }
         local_seq = 2;
     }
@@ -1955,7 +1975,7 @@ pub(crate) fn negotiate_service_channel(
         for raw in channel.poll_raw()? {
             if let Some(mtu) = decode_negotiation_mtu(&raw) {
                 channel.set_mtu(mtu);
-                return Ok((primary, channel, peer_hello, tx));
+                return Ok((primary, channel, peer_hello, tx, mesh_registration));
             }
         }
     }
@@ -1972,7 +1992,7 @@ fn sync_computer_device_info_on_primary(
     local_seq: u64,
     deadline: Instant,
     notification_sync: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<PrimaryMeshRegistration, Box<dyn std::error::Error>> {
     let tx = random_tx_id()?;
     primary.send(&announce::build_service_offer_with_seq(
         SERVICE_LYRA_MESH,
@@ -2058,7 +2078,10 @@ fn sync_computer_device_info_on_primary(
         let plain = decode_kind41_payload(&record_key, &env.body).ok()?;
         (plain.first().copied() == Some(0)).then_some(())
     });
-    Ok(())
+    Ok(PrimaryMeshRegistration {
+        key: std::sync::Arc::new(record_key),
+        peer_seq: peer_seq_byte,
+    })
 }
 
 /// Streams files dropped onto a `LiveScreen` mirror window over a secondary UDP/KCP

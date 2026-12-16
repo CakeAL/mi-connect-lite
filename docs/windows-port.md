@@ -92,8 +92,8 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   `ServiceCommand::ConnectMesh` 建立 `00150323` 通道（剪贴板与通知共用）；每 8 秒重新发现，
   手机息屏后重新亮屏也能自动恢复。手机 → Windows 的文件邀请按 `pcmanager:miLyraShareTransfer`
   服务名识别（旧名 `com.miui.mishare.connectivity:miLyraShareTransfer` 仍支持）。
-- **投屏期间手机 → Windows 文件互传**：投屏/独立应用建立的同账号主链路会预注册相同 DID，HyperOS 可能把分享发到这条链路而不是接收服务端口。现在投屏主链路也会完整接受 `pcmanager:miLyraShareTransfer` 文件邀请，走完 Express TCP 数据面、校验落盘并上报 `MirrorStateEvent::FileReceived`，窗口将其发布到普通接收目录，不再停在「等待中」。本地真实 UDP/TCP 的 `mirror_primary_accepts_phone_share_when_hyperos_reuses_its_mesh_registration` 回归测试覆盖了这条路径。
-- **通知与副链路身份一致**：开启通知同步时，接收 Mesh、投屏预注册、`ReplySyncFrame` 与手机相机同步统一使用 `TYPE_PAD(2)+NotificationTrans`；关闭时统一为 14。投屏/相机期间保留同账号接收 Mesh（不再调用 `DisconnectMesh`）；实时 `ReplySyncFrame` 前也不再反复插入 `DEVICE_OFFLINE`，仅在首次注册清除旧类型缓存或明确切换通知开关时发送一次。
+- **投屏期间手机 → Windows 文件互传**：投屏/独立应用建立的同账号主链路会预注册相同 DID，HyperOS 可能把分享发到这条链路而不是接收服务端口。现在投屏主链路也会完整接受 `pcmanager:miLyraShareTransfer` 文件邀请，Express TCP 数据面直接写入普通接收目录，再通过 `ServiceEventReporter` 回到原来的 `ServiceEvent::FileReceived` 队列——由主面板接收记录/横幅和 Windows Toast 通知呈现，投屏窗口不再额外绘制「已接收文件」顶部横幅。本地真实 UDP/TCP 的 `mirror_primary_accepts_phone_share_when_hyperos_reuses_its_mesh_registration` 回归测试覆盖了这条路径。
+- **通知与副链路身份一致 / 协同上传例外**：开启通知同步时，接收 Mesh、投屏预注册、`ReplySyncFrame` 与手机相机同步统一使用 `TYPE_PAD(2)+NotificationTrans`；关闭时统一为 14。投屏/相机期间保留同账号接收 Mesh（不再调用 `DisconnectMesh`）；实时 `ReplySyncFrame` 前也不再反复插入 `DEVICE_OFFLINE`，仅在首次注册清除旧类型缓存或明确切换通知开关时发送一次。**手机拒绝 `TYPE_PAD(2)` 下发起的 `com.xiaomi.mirror:synergy` 逻辑连接（status 3）**，所以向投屏窗口拖入文件开始投放时，会先在已认证的投屏主链路上临时切回普通电脑类型 14，建立协同逻辑通道或失败后立刻切回原通知身份；回归测试断言了「离线 → SyncFrame(14) → synergy Offer」以及结束后的「离线 → SyncFrame(PAD+NotificationTrans)」顺序。
 - **手机相机授权提示**：相机启动前的 `sync_camera_peer` 不再发送 Windows 专用的 `DEVICE_OFFLINE` 清理帧。该帧只应用于普通剪贴板/通知 Mesh 的首次类型缓存清理；在相机刚启动时把同一 DID 先置离线再上线，会让部分手机错过 `distributedHardware` 关联授权弹窗。相机现在只在稳定的同账号在线会话上发起关联请求，并沿用通知同步开启时的 `TYPE_PAD + NotificationTrans` 身份。
 - **剪贴板同步日志**：剪贴板页在开关卡片下与 macOS 一样显示「剪贴板同步日志」——
   按时间倒序保留本次运行最近 50 条收发记录，每条含方向图标、摘要
@@ -127,7 +127,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **本机身份**：Windows 构建上报给手机的身份按平台取值——Hello hardware `Windows`、sdk
   `windows`；同账号可信设备信息（手机「同账号设备/互传」列表的数据源）型号 `Windows PC`、
   系统 `Windows`、名称 = 壳里的「本机广播名称」（空则 `COMPUTERNAME` → `MiConnectLite`）；
-  **2026-12-17 最终决定：`lyraDeviceType` 统一为14（TYPE_COMPUTER）**：mDNS、Hello、证书与普通 SyncFrame/ReplySyncFrame 使用14，不再使用 OtherPc 21；hardware/model/OS仍为Windows。**通知同步例外**：通知帧、投屏预注册与相机同步帧在通知同步开启时使用 TYPE_PAD (2)+NotificationTrans，否则 HyperOS 接受订阅但不推送；关闭通知后统一回14。壳启动默认保留已签发的稳定 DID；自动重签仅在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时执行，避免启动时 DID 反复变化导致 HyperOS 订阅/分享目标失效。需要迁回14时请重新登录或运行 `mcl cert-enroll --force`。手机按类型14显示「我的 MacBook」；这是暂停21兼容性试验、优先恢复直接互传、相机与通知功能的取舍。21试验中本客户端出现直传 `peer rejected logical connection with status 2`、相机不弹授权、通知订阅成功但不推送，多次重登和统一21证书仍复现；无手机固件证据，不能断言手机不支持21。完整故障记录见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。以下21说明为历史试验记录。
+  **2026-12-17 最终决定：`lyraDeviceType` 统一为14（TYPE_COMPUTER）**：mDNS、Hello、证书与普通 SyncFrame/ReplySyncFrame 使用14，不再使用 OtherPc 21；hardware/model/OS仍为Windows。**通知同步例外**：通知帧、投屏预注册与相机同步帧在通知同步开启时使用 TYPE_PAD (2)+NotificationTrans，否则 HyperOS 接受订阅但不推送；关闭通知后统一回14。进行投屏文件拖入的 synergy 建链时临时切到电脑类型14，通道接受后恢复通知身份。壳启动默认保留已签发的稳定 DID；自动重签仅在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时执行，避免启动时 DID 反复变化导致 HyperOS 订阅/分享目标失效。需要迁回14时请重新登录或运行 `mcl cert-enroll --force`。手机按类型14显示「我的 MacBook」；这是暂停21兼容性试验、优先恢复直接互传、相机与通知功能的取舍。21试验中本客户端出现直传 `peer rejected logical connection with status 2`、相机不弹授权、通知订阅成功但不推送，多次重登和统一21证书仍复现；无手机固件证据，不能断言手机不支持21。完整故障记录见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。以下21说明为历史试验记录。
   **证书与 Hello 必须同类型**：2026-12-16 真机实测 Hello field 5 报 21、而 Cert3 CN
   结尾是旧的 14 时，Xiaomi 16 会在 `AccountPairHandshake ClientFinished` 返回
   `alert status 202`。长期方案已接入：Windows 的 `enroll_device_certs` 以

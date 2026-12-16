@@ -436,6 +436,8 @@ mod ui_tests {
             trust_rsa_pub_pkcs1: None,
             touch_id_available: false,
             notification_sync: false,
+            inbox_dir: None,
+            on_file_received: None,
         }
     }
 

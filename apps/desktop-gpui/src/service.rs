@@ -193,6 +193,26 @@ pub struct Service {
     commands: Option<Sender<ServiceCommand>>,
 }
 
+/// Cloneable handle for UI-owned workers (such as a mirror session) to report
+/// completed transfers into the normal service event queue without owning the
+/// receiver worker or its generation.
+#[derive(Clone)]
+pub struct ServiceEventReporter {
+    events: Arc<Mutex<Vec<QueuedEvent>>>,
+}
+
+impl ServiceEventReporter {
+    /// Queues a completed file exactly like the receiver's `FileReceived`
+    /// event so history, the main banner and the Windows toast stay shared.
+    pub fn report_received_file(&self, path: PathBuf, name: String, bytes: u64) {
+        queue_event(
+            &self.events,
+            None,
+            ServiceEvent::FileReceived { path, name, bytes },
+        );
+    }
+}
+
 /// A receiver/background event together with the worker generation that
 /// produced it. `None` marks events from long-lived worker threads (discovery,
 /// manual probing and sending) that are not tied to one receiver generation.
@@ -425,6 +445,15 @@ impl Service {
     /// (unsubscribing removed packages, subscribing new ones).
     pub fn reload_notification_config(&self) -> bool {
         self.send_command(ServiceCommand::ReloadNotificationConfig)
+    }
+
+    /// Returns a lightweight handle that outlives a receiver restart and
+    /// shares the same event queue for UI-owned mirror sessions.
+    #[must_use]
+    pub fn event_reporter(&self) -> ServiceEventReporter {
+        ServiceEventReporter {
+            events: Arc::clone(&self.events),
+        }
     }
 
     /// Asks the running receiver to open the same-account `00150323` mesh to
@@ -1017,5 +1046,23 @@ mod tests {
         assert!(peer_is_local("127.0.0.1", &local));
         assert!(!peer_is_local("192.168.1.6", &local));
         assert!(!peer_is_local("not-an-ip", &local));
+    }
+
+    #[test]
+    fn mirror_primary_received_file_enters_the_normal_service_event_queue() {
+        let service = Service::new();
+        let path = PathBuf::from(r"C:\Users\test\Downloads\MiConnect\shared.jpg");
+        service.event_reporter().report_received_file(
+            path.clone(),
+            "shared.jpg".to_owned(),
+            1_234_567,
+        );
+        let events = service.drain();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            ServiceEvent::FileReceived { path: queued, name, bytes }
+                if queued == &path && name == "shared.jpg" && *bytes == 1_234_567
+        ));
     }
 }

@@ -1283,6 +1283,7 @@ impl RootView {
             .flatten();
         let hello_avail =
             self.settings.windows_hello_unlock && crate::trust::is_windows_hello_available();
+        let reporting_service = self.service.event_reporter();
         Some(mc_daemon::native_mirror::MirrorOptions {
             identity,
             name: self.settings.device_name.clone(),
@@ -1294,6 +1295,10 @@ impl RootView {
             trust_rsa_pub_pkcs1: trust_pub,
             touch_id_available: hello_avail,
             notification_sync: self.settings.notification_sync,
+            inbox_dir: Some(self.settings.inbox_dir()),
+            on_file_received: Some(Arc::new(move |path, name, bytes| {
+                reporting_service.report_received_file(path, name, bytes);
+            })),
         })
     }
 

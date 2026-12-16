@@ -1043,6 +1043,8 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         trust_rsa_pub_pkcs1,
         touch_id_available: req.touch_id_available,
         notification_sync: false,
+        inbox_dir: None,
+        on_file_received: None,
     })
 }
 

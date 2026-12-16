@@ -655,15 +655,6 @@ impl MirrorView {
                     });
                     self.set_notice(format!("已从手机拖出文件：{filename}"));
                 }
-                MirrorStateEvent::FileReceived { filename, path, .. } => {
-                    // HyperOS routed a normal phone share onto the mirror's
-                    // primary link. Publish the staged file exactly where
-                    // receiver files go, so the transfer completes even while
-                    // the mirror window stays open.
-                    let src = PathBuf::from(path);
-                    let _dest = self.publish_dragged_file(&src, filename);
-                    self.set_notice(format!("已接收文件：{filename}"));
-                }
                 MirrorStateEvent::DragFromPhone {
                     action,
                     text: Some(text),
@@ -2891,52 +2882,6 @@ mod tests {
             )]));
             *self.link.frame.lock().unwrap() = Some(crate::mirror::Painted { seq, image });
         }
-    }
-
-    #[test]
-    fn incoming_file_from_cast_primary_publishes_to_inbox() {
-        let root =
-            std::env::temp_dir().join(format!("mcl-mirror-view-incoming-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let staging = root.join("staging");
-        let inbox = root.join("inbox");
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::create_dir_all(&inbox).unwrap();
-        let staged = staging.join("shared-while-casting.jpg");
-        std::fs::write(&staged, b"phone-file").unwrap();
-
-        let config = MirrorWindowConfig {
-            inbox_dir: inbox.clone(),
-            ..Default::default()
-        };
-        let mut harness = Harness::with_config(config, gpui::size(px(420.), px(950.)));
-        harness
-            .link
-            .events
-            .lock()
-            .unwrap()
-            .push(MirrorStateEvent::FileReceived {
-                filename: "shared-while-casting.jpg".to_owned(),
-                path: staged.to_string_lossy().into_owned(),
-                bytes: 10,
-            });
-        harness.draw();
-
-        assert_eq!(
-            std::fs::read(inbox.join("shared-while-casting.jpg")).unwrap(),
-            b"phone-file"
-        );
-        assert!(
-            !staged.exists(),
-            "the staged copy must be moved, not duplicated"
-        );
-        let notice = harness.cx.read(|app| harness.view.read(app).notice.clone());
-        assert!(
-            notice.is_some_and(|(message, _)| message.contains("已接收文件")),
-            "the mirror window should tell the user the phone share completed"
-        );
-        drop(harness);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

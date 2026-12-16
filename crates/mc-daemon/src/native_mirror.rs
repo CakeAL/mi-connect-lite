@@ -41,6 +41,10 @@ use crate::receive_probe::{MirrorPrimaryBridge, SynergyEvent};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// Callback delivering a completed ordinary phone share from the mirror
+/// primary to the UI's normal receiver event queue.
+pub type MirrorFileReceivedCallback = Arc<dyn Fn(PathBuf, String, u64) + Send + Sync>;
+
 /// Options to start a `PhoneMirror` (`LiveScreen`) session with a phone peer.
 #[derive(Clone)]
 pub struct MirrorOptions {
@@ -69,6 +73,15 @@ pub struct MirrorOptions {
     /// `TYPE_PAD` + `NotificationTrans`; writing the ordinary computer type
     /// here silently unregisters notifications for the whole session.
     pub notification_sync: bool,
+    /// Directory where a phone share completed on the mirror primary is
+    /// published. `None` keeps the legacy mirror probe behaviour without
+    /// accepting normal share-file offers.
+    pub inbox_dir: Option<PathBuf>,
+    /// Callback for a completed phone share on the mirror primary. The UI
+    /// forwards this into the same service event queue used by the receiver,
+    /// so history, the main panel banner and the Windows toast stay unchanged
+    /// instead of drawing an extra banner inside the mirror window.
+    pub on_file_received: Option<MirrorFileReceivedCallback>,
 }
 
 /// File descriptor carried by a cross-device drag-and-drop operation.
@@ -176,15 +189,6 @@ pub enum MirrorStateEvent {
         /// Sanitized file name.
         filename: String,
         /// Local staged file path ready to move/copy to the drop destination.
-        path: String,
-        /// Total received size in bytes.
-        bytes: u64,
-    },
-    /// A phone file share arrived over the active mirror primary link.
-    FileReceived {
-        /// Sanitized file name.
-        filename: String,
-        /// Local staged file path ready to move/copy into the receive folder.
         path: String,
         /// Total received size in bytes.
         bytes: u64,
@@ -413,16 +417,17 @@ fn run_mirror_with_audio(
     let started = Instant::now();
     let deadline = started + HANDSHAKE_TIMEOUT;
 
-    let (primary, mut channel, peer_hello, mirror_tx) = negotiate_service_channel(
-        options.identity,
-        &options.name,
-        options.peer,
-        wire::SERVICE_MIRROR_CAST,
-        options.identity_bundle.as_ref(),
-        options.notification_sync,
-        started,
-        deadline,
-    )?;
+    let (primary, mut channel, peer_hello, mirror_tx, mesh_registration) =
+        negotiate_service_channel(
+            options.identity,
+            &options.name,
+            options.peer,
+            wire::SERVICE_MIRROR_CAST,
+            options.identity_bundle.as_ref(),
+            options.notification_sync,
+            started,
+            deadline,
+        )?;
     let user_id = options
         .identity_bundle
         .as_ref()
@@ -436,11 +441,17 @@ fn run_mirror_with_audio(
         options.trust_rsa_pub_pkcs1.clone(),
         options.touch_id_available,
     )?;
+    if let Some(registration) = mesh_registration {
+        primary_bridge.set_primary_mesh_registration(registration, options.notification_sync);
+    }
     // Keep the mirror/cast primary able to finish a phone share when HyperOS
     // routes it onto this newer `00150323` registration instead of the
     // receiver socket. Files stay in the staging directory until the window
     // publishes them into the user's inbox.
-    primary_bridge.enable_file_receive();
+    if let Some(inbox_dir) = options.inbox_dir.clone() {
+        primary_bridge.enable_file_receive(inbox_dir);
+    }
+    let on_file_received = options.on_file_received.clone();
 
     on_state(MirrorStateEvent::AwaitingPhoneConfirmation);
 
@@ -525,15 +536,15 @@ fn run_mirror_with_audio(
                     payload_hex,
                 }),
                 crate::NativeEvent::FileReceived {
-                    filename,
                     path,
+                    filename,
                     bytes,
                     ..
-                } => on_state(MirrorStateEvent::FileReceived {
-                    filename,
-                    path,
-                    bytes,
-                }),
+                } => {
+                    if let Some(callback) = &on_file_received {
+                        callback(PathBuf::from(path), filename, bytes);
+                    }
+                }
                 _ => {}
             }
         }

@@ -312,7 +312,7 @@ impl Camera {
         sync: Option<PrimaryClient>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let (primary, channel, hello, tx) = negotiate_service_channel(
+        let (primary, channel, hello, tx, _registration) = negotiate_service_channel(
             identity,
             name,
             peer,
