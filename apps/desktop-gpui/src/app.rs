@@ -496,7 +496,10 @@ pub struct RootView {
     )>,
     /// Direct app-window launches waiting for the phone to stream and unlock.
     pending_app_windows: Vec<PendingAppWindow>,
-    /// App windows whose async `open_window` call has not resolved yet.
+    /// App/mirror/camera windows whose async `open_window` call has not
+    /// resolved yet. While any is nonzero the Mesh must stay paused so the
+    /// poll between `pause_mesh_for_media` and window registration cannot
+    /// auto-reconnect and race the media primary's computer-type registration.
     app_windows_opening: usize,
     /// Local mirror-volume preference shared with all open mirror windows.
     mirror_default_volume: Arc<AtomicU32>,
@@ -1605,6 +1608,7 @@ impl RootView {
                 )
             },
         );
+        self.app_windows_opening += 1;
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -1626,6 +1630,7 @@ impl RootView {
             Ok(handle) => {
                 let message = format!("正在连接 {} 投屏…", peer.name);
                 let _ = this.update(cx, |this, cx| {
+                    this.app_windows_opening = this.app_windows_opening.saturating_sub(1);
                     this.mirror_windows.push((peer.did.clone(), handle));
                     this.had_media_window = true;
                     this.push_log(LogEntry::info(message));
@@ -1638,6 +1643,7 @@ impl RootView {
             Err(error) => {
                 let message = format!("无法打开投屏窗口：{error}");
                 let _ = this.update(cx, |this, cx| {
+                    this.app_windows_opening = this.app_windows_opening.saturating_sub(1);
                     this.push_log(LogEntry::error(message));
                     cx.notify();
                 });
@@ -1950,6 +1956,7 @@ impl RootView {
             gpui::size(px(960.), px(600.)),
         );
         let view_title = title.clone();
+        self.app_windows_opening += 1;
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -1977,6 +1984,7 @@ impl RootView {
         cx.spawn(async move |this, cx| match opened.await {
             Ok(handle) => {
                 let _ = this.update(cx, |this, cx| {
+                    this.app_windows_opening = this.app_windows_opening.saturating_sub(1);
                     this.camera_windows.push((peer.did.clone(), handle));
                     this.had_media_window = true;
                     this.push_log(LogEntry::info(format!("正在连接 {} 手机相机…", peer.name)));
@@ -1985,6 +1993,7 @@ impl RootView {
             }
             Err(error) => {
                 let _ = this.update(cx, |this, cx| {
+                    this.app_windows_opening = this.app_windows_opening.saturating_sub(1);
                     this.push_log(LogEntry::error(format!("无法打开手机相机窗口：{error}")));
                     cx.notify();
                 });
@@ -6220,9 +6229,18 @@ mod headless {
             );
         });
         panel.with(|view, cx| {
+            // The mirror/camera window is still being created asynchronously:
+            // polling during this gap must not auto-reconnect and race the
+            // media primary's type-14 registration.
+            view.app_windows_opening = 1;
+            assert!(!view.reconcile_media_windows(cx));
+            assert!(view.had_media_window);
+        });
+        panel.with(|view, cx| {
             // No mirror/camera/pending app windows remain: closing the last
             // media window must schedule the same automatic Mesh resume that
             // macOS performs after its mirror helper exits.
+            view.app_windows_opening = 0;
             assert!(view.reconcile_media_windows(cx));
             assert!(!view.had_media_window);
             assert!(

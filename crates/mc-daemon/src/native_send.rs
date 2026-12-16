@@ -2021,8 +2021,25 @@ fn sync_computer_device_info_on_primary(
         peer_seq,
     ))?;
     let peer_seq_byte = u8::try_from(peer_seq).unwrap_or(1);
-    // The notification Mesh is paused before this session starts, so the
-    // registration is already the computer identity and needs no offline flip.
+    // Evict any cached notification-sync entry even when the previous receiver
+    // worker is no longer alive to send its own DEVICE_OFFLINE (for example
+    // after an app restart or an unanswered Mesh reconnect). HyperOS keeps
+    // the old TYPE_PAD until this explicit offline transition arrives.
+    let offline = build_mesh_offline_notify_frame(local_name, bundle);
+    let mut off_body = vec![peer_seq_byte, 1];
+    off_body.extend_from_slice(&record_key.seal(&offline)?);
+    let off_packet = Envelope::new(KIND_ENCRYPTED, off_body).to_vec();
+    primary.send(&off_packet)?;
+    println!(
+        "-> mirror pre-cast 00150323 sent OfflineNotify (peer_seq={peer_seq_byte}, {} bytes)",
+        offline.len()
+    );
+    let off_wait = deadline.min(Instant::now() + Duration::from_millis(80));
+    while Instant::now() < off_wait {
+        let _ = primary.tick_and_queue();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     let sync = build_mesh_sync_frame_with_options(local_name, bundle, false);
     let mut body = vec![peer_seq_byte, 1];
     body.extend_from_slice(&record_key.seal(&sync)?);

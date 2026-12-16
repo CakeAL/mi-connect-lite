@@ -93,7 +93,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   手机息屏后重新亮屏也能自动恢复。手机 → Windows 的文件邀请按 `pcmanager:miLyraShareTransfer`
   服务名识别（旧名 `com.miui.mishare.connectivity:miLyraShareTransfer` 仍支持）。
 - **投屏期间手机 → Windows 文件互传**：投屏/独立应用建立的同账号主链路会预注册相同 DID，HyperOS 可能把分享发到这条链路而不是接收服务端口。现在投屏主链路也会完整接受 `pcmanager:miLyraShareTransfer` 文件邀请，Express TCP 数据面直接写入普通接收目录，再通过 `ServiceEventReporter` 回到原来的 `ServiceEvent::FileReceived` 队列——由主面板接收记录/横幅和 Windows Toast 通知呈现，投屏窗口不再额外绘制「已接收文件」顶部横幅。本地真实 UDP/TCP 的 `mirror_primary_accepts_phone_share_when_hyperos_reuses_its_mesh_registration` 回归测试覆盖了这条路径。
-- **通知与投屏身份像 macOS 一样分时使用**：开启通知同步时，接收 Mesh 的通知帧使用 `TYPE_PAD(2)+NotificationTrans`，否则 HyperOS 订阅成功但不推送；关闭时统一为 14。打开投屏/手机相机前先断开同账号 Mesh（与 macOS 的 `disconnectClipboard()` 一致），因此投屏预注册、协同通道和相机 Mesh 可以稳定使用普通电脑类型 14，不会再出现 `TYPE_PAD` 导致 `com.xiaomi.mirror:synergy` 被拒（status 3）或中途切回身份把投屏和上传一起断掉。关闭最后一个媒体窗口后自动重连主 Mesh、重新订阅通知，通知身份随之恢复。实时 `ReplySyncFrame` 前也不再反复插入 `DEVICE_OFFLINE`。
+- **通知与投屏身份像 macOS 一样分时使用**：开启通知同步时，接收 Mesh 的通知帧使用 `TYPE_PAD(2)+NotificationTrans`，否则 HyperOS 订阅成功但不推送；关闭时统一为 14。打开投屏/手机相机前先断开同账号 Mesh（与 macOS 的 `disconnectClipboard()` 一致），并计入异步建窗期间的 `app_windows_opening`，避免轮询抢在窗口登记前自动重连。投屏预注册会先发 `ChangeNotifyFrame(DEVICE_OFFLINE)` 清掉手机可能残留的 `TYPE_PAD` 条目（例如接收进程刚重启、旧 Mesh 没能优雅退出的情况），再写入普通电脑类型 14，因此协同通道不会再被拒（status 3），也不会中途切回身份把投屏和上传一起断掉。关闭最后一个媒体窗口后自动重连主 Mesh、重新订阅通知，通知身份随之恢复。实时 `ReplySyncFrame` 前也不再反复插入 `DEVICE_OFFLINE`。
 - **手机相机授权提示**：相机启动前的 `sync_camera_peer` 不再发送 Windows 专用的 `DEVICE_OFFLINE` 清理帧。该帧只应用于普通剪贴板/通知 Mesh 的首次类型缓存清理；在相机刚启动时把同一 DID 先置离线再上线，会让部分手机错过 `distributedHardware` 关联授权弹窗。相机现在只在稳定的同账号在线会话上发起关联请求，并沿用通知同步开启时的 `TYPE_PAD + NotificationTrans` 身份。
 - **剪贴板同步日志**：剪贴板页在开关卡片下与 macOS 一样显示「剪贴板同步日志」——
   按时间倒序保留本次运行最近 50 条收发记录，每条含方向图标、摘要
