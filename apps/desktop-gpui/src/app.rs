@@ -405,18 +405,22 @@ static NATIVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The delayed idle trim backs out when this becomes non-zero again.
 static MEDIA_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Drops the idle working set once the last media window has closed.
+/// Drops the idle working set while the tray app is not showing any window.
 ///
 /// The decoder frees the driver-owned buffers through `IDXGIDevice3::Trim`;
 /// this additionally lets Windows page out the UI/runtime pages that were
-/// touched while streaming. The short delay leaves room for the asynchronous
-/// decoder teardown, and the trim is skipped if a new session opened meanwhile.
-fn schedule_idle_working_set_trim() {
+/// touched while streaming or while the panel was open. The short delay leaves
+/// room for the asynchronous decoder teardown, and the trim is skipped if a
+/// media session, panel or drop shelf became active meanwhile.
+pub(crate) fn schedule_idle_working_set_trim() {
     let _ = std::thread::Builder::new()
         .name("mcl-idle-trim".to_owned())
         .spawn(|| {
             std::thread::sleep(Duration::from_millis(600));
-            if MEDIA_ACTIVE.load(Ordering::Acquire) != 0 {
+            if MEDIA_ACTIVE.load(Ordering::Acquire) != 0
+                || crate::tray::is_panel_window_visible()
+                || crate::tray::is_shelf_window_visible()
+            {
                 return;
             }
             unsafe {
@@ -1040,11 +1044,13 @@ impl RootView {
             // The view already believes it is hidden; make sure Win32 agrees
             // so the panel can never be left visible with no way to dismiss.
             crate::tray::hide_panel();
+            schedule_idle_working_set_trim();
             return;
         }
         if !crate::tray::animations_enabled() {
             crate::tray::hide_panel();
             self.revealed = false;
+            schedule_idle_working_set_trim();
             cx.notify();
             return;
         }
@@ -1058,6 +1064,7 @@ impl RootView {
                     crate::tray::hide_panel();
                     view.closing = false;
                     view.revealed = false;
+                    schedule_idle_working_set_trim();
                     cx.notify();
                 }
             });

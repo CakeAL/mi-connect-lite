@@ -279,6 +279,10 @@ fn main() {
                 if let Err(error) = tray::start() {
                     eprintln!("<- 托盘图标不可用：{error}");
                 }
+                // The panel and drop shelf start hidden. Once startup has
+                // settled, page out their working set like the panel-close
+                // and end-of-media paths do.
+                app::schedule_idle_working_set_trim();
                 // 面板初始隐藏；托盘左键呼出时才定位到托盘上方（隐藏状态下
                 // SetWindowPos 的尺寸变更不会触发 gpui 渲染管线跟随）
             })
