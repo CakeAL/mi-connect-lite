@@ -24,7 +24,8 @@ use mc_daemon::native_mirror::{
 };
 use mc_mirror::input::{
     FitRect, PhonePoint, PinchTransform, android_key, escape_command, fit_rect, to_phone_point,
-    touchpad_scroll_pixels, trackpad_pinch_scale, wheel_swipe_path,
+    touchpad_scroll_pixels, trackpad_pinch_scale, trackpad_scroll_anchor,
+    wheel_swipe_path_with_density,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -48,10 +49,10 @@ const WHEEL_RELEASE_STILL_TICKS: u32 = 8;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
-/// Match macOS's standalone canvas exactly (1080×720, 3:2). This makes the
-/// 3.6× viewport the phone's known-good 3840×2560 preset; non-preset sizes such
-/// as 3456×2304 could be clamped by HyperOS and produce a mismatched picture.
-/// GPUI bounds are the Windows client area, so add only the bottom dock.
+/// Match macOS's standalone canvas exactly (1080×720, 3:2). Device logs show
+/// Xiaohongshu itself letterboxes its UI inside that frame, so shrinking the
+/// window to 20:9 only changed the outer shape and was wrong. GPUI bounds are
+/// the Windows client area, so add only the bottom dock.
 pub(crate) const APP_WINDOW_WIDTH: f32 = 1080.0;
 pub(crate) const APP_WINDOW_CANVAS_HEIGHT: f32 = 720.0;
 pub(crate) const APP_WINDOW_HEIGHT: f32 = APP_WINDOW_CANVAS_HEIGHT + MIRROR_CHROME_H;
@@ -76,7 +77,9 @@ struct TrackpadPinchState {
 struct TrackpadScrollState {
     x: f32,
     y: f32,
-    sent: PhonePoint,
+    /// Last delivered position; `None` until intentional movement crosses the
+    /// start threshold and the finger is actually put Down.
+    sent: Option<PhonePoint>,
 }
 
 /// Content size for a primary mirror window after the phone rotates.
@@ -128,6 +131,8 @@ pub struct MirrorWindowConfig {
     pub peer_name: String,
     /// Initial local audio volume (`0.0` muted .. `1.0`).
     pub initial_volume: f32,
+    /// Shared user-selected mouse wheel travel in phone pixels per scroll line.
+    pub wheel_pixels_per_line: Arc<AtomicU32>,
     /// Shared Settings volume (IEEE-754 bits of `0.0..=1.0`), applied live to
     /// every open mirror window and standalone-app window.
     pub default_volume: Arc<AtomicU32>,
@@ -155,6 +160,9 @@ impl Default for MirrorWindowConfig {
             title: "投屏".to_owned(),
             peer_name: "小米手机".to_owned(),
             initial_volume: crate::settings::DEFAULT_MIRROR_VOLUME,
+            wheel_pixels_per_line: Arc::new(AtomicU32::new(
+                mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
+            )),
             default_volume: Arc::new(AtomicU32::new(
                 crate::settings::DEFAULT_MIRROR_VOLUME.to_bits(),
             )),
@@ -317,6 +325,16 @@ pub struct MirrorView {
     /// Whether the first standalone-app stream has forced a tablet viewport
     /// correction (HyperOS may ignore the viewport in the initial Open request).
     initial_app_viewport_synced: bool,
+    /// macOS `requestedLandscape`: the first portrait status only requests a
+    /// landscape-shaped viewport; the saved scale is force-applied again once
+    /// the phone actually reports landscape streaming dimensions.
+    app_requested_landscape: bool,
+    /// Delayed distinct-width nudge followed by the canonical viewport. HyperOS
+    /// deduplicates an immediate identical second Resize; a real window drag
+    /// works because it changes the requested width.
+    app_viewport_retry_at: Option<Instant>,
+    /// Number of scheduled nudge/canonical messages already sent (max 4).
+    app_viewport_retry_stage: u8,
     /// The atlas image painted by the previous frame, dropped by the next.
     painted: Rc<Cell<Option<Arc<gpui::RenderImage>>>>,
     /// Sequence of the frame last painted.
@@ -330,6 +348,9 @@ pub struct MirrorView {
     trackpad_scroll: Option<TrackpadScrollState>,
     /// Active native touchpad pinch transform, or `None` outside a gesture.
     trackpad_pinch: Option<TrackpadPinchState>,
+    /// After an edge-triggered trackpad Up, ignore the rest of Windows'
+    /// host-inertia stream until GPUI reports the gesture Ended.
+    trackpad_scroll_finished_early: bool,
     /// Whether the window is pinned always-on-top.
     pinned: bool,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
@@ -472,12 +493,16 @@ impl MirrorView {
             last_app_resize: Rc::new(Cell::new(size(0, 0))),
             pending_app_resize_at: None,
             initial_app_viewport_synced: false,
+            app_requested_landscape: false,
+            app_viewport_retry_at: None,
+            app_viewport_retry_stage: 0,
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
             wheel_release: None,
             trackpad_scroll: None,
             trackpad_pinch: None,
+            trackpad_scroll_finished_early: false,
             pinned: false,
             volume: initial_volume,
             last_settings_volume: initial_volume,
@@ -630,6 +655,15 @@ impl MirrorView {
                     });
                     self.set_notice(format!("已从手机拖出文件：{filename}"));
                 }
+                MirrorStateEvent::FileReceived { filename, path, .. } => {
+                    // HyperOS routed a normal phone share onto the mirror's
+                    // primary link. Publish the staged file exactly where
+                    // receiver files go, so the transfer completes even while
+                    // the mirror window stays open.
+                    let src = PathBuf::from(path);
+                    let _dest = self.publish_dragged_file(&src, filename);
+                    self.set_notice(format!("已接收文件：{filename}"));
+                }
                 MirrorStateEvent::DragFromPhone {
                     action,
                     text: Some(text),
@@ -740,13 +774,15 @@ impl MirrorView {
         }
         let active = self.wheel_release.as_ref().map(|state| state.endpoint);
         let anchor = active.unwrap_or(PhonePoint { x, y });
-        let raw = wheel_swipe_path(
+        let pixels_per_line = self.config.wheel_pixels_per_line.load(Ordering::Relaxed) as f32;
+        let raw = wheel_swipe_path_with_density(
             anchor.x,
             anchor.y,
             delta_x,
             delta_y,
             self.video.width,
             self.video.height,
+            pixels_per_line,
         );
         let Some((&entered, rest)) = raw.split_first() else {
             return;
@@ -934,6 +970,52 @@ impl MirrorView {
         if !self.config.is_app_window {
             return false;
         }
+        if let Some(deadline) = self.app_viewport_retry_at
+            && Instant::now() >= deadline
+        {
+            let Some(bounds) = self.canvas.get() else {
+                return false;
+            };
+            let w = f32::from(bounds.size.width).round().max(1.0) as u32;
+            let h = f32::from(bounds.size.height).round().max(1.0) as u32;
+            let vp = app_viewport_for_logical_size(
+                f64::from(w),
+                f64::from(h),
+                self.config.display_scale,
+            );
+            let canonical = (vp.width, vp.height, vp.density);
+            let nudge = (
+                vp.width.saturating_sub(16).max(1),
+                vp.height.saturating_sub(16).max(1),
+                vp.density,
+            );
+            // Alternate a distinct-width nudge with the canonical viewport.
+            // The change defeats HyperOS identical-Resize dedup just like a
+            // manual window drag; the final message restores the exact size.
+            let (width, height, density) = if self.app_viewport_retry_stage.is_multiple_of(2) {
+                nudge
+            } else {
+                canonical
+            };
+            self.app_viewport_retry_stage += 1;
+            self.app_viewport_retry_at = (self.app_viewport_retry_stage < 4)
+                .then(|| Instant::now() + Duration::from_millis(500));
+            if !cfg!(test) {
+                crate::logger::write_line(
+                    "INFO",
+                    &format!(
+                        "独立应用视口稳定重试 {}/4：{width}×{height} @ {density} DPI（标准 {}×{}）",
+                        self.app_viewport_retry_stage, canonical.0, canonical.1
+                    ),
+                );
+            }
+            self.send(MirrorInputCommand::ResizeApplication {
+                width,
+                height,
+                density,
+            });
+            return true;
+        }
         let Some(deadline) = self.pending_app_resize_at else {
             return false;
         };
@@ -970,7 +1052,15 @@ impl MirrorView {
         if !self.config.is_app_window || self.initial_app_viewport_synced {
             return false;
         }
-        if !matches!(self.phase, Phase::Streaming { .. }) {
+        let Phase::Streaming {
+            width: report_w,
+            height: report_h,
+            ..
+        } = &self.phase
+        else {
+            return false;
+        };
+        if *report_w == 0 || *report_h == 0 {
             return false;
         }
         let Some(bounds) = self.canvas.get() else {
@@ -978,26 +1068,69 @@ impl MirrorView {
         };
         let w = f32::from(bounds.size.width).round().max(1.0) as u32;
         let h = f32::from(bounds.size.height).round().max(1.0) as u32;
-        let viewport =
-            app_viewport_for_logical_size(f64::from(w), f64::from(h), self.config.display_scale);
-        self.last_app_resize.set(size(w, h));
-        self.pending_app_resize_at = None;
-        self.initial_app_viewport_synced = true;
-        if !cfg!(test) {
-            crate::logger::write_line(
-                "INFO",
-                &format!(
-                    "独立应用初始画布 {w}×{h}（3:2），应用视口 {}×{} @ {} DPI",
-                    viewport.width, viewport.height, viewport.density
-                ),
+        // Port of macOS MirrorWindowController's Streaming branch:
+        //  1. An initial portrait report means the virtual display has not
+        //     rotated yet. Send the landscape-shaped viewport once, but do NOT
+        //     mark the saved scale applied.
+        //  2. When the phone reports landscape streaming, force-send the saved
+        //     tablet viewport again (even if its key equals step 1). HyperOS
+        //     ignores the Resize while it is still rotating; without this
+        //     second send the app stays in its 20:9 compatibility window until
+        //     the user manually resizes the Windows window.
+        if *report_w < *report_h && !self.app_requested_landscape {
+            self.app_requested_landscape = true;
+            let (landscape_w, landscape_h) = if w >= h { (w, h) } else { (h, w) };
+            let viewport = app_viewport_for_logical_size(
+                f64::from(landscape_w),
+                f64::from(landscape_h),
+                self.config.display_scale,
             );
+            self.last_app_resize.set(size(w, h));
+            self.pending_app_resize_at = None;
+            if !cfg!(test) {
+                crate::logger::write_line(
+                    "INFO",
+                    &format!(
+                        "独立应用初始为竖屏报告 {report_w}×{report_h}，先请求横屏画布 {landscape_w}×{landscape_h} → 视口 {}×{} @ {} DPI",
+                        viewport.width, viewport.height, viewport.density
+                    ),
+                );
+            }
+            self.send(MirrorInputCommand::ResizeApplication {
+                width: viewport.width,
+                height: viewport.height,
+                density: viewport.density,
+            });
+            return true;
         }
-        self.send(MirrorInputCommand::ResizeApplication {
-            width: viewport.width,
-            height: viewport.height,
-            density: viewport.density,
-        });
-        true
+        if *report_w >= *report_h {
+            let viewport = app_viewport_for_logical_size(
+                f64::from(w),
+                f64::from(h),
+                self.config.display_scale,
+            );
+            self.last_app_resize.set(size(w, h));
+            self.pending_app_resize_at = None;
+            self.initial_app_viewport_synced = true;
+            self.app_viewport_retry_stage = 0;
+            self.app_viewport_retry_at = Some(Instant::now() + Duration::from_millis(500));
+            if !cfg!(test) {
+                crate::logger::write_line(
+                    "INFO",
+                    &format!(
+                        "独立应用已横屏 {report_w}×{report_h}，初始画布 {w}×{h}（3:2），再次应用视口 {}×{} @ {} DPI",
+                        viewport.width, viewport.height, viewport.density
+                    ),
+                );
+            }
+            self.send(MirrorInputCommand::ResizeApplication {
+                width: viewport.width,
+                height: viewport.height,
+                density: viewport.density,
+            });
+            return true;
+        }
+        false
     }
 
     /// Opens the recent-apps drawer if it is not showing yet. Called by the
@@ -1101,6 +1234,7 @@ impl MirrorView {
             title: title.clone(),
             peer_name: self.config.peer_name.clone(),
             initial_volume: volume,
+            wheel_pixels_per_line: Arc::clone(&self.config.wheel_pixels_per_line),
             default_volume: Arc::clone(&self.config.default_volume),
             inbox_dir: self.config.inbox_dir.clone(),
             is_app_window: true,
@@ -1116,6 +1250,9 @@ impl MirrorView {
             package,
             viewport,
             volume,
+            // Intentional performance tradeoff: logical1080×720 selects
+            // decoder factor2 (1536×1024 for a3072×2048 source).
+            // MediaPipeline::fit persists this target from before spawn.
             size(APP_WINDOW_WIDTH as u32, APP_WINDOW_CANVAS_HEIGHT as u32),
         ) {
             Ok(subsession) => {
@@ -1176,11 +1313,13 @@ impl MirrorView {
     }
 
     fn cancel_trackpad_scroll(&mut self) {
-        if let Some(state) = self.trackpad_scroll.take() {
+        if let Some(state) = self.trackpad_scroll.take()
+            && let Some(sent) = state.sent
+        {
             self.send(MirrorInputCommand::Touch {
                 action: TouchAction::Cancel,
-                x: state.sent.x,
-                y: state.sent.y,
+                x: sent.x,
+                y: sent.y,
             });
         }
     }
@@ -1208,38 +1347,37 @@ impl MirrorView {
             return;
         }
         use gpui::TouchPhase;
+        if self.trackpad_scroll_finished_early {
+            if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                self.trackpad_scroll_finished_early = false;
+            }
+            return;
+        }
         match phase {
             TouchPhase::Started => {
                 self.cancel_wheel_release();
                 self.cancel_trackpad_scroll();
+                self.trackpad_scroll_finished_early = false;
                 self.trackpad_scroll = Some(TrackpadScrollState {
-                    x: x as f32,
-                    y: y as f32,
-                    sent: PhonePoint { x, y },
-                });
-                self.send(MirrorInputCommand::Touch {
-                    action: TouchAction::Down,
-                    x,
-                    y,
+                    x: 0.0,
+                    y: 0.0,
+                    sent: None,
                 });
             }
             TouchPhase::Moved => {
                 if self.trackpad_scroll.is_none() {
                     self.cancel_wheel_release();
                     self.trackpad_scroll = Some(TrackpadScrollState {
-                        x: x as f32,
-                        y: y as f32,
-                        sent: PhonePoint { x, y },
-                    });
-                    self.send(MirrorInputCommand::Touch {
-                        action: TouchAction::Down,
-                        x,
-                        y,
+                        x: 0.0,
+                        y: 0.0,
+                        sent: None,
                     });
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                if let Some(state) = self.trackpad_scroll.take() {
+                if let Some(state) = self.trackpad_scroll.take()
+                    && let Some(sent) = state.sent
+                {
                     let action = if phase == TouchPhase::Cancelled {
                         TouchAction::Cancel
                     } else {
@@ -1247,32 +1385,97 @@ impl MirrorView {
                     };
                     self.send(MirrorInputCommand::Touch {
                         action,
-                        x: state.sent.x,
-                        y: state.sent.y,
+                        x: sent.x,
+                        y: sent.y,
                     });
                 }
                 return;
             }
         }
         let (move_x, move_y) = touchpad_scroll_pixels(delta_x, delta_y, self.video.width, view_w);
+        let threshold = if view_w > 0.0 {
+            6.0 * (self.video.width as f32 / view_w)
+        } else {
+            0.0
+        };
+        let mut release_at_edge = false;
         let Some(state) = self.trackpad_scroll.as_mut() else {
             return;
         };
-        let max_x = self.video.width.saturating_sub(1).min(i32::MAX as u32) as f32;
-        let max_y = self.video.height.saturating_sub(1).min(i32::MAX as u32) as f32;
-        state.x = (state.x + move_x).clamp(0.0, max_x);
-        state.y = (state.y + move_y).clamp(0.0, max_y);
-        let next = PhonePoint {
-            x: state.x.round() as i32,
-            y: state.y.round() as i32,
-        };
-        if next != state.sent {
-            state.sent = next;
-            self.send(MirrorInputCommand::Touch {
+        let mut outgoing = Vec::new();
+        if state.sent.is_none() {
+            state.x += move_x;
+            state.y += move_y;
+            if state.x.abs().max(state.y.abs()) < threshold {
+                return;
+            }
+            let cursor = PhonePoint { x, y };
+            let anchor = trackpad_scroll_anchor(
+                cursor,
+                state.x,
+                state.y,
+                self.video.width,
+                self.video.height,
+            );
+            outgoing.push(MirrorInputCommand::Touch {
+                action: TouchAction::Down,
+                x: anchor.x,
+                y: anchor.y,
+            });
+            state.x += anchor.x as f32;
+            state.y += anchor.y as f32;
+            let next = PhonePoint {
+                x: state.x.round() as i32,
+                y: state.y.round() as i32,
+            };
+            state.sent = Some(next);
+            outgoing.push(MirrorInputCommand::Touch {
                 action: TouchAction::Move,
                 x: next.x,
                 y: next.y,
             });
+        } else {
+            let max_x = self.video.width.saturating_sub(1).min(i32::MAX as u32) as f32;
+            let max_y = self.video.height.saturating_sub(1).min(i32::MAX as u32) as f32;
+            let raw_x = state.x + move_x;
+            let raw_y = state.y + move_y;
+            release_at_edge = (raw_x < 0.0 && move_x < 0.0)
+                || (raw_x > max_x && move_x > 0.0)
+                || (raw_y < 0.0 && move_y < 0.0)
+                || (raw_y > max_y && move_y > 0.0);
+            state.x = raw_x.clamp(0.0, max_x);
+            state.y = raw_y.clamp(0.0, max_y);
+            let next = PhonePoint {
+                x: state.x.round() as i32,
+                y: state.y.round() as i32,
+            };
+            if state.sent != Some(next) {
+                state.sent = Some(next);
+                outgoing.push(MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: next.x,
+                    y: next.y,
+                });
+            }
+        }
+        for command in outgoing {
+            self.send(command);
+        }
+        if release_at_edge {
+            // Fingers have reached the edge but Windows will keep emitting
+            // DirectManipulation inertia before its Ended phase. macOS releases
+            // at finger-up and lets Android fling; lift here now so a page
+            // switch happens immediately rather than stalling at the edge.
+            if let Some(state) = self.trackpad_scroll.take()
+                && let Some(sent) = state.sent
+            {
+                self.send(MirrorInputCommand::Touch {
+                    action: TouchAction::Up,
+                    x: sent.x,
+                    y: sent.y,
+                });
+            }
+            self.trackpad_scroll_finished_early = true;
         }
     }
 
@@ -1838,9 +2041,19 @@ impl Render for MirrorView {
                 let scale = window.scale_factor();
                 let physical_w = (view_w * scale).round().max(1.0) as u32;
                 let physical_h = (view_h * scale).round().max(1.0) as u32;
-                if decoder_fit.get().width != physical_w || decoder_fit.get().height != physical_h {
-                    decoder_fit.set(size(physical_w, physical_h));
-                    (link.resize)(size(physical_w, physical_h));
+                // Standalone apps deliberately decode at logical (1× DIP)
+                // resolution: 1080×720 selects the half-size1536×1024 path
+                // for a3072×2048 source, sharply reducing NV12→BGRA cost while
+                // the window only upscales slightly. The primary phone mirror
+                // keeps physical-pixel decoding for maximum sharpness.
+                let (decode_w, decode_h) = if is_app_window {
+                    (logical_w, logical_h)
+                } else {
+                    (physical_w, physical_h)
+                };
+                if decoder_fit.get().width != decode_w || decoder_fit.get().height != decode_h {
+                    decoder_fit.set(size(decode_w, decode_h));
+                    (link.resize)(size(decode_w, decode_h));
                 }
                 if fitted_for.get().width != logical_w || fitted_for.get().height != logical_h {
                     fitted_for.set(size(logical_w, logical_h));
@@ -2681,6 +2894,52 @@ mod tests {
     }
 
     #[test]
+    fn incoming_file_from_cast_primary_publishes_to_inbox() {
+        let root =
+            std::env::temp_dir().join(format!("mcl-mirror-view-incoming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let staging = root.join("staging");
+        let inbox = root.join("inbox");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&inbox).unwrap();
+        let staged = staging.join("shared-while-casting.jpg");
+        std::fs::write(&staged, b"phone-file").unwrap();
+
+        let config = MirrorWindowConfig {
+            inbox_dir: inbox.clone(),
+            ..Default::default()
+        };
+        let mut harness = Harness::with_config(config, gpui::size(px(420.), px(950.)));
+        harness
+            .link
+            .events
+            .lock()
+            .unwrap()
+            .push(MirrorStateEvent::FileReceived {
+                filename: "shared-while-casting.jpg".to_owned(),
+                path: staged.to_string_lossy().into_owned(),
+                bytes: 10,
+            });
+        harness.draw();
+
+        assert_eq!(
+            std::fs::read(inbox.join("shared-while-casting.jpg")).unwrap(),
+            b"phone-file"
+        );
+        assert!(
+            !staged.exists(),
+            "the staged copy must be moved, not duplicated"
+        );
+        let notice = harness.cx.read(|app| harness.view.read(app).notice.clone());
+        assert!(
+            notice.is_some_and(|(message, _)| message.contains("已接收文件")),
+            "the mirror window should tell the user the phone share completed"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn landscape_rotation_grows_the_window_and_restores_the_portrait_size() {
         // First portrait frame: trim a 420-wide default window to the phone's
         // aspect instead of leaving the 1080/2400 canvas letterboxed sideways.
@@ -2752,25 +3011,58 @@ mod tests {
         assert_eq!(
             resizes,
             vec![(expected.width, expected.height, expected.density)],
-            "HyperOS ignores Open density; the first stream forces the saved 180-dpi tablet viewport"
+            "portrait status requests the landscape-shaped saved viewport once"
         );
         assert_eq!(
             (expected.width, expected.height, expected.density),
             (3840, 2560, 180)
         );
         assert!(
-            h.cx.read(|app| h.view.read(app).initial_app_viewport_synced),
-            "initial correction is marked applied"
+            !h.cx
+                .read(|app| h.view.read(app).initial_app_viewport_synced)
         );
 
-        // Neither the next repaint nor the debounce ticker duplicates it.
+        // The initial Resize is sent while HyperOS is still rotating and is
+        // ignored. The real landscape Streaming status must force the saved
+        // viewport a second time, like macOS appliedInitialDisplayScale.
+        h.sent.lock().unwrap().clear();
+        h.link
+            .events
+            .lock()
+            .unwrap()
+            .push(MirrorStateEvent::Streaming {
+                width: 3048,
+                height: 2032,
+                codec: "hevc".to_owned(),
+            });
+        h.draw();
+        let retries: Vec<_> = h
+            .commands()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                MirrorInputCommand::ResizeApplication {
+                    width,
+                    height,
+                    density,
+                } => Some((width, height, density)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retries,
+            vec![(expected.width, expected.height, expected.density)],
+            "landscape report forces the saved viewport again after the ignored portrait-time Resize"
+        );
+        assert!(h.cx.read(|app| h.view.read(app).initial_app_viewport_synced));
+
+        // Once landscape is confirmed, repaint/debounce do not spam it again.
         h.sent.lock().unwrap().clear();
         h.tick();
         assert!(
             !h.commands()
                 .iter()
                 .any(|cmd| matches!(cmd, MirrorInputCommand::ResizeApplication { .. })),
-            "identical viewport is not resent"
+            "confirmed landscape viewport is not resent"
         );
     }
 
@@ -3026,7 +3318,7 @@ mod tests {
             moving.last(),
             Some(MirrorInputCommand::Touch {
                 action: TouchAction::Move,
-                y: 1224,
+                y: 1296,
                 ..
             })
         ));
@@ -3039,9 +3331,9 @@ mod tests {
         )));
         let ticks = h.finish_wheel_release();
         assert!(ticks >= 25, "only the stationary lift tail waits: {ticks}");
-        assert_drag(&h.commands(), 1176, 1224);
+        assert_drag(&h.commands(), 1104, 1296);
 
-        // Three lines are one standard Windows detent: 3 × 24 = 72 pixels.
+        // Three lines are one standard Windows detent: 3 × 96 = 288 pixels.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -3054,12 +3346,12 @@ mod tests {
             h.commands().last(),
             Some(MirrorInputCommand::Touch {
                 action: TouchAction::Move,
-                y: 1236,
+                y: 1344,
                 ..
             })
         ));
         h.finish_wheel_release();
-        assert_drag(&h.commands(), 1164, 1236);
+        assert_drag(&h.commands(), 1056, 1344);
 
         // Opposite raw lines move the finger the other way.
         h.sent.lock().unwrap().clear();
@@ -3074,7 +3366,7 @@ mod tests {
             h.commands().last(),
             Some(MirrorInputCommand::Touch {
                 action: TouchAction::Move,
-                y: 1188,
+                y: 1152,
                 ..
             })
         ));
@@ -3087,8 +3379,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(touches.first(), Some(&(TouchAction::Down, 1212)));
-        assert_eq!(touches.last(), Some(&(TouchAction::Up, 1188)));
+        assert_eq!(touches.first(), Some(&(TouchAction::Down, 1248)));
+        assert_eq!(touches.last(), Some(&(TouchAction::Up, 1152)));
         assert!(touches.windows(2).all(|pair| pair[0].1 >= pair[1].1));
 
         // Precision touchpad pixel deltas are a continuous native stream and
@@ -3226,6 +3518,105 @@ mod tests {
     }
 
     #[test]
+    fn touchpad_horizontal_scroll_uses_macos_edge_anchor_for_full_travel() {
+        let mut h = Harness::new();
+        h.streaming();
+        let centre =
+            h.cx.read(|app| h.view.read(app).canvas_bounds())
+                .expect("canvas laid out")
+                .center();
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Pixels(gpui::point(px(8.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Started,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(
+            h.commands(),
+            vec![
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Down,
+                    x: 238,
+                    y: 1200
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: 259,
+                    y: 1200
+                }
+            ],
+            "rightward horizontal gesture starts at 22% of the phone, like macOS"
+        );
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Pixels(gpui::point(px(283.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        // Keep pushing right past the edge: release immediately with fling
+        // velocity instead of waiting for Windows' inertia stream to end.
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Pixels(gpui::point(px(100.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert!(
+            h.commands().iter().any(|command| matches!(
+                command,
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Up,
+                    x: 1079,
+                    ..
+                }
+            )),
+            "hitting the edge releases immediately for the launcher's fling"
+        );
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Pixels(gpui::point(px(0.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Ended,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(
+            h.commands(),
+            vec![
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Down,
+                    x: 238,
+                    y: 1200
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: 259,
+                    y: 1200
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: 986,
+                    y: 1200
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: 1079,
+                    y: 1200
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Up,
+                    x: 1079,
+                    y: 1200
+                }
+            ],
+            "horizontal travel exceeds the 540px available from a centre anchor without stopping halfway"
+        );
+    }
+
+    #[test]
     fn rapid_mouse_wheel_events_move_immediately_then_release_without_fling() {
         let mut h = Harness::new();
         h.streaming();
@@ -3249,7 +3640,7 @@ mod tests {
             moving.first(),
             Some(MirrorInputCommand::Touch {
                 action: TouchAction::Down,
-                y: 1176,
+                y: 1104,
                 ..
             })
         ));
@@ -3257,7 +3648,7 @@ mod tests {
             moving.last(),
             Some(MirrorInputCommand::Touch {
                 action: TouchAction::Move,
-                y: 1320,
+                y: 1680,
                 ..
             })
         ));
@@ -3295,11 +3686,11 @@ mod tests {
         assert!(touches.iter().all(|touch| touch.1 == 540));
         assert_eq!(
             touches.first().map(|t| (t.0, t.2)),
-            Some((TouchAction::Down, 1176))
+            Some((TouchAction::Down, 1104))
         );
         assert_eq!(
             touches.last().map(|t| (t.0, t.2)),
-            Some((TouchAction::Up, 1320))
+            Some((TouchAction::Up, 1680))
         );
         assert!(touches.windows(2).all(|pair| pair[0].2 <= pair[1].2));
     }

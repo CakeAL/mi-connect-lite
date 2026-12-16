@@ -500,6 +500,8 @@ pub struct RootView {
     app_windows_opening: usize,
     /// Local mirror-volume preference shared with all open mirror windows.
     mirror_default_volume: Arc<AtomicU32>,
+    /// Mouse-wheel travel in phone pixels per host line, shared live.
+    mirror_wheel_pixels_per_line: Arc<AtomicU32>,
     /// Open phone camera windows by peer DID.
     camera_windows: Vec<(String, gpui::WindowHandle<crate::camera::view::CameraView>)>,
     /// Whether any mirror or camera window was open on the previous poll tick.
@@ -510,6 +512,8 @@ pub struct RootView {
     clock_origin: Instant,
     /// Whether a clipboard mesh connect attempt is currently in flight.
     clipboard_connecting: bool,
+    /// When the in-flight mesh handshake began; cleared on every terminal event.
+    clipboard_connect_started: Option<Instant>,
     /// Whether the user manually disconnected the clipboard mesh.
     clipboard_user_disconnected: bool,
     /// Whether the `00150323` mesh is currently synced with a same-account phone.
@@ -523,6 +527,8 @@ pub struct RootView {
     device_name_input: Entity<TextInput>,
     /// Numeric local mirror volume input in Settings (percent, 0–100).
     mirror_volume_input: Entity<TextInput>,
+    /// Mouse-wheel pixels-per-line input in Settings.
+    mirror_wheel_input: Entity<TextInput>,
     /// Manual `IP:port` input shared by the Share & Clipboard pages.
     manual_addr_input: Entity<TextInput>,
     /// Whether a manual address probe should also connect the clipboard mesh on success.
@@ -647,6 +653,25 @@ impl RootView {
         })
         .detach();
 
+        let wheel_pixels = settings.effective_mirror_wheel_pixels_per_line();
+        let mirror_wheel_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-mirror-wheel-input",
+                wheel_pixels.to_string(),
+                "输入 1–1024",
+                cx,
+            )
+        });
+        cx.subscribe(
+            &mirror_wheel_input,
+            |this, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submitted(raw) = event {
+                    this.apply_mirror_wheel_input(raw.clone(), cx);
+                }
+            },
+        )
+        .detach();
+        let wheel_atomic = Arc::new(AtomicU32::new(wheel_pixels));
         let volume = settings.effective_mirror_volume();
         let mirror_volume_input = cx.new(|cx| {
             TextInput::new(
@@ -710,17 +735,20 @@ impl RootView {
             pending_app_windows: Vec::new(),
             app_windows_opening: 0,
             mirror_default_volume,
+            mirror_wheel_pixels_per_line: wheel_atomic,
             camera_windows: Vec::new(),
             had_media_window: false,
             clipboard_retry: ClipboardRetryState::default(),
             clock_origin: Instant::now(),
             clipboard_connecting: false,
+            clipboard_connect_started: None,
             clipboard_user_disconnected: false,
             mesh_synced: false,
             mesh_peer_did: None,
             notif_permission: crate::tray::NotificationPermission::Unknown,
             device_name_input,
             mirror_volume_input,
+            mirror_wheel_input,
             manual_addr_input,
             manual_probe_connect_mesh: false,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -740,11 +768,11 @@ impl RootView {
         })
         .detach();
 
-        // A legacy Windows install may still carry the old MacBook-typed (14)
-        // certificate, so Hello follows 14 while newer frames say OtherPc 21.
-        // Re-enroll silently with the stored account so every advertisement
-        // consistently identifies this machine as a Windows PC.
-        if !cfg!(test) {
+        // Automatic re-enrollment changed the DID several times on startup and
+        // left HyperOS subscriptions/share targets pointing at stale identities.
+        // Keep the stable enrolled identity by default; migration is explicit
+        // opt-in only for deliberate experiments.
+        if !cfg!(test) && std::env::var_os("MCL_AUTO_MIGRATE_IDENTITY").is_some() {
             login::migrate_platform_identity_if_needed(
                 Arc::clone(&view.login_events),
                 view.login_generation,
@@ -1146,6 +1174,7 @@ impl RootView {
             && self.service.connect_mesh(addr)
         {
             self.clipboard_connecting = true;
+            self.clipboard_connect_started = Some(Instant::now());
             self.push_log(LogEntry::info(format!(
                 "正在建立同账号剪贴板连接（{addr}）…"
             )));
@@ -1168,6 +1197,7 @@ impl RootView {
             if let Ok(addr) = manual.parse::<std::net::SocketAddr>() {
                 if self.service.connect_mesh(addr) {
                     self.clipboard_connecting = true;
+                    self.clipboard_connect_started = Some(Instant::now());
                     self.push_log(LogEntry::info(format!("正在手动连接剪贴板 {addr}…")));
                 }
                 cx.notify();
@@ -1188,6 +1218,7 @@ impl RootView {
         if let Some(addr) = mesh_peer {
             if self.service.connect_mesh(addr) {
                 self.clipboard_connecting = true;
+                self.clipboard_connect_started = Some(Instant::now());
                 self.push_log(LogEntry::info(format!("正在连接同账号剪贴板 {addr}…")));
             }
         } else {
@@ -1202,6 +1233,7 @@ impl RootView {
     fn manual_disconnect_clipboard(&mut self, cx: &mut Context<Self>) {
         self.clipboard_user_disconnected = true;
         self.clipboard_connecting = false;
+        self.clipboard_connect_started = None;
         self.mesh_synced = false;
         self.mesh_peer_did = None;
         let _ = self.service.disconnect_mesh();
@@ -1209,17 +1241,14 @@ impl RootView {
         cx.notify();
     }
 
-    /// Pauses clipboard mesh while a mirror or phone-camera session is open (macOS parity).
+    /// Keep the lightweight same-account Mesh alive during mirror/camera.
+    ///
+    /// It carries clipboard and notification topics over KCP and is useful
+    /// precisely while the user is watching the phone. Tearing it down on
+    /// every media open made notifications flip to “等待上线”, discarded the
+    /// active HyperOS subscription, and raced media openings against reconnect.
     fn pause_mesh_for_media(&mut self) {
-        if self.mesh_synced || self.clipboard_connecting {
-            let _ = self.service.disconnect_mesh();
-            self.mesh_synced = false;
-            self.mesh_peer_did = None;
-            self.clipboard_connecting = false;
-            self.push_log(LogEntry::info(
-                "投屏/相机期间已暂停剪贴板共享连接，结束后自动恢复",
-            ));
-        }
+        // Deliberately retained as a no-op hook for call sites.
     }
 
     /// Prunes closed mirror/camera windows and schedules clipboard resumption once all close.
@@ -1235,11 +1264,6 @@ impl RootView {
             any_open || !self.pending_app_windows.is_empty() || self.app_windows_opening > 0;
         if self.had_media_window && !any_media {
             self.had_media_window = false;
-            self.clipboard_retry
-                .apply(ClipboardRetryEvent::ResumeAfterMirror, self.now_secs());
-            self.push_log(LogEntry::info(
-                "投屏/相机窗口已关闭，即将恢复跨设备剪贴板连接",
-            ));
             return true;
         }
         self.had_media_window = any_media;
@@ -1269,11 +1293,50 @@ impl RootView {
             duration: None,
             trust_rsa_pub_pkcs1: trust_pub,
             touch_id_available: hello_avail,
+            notification_sync: self.settings.notification_sync,
         })
     }
 
     fn current_app_display_scale(&self) -> AppDisplayScale {
         AppDisplayScale::parse(&self.settings.app_display_scale).unwrap_or_default()
+    }
+
+    /// Applies and persists mouse-wheel pixels per line to all open windows.
+    fn set_mirror_wheel_lines(&mut self, pixels: u32, cx: &mut Context<Self>) {
+        let pixels = pixels.clamp(
+            mc_mirror::input::MIN_WHEEL_SWIPE_PIXELS_PER_LINE,
+            mc_mirror::input::MAX_WHEEL_SWIPE_PIXELS_PER_LINE,
+        );
+        self.settings.mirror_wheel_pixels_per_line = pixels;
+        self.mirror_wheel_pixels_per_line
+            .store(pixels, Ordering::Relaxed);
+        self.settings.save();
+        self.mirror_wheel_input.update(cx, |input, cx| {
+            input.set_text(pixels.to_string(), cx);
+        });
+    }
+
+    /// Parses the wheel sensitivity input; invalid values revert.
+    fn apply_mirror_wheel_input(&mut self, raw: String, cx: &mut Context<Self>) {
+        match raw.trim().parse::<u32>() {
+            Ok(requested) => {
+                let pixels = requested.clamp(
+                    mc_mirror::input::MIN_WHEEL_SWIPE_PIXELS_PER_LINE,
+                    mc_mirror::input::MAX_WHEEL_SWIPE_PIXELS_PER_LINE,
+                );
+                self.set_mirror_wheel_lines(pixels, cx);
+            }
+            Err(_) => {
+                let current = self.settings.mirror_wheel_pixels_per_line.to_string();
+                self.mirror_wheel_input.update(cx, |input, cx| {
+                    input.set_text(current, cx);
+                });
+                self.push_log(LogEntry::warn(
+                    "滚轮速度需要输入 1–1024 的整数（手机像素/行）",
+                ));
+            }
+        }
+        cx.notify();
     }
 
     /// Applies and persists a 0–100 local mirror-volume percentage, updating
@@ -1490,6 +1553,7 @@ impl RootView {
             title: title.clone(),
             peer_name: peer.name.clone(),
             initial_volume: self.settings.mirror_default_volume,
+            wheel_pixels_per_line: Arc::clone(&self.mirror_wheel_pixels_per_line),
             default_volume: Arc::clone(&self.mirror_default_volume),
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: false,
@@ -1724,6 +1788,7 @@ impl RootView {
             title: title.clone(),
             peer_name: peer.name.clone(),
             initial_volume: volume,
+            wheel_pixels_per_line: Arc::clone(&self.mirror_wheel_pixels_per_line),
             default_volume: Arc::clone(&self.mirror_default_volume),
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: true,
@@ -1860,6 +1925,7 @@ impl RootView {
             std::net::SocketAddr::new(ip, peer.port),
             bundle,
             gpui::size(960, 540),
+            self.settings.notification_sync,
         );
         let bounds = gpui::Bounds::new(
             gpui::point(px(180.), px(140.)),
@@ -1928,6 +1994,7 @@ impl RootView {
                 self.clipboard_retry
                     .apply(ClipboardRetryEvent::ServiceStarted, self.now_secs());
                 self.clipboard_connecting = false;
+                self.clipboard_connect_started = None;
                 self.mesh_synced = false;
                 self.mesh_peer_did = None;
                 if self.settings.windows_hello_unlock {
@@ -1955,6 +2022,7 @@ impl RootView {
         self.discovering = false;
         self.next_mesh_discovery_at = None;
         self.clipboard_connecting = false;
+        self.clipboard_connect_started = None;
         self.mesh_synced = false;
         self.mesh_peer_did = None;
         self.did.clear();
@@ -2089,6 +2157,7 @@ impl RootView {
                         self.mesh_peer_did = None;
                         self.mesh_synced = false;
                         self.clipboard_connecting = false;
+                        self.clipboard_connect_started = None;
                         self.clipboard_retry
                             .apply(ClipboardRetryEvent::PeerDisconnected, self.now_secs());
                     }
@@ -2098,6 +2167,7 @@ impl RootView {
                     self.mesh_synced = true;
                     self.mesh_peer_did = Some(did.clone());
                     self.clipboard_connecting = false;
+                    self.clipboard_connect_started = None;
                     self.clipboard_retry
                         .apply(ClipboardRetryEvent::ConnectSucceeded, self.now_secs());
                     if self.settings.notification_sync
@@ -2117,6 +2187,7 @@ impl RootView {
                 }
                 ServiceEvent::ClipboardFailed { error } => {
                     self.clipboard_connecting = false;
+                    self.clipboard_connect_started = None;
                     self.mesh_synced = false;
                     self.mesh_peer_did = None;
                     self.clipboard_retry
@@ -2159,6 +2230,7 @@ impl RootView {
                             self.clipboard_user_disconnected = false;
                             if self.service.connect_mesh(sock) {
                                 self.clipboard_connecting = true;
+                                self.clipboard_connect_started = Some(Instant::now());
                             }
                         }
                     } else if let Some(err) = error {
@@ -2396,6 +2468,28 @@ impl RootView {
                     self.log.push(LogEntry::error(format!("登录失败：{error}")));
                 }
             }
+        }
+        if self.clipboard_connecting
+            && self
+                .clipboard_connect_started
+                .is_some_and(|started| started.elapsed() >= Duration::from_secs(8))
+        {
+            // The daemon does not emit ClipboardFailed when the phone simply
+            // never answers Hello. Without a host-side deadline, one lost
+            // resume left connecting=true and the notification UI on “等待同
+            // 账号手机上线” forever. Cancel the stale attempt and schedule the
+            // normal automatic retry.
+            let _ = self.service.disconnect_mesh();
+            self.clipboard_connecting = false;
+            self.clipboard_connect_started = None;
+            self.mesh_synced = false;
+            self.mesh_peer_did = None;
+            self.clipboard_retry
+                .apply(ClipboardRetryEvent::ConnectFailed, self.now_secs());
+            self.push_log(LogEntry::warn(
+                "连接同账号手机超时，稍后自动重试（通知同步会在重连后恢复）",
+            ));
+            changed = true;
         }
         if !self.demo && self.status != Status::Stopped && !self.service.is_running() {
             // The worker can also disappear without its final event (for
@@ -3964,6 +4058,40 @@ impl RootView {
                             ))
                             .into_any_element(),
                         divider(),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(heading("妙享桌面滚轮速度"))
+                            .child(caption(
+                                "每个鼠标滚轮刻度在手机画面中移动的像素数（1–1024，默认 96；触控板不受影响）",
+                                p.text_secondary,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.mirror_wheel_input.clone()),
+                                    )
+                                    .child(ui::button(
+                                        "save-mirror-wheel",
+                                        "保存",
+                                        ui::ButtonVariant::Standard,
+                                        p,
+                                        cx.listener(|this, _, _window, cx| {
+                                            let raw =
+                                                this.mirror_wheel_input.read(cx).text().to_owned();
+                                            this.apply_mirror_wheel_input(raw, cx);
+                                        }),
+                                    )),
+                            )
+                            .into_any_element(),
                         divider(),
                         div()
                             .flex()
@@ -6252,18 +6380,30 @@ mod headless {
         panel.open_tab(Tab::Settings);
         panel.scroll(page_selector(Tab::Settings), -100.0);
 
-        // The default is 100% local volume; the Windows-only wheel-speed gain
-        // has been removed in favour of raw macOS-style scrolling.
+        // Defaults: 100% local volume and 96 phone pixels per wheel line.
         assert_eq!(
             panel.read(|view| view.settings.mirror_default_volume.to_bits()),
             1.0_f32.to_bits()
         );
-        assert!(panel.find("settings-mirror-wheel-input").is_none());
-        assert!(panel.find("save-mirror-wheel").is_none());
+        assert_eq!(
+            panel.read(|view| view.settings.mirror_wheel_pixels_per_line),
+            96
+        );
+        assert_eq!(
+            panel.read(|view| view.mirror_wheel_pixels_per_line.load(Ordering::Relaxed)),
+            96
+        );
+        assert!(panel.find("settings-mirror-wheel-input").is_some());
+        assert!(panel.find("save-mirror-wheel").is_some());
 
         // The volume input and Save button are inside the scrolled viewport.
         let page = panel.bounds(page_selector(Tab::Settings));
-        for id in ["settings-mirror-volume-input", "save-mirror-volume"] {
+        for id in [
+            "settings-mirror-wheel-input",
+            "save-mirror-wheel",
+            "settings-mirror-volume-input",
+            "save-mirror-volume",
+        ] {
             let bounds = panel.bounds(id);
             assert!(
                 top(bounds) >= top(page) && bottom(bounds) <= bottom(page),

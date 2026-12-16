@@ -986,6 +986,7 @@ fn query_notification_apps(
         duration: None,
         trust_rsa_pub_pkcs1: None,
         touch_id_available: false,
+        notification_sync: false,
     };
     std::thread::spawn(move || {
         let recent = crate::native_mirror::query_recent(&opts).unwrap_or_else(|err| {
@@ -2752,8 +2753,8 @@ impl Link {
                 )?;
                 if let Some(bundle) = identity_bundle {
                     if super::native_send::device_type_reset_needed() {
-                        // Windows advertises `OtherPc` (21); clear any cached macOS/older
-                        // device_type on the phone before the first SyncFrame goes out.
+                        // Clear a stale cached type (for example OtherPc 21 from an
+                        // earlier experiment) once before the first SyncFrame.
                         let offline =
                             super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
                         let packet =
@@ -3346,19 +3347,6 @@ impl Link {
                 bundle,
                 notif_state.enabled && mesh.account_peer.is_some(),
             );
-            if super::native_send::device_type_reset_needed() {
-                // Drop a stale cached device_type before replying with the new
-                // platform type; without this the phone keeps the old entry.
-                let offline =
-                    super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
-                let offline_packet =
-                    crate::mesh_initiator::sync_frame_packet(mesh.peer_seq, &mesh.key, &offline)?;
-                send(
-                    socket,
-                    self.remote,
-                    self.endpoint.send_datagrams(&offline_packet, now)?,
-                )?;
-            }
             let mut body = vec![mesh.peer_seq, 1];
             body.extend_from_slice(&mesh.key.seal(&reply)?);
             let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
@@ -3961,6 +3949,11 @@ pub(crate) struct MirrorPrimaryBridge {
     local_name: String,
     pending_messages: Vec<Message>,
     drag_staging_dir: PathBuf,
+    /// Whether a phone share may reuse this mirror primary link. `HyperOS`
+    /// sometimes targets the most recently registered `00150323` entry, which
+    /// is this link after pre-cast; rejecting that offer makes the phone stay
+    /// on「等待中」even though the receiver could save the file.
+    receive_file_offers: bool,
 }
 
 impl MirrorPrimaryBridge {
@@ -4006,7 +3999,15 @@ impl MirrorPrimaryBridge {
             local_name,
             pending_messages,
             drag_staging_dir,
+            receive_file_offers: false,
         })
+    }
+
+    /// Accepts phone `miLyraShareTransfer` offers arriving on the mirror primary
+    /// link and stages their files for the mirror window to publish.
+    pub(crate) fn enable_file_receive(&mut self) {
+        let _ = std::fs::create_dir_all(&self.drag_staging_dir);
+        self.receive_file_offers = true;
     }
 
     pub(crate) fn poll(
@@ -4028,13 +4029,18 @@ impl MirrorPrimaryBridge {
 
         let mut clipboard: Option<&mut ClipboardBridge<NoopPasteboard>> = None;
         let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
+        let (offer_mode, auto_accept) = if self.receive_file_offers {
+            (OfferMode::ReceiveFiles, true)
+        } else {
+            (OfferMode::ConfirmLink, false)
+        };
         let ctx = InboundContext {
             socket: &self.socket,
             now,
             local_name: &self.local_name,
-            offer_mode: OfferMode::ConfirmLink,
+            offer_mode,
             inbox_dir: &self.drag_staging_dir,
-            auto_accept: false,
+            auto_accept,
             identity_bundle,
             trust_state: &self.trust_state,
             on_event: Some(on_event),
@@ -4072,9 +4078,31 @@ impl MirrorPrimaryBridge {
         }
 
         let _ = self.session.flush(&self.socket, self.started);
-        let _ =
-            self.session
-                .poll_channel_socket(now, &mut self.trust_state, clipboard, Some(on_event));
+        if self
+            .session
+            .poll_channel_socket(now, &mut self.trust_state, clipboard, Some(on_event))
+        {
+            self.session.last_seen = Instant::now();
+        }
+        if self.receive_file_offers {
+            for channel in &mut self.session.channel_sockets {
+                for file in channel.received_files.drain(..) {
+                    let filename = file
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("file")
+                        .to_owned();
+                    on_event(crate::NativeEvent::FileReceived {
+                        stream_id: file.stream_id,
+                        path: file.path.display().to_string(),
+                        filename,
+                        bytes: file.bytes,
+                        sha256_hex: hex_digest(&file.sha256),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4680,6 +4708,352 @@ mod tests {
         assert_eq!(answer.device.device_id, identity.to_text());
         assert_eq!(answer.device.account_hash, "0000");
         assert_eq!(phone.session().in_flight(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mirror_primary_accepts_phone_share_when_hyperos_reuses_its_mesh_registration() {
+        use std::cell::RefCell;
+
+        let staging = std::env::temp_dir().join(format!("mcl-mirror-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let mac_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mac_sock.set_nonblocking(true).unwrap();
+        let phone_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let phone_addr = phone_sock.local_addr().unwrap();
+
+        let mut phone_ep = Endpoint::new();
+        let mut now = 10_u32;
+        let bridge = RefCell::new(MirrorPrimaryBridge {
+            socket: mac_sock,
+            session: Link {
+                endpoint: Endpoint::new(),
+                remote: phone_addr,
+                peer_did: "12345678".to_owned(),
+                peer_account_hash: "0000".to_owned(),
+                last_seen: Instant::now(),
+                keepalive_enabled: false,
+                last_ping: Instant::now(),
+                offer: OfferStage::Idle,
+                outbound_mesh: None,
+                outbound_synergy: None,
+                next_local_seq: 1,
+                channel_sockets: Vec::new(),
+                mesh: None,
+            },
+            trust_state: TrustRuntimeState::new("TESTMAC1".to_owned(), String::new()),
+            started: Instant::now(),
+            local_name: "MCL Mirror".to_owned(),
+            pending_messages: Vec::new(),
+            drag_staging_dir: staging.clone(),
+            receive_file_offers: false,
+        });
+        // The cast pre-registration makes HyperOS choose this primary, so it
+        // must be able to accept the file offer, not only confirm the link.
+        bridge.borrow_mut().enable_file_receive();
+        let events: RefCell<Vec<crate::NativeEvent>> = RefCell::new(Vec::new());
+
+        let mut primary_exchange = |payload: &[u8], now: &mut u32| -> Vec<Message> {
+            let mut pbuffer = [0_u8; 4096];
+            *now += 10;
+            let mac_addr = bridge.borrow().socket.local_addr().unwrap();
+            send(
+                &phone_sock,
+                mac_addr,
+                phone_ep.send_datagrams(payload, *now).unwrap(),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(2));
+                bridge
+                    .borrow_mut()
+                    .poll(None, &|ev| events.borrow_mut().push(ev))
+                    .unwrap();
+                loop {
+                    match phone_sock.recv_from(&mut pbuffer) {
+                        Ok((n, _)) => {
+                            out.extend(phone_ep.receive(&pbuffer[..n], *now).unwrap());
+                            send(
+                                &phone_sock,
+                                mac_addr,
+                                phone_ep.flush_datagrams(*now).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            }
+            out
+        };
+
+        let tx = 1_764_154_901_000_u64;
+        let offer = announce::build_service_offer("pcmanager:miLyraShareTransfer", tx);
+        let replies = primary_exchange(&offer, &mut now);
+        assert_eq!(Announcement::parse(&replies[0].bytes).unwrap().category, 5);
+
+        let replies = primary_exchange(&announce::build_file_status_request(tx), &mut now);
+        assert_eq!(
+            Announcement::parse(&replies[0].bytes)
+                .unwrap()
+                .file_auth_response,
+            Some(announce::FileAuthResponse::Status(203))
+        );
+
+        let phone_key = DeviceKey::generate();
+        let phone_random = [0x3c_u8; 32];
+        let replies = primary_exchange(
+            &announce::build_file_key_request(&phone_random, &phone_key.public_point(), tx),
+            &mut now,
+        );
+        let key_resp = Announcement::parse(&replies[0].bytes).unwrap();
+        let peer_pub = match key_resp.file_auth_response {
+            Some(announce::FileAuthResponse::Key(peer)) => peer,
+            other => panic!("expected peer public key response, got {other:?}"),
+        };
+        let phone_record_key =
+            RecordKey::finish_initiator(&phone_key, &phone_random, &peer_pub).unwrap();
+
+        let port_req = PortRequest {
+            peer_channel: 7,
+            transport_key: [0x2a; 32],
+            initiator_random: vec![0x1b; 32],
+        };
+        let logi_req = ConnectionRequest {
+            service: "pcmanager:miLyraShareTransfer".to_owned(),
+            private_data: port_req.to_user_info(0),
+        }
+        .encode();
+        let protected_req =
+            announce::wrap_protected(tx, &phone_record_key.seal(&logi_req).unwrap());
+        let replies = primary_exchange(&protected_req, &mut now);
+        let mac_logi_resp = Announcement::parse(&replies[0].bytes).unwrap();
+        let opened = phone_record_key
+            .open(mac_logi_resp.protected_body.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(logical::connection_response_status(&opened).unwrap().0, 0);
+
+        let protected_ack = announce::wrap_protected(
+            tx,
+            &phone_record_key.seal(&logical::response_ack(0)).unwrap(),
+        );
+        let replies = primary_exchange(&protected_ack, &mut now);
+        let (env, _) = Envelope::parse(&replies[0].bytes).unwrap();
+        let port_response =
+            PortResponse::decode(&phone_record_key.open(&env.body[2..]).unwrap()).unwrap();
+        assert_eq!(port_response.peer_channel, 7);
+        assert_eq!(port_response.local_channel, PROBE_CHANNEL_ID);
+
+        let phone_ch_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone_ch_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mac_ch_addr: SocketAddr = format!("127.0.0.1:{}", port_response.local_port)
+            .parse()
+            .unwrap();
+        let mut phone_ch_ep = Endpoint::new();
+        let transport_key = RecordKey::new(&port_req.transport_key);
+
+        let mut channel_pump = |outgoing: Option<&[u8]>, now: &mut u32| -> Vec<Vec<u8>> {
+            let mut cbuf = [0_u8; 4096];
+            *now += 10;
+            if let Some(raw) = outgoing {
+                send(
+                    &phone_ch_sock,
+                    mac_ch_addr,
+                    phone_ch_ep.send_datagrams(raw, *now).unwrap(),
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            bridge
+                .borrow_mut()
+                .poll(None, &|ev| events.borrow_mut().push(ev))
+                .unwrap();
+            let mut out = Vec::new();
+            loop {
+                match phone_ch_sock.recv_from(&mut cbuf) {
+                    Ok((n, _)) => {
+                        for msg in phone_ch_ep.receive(&cbuf[..n], *now).unwrap() {
+                            out.push(msg.bytes);
+                        }
+                        send(
+                            &phone_ch_sock,
+                            mac_ch_addr,
+                            phone_ch_ep.flush_datagrams(*now).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            out
+        };
+
+        let negotiation = SocketNegotiation {
+            target_channel: port_response.local_channel,
+            sync_send: true,
+            mtu: DEFAULT_CHANNEL_MTU,
+        }
+        .encode();
+        let ch_msgs = channel_pump(Some(&negotiation), &mut now);
+        assert_eq!(ch_msgs.len(), 1);
+        assert_eq!(
+            SocketNegotiationResponse::decode(&ch_msgs[0])
+                .unwrap()
+                .channel_id,
+            PROBE_CHANNEL_ID
+        );
+
+        let mut handshake_raw = None;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(15));
+            let msgs = channel_pump(None, &mut now);
+            if let Some(first) = msgs.into_iter().next() {
+                handshake_raw = Some(first);
+                break;
+            }
+        }
+        let handshake_bytes = socket_crypto::open(&transport_key, &handshake_raw.unwrap()).unwrap();
+        let ChannelPayload::Bytes(handshake_express) =
+            ChannelPayload::decode(&handshake_bytes).unwrap()
+        else {
+            panic!("expected ChannelPayload::Bytes");
+        };
+        let handshake =
+            ExpressHandshake::decode(ExpressFrame::decode(&handshake_express).unwrap()).unwrap();
+        assert!(handshake.data_port != 0);
+        assert_eq!(handshake.trans_key.len(), 16);
+
+        let send_express = |express_raw: &[u8]| -> Vec<u8> {
+            let cf = ChannelPayload::Bytes(express_raw.to_vec()).encode();
+            socket_crypto::seal(&transport_key, &cf).unwrap()
+        };
+        let decode_express = |raw: &[u8]| -> ExpressFrame<'static> {
+            let ch = socket_crypto::open(&transport_key, raw).unwrap();
+            let ChannelPayload::Bytes(eb) = ChannelPayload::decode(&ch).unwrap() else {
+                panic!("expected Bytes");
+            };
+            let leaked: &'static [u8] = Box::leak(eb.into_boxed_slice());
+            ExpressFrame::decode(leaked).unwrap()
+        };
+
+        let file_bytes: Vec<u8> = (0..(64 * 1024))
+            .map(|i| u8::try_from((i * 23 + 7) % 251).unwrap())
+            .collect();
+        let request = FileSendRequest {
+            version: 1,
+            device_name: "Xiaomi 16".to_owned(),
+            task_id: "550e8400-e29b-41d4-a716-446655440001".to_owned(),
+            thumbnail: Vec::new(),
+            files: vec![FileInfo {
+                name: "shared-while-casting.jpg".to_owned(),
+                size: file_bytes.len() as u64,
+                id: "1".to_owned(),
+                hash: String::new(),
+                mime_type: "image/jpeg".to_owned(),
+            }],
+        }
+        .encode_envelope();
+        let req_chunks = ByteStreamChunk::encode_all(0, &request);
+        let ch_msgs = channel_pump(Some(&send_express(&req_chunks[0])), &mut now);
+        assert_eq!(ch_msgs.len(), 1);
+        let accept = ByteStreamChunk::decode(decode_express(&ch_msgs[0])).unwrap();
+        let accept_proto = FileSendProtocol::decode(&accept.data).unwrap();
+        assert_eq!(accept_proto.msg_type, TYPE_SEND_REQUEST_RESPONSE);
+        assert_eq!(
+            FileSendRequestResponse::decode(&accept_proto.data)
+                .unwrap()
+                .reject_reason,
+            0,
+            "the mirror primary must accept the share that HyperOS routes to it"
+        );
+
+        let stream_send = StreamSend {
+            reserved: 0,
+            stream_id: 29,
+            content_length: i64::try_from(file_bytes.len()).unwrap(),
+            filename: "shared-while-casting.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            extra: String::new(),
+        }
+        .encode();
+        let ch_msgs = channel_pump(Some(&send_express(&stream_send)), &mut now);
+        assert_eq!(ch_msgs.len(), 1);
+        assert_eq!(
+            StreamRcvBegin::decode(decode_express(&ch_msgs[0])).unwrap(),
+            StreamRcvBegin {
+                stream_id: 29,
+                mode: 2
+            }
+        );
+
+        let data_addr: SocketAddr = format!("127.0.0.1:{}", handshake.data_port)
+            .parse()
+            .unwrap();
+        let mut data_client =
+            ExpressDataClient::connect(data_addr, &handshake.trans_key, 4).unwrap();
+        assert_eq!(
+            data_client
+                .send_stream(29, &mut file_bytes.as_slice(), 16 * 1024)
+                .unwrap(),
+            file_bytes.len() as u64
+        );
+        data_client.close();
+
+        let mut received_end = None;
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(20));
+            let msgs = channel_pump(None, &mut now);
+            if let Some(first) = msgs.first() {
+                received_end = Some(StreamRcvEnd::decode(decode_express(first)).unwrap());
+                break;
+            }
+        }
+        assert_eq!(
+            received_end,
+            Some(StreamRcvEnd {
+                stream_id: 29,
+                result: 1
+            })
+        );
+
+        // Drain one more tick so the bridge reports the completed file.
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = channel_pump(None, &mut now);
+        drop(channel_pump);
+        drop(primary_exchange);
+        assert_eq!(
+            std::fs::read(staging.join("shared-while-casting.jpg")).unwrap(),
+            file_bytes
+        );
+        let events = events.into_inner();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            crate::NativeEvent::FileReceived { filename, bytes, .. }
+                if filename == "shared-while-casting.jpg"
+                    && *bytes == file_bytes.len() as u64
+        )));
+        let _ = std::fs::remove_dir_all(&staging);
     }
 
     #[test]
@@ -5485,7 +5859,7 @@ mod tests {
 
         let _logi_ack = next_phone_msg(&mut phone_ep, &mut now);
         if cfg!(windows) {
-            // Windows first retires any cached device entry, then registers OtherPc.
+            // Windows first retires a stale cached device entry, then registers 14.
             let offline_msg = next_phone_msg(&mut phone_ep, &mut now);
             assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
             let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
@@ -5885,9 +6259,10 @@ mod tests {
         .unwrap();
         let _logi_ack = next_msg(&mut phone_ep, &mut now);
 
-        // 3. Receive SyncFrame (verify platform device type + NotificationTrans) and reply.
+        // 3. Receive SyncFrame (verify TYPE_PAD=2 & NotificationTrans) and reply ReplySyncFrame.
         if cfg!(windows) {
-            // Windows retires any cached legacy macOS/pad identity first.
+            // Windows retires any cached device entry first; notification sync
+            // still advertises TYPE_PAD so the phone routes notifications over LAN.
             let offline_msg = next_msg(&mut phone_ep, &mut now);
             assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
             let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
@@ -5914,7 +6289,49 @@ mod tests {
             mc_proto::pb::decode(mc_proto::pb::bytes(&sync_inner, 2).unwrap()).unwrap();
         assert_eq!(
             mc_proto::pb::varint(&dev_fields, 2),
-            Some(u64::from(mc_proto::platform::lyra_device_type()))
+            Some(u64::from(mc_proto::discovery::TYPE_PAD))
+        );
+        // A phone SyncFrame arriving on the live mesh must get one direct
+        // ReplySyncFrame. Sending DEVICE_OFFLINE before every reply made the
+        // phone drop the registration and abandon in-flight shares.
+        let phone_sync = crate::native_send::build_mesh_sync_frame_with_options(
+            "Xiaomi 16",
+            &phone_bundle,
+            false,
+        );
+        let mut phone_sync_body = vec![1, 1];
+        phone_sync_body.extend_from_slice(&record_key.seal(&phone_sync).unwrap());
+        send(
+            &phone_sock,
+            mac_addr,
+            phone_ep
+                .send_datagrams(
+                    &Envelope::new(KIND_ENCRYPTED, phone_sync_body).to_vec(),
+                    now,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let reply_msg = next_msg(&mut phone_ep, &mut now);
+        assert_eq!(reply_msg.kind, Some(KIND_ENCRYPTED));
+        let (reply_env, _) = Envelope::parse(&reply_msg.bytes).unwrap();
+        let reply_plain =
+            crate::native_send::decode_kind41_payload(&record_key, &reply_env.body).unwrap();
+        assert_eq!(reply_plain[0], 0);
+        let reply_outer = mc_proto::pb::decode(&reply_plain[1..]).unwrap();
+        assert_eq!(
+            mc_proto::pb::varint(&reply_outer, 1),
+            Some(2),
+            "the first reply must be ReplySyncFrame, not DEVICE_OFFLINE"
+        );
+        let reply_inner =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&reply_outer, 6).unwrap()).unwrap();
+        let reply_dev =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&reply_inner, 3).unwrap()).unwrap();
+        assert_eq!(
+            mc_proto::pb::varint(&reply_dev, 2),
+            Some(u64::from(mc_proto::discovery::TYPE_PAD)),
+            "mirror/reply frames must not overwrite the live TYPE_PAD notification identity"
         );
         let reply_sync =
             crate::native_send::build_mesh_reply_sync_frame("Xiaomi 16", &phone_bundle);

@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(parsed.device.name, "MiConnectLite-Windows");
         assert_eq!(parsed.device.device_type, hello.device.device_type);
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
+            assert_eq!(hello.device.device_type, 14, "compatible computer type");
             assert_eq!(hello.device.hardware, "Windows");
             assert_eq!(hello.device.sdk_version, "windows");
             let raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
@@ -397,8 +397,8 @@ mod tests {
         );
         assert_eq!(parsed.device_type, mc_proto::platform::lyra_device_type());
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
-            assert_eq!(parsed.device_type, 21);
+            assert_eq!(hello.device.device_type, 14, "compatible computer type");
+            assert_eq!(parsed.device_type, 14);
             let expected = crate::platform::effective_device_name("");
             assert_ne!(expected, "");
             assert_eq!(hello.device.name, expected);

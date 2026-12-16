@@ -849,6 +849,8 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
             bundle,
             started,
             handshake_deadline,
+            false,
+            true,
         ) {
             Ok((mut primary, mut mesh)) => {
                 println!(
@@ -922,6 +924,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         options.peer,
         SERVICE_CLIPBOARD,
         options.identity_bundle.as_ref(),
+        false,
         started,
         handshake_deadline,
     )?;
@@ -1037,6 +1040,7 @@ pub(crate) fn sync_camera_peer(
     name: &str,
     peer: SocketAddr,
     bundle: &IdentityCertBundle,
+    notification_sync: bool,
 ) -> Result<PrimaryClient, Box<dyn std::error::Error>> {
     let start = Instant::now();
     let (mut primary, mesh) = open_mesh_initiator(
@@ -1046,6 +1050,9 @@ pub(crate) fn sync_camera_peer(
         bundle,
         start,
         start + Duration::from_secs(8),
+        notification_sync,
+        // Camera association is happier without a transient offline notice.
+        false,
     )?;
     let MeshStage::Protected { key, .. } = mesh.stage else {
         return Err("未获得设备同步会话密钥".into());
@@ -1077,6 +1084,7 @@ pub(crate) fn sync_camera_peer(
 
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
 /// initial `SyncFrame` so `MessageCenter` clipboard topics can flow immediately in both directions.
+#[allow(clippy::too_many_arguments)]
 fn open_mesh_initiator(
     identity: DidShort,
     name: &str,
@@ -1084,6 +1092,8 @@ fn open_mesh_initiator(
     bundle: &IdentityCertBundle,
     started: Instant,
     deadline: Instant,
+    notification_sync: bool,
+    reset_device_type: bool,
 ) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
     let hello =
@@ -1128,7 +1138,7 @@ fn open_mesh_initiator(
             } => {
                 let ack = crate::mesh_initiator::connection_ack(tx, local_seq, peer_seq, &key)?;
                 primary.send(&ack)?;
-                if device_type_reset_needed() {
+                if reset_device_type && device_type_reset_needed() {
                     // The phone keeps `device_type` immutable while this did is online
                     // in `lyra-net-repo`; drop any cached entry (for example the macOS
                     // type advertised by an older Windows build) before re-registering.
@@ -1137,7 +1147,7 @@ fn open_mesh_initiator(
                         crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &offline)?;
                     primary.send(&packet)?;
                 }
-                let sync = build_mesh_sync_frame(name, bundle);
+                let sync = build_mesh_sync_frame_with_options(name, bundle, notification_sync);
                 let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
                 primary.send(&packet)?;
                 println!(
@@ -1289,12 +1299,6 @@ impl MeshSession {
                         && let Some(bundle) = identity_bundle
                     {
                         let reply = build_mesh_reply_sync_frame(local_name, bundle);
-                        if device_type_reset_needed() {
-                            let offline = build_mesh_offline_notify_frame(local_name, bundle);
-                            let offline_packet =
-                                crate::mesh_initiator::sync_frame_packet(*peer_seq, key, &offline)?;
-                            primary.send(&offline_packet)?;
-                        }
                         let mut body = vec![*peer_seq, 1];
                         body.extend_from_slice(&key.seal(&reply)?);
                         let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
@@ -1455,16 +1459,10 @@ impl MeshSession {
     }
 }
 
-/// Builds a `00150323` `module_id = 0` `SyncFrame` (`type = 1`, `field 5 = SyncFrame`)
-/// advertising this computer as an online same-account device.
-pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
-    build_mesh_sync_frame_with_options(local_name, bundle, false)
-}
-
 /// Builds a `00150323` `module_id = 0` `SyncFrame` with optional `NotificationTrans`
-/// support. When `notification_sync` is `true`, adds the
-/// `com.milink.service:NotificationTrans` service metadata while keeping the
-/// real platform `device_type` (OtherPc 21 on Windows, MacBook 14 on macOS).
+/// support. When `notification_sync` is `true`, advertises `TYPE_PAD` (`2`) and
+/// `com.milink.service:NotificationTrans` so `HyperOS` routes lock-screen
+/// notifications over local LAN `00150323` `notifi_trans` instead of cloud push.
 pub(crate) fn build_mesh_sync_frame_with_options(
     local_name: &str,
     bundle: &IdentityCertBundle,
@@ -1509,9 +1507,10 @@ pub(crate) fn build_mesh_offline_notify_frame(
 /// Whether this build must take the peer's cached device entry offline before
 /// re-registering it with the platform's `device_type`.
 ///
-/// Windows reports `OtherPc` (`21`) instead of the captured `MacBook` type (`14`),
-/// so a phone that saw an earlier Windows build has a stale cached type. macOS
-/// has always reported `14` and does not need the extra change notification.
+/// Windows builds that previously ran the `OtherPc` (`21`) experiment can
+/// leave that stale type cached on a phone for the same DID. The first
+/// outbound mesh registration clears it once before advertising the unified
+/// `TYPE_COMPUTER` (`14`). Live replies never send this frame again.
 #[must_use]
 pub(crate) const fn device_type_reset_needed() -> bool {
     cfg!(windows)
@@ -1587,13 +1586,11 @@ fn encode_trusted_device_info(
     let mut full_did = format!("{:0<64}", bundle.did_short);
     full_did.truncate(64);
 
-    // Always advertise the real platform type, including notification-sync
-    // frames. Switching the same DID to TYPE_PAD (2) while notification sync
-    // was enabled made the phone's DevRepo alternate between a tablet/MacBook
-    // identity and OtherPc, and concurrent identities broke direct transfers.
-    // NotificationTrans is already identified by its ServiceInfoFrame; it must
-    // not overwrite the visible Windows device type.
-    let device_type = u64::from(mc_proto::platform::lyra_device_type());
+    let device_type = if notification_sync {
+        u64::from(mc_proto::discovery::TYPE_PAD)
+    } else {
+        u64::from(mc_proto::platform::lyra_device_type())
+    };
 
     let mut dev = mc_proto::pb::Encoder::new();
     dev.text(1, &local_name)
@@ -1790,12 +1787,14 @@ fn authenticate_primary_link(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn negotiate_service_channel(
     identity: DidShort,
     name: &str,
     peer: SocketAddr,
     service_name: &str,
     identity_bundle: Option<&IdentityCertBundle>,
+    notification_sync: bool,
     started: Instant,
     deadline: Instant,
 ) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
@@ -1820,10 +1819,10 @@ pub(crate) fn negotiate_service_channel(
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
 
     // Before opening `com.xiaomi.mirror:cast`, publish a same-account `00150323`
-    // SyncFrame with this platform's computer `device_type` (14 MacBook on macOS,
-    // 21 OtherPc on Windows) so the phone's DevRepo classifies this host as a PC
-    // (not `TYPE_PAD` left over from notification sync), which
-    // `com.xiaomi.mirror:synergy` requires.
+    // device entry on this primary link. Keep the notification-sync identity
+    // (TYPE_PAD + NotificationTrans) when it is active: writing the ordinary
+    // computer type here used to evict the live notification registration as
+    // soon as the user opened a mirror window.
     let mut local_seq = 1_u64;
     if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
         && let Some(bundle) = identity_bundle
@@ -1837,6 +1836,7 @@ pub(crate) fn negotiate_service_channel(
             feature,
             local_seq,
             deadline,
+            notification_sync,
         ) {
             eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
         }
@@ -1962,6 +1962,7 @@ pub(crate) fn negotiate_service_channel(
     Err("timed out waiting for secondary channel negotiation response".into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_computer_device_info_on_primary(
     primary: &mut PrimaryClient,
     peer_hello: &Hello,
@@ -1970,6 +1971,7 @@ fn sync_computer_device_info_on_primary(
     uid_feature: &[u8],
     local_seq: u64,
     deadline: Instant,
+    notification_sync: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tx = random_tx_id()?;
     primary.send(&announce::build_service_offer_with_seq(
@@ -2029,29 +2031,22 @@ fn sync_computer_device_info_on_primary(
         peer_seq,
     ))?;
     let peer_seq_byte = u8::try_from(peer_seq).unwrap_or(1);
-    let offline = build_mesh_offline_notify_frame(local_name, bundle);
-    let mut off_body = vec![peer_seq_byte, 1];
-    off_body.extend_from_slice(&record_key.seal(&offline)?);
-    let off_packet = Envelope::new(KIND_ENCRYPTED, off_body).to_vec();
-    primary.send(&off_packet)?;
-    println!(
-        "-> mirror pre-cast 00150323 sent OfflineNotify (peer_seq={peer_seq_byte}, {} bytes)",
-        offline.len()
-    );
-    let off_wait = deadline.min(Instant::now() + Duration::from_millis(80));
-    while Instant::now() < off_wait {
-        let _ = primary.tick_and_queue();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let sync = build_mesh_sync_frame_with_options(local_name, bundle, false);
+    // Do not send DEVICE_OFFLINE here. The representative device entry may
+    // belong to the long-lived receiver mesh; taking it offline on every cast
+    // both interrupts notification routing and makes the phone abandon an
+    // in-flight share. Re-register with the same identity the receiver uses.
+    let sync = build_mesh_sync_frame_with_options(local_name, bundle, notification_sync);
     let mut body = vec![peer_seq_byte, 1];
     body.extend_from_slice(&record_key.seal(&sync)?);
     let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
     primary.send(&packet)?;
     println!(
-        "-> mirror pre-cast 00150323 sent SyncFrame (device_type={}, peer_seq={peer_seq_byte}, {} bytes)",
-        mc_proto::platform::lyra_device_type(),
+        "-> mirror pre-cast 00150323 sent SyncFrame (device_type={}, notification_sync={notification_sync}, peer_seq={peer_seq_byte}, {} bytes)",
+        if notification_sync {
+            2_u8
+        } else {
+            mc_proto::platform::lyra_device_type()
+        },
         sync.len()
     );
     let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
@@ -3260,8 +3255,8 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 mc_proto::pb::varint(&fields, 2),
-                Some(21),
-                "Windows SyncFrame must advertise OtherPc → ic_windows_pc"
+                Some(14),
+                "computer-compatible main identity on every platform"
             );
             assert_eq!(model_20, "Windows PC");
             assert_eq!(os, "Windows");
@@ -3287,7 +3282,7 @@ mod tests {
     }
 
     #[test]
-    fn notification_sync_keeps_the_platform_device_type() {
+    fn trusted_device_info_uses_pad_only_for_notification_sync() {
         let bundle = test_identity_bundle();
         let device = encode_trusted_device_info("Test Computer", &bundle, false);
         let fields = mc_proto::pb::decode(&device).expect("decode device info");
@@ -3296,21 +3291,15 @@ mod tests {
             Some(u64::from(mc_proto::platform::lyra_device_type()))
         );
 
-        let notify_device = encode_trusted_device_info("Test Computer", &bundle, true);
-        assert_ne!(
-            notify_device, device,
-            "notification frame still adds NotificationTrans service metadata"
-        );
-        let notify_fields =
-            mc_proto::pb::decode(&notify_device).expect("decode notify device info");
+        let pad_device = encode_trusted_device_info("Test Computer", &bundle, true);
+        let pad_fields = mc_proto::pb::decode(&pad_device).expect("decode pad device info");
         assert_eq!(
-            mc_proto::pb::varint(&notify_fields, 2),
-            Some(u64::from(mc_proto::platform::lyra_device_type())),
-            "notifications must not overwrite the visible Windows identity with TYPE_PAD"
+            mc_proto::pb::varint(&pad_fields, 2),
+            Some(u64::from(mc_proto::discovery::TYPE_PAD))
         );
 
-        // Windows re-registers with `OtherPc` only after a DEVICE_OFFLINE change
-        // notification so the phone drops any cached MacBook device_type.
+        // The one-shot stale-type cleanup still targets the unified computer
+        // identity; notification frames remain TYPE_PAD on top of that.
         let offline = build_mesh_offline_notify_frame("Test Computer", &bundle);
         let outer = mc_proto::pb::decode(&offline[1..]).expect("decode change notify");
         assert_eq!(mc_proto::pb::varint(&outer, 1), Some(3));

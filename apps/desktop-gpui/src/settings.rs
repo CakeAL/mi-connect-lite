@@ -53,6 +53,9 @@ pub struct Settings {
     /// Default local audio playback volume for mirror windows (`0.0` muted .. `1.0`).
     #[serde(default = "default_mirror_volume")]
     pub mirror_default_volume: f32,
+    /// User-selectable mouse-wheel travel in phone pixels per host scroll line.
+    #[serde(default = "default_mirror_wheel_pixels_per_line")]
+    pub mirror_wheel_pixels_per_line: u32,
     /// Whether Windows Hello biometric unlock is advertised to the phone.
     #[serde(default = "default_true")]
     pub windows_hello_unlock: bool,
@@ -67,6 +70,10 @@ const fn default_true() -> bool {
 
 const fn default_mirror_volume() -> f32 {
     DEFAULT_MIRROR_VOLUME
+}
+
+const fn default_mirror_wheel_pixels_per_line() -> u32 {
+    mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE
 }
 
 /// Current settings schema revision.
@@ -105,6 +112,7 @@ impl Default for Settings {
             use_account: true,
             app_display_scale: default_app_display_scale(),
             mirror_default_volume: DEFAULT_MIRROR_VOLUME,
+            mirror_wheel_pixels_per_line: mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
             windows_hello_unlock: true,
             last_update_check_unix: None,
         }
@@ -162,6 +170,15 @@ impl Settings {
         self.inbox_dir
             .as_ref()
             .map_or_else(Self::default_inbox_dir, PathBuf::from)
+    }
+
+    /// Effective mouse-wheel travel per line, clamped to the Settings range.
+    #[must_use]
+    pub fn effective_mirror_wheel_pixels_per_line(&self) -> u32 {
+        self.mirror_wheel_pixels_per_line.clamp(
+            mc_mirror::input::MIN_WHEEL_SWIPE_PIXELS_PER_LINE,
+            mc_mirror::input::MAX_WHEEL_SWIPE_PIXELS_PER_LINE,
+        )
     }
 
     /// Mirror volume clamped to `0.0..=1.0`.

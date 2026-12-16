@@ -14,17 +14,16 @@ pub const FALLBACK_DEVICE_NAME: &str = "MiConnectLite";
 /// `lyraDeviceType` reported to peers in mDNS adverts, Hello, and `00150323`
 /// same-account `SyncFrame` / `ReplySyncFrame` device info.
 ///
-/// The phone maps this value to its own built-in icon: macOS keeps `14`
-/// (`isMacBook()` → `ic_device_mac`), while Windows reports `21` (`isOtherPc()`
-/// → `ic_windows_pc`). This is only the over-the-wire identity; the cloud
-/// certificate `device_type` stays `14` and is not derived from this value.
+/// The phone maps this value to its built-in `MacBook` icon and uses it as the
+/// computer compatibility identity for direct transfer and media services.
+/// Windows, Linux and macOS all advertise `14` (`TYPE_COMPUTER`). Windows
+/// hardware/model/OS fields remain distinct. The Windows `OtherPc` (`21`)
+/// experiment was reverted after this client's camera, notification delivery
+/// and direct-transfer paths failed on a real Xiaomi 16; that is an observed
+/// client/protocol compatibility issue, not proof of a firmware permission.
 #[must_use]
 pub const fn lyra_device_type() -> u8 {
-    if cfg!(windows) {
-        crate::discovery::TYPE_OTHER_PC
-    } else {
-        crate::discovery::TYPE_COMPUTER
-    }
+    crate::discovery::TYPE_COMPUTER
 }
 
 /// Hardware family reported in the Hello device block (field 15).
@@ -116,21 +115,8 @@ mod tests {
     }
 
     #[test]
-    fn lyra_device_type_selects_the_platform_icon() {
-        if cfg!(windows) {
-            assert_eq!(lyra_device_type(), 21);
-            assert_eq!(
-                lyra_device_type(),
-                crate::discovery::TYPE_OTHER_PC,
-                "Windows must report OtherPc"
-            );
-        } else {
-            assert_eq!(lyra_device_type(), 14);
-            assert_eq!(
-                lyra_device_type(),
-                crate::discovery::TYPE_COMPUTER,
-                "macOS and other hosts keep the captured computer type"
-            );
-        }
+    fn lyra_device_type_uses_the_compatible_computer_identity_everywhere() {
+        assert_eq!(lyra_device_type(), 14);
+        assert_eq!(lyra_device_type(), crate::discovery::TYPE_COMPUTER);
     }
 }

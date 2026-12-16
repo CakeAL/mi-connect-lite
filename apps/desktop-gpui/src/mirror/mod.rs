@@ -187,23 +187,26 @@ struct MediaPipeline {
     frame: FrameSlot,
     video_size: Arc<Mutex<Size<u32>>>,
     decoder: Arc<Mutex<Option<decoder::Decoder>>>,
+    /// Latest requested decode target. Persisted before the decoder exists so
+    /// the first canvas paint's physical-pixel resize is not dropped.
+    fit: Arc<Mutex<Size<u32>>>,
     audio: Arc<audio::AudioPlayer>,
 }
 
 impl MediaPipeline {
-    fn new(initial_volume: f32) -> Self {
+    fn new(initial_volume: f32, fit: Size<u32>) -> Self {
         Self {
             events: Arc::default(),
             frame: Arc::default(),
             video_size: Arc::new(Mutex::new(size(0, 0))),
             decoder: Arc::default(),
+            fit: Arc::new(Mutex::new(fit)),
             audio: Arc::new(audio::AudioPlayer::spawn(initial_volume)),
         }
     }
 
     fn make_callbacks(
         &self,
-        fit: Size<u32>,
     ) -> (
         impl Fn(VideoAccessUnit) + Send + Sync + 'static,
         impl Fn(AudioAccessUnit) + Send + Sync + 'static,
@@ -231,17 +234,21 @@ impl MediaPipeline {
             let video_size = Arc::clone(&self.video_size);
             let decoder = Arc::clone(&self.decoder);
             let frame = Arc::clone(&self.frame);
-            let fit = (fit.width, fit.height);
+            let fit_box = Arc::clone(&self.fit);
             move |event: MirrorStateEvent| {
                 if let MirrorStateEvent::Configured { width, height, .. } = &event
                     && let Ok(mut slot) = decoder.lock()
                     && slot.is_none()
                 {
+                    let fit = fit_box
+                        .lock()
+                        .map(|value| *value)
+                        .unwrap_or(size(4096, 4096));
                     let err_events = Arc::clone(&events);
                     *slot = Some(decoder::Decoder::spawn(
                         *width,
                         *height,
-                        fit,
+                        (fit.width, fit.height),
                         make_frame_sink(Arc::clone(&frame), Arc::clone(&video_size)),
                         Arc::new(move |message: String| {
                             eprintln!("<- mirror decoder: {message}");
@@ -282,7 +289,11 @@ impl MediaPipeline {
 
     fn resize_fn(&self) -> Arc<dyn Fn(Size<u32>) + Send + Sync> {
         let decoder = Arc::clone(&self.decoder);
+        let fit_box = Arc::clone(&self.fit);
         Arc::new(move |size: Size<u32>| {
+            if let Ok(mut fit) = fit_box.lock() {
+                *fit = size;
+            }
             if let Ok(guard) = decoder.lock()
                 && let Some(decoder) = guard.as_ref()
             {
@@ -396,9 +407,9 @@ pub struct MirrorSession {
 impl MirrorSession {
     /// Starts the session with H.264/HEVC decoding and local audio playback.
     pub fn start(options: MirrorOptions, fit: Size<u32>, initial_volume: f32) -> Self {
-        let pipeline = MediaPipeline::new(initial_volume);
+        let pipeline = MediaPipeline::new(initial_volume, fit);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (on_video, on_audio, on_state) = pipeline.make_callbacks(fit);
+        let (on_video, on_audio, on_state) = pipeline.make_callbacks();
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControl>();
         let thread_stop = Arc::clone(&stop);
@@ -422,8 +433,8 @@ impl MirrorSession {
                             fit,
                             reply,
                         }) => {
-                            let sub_pipeline = MediaPipeline::new(initial_volume);
-                            let (sv, sa, ss) = sub_pipeline.make_callbacks(fit);
+                            let sub_pipeline = MediaPipeline::new(initial_volume, fit);
+                            let (sv, sa, ss) = sub_pipeline.make_callbacks();
                             let res = controller
                                 .open_window_with_viewport(package, viewport, sv, sa, ss)
                                 .map(|sub_ctrl| {
@@ -702,6 +713,34 @@ fn crop_bgra_top_left(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_resize_before_decoder_spawn_persists_for_full_resolution_frames() {
+        // Opening an app window first paints at 1080×720 logical DIPs, then
+        // its physical-pixel prepaint target is ~1890×1262 at 175%. That resize
+        // used to be dropped if the decoder had not spawned yet, leaving the
+        // decoder permanently on the half-size 1536×1024 path.
+        let pipeline = MediaPipeline::new(1.0, size(u32::MAX, u32::MAX));
+        (pipeline.resize_fn())(size(1890, 1262));
+        assert_eq!(*pipeline.fit.lock().unwrap(), size(1890, 1262));
+        assert_eq!(
+            decoder::pixels::downscale_factor(3072, 2048, pipeline.fit.lock().unwrap().width, 1262),
+            1,
+            "fully covers the physical target instead of upscaling a half-size frame"
+        );
+        assert_eq!(
+            decoder::pixels::downscale_factor(3072, 2048, 1080, 720),
+            2,
+            "standalone apps intentionally use the logical target for half-size decode"
+        );
+        let app_pipeline = MediaPipeline::new(1.0, size(1080, 720));
+        assert_eq!(*app_pipeline.fit.lock().unwrap(), size(1080, 720));
+        assert_eq!(
+            decoder::pixels::downscale_factor(3072, 2048, 1080, 720),
+            2,
+            "app target resolves to half-size1536×1024 for smoother conversion"
+        );
+    }
 
     #[test]
     fn padded_gpu_gutter_rows_are_removed_before_painting() {

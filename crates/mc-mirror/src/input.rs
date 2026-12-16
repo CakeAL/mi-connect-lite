@@ -127,9 +127,15 @@ fn pixel_index(value: f32, size: u32) -> i32 {
 /// Phone pixels travelled by a synthetic finger per macOS-style scroll line.
 ///
 /// Windows normally reports three lines per detent, so one notch becomes a
-/// 72-DIP swipe. This matches the travel of the macOS mouse wheel
+/// 144-DIP swipe. This gives a comfortable desktop-class wheel detent.
 /// instead of amplifying a notch into hundreds of pixels.
-pub const WHEEL_SWIPE_PIXELS_PER_LINE: f32 = 24.0;
+pub const WHEEL_SWIPE_PIXELS_PER_LINE: f32 = 96.0;
+/// Default adjustable wheel travel per host scroll line.
+pub const DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE: u32 = 96;
+/// Inclusive user-facing wheel sensitivity bounds, in phone pixels per line.
+pub const MIN_WHEEL_SWIPE_PIXELS_PER_LINE: u32 = 1;
+/// Inclusive maximum user-facing wheel sensitivity.
+pub const MAX_WHEEL_SWIPE_PIXELS_PER_LINE: u32 = 1024;
 
 /// Builds a touch-drag path that scrolls the same direction as a mouse wheel.
 ///
@@ -155,13 +161,46 @@ pub fn wheel_swipe_path(
     video_w: u32,
     video_h: u32,
 ) -> Vec<PhonePoint> {
+    wheel_swipe_path_with_density(
+        pointer_x,
+        pointer_y,
+        delta_x,
+        delta_y,
+        video_w,
+        video_h,
+        WHEEL_SWIPE_PIXELS_PER_LINE,
+    )
+}
+
+/// Same as [`wheel_swipe_path`] with a live user-selected phone-pixel density
+/// per host scroll line. Values are clamped to the supported range.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+pub fn wheel_swipe_path_with_density(
+    pointer_x: i32,
+    pointer_y: i32,
+    delta_x: f32,
+    delta_y: f32,
+    video_w: u32,
+    video_h: u32,
+    pixels_per_line: f32,
+) -> Vec<PhonePoint> {
     if !delta_x.is_finite() || !delta_y.is_finite() || video_w == 0 || video_h == 0 {
         return Vec::new();
     }
     let max_x = video_w.saturating_sub(1).min(i32::MAX as u32) as i32;
     let max_y = video_h.saturating_sub(1).min(i32::MAX as u32) as i32;
+    let density = f64::from(pixels_per_line.clamp(
+        MIN_WHEEL_SWIPE_PIXELS_PER_LINE as f32,
+        MAX_WHEEL_SWIPE_PIXELS_PER_LINE as f32,
+    ));
     let pixels = |delta: f32, max: i32| {
-        (f64::from(delta) * f64::from(WHEEL_SWIPE_PIXELS_PER_LINE))
+        (f64::from(delta) * density)
             .round()
             .clamp(-f64::from(max), f64::from(max)) as i32
     };
@@ -185,10 +224,11 @@ pub fn wheel_swipe_path(
     let (start_x, end_x) = axis(pointer_x.clamp(0, max_x), px, max_x);
     let (start_y, end_y) = axis(pointer_y.clamp(0, max_y), py, max_y);
     let distance = px.abs().max(py.abs());
-    // Fine-grained samples keep each touch move below a fling-sized jump.
-    // The UI plays these points over time instead of injecting them all at the
-    // same timestamp.
-    let steps = (distance / 8).clamp(6, 24);
+    // Keep each move below a fling-sized jump, but cap the synchronous batch:
+    // at 96px/line older 24-sample paths flooded the phone's input queue and
+    // made tablet layouts visibly laggy. All points are still sent immediately;
+    // the finger-lift tail provides zero velocity.
+    let steps = (distance / 8).clamp(6, 10);
     let mut points = Vec::with_capacity(steps as usize + 1);
     for step in 0..=steps {
         let ix =
@@ -246,6 +286,7 @@ pub struct WheelRemainder {
 
 impl WheelRemainder {
     /// Folds in raw scroll lines and returns the whole wheel ticks to send.
+    #[allow(clippy::cast_precision_loss)]
     pub fn take(&mut self, dx: f32, dy: f32) -> (i32, i32) {
         self.x += dx;
         self.y += dy;
@@ -331,6 +372,46 @@ pub fn touchpad_scroll_pixels(delta_x: f32, delta_y: f32, video_w: u32, view_w: 
         delta_x * phone_pixels_per_view_pixel,
         delta_y * phone_pixels_per_view_pixel,
     )
+}
+
+/// Chooses the synthetic finger's starting phone pixel for a trackpad scroll.
+///
+/// Ports macOS `MirrorTrackpadScrollStart`: for a predominantly horizontal
+/// gesture, start at 22% (moving right) or 78% (moving left) of the screen,
+/// reserving ~78% of the width for travel instead of the ~50% available from
+/// the middle. Vertical gestures keep the cursor anchor, as on macOS.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+pub fn trackpad_scroll_anchor(
+    anchor: PhonePoint,
+    phone_delta_x: f32,
+    phone_delta_y: f32,
+    video_w: u32,
+    video_h: u32,
+) -> PhonePoint {
+    let max_x = video_w.saturating_sub(1).min(i32::MAX as u32);
+    let max_y = video_h.saturating_sub(1).min(i32::MAX as u32);
+    if video_w == 0 || video_h == 0 {
+        return anchor;
+    }
+    let mut x = anchor.x.clamp(0, max_x as i32);
+    let y = anchor.y.clamp(0, max_y as i32);
+    if phone_delta_x.abs() > phone_delta_y.abs() && phone_delta_x != 0.0 {
+        let inset = (video_w as f32 * 0.03).round() as i32;
+        let left = (video_w as f32 * 0.22).round() as i32;
+        let right = (video_w as f32 * 0.78).round() as i32;
+        x = if phone_delta_x > 0.0 {
+            x.max(inset).min(left)
+        } else {
+            x.min((max_x as i32) - inset).max(right)
+        };
+    }
+    PhonePoint { x, y }
 }
 
 /// Geometry of a two-finger pinch anchored at a fixed phone-pixel center.
@@ -548,25 +629,25 @@ mod tests {
 
     #[test]
     fn raw_scroll_lines_become_a_macos_speed_touch_swipe() {
-        // One standard Windows detent is three lines → 72 phone pixels at
-        // 24px/line. No user gain or click conversion is involved. Wheel down
+        // One standard Windows detent is three lines → 288 phone pixels at
+        // default96px/line. No click conversion is involved. Wheel down
         // (negative) swipes the finger upward, so content scrolls down.
-        assert_eq!(WHEEL_SWIPE_PIXELS_PER_LINE, 24.0);
+        assert_eq!(WHEEL_SWIPE_PIXELS_PER_LINE, 96.0);
         let down = wheel_swipe_path(540, 1200, 0.0, -3.0, 1080, 2400);
-        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1236 }));
-        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1164 }));
+        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1344 }));
+        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1056 }));
         assert!(down.windows(2).all(|pair| pair[0].y >= pair[1].y));
         assert!(down.len() >= 5);
 
         // Positive wheel scrolls forward/up: finger travels downward.
         let up = wheel_swipe_path(540, 1200, 0.0, 2.0, 1080, 2400);
-        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1176 }));
-        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1224 }));
+        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1104 }));
+        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1296 }));
 
         // Horizontal lines keep their sign: scroll left moves finger right.
         let sideways = wheel_swipe_path(540, 1200, 1.5, 0.0, 1080, 2400);
-        assert_eq!(sideways.first(), Some(&PhonePoint { x: 522, y: 1200 }));
-        assert_eq!(sideways.last(), Some(&PhonePoint { x: 558, y: 1200 }));
+        assert_eq!(sideways.first(), Some(&PhonePoint { x: 468, y: 1200 }));
+        assert_eq!(sideways.last(), Some(&PhonePoint { x: 612, y: 1200 }));
 
         // A hostile or high-resolution delta stays inside the phone and spans
         // at most one screen.
@@ -629,6 +710,22 @@ mod tests {
         assert!(trackpad_pinch_scale(1.0, 0.1) > 1.1);
         assert!(trackpad_pinch_scale(1.0, -0.1) < 1.0);
         assert_eq!(trackpad_pinch_scale(f32::NAN, 0.1), 1.0);
+        let centre = PhonePoint { x: 540, y: 1200 };
+        assert_eq!(
+            trackpad_scroll_anchor(centre, 10.0, 0.0, 1080, 2400),
+            PhonePoint { x: 238, y: 1200 },
+            "rightward horizontal drag starts at 22% to leave 78% travel"
+        );
+        assert_eq!(
+            trackpad_scroll_anchor(centre, -10.0, 0.0, 1080, 2400),
+            PhonePoint { x: 842, y: 1200 },
+            "leftward horizontal drag starts at 78%"
+        );
+        assert_eq!(
+            trackpad_scroll_anchor(centre, 0.0, 10.0, 1080, 2400),
+            centre,
+            "vertical trackpad scroll keeps the cursor anchor"
+        );
     }
 
     #[test]

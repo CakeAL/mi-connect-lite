@@ -6,11 +6,13 @@
 //!
 //! Notification transport and subscription flow:
 //!
-//! 1. Local device advertises `com.milink.service:NotificationTrans` in its
-//!    `00150323` `TrustedDeviceInfo` while keeping its real platform type
-//!    (`21` OtherPc on Windows, `14` MacBook on macOS). The notification
-//!    capability is identified by the service metadata rather than by
-//!    overwriting the visible device type with `TYPE_PAD` (`2`).
+//! 1. While notification sync is enabled, local device advertises
+//!    `com.milink.service:NotificationTrans` together with `TYPE_PAD` (`2`)
+//!    in its `00150323` `TrustedDeviceInfo` (the ordinary computer identity
+//!    stays `14`). `HyperOS` accepts subscriptions with the computer type, but
+//!    only routes lock-screen pushes over the LAN when the notification frame
+//!    uses `TYPE_PAD` + `NotificationTrans`; every secondary registration
+//!    (mirror pre-cast, camera sync, replies) must keep that same identity.
 //! 2. After `00150323` `MeshSynced`, the client publishes `sub` requests in small
 //!    batches on topic `"notifi_trans"` (`base = [0x00]`, `extend = JSON`):
 //!    `{"className":"noti_trans","methodName":"sub","data":{"app_list":[{"packageName":"..."}]}}`.

@@ -62,6 +62,13 @@ pub struct MirrorOptions {
     pub trust_rsa_pub_pkcs1: Option<Vec<u8>>,
     /// Whether macOS Touch ID is currently available on this host.
     pub touch_id_available: bool,
+    /// Whether the receiver currently advertises `HyperOS` notification sync.
+    ///
+    /// A cast session publishes a `00150323` device entry on its own primary
+    /// link. `HyperOS` routes lock-screen notifications only when that entry is
+    /// `TYPE_PAD` + `NotificationTrans`; writing the ordinary computer type
+    /// here silently unregisters notifications for the whole session.
+    pub notification_sync: bool,
 }
 
 /// File descriptor carried by a cross-device drag-and-drop operation.
@@ -169,6 +176,15 @@ pub enum MirrorStateEvent {
         /// Sanitized file name.
         filename: String,
         /// Local staged file path ready to move/copy to the drop destination.
+        path: String,
+        /// Total received size in bytes.
+        bytes: u64,
+    },
+    /// A phone file share arrived over the active mirror primary link.
+    FileReceived {
+        /// Sanitized file name.
+        filename: String,
+        /// Local staged file path ready to move/copy into the receive folder.
         path: String,
         /// Total received size in bytes.
         bytes: u64,
@@ -403,6 +419,7 @@ fn run_mirror_with_audio(
         options.peer,
         wire::SERVICE_MIRROR_CAST,
         options.identity_bundle.as_ref(),
+        options.notification_sync,
         started,
         deadline,
     )?;
@@ -419,6 +436,11 @@ fn run_mirror_with_audio(
         options.trust_rsa_pub_pkcs1.clone(),
         options.touch_id_available,
     )?;
+    // Keep the mirror/cast primary able to finish a phone share when HyperOS
+    // routes it onto this newer `00150323` registration instead of the
+    // receiver socket. Files stay in the staging directory until the window
+    // publishes them into the user's inbox.
+    primary_bridge.enable_file_receive();
 
     on_state(MirrorStateEvent::AwaitingPhoneConfirmation);
 
@@ -490,19 +512,29 @@ fn run_mirror_with_audio(
             bridge_events.borrow_mut().push(ev);
         })?;
         for ev in bridge_events.into_inner() {
-            if let crate::NativeEvent::TrustAuthRequest {
-                request_id,
-                operation,
-                peer_did,
-                payload_hex,
-            } = ev
-            {
-                on_state(MirrorStateEvent::TrustAuthRequest {
+            match ev {
+                crate::NativeEvent::TrustAuthRequest {
                     request_id,
                     operation,
                     peer_did,
                     payload_hex,
-                });
+                } => on_state(MirrorStateEvent::TrustAuthRequest {
+                    request_id,
+                    operation,
+                    peer_did,
+                    payload_hex,
+                }),
+                crate::NativeEvent::FileReceived {
+                    filename,
+                    path,
+                    bytes,
+                    ..
+                } => on_state(MirrorStateEvent::FileReceived {
+                    filename,
+                    path,
+                    bytes,
+                }),
+                _ => {}
             }
         }
         for synergy_ev in primary_bridge

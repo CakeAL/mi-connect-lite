@@ -22,6 +22,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -180,6 +181,10 @@ pub enum Command {
 pub struct Decoder {
     tx: Sender<Command>,
     join: Option<JoinHandle<()>>,
+    /// Number of Feed/FeedAt commands enqueued. The worker drops the expensive
+    /// pixel conversion for an older picture when a newer access unit is
+    /// already waiting, keeping latency bounded under full-resolution load.
+    latest_feed: Arc<AtomicU64>,
 }
 
 impl Decoder {
@@ -197,18 +202,24 @@ impl Decoder {
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let latest_feed = Arc::new(AtomicU64::new(0));
+        let worker_latest = Arc::clone(&latest_feed);
         let join = std::thread::Builder::new()
             .name("mcl-mirror-decoder".to_owned())
-            .spawn(move || run(width, height, fit, rx, on_frame, on_error))
+            .spawn(move || run(width, height, fit, rx, worker_latest, on_frame, on_error))
             .expect("spawn the mirror decoder thread");
         Self {
             tx,
             join: Some(join),
+            latest_feed,
         }
     }
 
     /// Queues a command; `false` once the decoder has ended.
     pub fn send(&self, command: Command) -> bool {
+        if matches!(&command, Command::Feed(_) | Command::FeedAt(..)) {
+            self.latest_feed.fetch_add(1, Ordering::Relaxed);
+        }
         self.tx.send(command).is_ok()
     }
 }
@@ -300,6 +311,7 @@ fn run(
     height: u32,
     fit: (u32, u32),
     rx: Receiver<Command>,
+    latest_feed: Arc<AtomicU64>,
     on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
 ) {
@@ -317,6 +329,7 @@ fn run(
         let mut decoder: Option<(VideoCodec, MfVideoDecoder)> = None;
         let mut color_info: Option<ColorInfo> = None;
         let mut seq = 0_u64;
+        let mut feed_index = 0_u64;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
             let (au, enqueued) = match command {
@@ -332,6 +345,7 @@ fn run(
                 Command::Feed(au) => (au, None),
                 Command::FeedAt(au, at) => (au, Some(at)),
             };
+            feed_index += 1;
             if let Some(at) = enqueued {
                 super::diag::record_queue_wait(at.elapsed());
             }
@@ -381,7 +395,15 @@ fn run(
                 }
                 continue;
             }
+            // Access units must all be decoded (P-frames depend on them), but
+            // converting every stale picture makes the queue grow faster than
+            // real time at full3072×2048 resolution. If newer input is already
+            // queued, throw away this picture's output and catch up to latest.
+            let superseded = feed_index < latest_feed.load(Ordering::Relaxed);
             for picture in pictures {
+                if superseded {
+                    continue;
+                }
                 // Hot path: decode → (fused) scale → BGRA happens here,
                 // synchronously, before the next access unit is read.
                 let convert_started = Instant::now();

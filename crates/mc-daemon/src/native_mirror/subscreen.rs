@@ -426,6 +426,7 @@ pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn st
         options.peer,
         SERVICE_RECENT_APPS,
         Some(bundle),
+        false,
         start,
         deadline,
     )?;
