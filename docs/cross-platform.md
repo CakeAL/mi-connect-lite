@@ -10,21 +10,21 @@
 |---|---|---|---|
 | 小米账号、扫码登录和证书 | Rust + Swift | 登录状态、轮询、超时、证书注册和注销 | 展示二维码、系统凭据存储 |
 | 小米互联协议与认证 | Rust | 报文、加密、握手和权限状态 | 系统密钥与用户授权 |
-| 双向文件传输 | Rust + Swift | 收发、校验、进度、任务状态和取消 | 文件选择、拖放、目录授权、通知 |
+| 双向文件传输 | Rust + Swift | 收发、文件夹递归展开与系统元数据过滤（`mc-daemon::native_send::expand_send_paths`）、校验、进度、任务状态和取消 | 文件/文件夹选择、拖放、目录授权、资源管理器/访达定位与通知 |
 | mDNS 发现 | Rust | 广播、浏览、地址和端口解析 | 网络权限 |
-| BLE 发现 | Swift | FC66 字段解析、合法性检查、候选优先级 | CoreBluetooth 或 Windows 蓝牙扫描 |
-| 设备合并 | Swift + Rust | DID 去重、地址更新、过期、排序和探测计划 | 展示列表和选择设备 |
+| BLE 发现 | Swift | FC66 字段解析、合法性检查、候选优先级（`mc-ble`） | CoreBluetooth 或 Windows WinRT `BluetoothLEAdvertisementWatcher` |
+| 设备合并 | Swift + Rust | DID 去重、地址更新、过期、排序、探测计划与并发探测（`mc-core::peers`、`mc-daemon::native_send::probe_peers_batch`） | 展示列表、设备固定（Pin）和手动地址输入 |
 | 历史设备 | Swift + Rust | 缓存格式、上限、合并和文件读写 | 提供存储路径、迁移旧偏好 |
-| 剪贴板连接 | Swift + Rust | 自动连接条件、退避、与投屏互斥和恢复时序（`mc-core::clipboard`，macOS 经 `mc_clipboard_policy_request` 调用） | 读取系统剪贴板、接收手动断开/连接操作 |
+| 剪贴板连接 | Swift + Rust | 自动连接条件、退避、与投屏互斥和恢复时序（`mc-core::clipboard`，macOS 经 `mc_clipboard_policy_request`、Windows 进程内直接调用） | 读取系统剪贴板、接收手动断开/连接操作 |
 | 剪贴板内容 | Swift + Rust | MIME 编解码、敏感标记策略、去重和防回环 | 读取系统标记、监听及写入剪贴板 |
 | 投屏协议 | Rust | 控制通道、RTSP、RTP、MPEG-TS 解封装 | 网络权限 |
-| 投屏会话 | Swift + Rust | 生命周期、重试、认证顺序、多设备隔离 | 辅助进程、窗口创建和焦点 |
-| 独立应用、接力 | Swift + Rust | 最近应用、选定后认证、横竖屏与画布尺寸协商、虚拟屏 DPI 与缩放档位策略（`mc-core::mirror`） | 选择界面、密度菜单与快捷键、报告窗口逻辑尺寸 |
-| 视频解码与显示 | Swift | 编码协商、帧顺序、关键帧恢复策略 | VideoToolbox 或 Media Foundation 解码与渲染 |
-| 音频播放 | Swift + Rust | 格式协商、时间戳、缓冲与丢包策略、默认音量规则 | 系统解码、Core Audio 或 WASAPI 输出 |
-| 原生手机相机 | Rust | 同账号镜头发现、关联、授权状态、取流、横竖屏裁剪/旋转规则和释放 | 显示镜头与预览、窗口尺寸切换、系统授权交互 |
-| 虚拟摄像头 | Rust + Swift（OBS 桥接） | 本地回环 MPEG-TS 广播（供 OBS 媒体源）与流生命周期 | macOS CoreMediaIO 推流至 OBS Virtual Camera（免 Apple 付费签名）；独立系统相机扩展仍需付费签名 |
-| 指纹解锁 | Swift + Rust | 挑战处理、绑定、认证状态与超时 | Touch ID 或 Windows Hello、私钥签名 |
+| 投屏会话 | Swift + Rust | 生命周期、重试、认证顺序、多设备隔离 | 辅助进程、窗口创建、置顶和焦点 |
+| 独立应用、接力 | Swift + Rust | 最近应用（`PhoneApp`）、选定后认证、横竖屏与画布尺寸协商、虚拟屏 DPI 与缩放档位策略（`mc-core::mirror`） | 选择界面、密度菜单与快捷键、报告窗口逻辑尺寸 |
+| 视频解码与显示 | Swift | 编码协商、帧顺序、关键帧恢复策略 | macOS VideoToolbox；Windows Media Foundation（H.264/HEVC MFT）+ `ffmpeg.exe` HEVC 管道回退 |
+| 音频播放 | Swift + Rust | 格式协商、时间戳、缓冲与丢包策略、默认音量规则 | macOS Core Audio；Windows Media Foundation AAC-LC + `waveOut` |
+| 原生手机相机 | Rust | 同账号镜头发现、关联、授权状态、取流、横竖屏裁剪/旋转规则和释放 | 显示镜头与预览、窗口尺寸切换、镜像/置顶与系统授权交互 |
+| 虚拟摄像头 | Rust + Swift（OBS 桥接） | 本地回环 MPEG-TS 广播（供 OBS 媒体源）与流生命周期 | macOS CoreMediaIO 推流至 OBS Virtual Camera（免 Apple 付费签名）；Windows 提供本地 HTTP MPEG-TS 流供 OBS 媒体源拉流 |
+| 指纹 / 生物识别解锁 | Swift + Rust | 挑战处理、绑定、认证状态与超时（`mc-identity::trust`） | macOS Touch ID 或 Windows Hello（`UserConsentVerifier`）+ 本地 RSA-2048 私钥签名 |
 | 设置和配置 | Swift + Rust | 共用配置模型、默认值、校验与迁移 | 平台偏好、登录项和权限设置 |
 | 更新检查 | Swift | 版本比较、检查间隔、发布信息解析 | 选择安装方式、系统提示 |
 | 界面、系统托盘和通知 | Swift | 可复用的事件、状态和错误类型 | 界面布局、系统菜单、通知和交互 |
@@ -51,7 +51,7 @@ Windows 构建通过 `mc_proto::platform::lyra_device_type()` 上报 `device_typ
 3. 迁移登录、剪贴板、文件任务和服务管理，覆盖手动断开、重连及取消。2026-12-16 已把剪贴板自动连接条件、失败退避、投屏互斥后的恢复时序迁入 `mc-core::clipboard`，Swift 只上报状态与时钟，不再保存退避秒数；剪贴板系统读写和手动断开状态仍待迁移。
 4. 迁移投屏、独立窗口、接力与音视频策略，分别验证状态机和真机音画。其中独立应用窗口的平板默认比例（3:2）、四档 16 像素对齐虚拟分辨率阶梯（省电标准 2× 2400px / 均衡平板 3× 3040px / 高清平板 3.6× 3840px（默认）/ 超紧凑 4× 4096px）已下沉至 `mc-core::mirror` 并通过 `mc_mirror_app_viewport_json`、`mc_mirror_open_window_with_config`、`mc_mirror_resize_window_with_density` 暴露，同方向调整统一走 `ProtoScreenAction::Resize`（`type=12`），Swift 侧仅负责偏好持久化与界面交互，不再保留重复视口计算。跨端文件拖拽的协议、状态机与协同发流也已在 Rust（`mc-mirror::wire`、`mc-proto::channel`、`mc-daemon`），平台侧只保留拖放交互、`NSFilePromiseProvider` 与窗口提示。
 5. 完善相机取流与平台输出。单独记录镜头发现、关联、收到视频帧和会议软件选用结果。
-6. 接入 Windows 客户端，验收蓝牙、网络、剪贴板、身份认证和媒体设备。编译通过不能替代 Windows 真机测试。Windows 端已按 `device_type=21`（OtherPc，手机 `ic_windows_pc` 图标）上报广播、同账号同步帧，并以 21 签发新证书；Hello 跟随本地证书类型以匹配 Cert3 CN（旧 14 证书继续兼容），并按 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md) 继续验证投屏、拖拽与旧类型缓存清理。
+6. 接入 Windows 客户端，验收蓝牙、网络、剪贴板、身份认证和媒体设备。编译通过不能替代 Windows 真机测试。2026-12-16 已将并发探测 `probe_peers_batch` 与文件夹递归展开 `expand_send_paths` 提升到 `mc-daemon::native_send` 供两端共用，并在 `apps/desktop-gpui` 接入 WinRT BLE 扫描、`mc-core::peers` / `mc-core::clipboard` / `mc-core::mirror` / `mc-core::camera`、投屏 HEVC（Media Foundation MFT + `ffmpeg.exe` 管道回退）与 `waveOut` 音频、独立应用窗口/接力、跨端拖拽、Windows Hello 解锁、手机相机与本地 HTTP MPEG-TS 流（均已通过本机单元/无头测试，待真实 Xiaomi 手机现场验收）。Windows 端已按 `device_type=21`（OtherPc，手机 `ic_windows_pc` 图标）上报广播、同账号同步帧，并以 21 签发新证书；Hello 跟随本地证书类型以匹配 Cert3 CN（旧 14 证书继续兼容），并按 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md) 继续验证投屏、拖拽与旧类型缓存清理。
 
 每次迁移同时删除平台端对应算法，保留 Rust 单元测试和平台接口回归测试。跨平台规则变更时同步更新本表。
 

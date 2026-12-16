@@ -13,9 +13,9 @@
 | `mc-ffi` C-ABI 静态库 | 直接进程内调用（无需 FFI） |
 | launchd 自启 | 设置页「登录时自动启动」写 HKCU Run 键（与 `mcl install` 同一值） |
 | SwiftUI 面板 / 系统通知 | 自绘 Win11 Fluent 面板 / WinRT Toast |
-| 手机锁屏通知（`notifi_trans`） | 同一套 Rust 通道，以 WinRT Toast 展示，验证码复制到本机剪贴板 |
-| 妙享桌面主屏投屏 | 阶段 1：H.264 软解 + 鼠标点击/拖动/滚轮；其余投屏能力未移植 |
-| 独立应用窗口 / 应用接力 / 跨端拖拽 / 手机相机 / 跨端解锁 | 未移植；完整功能缺口见 [docs/windows-port.md](../../docs/windows-port.md) 第七节 |
+| 手机锁屏通知（`notifi_trans`） | 同一套 Rust 通道，WinRT Toast 展示 + 权限检测 + 点击直达独立应用窗口，验证码复制到本机剪贴板 |
+| 妙享桌面主屏投屏 / 独立应用 / 应用接力 | Media Foundation（H.264/HEVC MFT）+ `ffmpeg.exe` HEVC 管道回退、`waveOut` 音频、键鼠/IME/粘贴/底栏导航/置顶/捏合手势、四档密度与最近应用/手输包名 |
+| 跨端拖拽 / 手机相机 / 跨端解锁 | `ProtoDrag` + `synergy` 拖入拖出、独立 `CameraView`（镜头切换/镜像/裁切/旋转/置顶/本地 HTTP MPEG-TS 流）、Windows Hello + CNG RSA-2048 解锁；完整对照与验收边界见 [docs/windows-port.md](../../docs/windows-port.md) 第七、八节 |
 
 ## 界面规范（WinUI 3 / Fluent 2）
 
@@ -102,22 +102,18 @@ C:\mcl-target\release\MiConnectLite.exe --screenshot pic
 通知同步已激活），再以 `PrintWindow(PW_RENDERFULLCONTENT)` 抓图，最后自行退出。跳过单实例检查、
 托盘与接收服务，可与常驻实例并存；README 的 Windows 截图即由此生成。
 
-### 投屏（妙享桌面，阶段 1）
+### 投屏（妙享桌面）与手机相机
 
-互传页每张设备卡片右侧有「投屏」：点开一个可缩放的独立窗口显示手机画面。
+互传页每张设备卡片提供「投屏」「接力」「手机相机」「设为首选」入口：
 
-- **链路**：复用 macOS 端同一套协议——`mc_daemon::native_mirror::MirrorController`（Lyra 控制通道 + WFD RTSP），
-  与接收器并存（投屏是出站客户端，临时端口）。同账号登录时用设备证书；未登录也可尝试，手机可能弹「允许投屏」
-- **解码**：Media Foundation 系统自带 H.264 软解（`CLSID_CMSH264DecoderMFT`）→ NV12 → 纯 Rust BT.709 转 BGRA
-  → 整数框滤波缩放到不超过窗口尺寸（1080×2400 在 420×880 窗口下输出 540×1200），全部在解码线程完成；
-  不引入任何第三方编解码库。HEVC 没有系统内置软解，遇到会提示安装「HEVC 视频扩展」
-- **渲染**：`canvas` + `window.paint_image`（gpui 在 Windows 上的视频渲染路径），每帧新纹理、旧帧
-  `drop_image` 回收；33ms 定时器发现新帧才 `notify`
-- **输入**：鼠标按下/拖动/松开 → `Touch{Down/Move/Up}`，滚轮按行数累计成整次 → `Mouse{Wheel*}`；坐标用
-  `mc_mirror::input`（与 macOS 端同一规则）做 letterbox 映射，黑边上的点击不转发
-- **未做**：HEVC（只接 H.264）、键盘、触控板多指手势、底部导航、置顶、音频、Windows Hello 远程解锁；独立应用窗口、应用接力、跨端文件拖拽也未移植
-- 无头测试：Media Foundation 端到端（系统 H.264 编码器合成流 → 解码出帧）、NV12→BGRA、缩放因子、
-  视图状态覆盖层、点击/拖动/滚轮到手机坐标、黑边拒绝、窗口尺寸回传
+- **链路**：复用 macOS 端同一套协议——`mc_daemon::native_mirror::MirrorController`（Lyra 控制通道 + WFD RTSP）与 `mc_daemon::native_camera::run_stream`；打开投屏或手机相机窗口期间自动暂停共享剪贴板 Mesh，窗口全部关闭后按 `mc-core::clipboard` 延迟恢复。
+- **视频解码**：H.264 使用 Windows 系统自带 `CLSID_CMSH264DecoderMFT`；HEVC 优先通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「HEVC 视频扩展」或显卡 MFT），若系统未安装则自动回退到程序同目录或 `PATH` 中的 `ffmpeg.exe` 无窗管道软解（二者皆无时提示安装或放置 `ffmpeg.exe`）。NV12 → 纯 Rust BT.709 转 BGRA、旋转/裁切/镜像与整数框滤波缩放全部在解码线程完成。
+- **音频播放**：`mirror/audio.rs` 通过 Media Foundation 解码 AAC-LC（或直通 S16LE PCM）并经 Win32 `waveOut` 播放；默认静音，仅调节本机音量。
+- **渲染**：`canvas` + `window.paint_image`，每帧新纹理、旧帧 `drop_image` 回收；33ms 定时器发现新帧才 `notify`。
+- **交互与输入**：左键触控/拖动、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。
+- **独立应用、接力、拖拽与解锁**：支持拉取手机最近应用（`query_recent`）、手输包名、四档 16px 对齐显示密度（`Ctrl+- / Ctrl+= / Ctrl+0`）、应用接力、文件/文件夹拖入投屏与手机拖出文件定位，以及 Windows Hello + CNG RSA-2048 跨端解锁。
+- **手机相机与本地流**：`CameraView` 支持镜头切换、镜像翻转、自动/9:16 竖屏裁切/16:9 横屏、旋转 90°/重置、置顶，以及开启本地 `127.0.0.1` HTTP MPEG-TS 流供 OBS 媒体源拉流。
+- **无头测试**：覆盖 Media Foundation H.264 端到端编解码、BGRA 旋转/裁切/镜像、`ffmpeg.exe` 回退查找与参数、AAC ADTS 封装与音量缩放、BLE `FC66` 解析、CNG RSA-2048 270B 公钥与 256B 签名、轮转日志、`TextInput` 编辑、投屏与相机视图交互（共 61 项通过，1 项联网测试默认 ignore）。
 
 ### 无头布局测试（不弹窗）
 
@@ -181,5 +177,5 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
   带 `ExcludeClipboardContentFromMonitorProcessing` 标记，不会回传手机；订阅名单在
   `%APPDATA%\mcl\notification-apps.json`，可打开编辑后「重新加载名单」
 - 设置页「登录时自动启动」写 `HKCU\...\Run\MiConnectLite`，与 `mcl install` 共用同一值
-- 开关状态持久化在 `%APPDATA%\MiConnectLite\settings.json`
-- 地址粘贴/编辑与键盘焦点环尚未实现：本机广播名称目前只读，可在 settings.json 中修改
+- 开关状态持久化在 `%APPDATA%\MiConnectLite\settings.json`，历史设备缓存位于 `%APPDATA%\mcl\peers.json`，运行日志落盘至 `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（超 2 MiB 自动轮转）
+- 支持通过内建 `TextInput`（键盘编辑、粘贴与 IME）在界面内直接修改本机广播名称、填写手动直连 `IP:端口` 与独立应用包名；剪贴板页支持手动「连接/断开」及自动指数退避重连

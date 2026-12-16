@@ -15,8 +15,8 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 | 剪贴板（mc-clipboard） | pbpaste/pbcopy + JXA | clipboard-win 安全封装 + 剪贴板历史敏感格式检测 | 中 |
 | 自启服务（service.rs + install） | launchd agent | HKCU Run 键（reg.exe） | 小 |
 | mDNS socket | SO_REUSEPORT | cfg 门控；SO_REUSEADDR 已可共享 5353 | 极小 |
-| BLE 扫描（mc-ble） | 实为占位常量，扫描在 Swift 壳 | 暂不阻塞；后续可用 WinRT BLE API | 未做 |
-| 投屏壳（macos/MiConnectLite + mc-ffi） | Swift AppKit/AVFoundation | 部分移植：GPUI 窗口 + Media Foundation H.264 软解 + 鼠标/滚轮；其余见第七节功能缺口 | 持续中 |
+| BLE 扫描（mc-ble） | `BlePeerScanner`（CoreBluetooth） | WinRT `BluetoothLEAdvertisementWatcher` 被动解析 `FC66` | 小 |
+| 投屏与相机壳（macos/MiConnectLite + mc-ffi） | Swift AppKit/AVFoundation | GPUI 窗口 + Media Foundation（H.264/HEVC MFT）+ `ffmpeg.exe` HEVC 管道回退 + `waveOut` 音频 + 键鼠/导航/置顶/独立应用/接力/跨端拖拽/Windows Hello/手机相机与本地 MPEG-TS 流 | 持续中 |
 
 ## 二、Windows 验证结果（本分支实测）
 
@@ -151,11 +151,21 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   也会直接 `hide_panel()`，避免窗口「可见却关不掉」
 - **开场动画只有一层**：进程第一帧的页面淡入与窗口弹出动效同时起播会让内容看起来「慢半拍
   飞出来」；`tab_epoch == 0` 的首帧页面直接静态绘制，只有窗口本身淡入上滑，切页仍淡入
-- **投屏（妙享桌面）阶段 1**：设备卡片「投屏」→ 可缩放窗口；`MirrorController` 与接收器并存；
-  Media Foundation 软解 H.264 → NV12 → BGRA → 框滤波缩放（解码线程）→ `canvas`+`paint_image`，
-  每帧 `drop_image` 回收；鼠标点击/拖动/滚轮经 `mc_mirror::input` 映射转发。仅接 H.264，
-  HEVC、键盘、触控板手势、底部导航、置顶、音频、远程解锁未做；其余缺口见下一节。
-  等待真机验收（手机侧确认弹窗、实际帧率）
+- **投屏（妙享桌面）与手机相机**：
+  - 设备卡片提供「投屏」「接力」「手机相机」「设为首选」入口；主投屏与独立应用窗口共用 `MirrorView`，手机相机使用独立 `CameraView`。
+  - **视频解码**：H.264 走 Windows 系统自带 `CMSH264DecoderMFT`；HEVC 优先通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「HEVC 视频扩展」或显卡 MFT），本机无 HEVC MFT 时自动回退到同目录或 `PATH` 中的 `ffmpeg.exe` 无窗管道软解（仍缺失时给出明确安装/放置提示）；均在解码线程完成旋转/裁切/镜像/缩放到 `canvas` + `paint_image`（每帧 `drop_image` 回收）。
+  - **音频播放**：`MirrorController::start_with_audio` 接入 `mirror/audio.rs`（Media Foundation AAC-LC → PCM / S16LE PCM → Win32 `waveOut`），仅控本机音量（默认静音，可在设置页与投屏顶栏切换）。
+  - **键鼠/导航/置顶/手势**：支持左键触控、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 文本输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。
+  - **独立应用窗口与应用接力**：复用 `mc-core::mirror` 四档 16px 对齐虚拟分辨率（省电 2× / 均衡 3× / 高清 3.6× / 超紧凑 4×，`Ctrl+- / Ctrl+= / Ctrl+0` 切换）、拖边防抖 `ResizeApplication`、最近应用查询（`query_recent`）与手动包名输入。
+  - **跨端文件拖拽**：向投屏/独立应用窗口拖入文件或文件夹触发 `ProtoDrag` + `synergy` 传流；手机拖出文件自动落盘至接收目录并支持在资源管理器定位。
+  - **跨端 Windows Hello 解锁**：`src/trust.rs` 使用 Windows CNG 生成并持久化独立 RSA-2048 密钥（`%APPDATA%\mcl\trust_rsa.key`，导出 270B PKCS#1 公钥）并由 WinRT `UserConsentVerifier` 保护签名。
+  - **手机相机与本地流**：`src/camera/` 驱动 `mc_daemon::native_camera::run_stream`，支持前置/后置镜头切换、水平镜像、自动/9:16 竖屏裁切/16:9 横屏、顺时针旋转 90°/重置、窗口置顶，以及开启本地 `127.0.0.1` HTTP MPEG-TS 流并一键复制地址供 OBS 媒体源拉流。
+- **发现、互传、剪贴板、通知与日志补齐**：
+  - **多源发现与缓存回退**：`Service::discover` 并行运行 mDNS 与 WinRT BLE `FC66` 被动扫描，结合 `peers.json` 历史缓存由 `mc_core::peers::plan_probes` + `mc_daemon::native_send::probe_peers_batch` 并发单播探测并经 `PeerSnapshot` 合并；支持设备「设为首选」（Pin）与手动输入 `IP:端口` 直连探测。
+  - **文件夹递归发送与精准定位**：共享 `mc_daemon::native_send::expand_send_paths` 递归展开文件夹并跳过隐藏文件/系统元数据（支持面板拖拽、快传小窗拖拽和「选择文件夹…」按钮）；收到文件记录完整路径，传输历史点击图标执行 `explorer.exe /select,<path>` 定位具体文件。
+  - **剪贴板策略对齐 macOS**：接入共享 `mc-core::clipboard`（指数退避重试、手动「连接/断开」及 `IP:端口` 直连、打开投屏或手机相机窗口时自动暂停 Mesh、关闭后延迟恢复）。
+  - **通知权限检测与点击直达**：通过 WinRT `ToastNotifier.Setting` 检测系统通知横幅开关并在设置页提示跳转 `ms-settings:notifications`；为手机通知 Toast 注册 `Activated` 回调，点击横幅直接打开对应应用的独立窗口。
+  - **可编辑文本框、周期更新与日志落盘**：实现支持键盘编辑、粘贴与 IME 的 `TextInput` 组件（用于设置页直接编辑并保存本机广播名称、手动地址直连、独立应用包名输入）；启动时每 7 天自动检查 GitHub Release；运行日志同步落盘至 `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（超 2 MiB 自动轮转），日志浮层与设置页均提供一键在资源管理器定位日志文件。
 - **README 截图**：`MiConnectLite --screenshot <dir>` 离屏渲染——面板停在虚拟屏幕外、`SW_SHOWNA`
   不激活、跳过单实例/托盘/接收服务，每页铺演示场景后 `PrintWindow` 抓图并自行退出
 - **通知同步跟随上游**：Windows 壳不另写一套逻辑——协议、分批订阅、残留对账退订、名单过滤与验证码
@@ -184,51 +194,52 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   （轮询与关闭延迟使用执行器计时器，测试时钟可推进；面板之间串行，避免进程级的托盘
   请求原子量被别的测试的轮询吃掉）
 
-## 七、相对 macOS v0.2.0 的功能缺口（2026-12-16 对齐）
+## 七、相对 macOS v0.2.0 的功能对照与剩余平台差异（2026-12-16 更新）
 
-> 对照基线：[macOS 客户端功能清单](macos-features.md)。下表只列 Windows GPUI 壳当前**未实现或未暴露**的 macOS 功能；即使共享 Rust 核心已有协议能力，只要壳未接入也计入。已实现项的验收状态仍以 macOS 功能清单和本文末节为准；Windows 端尚未完成真实 Xiaomi 手机现场验收。
+> 对照基线：[macOS 客户端功能清单](macos-features.md)。下表逐项核对 Windows GPUI 壳当前实现状态；**所有「已实现（待真机验收）」条目均已通过 Windows 编译、clippy 与单元/无头测试，但与真实 Xiaomi 手机的现场互操作验收尚未完成**（见第八节验收层级声明）。
 
 | macOS 功能（见功能清单） | Windows 现状 |
 | --- | --- |
-| BLE 被动辅助发现 | 未实现，只有 mDNS 发现；没有 WinRT BLE 扫描 |
-| 历史设备缓存与单播回退探测 | 未接入 Windows 壳：`Service::discover` 只跑一次 mDNS 浏览，没有使用 `peers.json` 缓存或单播回退探测 |
-| 设备固定选择（Pin）与手动地址直连 | 未实现：没有固定首选设备，也没有填写 `IP:端口` 的入口 |
-| 文件夹递归发送 | 未实现：发送框只接受文件，拖入文件夹会提示「暂不支持文件夹」；文件选择器也只能选文件 |
-| 全局拖拽托盘快传小窗 | 部分实现：从资源管理器或桌面拖起文件时，右下角托盘图标上方自动弹出「MiConnectLite 快传」小窗，松开即发送到首台附近设备；主面板已打开时保持主面板不关闭，拖到面板发送区即可；浏览器/第三方文件管理器来源与文件夹拖拽暂不支持 |
-| 在资源管理器中定位具体接收文件 | 部分实现：传输记录只有「打开接收目录」，不会选中具体文件 |
-| 剪贴板自动连接/退避重试、手动连接与断开、与投屏互斥及结束后恢复 | 部分实现：已自动连接同账号 Mesh 并周期重新发现；尚无 macOS 式退避重试、手动连接/断开及与投屏互斥恢复 |
-| 点击通知直达手机独立应用窗口 | 未实现：WinRT Toast 只负责展示，没有点击激活处理 |
-| 通知权限与横幅状态检测 | 未实现 macOS 式权限检测；Windows 只尝试 Toast，失败时回退到托盘气泡 |
-| 妙享桌面 HEVC 解码 | 未实现：只接入 Media Foundation H.264 软解；HEVC 会提示缺少系统解码器 |
-| 独立应用窗口（最近应用、按包名打开、显示密度四档） | 未实现 |
-| 应用接力 | 未实现 |
-| 跨端文件拖拽（拖入/拖出） | 未实现 |
-| 跨端触控 ID 解锁 | 未实现；Windows 没有接通 Windows Hello 等生物识别桥 |
-| 投屏键盘输入（含粘贴） | 未实现；当前只转发鼠标按下/移动/松开与滚轮 |
-| 触控板多指手势与三指接管 | 未实现 |
-| 投屏底部导航键（主页/返回/多任务） | 未实现 |
-| 投屏音频播放与本机音量 | 未实现 |
-| 投屏窗口置顶（Pin） | 未实现 |
-| 手机相机：实时预览、镜头切换/镜像/置顶、比例裁切与旋转 | 未实现；Windows 壳没有相机窗口和入口 |
-| OBS 虚拟相机直推 / 本地回环 HTTP MPEG-TS | 未接入 Windows 壳；没有相机窗口或本地流入口 |
-| 在界面内编辑本机广播名称 | 未实现：设置页名称只读，需要手动修改 `%APPDATA%\MiConnectLite\settings.json` |
-| GitHub Release 更新检查 | 未实现；设置页只有 GitHub 链接 |
-| 运行日志落盘与快捷打开 | 未实现：只有内存里的活动日志浮层，没有持久日志文件可供打开或排查 |
+| BLE 被动辅助发现 | 已实现（待真机验收）：WinRT `BluetoothLEAdvertisementWatcher` 被动扫描 `FC66` 并经 `mc_ble::parse_fc66` 解析 |
+| 历史设备缓存与单播回退探测 | 已实现（待真机验收）：接入 `peers.json` 缓存、`mc_core::peers::{PeerSnapshot, plan_probes}` 与共享并发探测 `probe_peers_batch` |
+| 设备固定选择（Pin）与手动地址直连 | 已实现（待真机验收）：设备卡片支持「设为首选」持久化排序，互传页与剪贴板页均提供 `IP:端口` 手动直连输入框 |
+| 文件夹递归发送 | 已实现（待真机验收）：共享 `expand_send_paths` 递归展开并过滤系统元数据，支持面板拖拽、快传小窗拖拽与「选择文件夹…」 |
+| 全局拖拽托盘快传小窗 | 部分差异（已支持文件与文件夹拖拽、设置页开关与托盘右键手动呼出）：通过 `WH_MOUSE_LL` 监测资源管理器与桌面拖拽；浏览器或第三方文件管理器拖起仍不自动弹出 |
+| 在资源管理器中定位具体接收文件 | 已实现：记录接收文件完整路径，点击后以 `explorer.exe /select,<path>` 定位并选中具体文件 |
+| 剪贴板自动连接/退避重试、手动连接与断开、与投屏互斥及结束后恢复 | 已实现（待真机验收）：完整接入共享 `mc-core::clipboard` 退避状态机、手动连接/断开、手动地址直连及投屏/相机互斥自动恢复 |
+| 点击通知直达手机独立应用窗口 | 已实现（待真机验收）：WinRT Toast 绑定 `Activated` 回调，点击已同步的手机通知直接拉起对应应用独立窗口 |
+| 通知权限与横幅状态检测 | 已实现：通过 `ToastNotifier.Setting` 检测通知禁用状态，在设置页提示并一键打开 `ms-settings:notifications` |
+| 妙享桌面 HEVC 解码 | 已实现（待真机验收）：优先枚举 Media Foundation HEVC MFT，本机未安装「HEVC 视频扩展」时自动回退至同目录或 `PATH` 中的 `ffmpeg.exe` 无窗管道软解 |
+| 独立应用窗口（最近应用、按包名打开、显示密度四档） | 已实现（待真机验收）：拉取 `query_recent`、手输包名、接入 `mc-core::mirror` 四档密度与 `Ctrl+- / Ctrl+= / Ctrl+0` 快捷键 |
+| 应用接力 | 已实现（待真机验收）：设备卡片「接力」或投屏应用菜单直接迁移前台应用到独立窗口 |
+| 跨端文件拖拽（拖入/拖出） | 已实现（待真机验收）：拖入投屏窗口走 `ProtoDrag` + `synergy` 传流；手机拖出文件落盘接收目录并提供一键定位 |
+| 跨端生物识别解锁（macOS 触控 ID / Windows Hello） | 已实现（待真机验收）：Windows CNG 生成 RSA-2048 密钥（270B PKCS#1）+ WinRT `UserConsentVerifier`（Windows Hello）签名解锁，设置页支持开关与重置绑定 |
+| 投屏键盘输入（含粘贴） | 已实现（待真机验收）：接入 `mc_mirror::input::android_key`、IME 文本提交与 `Ctrl+V` 剪贴板粘贴 |
+| 触控板多指手势与三指接管 | 部分平台差异：支持 Precision Touchpad `Ctrl+滚轮` 双指捏合缩放与 `Alt+方向键` 返回/主页/多任务快捷键；Windows 无法无驱动全局拦截系统三指手势 |
+| 投屏底部导航键（主页/返回/多任务） | 已实现（待真机验收）：投屏窗口底栏提供返回 / 主页 / 多任务按钮 |
+| 投屏音频播放与本机音量 | 已实现（待真机验收）：Media Foundation AAC-LC / S16LE PCM → Win32 `waveOut` 播放，默认静音，仅调本机音量 |
+| 投屏窗口置顶（Pin） | 已实现：投屏顶栏提供置顶按钮切换 `HWND_TOPMOST` |
+| 手机相机：实时预览、镜头切换/镜像/置顶、比例裁切与旋转 | 已实现（待真机验收）：独立 `CameraView` 窗口驱动 `native_camera::run_stream`，完整接入 `mc_core::camera` 裁切/旋转与镜像/镜头切换/置顶 |
+| OBS 虚拟相机直推 / 本地回环 HTTP MPEG-TS | 部分平台差异：已接入本地 `127.0.0.1` HTTP MPEG-TS 流开关与一键复制地址（供 OBS 媒体源拉流）；macOS CoreMediaIO 直推无 Windows 对等免签名系统接口 |
+| 在界面内编辑本机广播名称 | 已实现：设置页接入可编辑 `TextInput`（支持粘贴与 IME）及「保存」按钮，保存后自动重启服务生效 |
+| GitHub Release 更新检查 | 已实现：支持设置页手动检查与启动时 7 天周期自动检查，发现新版可一键打开 Release 页 |
+| 运行日志落盘与快捷打开 | 已实现：日志同步写入 `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（2 MiB 自动轮转），日志浮层与设置页均可一键定位文件 |
 
 ## 八、验收层级声明（诚实边界）
 
 - ✅ 已做：Windows 本机单元测试、真实本地 socket 双端集成测试、release 构建与 CLI 冒烟、
-  GPUI 壳的托盘/面板/主题/DPI/扫码渲染在本机截图验证；2026-12-14 轮：逐组件对齐
-  WinUI 3 规格、修复透明色事故（logo/停止按钮/二维码）、修复 `gpui::img` 相对路径
-  被当成 URI 导致 logo 空白、重绘品牌图标、同步上游强推后的 main（通知白名单过滤与
-  残留订阅对账退订、README 免责声明）并合入手机锁屏通知到 Windows Toast。
-  上述改动通过 `cargo fmt --check`、`clippy -D warnings`、主工作区与壳的全部单元测试
-  （壳当前共 43 项无头测试，含颜色/字阶/导航几何/嵌入资源回归）与 release 构建。
-  无头布局测试用真实视图绘制与点击命中覆盖两主题四分页；传输记录「在资源管理器中显示」
-  按钮的元素 id 也从文件名改为行号，避免同名文件（macOS 截图里就有两条 hqline.mp4）
-  共享悬停状态。
+  GPUI 壳的托盘/面板/主题/DPI/扫码渲染在本机截图验证；2026-12-16 轮补齐第七节各项
+  Windows 壳缺失功能（BLE `FC66` 解析、历史设备缓存与并发探测、设备 Pin 与手动直连、
+  文件夹递归发送、资源管理器 `/select` 精准定位、剪贴板退避重试/手动控制/投屏互斥、
+  Toast 权限检测与点击激活、`TextInput` 广播名编辑、2 MiB 轮转落盘日志、投屏 HEVC
+  MFT + `ffmpeg.exe` 回退、AAC/PCM `waveOut` 音频、键盘/IME/粘贴/导航/置顶/捏合手势、
+  独立应用窗口/四档密度/接力、跨端拖拽、Windows Hello CNG RSA-2048 解锁、手机相机
+  预览窗口与本地 HTTP MPEG-TS 流）。
+  上述改动全部通过 `gate.ps1`（`cargo fmt --check`、`clippy -D warnings`、主工作区
+  全量测试、壳 61 项单元与无头界面测试，另 1 项联网扫码测试默认 ignore）。
 - ⚠️ 部分：扫码登录的**网络链路**已用真实 Passport 会话验证（会话创建、二维码载荷、
-  长轮询端点），但**手机端确认到证书签发**的完整闭环尚未在 PR 提交前完成真机验收。
-- ❌ 未做：与真实 Xiaomi 手机在同一局域网的发现/互传/剪贴板/锁屏通知/投屏现场验收；
-  本轮界面改动尚未经用户截图确认。键盘焦点环与可编辑文本框（IME）尚未实现。
+  长轮询端点），但**手机端确认到证书签发**的完整闭环尚未完成现场验收。
+- ❌ 未做：与真实 Xiaomi 手机在同一局域网的 BLE 辅助发现/互传/剪贴板/锁屏通知点击/
+  投屏（含 HEVC/音频/独立应用/拖拽/Windows Hello）/手机相机现场验收；
+  本轮界面改动尚未经用户截图确认。
   （需真机操作验证后，本报告的互操作结论才可升级为「真机通过」。）

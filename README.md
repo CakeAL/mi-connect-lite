@@ -68,14 +68,14 @@
 | **剪贴板** | **账号** |
 | <img src="pic/windows-clipboard.png" alt="Windows 面板：剪贴板页" width="280"> | <img src="pic/windows-account.png" alt="Windows 面板：账号页" width="280"> |
 
-> 同一套 Rust 协议栈驱动的 Windows 托盘面板（`apps/desktop-gpui`，GPUI 纯 Rust 壳，Win11 Fluent 风格，浅/深主题）：进程内驱动互传（拖拽即发送、同账号免确认）、跨设备剪贴板、扫码登录与设备证书签发、手机锁屏通知同步（Windows 通知 + 短信验证码自动复制）；无 WebView、无 XAML、无子进程，Win32 托盘常驻。以下为已实现能力，真机验收边界见「平台」表。无头布局测试（`cargo test --features headless-tests`）用 gpui TestAppContext 绘制真实面板断言几何与点击命中；`--screenshot` 离屏渲染 README 截图。妙享桌面投屏已在壳内实现第一阶段（设备卡片「投屏」→ 独立窗口显示手机画面，Media Foundation 软解 H.264，鼠标点击/拖动/滚轮转发回手机），键盘、底部导航与音频尚未提供，等待真机验收；详见 [docs/windows-port.md](docs/windows-port.md)。
+> 同一套 Rust 协议栈驱动的 Windows 托盘面板（`apps/desktop-gpui`，GPUI 纯 Rust 壳，Win11 Fluent 风格，浅/深主题）：进程内驱动 mDNS + WinRT BLE 发现、历史设备缓存与并发单播回退、设备 Pin 与手动地址直连、文件与文件夹递归互传（含托盘快传小窗与资源管理器精确定位）、跨设备剪贴板（退避重试/手动控制/投屏互斥）、扫码登录与设备证书签发、手机锁屏通知同步（Windows 通知权限检测 + 点击直达应用 + 短信验证码自动复制）、妙享桌面（H.264/HEVC MFT + `ffmpeg.exe` 软解回退、音频、键鼠/IME/粘贴/导航/置顶/捏合手势、独立应用窗口与四档密度、应用接力、跨端拖拽、Windows Hello 解锁）、手机相机实时预览与本地 HTTP MPEG-TS 流、界面内编辑广播名、周期更新检查与 2 MiB 轮转落盘日志；无 WebView、无 XAML，Win32 托盘常驻。详见 [docs/windows-port.md](docs/windows-port.md)。
 
 ## 平台
 
 | 平台 | 状态 |
 | --- | --- |
 | macOS 14+（Apple Silicon / Intel） | 完整客户端，主要功能已实现并有部分真机验证 |
-| Windows 11（`apps/desktop-gpui`，GPUI） | 🧪 互传 / 剪贴板 / 扫码登录 / 锁屏通知同步已实现，通过 Windows 本机单元测试、真实本地 socket 集成测试与 43 项无头测试；**尚未与真实 Xiaomi 手机做现场验收**（扫码登录只验证过网络链路，手机确认到证书签发未验收）。浅深主题、Win11 滚动条与动效按 WinUI 源码对齐。投屏阶段 1（窗口 + 画面 + 鼠标/滚轮）已实现，同样待真机验收；完整功能缺口见 [Windows 端口文档](docs/windows-port.md) 第七节 |
+| Windows 11（`apps/desktop-gpui`，GPUI） | 🧪 核心功能已全面对齐 macOS（互传/文件夹/BLE与缓存发现/剪贴板重连互斥/锁屏通知点击直达/妙享桌面含 HEVC、音频、独立应用、接力、拖拽、Windows Hello/手机相机与本地流/可编辑名称与轮转日志），通过 Windows 本机单元测试、真实本地 socket 集成测试与 61 项壳测试；**尚未与真实 Xiaomi 手机做现场验收**（扫码登录仅验证网络链路）。完整对照、剩余平台差异与验收边界见 [Windows 端口文档](docs/windows-port.md) |
 | 命令行 `mcl` | 与 macOS 客户端共用 Rust 核心 |
 
 完整功能、验证状态与限制见 [macOS 功能清单](docs/macos-features.md)。
@@ -107,7 +107,7 @@ job 产出 `MiConnectLite-<version>-windows-x86_64.zip` 与对应的 `.sha256`�
 
 - 剪贴板同步目前只支持短文本；超长文本与图片的按需拉取尚未完善。
 - 使用 `MiConnectLite.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
-- Windows 客户端仍在开发中：妙享桌面投屏阶段 1 已实现但待真机验收；相对 macOS 的缺失功能（相机、独立应用窗口、跨端拖拽、Windows Hello、键盘/音频等）见 [Windows 端口文档](docs/windows-port.md) 第七节。
+- Windows 客户端已完成与 macOS 主要功能的协议与界面壳对齐并通过 61 项本机单元/无头测试，但**尚未完成真实 Xiaomi 手机现场验收**；系统级平台差异（如 OBS 本地流替代 CoreMediaIO 直推、无 HEVC 系统扩展时需 `ffmpeg.exe` 软解回退等）见 [Windows 端口文档](docs/windows-port.md) 第七、八节。
 
 ## License
 
