@@ -1353,10 +1353,22 @@ fn dock_btn(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
+    // GPUI colours are 0xRRGGBBAA. Keep this dock low-saturation and close to
+    // macOS graphite glass: barely-there neutral pills, white-on-hover, and a
+    // restrained blue tint (not a saturated fill) only for a toggled-on control.
+    const REST: u32 = 0xFFFFFF0A;
+    const HOVER: u32 = 0xFFFFFF1F;
+    const ACTIVE: u32 = 0x5B8DEF2E;
+    const ACTIVE_HOVER: u32 = 0x5B8DEF47;
     let (bg, hover) = if active {
-        (0xFF0078D4_u32, 0xFF1A86D9_u32)
+        (ACTIVE, ACTIVE_HOVER)
     } else {
-        (0x00000000_u32, 0x26FFFFFF_u32)
+        (REST, HOVER)
+    };
+    let label_colour = if active {
+        0xE3EEFFFF_u32
+    } else {
+        0xF3F4F6FF_u32
     };
     let id = id.into();
     let debug_id = id.clone();
@@ -1375,7 +1387,7 @@ fn dock_btn(
         .cursor_pointer()
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgba(0xFFFFFFFF))
+        .text_color(rgba(label_colour))
         .on_click(on_click)
         .child(label.into())
         .into_any_element()
@@ -1793,7 +1805,7 @@ impl Render for MirrorView {
             dock_items.push(dock_btn(
                 "mirror-density",
                 format!("密度 {}", scale_label(self.config.display_scale)),
-                true,
+                false,
                 cx.listener(move |this, _, _, cx| this.apply_display_scale(next_scale, cx)),
             ));
         }
@@ -1808,7 +1820,7 @@ impl Render for MirrorView {
         dock_items.push(dock_btn(
             "mirror-vol-toggle",
             vol_label,
-            self.volume > 0.01,
+            false,
             cx.listener(|this, _, _, cx| this.cycle_volume(cx)),
         ));
         dock_items.push(dock_btn(
@@ -1852,9 +1864,9 @@ impl Render for MirrorView {
                     .w_full()
                     .h(px(38.))
                     .rounded(px(19.))
-                    .bg(rgba(0x242424F2))
+                    .bg(rgba(0x2B2D31F2))
                     .border_1()
-                    .border_color(rgba(0x3A3A3AFF))
+                    .border_color(rgba(0xFFFFFF1F))
                     .px(px(10.))
                     .flex()
                     .flex_row()
