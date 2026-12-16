@@ -24,7 +24,7 @@ $ErrorActionPreference = "Stop"
 $vcvars = $null
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 if (Test-Path $vswhere) {
-    $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+    $vsRoot = & $vswhere -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
     if ($vsRoot) {
         $candidate = Join-Path $vsRoot.Trim() "VC\Auxiliary\Build\vcvars64.bat"
         if (Test-Path $candidate) { $vcvars = $candidate }

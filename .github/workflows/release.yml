@@ -1,14 +1,11 @@
 name: Release MiConnectLite
 
 on:
+  # Only version tags and manual runs build/release the full macOS + Windows
+  # matrix; ordinary pushes and pull requests do not trigger these checks.
   push:
-    branches:
-      - main
     tags:
       - "v*"
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
     inputs:
       version:

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -37,8 +38,6 @@ static MAIN_PID: OnceLock<u32> = OnceLock::new();
 /// Window handle of the panel, stored as an isize because HWND is !Send.
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Window class of the GPUI panel window.
-const PANEL_CLASS: &str = "Zed::Window";
 /// Window title of the GPUI panel window.
 const PANEL_TITLE: &str = "MiConnect Lite";
 /// Base message id for tray callback events.
@@ -62,7 +61,41 @@ pub fn start() -> Result<(), String> {
         .name("mcl-tray".to_owned())
         .spawn(move || tray_thread(icon_path))
         .map_err(|error| format!("无法启动托盘线程：{error}"))?;
+    start_repaint_pump();
     Ok(())
+}
+
+/// Keeps GPUI's animation frames moving while the panel is visible.
+///
+/// gpui-fast-windows 0.1.23's demand-driven VSync worker can miss its wakeup
+/// for a window that was created hidden and is later shown with Win32
+/// `ShowWindow`: the pending frame request is never consumed, so subsequent
+/// `request_animation_frame` calls do not wake the worker and the fade-in
+/// freezes on its first, almost transparent frame. While the panel is visible,
+/// invalidate it at ~60 Hz with the same flag the VSync worker uses; while it
+/// is hidden, sleep so the tray-resident shell stays quiet.
+fn start_repaint_pump() {
+    let Some(hwnd) = find_panel_hwnd() else {
+        eprintln!("<- 面板窗口不存在，未启动重绘泵");
+        return;
+    };
+    let raw = hwnd.0 as isize;
+    if let Err(error) = std::thread::Builder::new()
+        .name("mcl-repaint".to_owned())
+        .spawn(move || unsafe {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            loop {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE);
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        })
+    {
+        eprintln!("<- 无法启动面板重绘线程：{error}");
+    }
 }
 
 /// Records this process id so `find_panel_hwnd` only matches our own window.
@@ -562,13 +595,10 @@ unsafe extern "system" fn enumerate_panel(hwnd: HWND, _lparam: LPARAM) -> BOOL {
             return BOOL(1);
         }
     }
-    let mut class = [0_u16; 64];
-    let class_len =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
-    let class = String::from_utf16_lossy(&class[..class_len.max(0) as usize]);
-    if class != PANEL_CLASS {
-        return BOOL(1);
-    }
+    // Do not match the Win32 window class: gpui-pre registered "Zed::Window"
+    // while gpui-fast 0.1.23 registers "GpuiFast::Window". That internal name
+    // is not stable across GPUI distributions. The title is ours and the PID
+    // check above keeps the match unique to this app.
     let mut title = [0_u16; 128];
     let title_len =
         unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut title) };

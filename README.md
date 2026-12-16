@@ -75,7 +75,7 @@
 | 平台 | 状态 |
 | --- | --- |
 | macOS 14+（Apple Silicon / Intel） | 完整客户端，主要功能已实现并有部分真机验证 |
-| Windows 11（`apps/desktop-gpui`，GPUI） | 🧪 互传 / 剪贴板 / 扫码登录 / 锁屏通知同步已实现，通过 Windows 本机单元测试、真实本地 socket 集成测试与 43 项无头测试；**尚未与真实 Xiaomi 手机做现场验收**（扫码登录只验证过网络链路，手机确认到证书签发未验收）。浅深主题、Win11 滚动条与动效按 WinUI 源码对齐。投屏阶段 1（窗口 + 画面 + 鼠标/滚轮）已实现，同样待真机验收；键盘、底部导航与音频尚未提供 |
+| Windows 11（`apps/desktop-gpui`，GPUI） | 🧪 互传 / 剪贴板 / 扫码登录 / 锁屏通知同步已实现，通过 Windows 本机单元测试、真实本地 socket 集成测试与 43 项无头测试；**尚未与真实 Xiaomi 手机做现场验收**（扫码登录只验证过网络链路，手机确认到证书签发未验收）。浅深主题、Win11 滚动条与动效按 WinUI 源码对齐。投屏阶段 1（窗口 + 画面 + 鼠标/滚轮）已实现，同样待真机验收；完整功能缺口见 [Windows 端口文档](docs/windows-port.md) 第七节 |
 | 命令行 `mcl` | 与 macOS 客户端共用 Rust 核心 |
 
 完整功能、验证状态与限制见 [macOS 功能清单](docs/macos-features.md)。
@@ -107,7 +107,7 @@ job 产出 `MiConnectLite-<version>-windows-x86_64.zip` 与对应的 `.sha256`�
 
 - 剪贴板同步目前只支持短文本；超长文本与图片的按需拉取尚未完善。
 - 使用 `MiConnectLite.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
-- Windows 客户端仍在开发中：妙享桌面投屏阶段 1 已实现但待真机验收，键盘、底部导航与音频尚未提供。
+- Windows 客户端仍在开发中：妙享桌面投屏阶段 1 已实现但待真机验收；相对 macOS 的缺失功能（相机、独立应用窗口、跨端拖拽、Windows Hello、键盘/音频等）见 [Windows 端口文档](docs/windows-port.md) 第七节。
 
 ## License
 

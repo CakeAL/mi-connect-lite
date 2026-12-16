@@ -14,7 +14,8 @@
 | launchd 自启 | 设置页「登录时自动启动」写 HKCU Run 键（与 `mcl install` 同一值） |
 | SwiftUI 面板 / 系统通知 | 自绘 Win11 Fluent 面板 / WinRT Toast |
 | 手机锁屏通知（`notifi_trans`） | 同一套 Rust 通道，以 WinRT Toast 展示，验证码复制到本机剪贴板 |
-| 手机投屏 / 相机 / 跨端解锁 | 未移植（`mc-mirror` 协议层已就绪，缺渲染与窗口） |
+| 妙享桌面主屏投屏 | 阶段 1：H.264 软解 + 鼠标点击/拖动/滚轮；其余投屏能力未移植 |
+| 独立应用窗口 / 应用接力 / 跨端拖拽 / 手机相机 / 跨端解锁 | 未移植；完整功能缺口见 [docs/windows-port.md](../../docs/windows-port.md) 第七节 |
 
 ## 界面规范（WinUI 3 / Fluent 2）
 
@@ -114,7 +115,7 @@ C:\mcl-target\release\mcl-desktop-gpui.exe --screenshot pic
   `drop_image` 回收；33ms 定时器发现新帧才 `notify`
 - **输入**：鼠标按下/拖动/松开 → `Touch{Down/Move/Up}`，滚轮按行数累计成整次 → `Mouse{Wheel*}`；坐标用
   `mc_mirror::input`（与 macOS 端同一规则）做 letterbox 映射，黑边上的点击不转发
-- **未做**：键盘、底部导航/置顶、音频、Touch ID 远程解锁（Windows 无生物识别桥）
+- **未做**：HEVC（只接 H.264）、键盘、触控板多指手势、底部导航、置顶、音频、Windows Hello 远程解锁；独立应用窗口、应用接力、跨端文件拖拽也未移植
 - 无头测试：Media Foundation 端到端（系统 H.264 编码器合成流 → 解码出帧）、NV12→BGRA、缩放因子、
   视图状态覆盖层、点击/拖动/滚轮到手机坐标、黑边拒绝、窗口尺寸回传
 

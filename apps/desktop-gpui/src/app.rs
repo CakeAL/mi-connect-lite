@@ -2750,10 +2750,18 @@ mod headless {
         }
 
         fn draw(&mut self) {
-            self.cx.update(|window, cx| {
-                let _clear = window.draw(cx);
-            });
-            self.cx.run_until_parked();
+            // Two frame hand-offs. The first populates the ScrollHandle state
+            // during layout; the scrollbar reads it back while rendering the
+            // next frame. gpui's test platform does not run its animation-frame
+            // callbacks on its own, so deliver them explicitly before drawing.
+            for _ in 0..2 {
+                self.cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.refresh();
+                    let _clear = window.draw(cx);
+                });
+                self.cx.run_until_parked();
+            }
         }
 
         /// Mutates the view, then redraws.
@@ -3322,11 +3330,17 @@ mod headless {
         assert_fixed_frame(&mut panel);
     }
 
-    /// Lets a real-time animation (switch knob, log flyout) finish: draw so
-    /// the animation starts, wait past its duration, draw again.
+    /// Lets an animation (switch knob, log flyout) finish: draw so the
+    /// animation starts, advance the executor clock past its duration (gpui
+    /// drives animations from the executor clock, which the test scheduler
+    /// controls) and draw again.
     fn settle(panel: &mut Panel) {
         panel.draw();
-        std::thread::sleep(Duration::from_millis(220));
+        panel
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(220));
+        panel.cx.run_until_parked();
         panel.draw();
     }
 
