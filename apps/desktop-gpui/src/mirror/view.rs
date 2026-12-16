@@ -44,9 +44,13 @@ const TICK_MS: u64 = 4;
 /// separate timestamped events beyond Android's touch slop, but the wheel is
 /// immediate instead of feeling artificially animated/slow.
 const SCROLL_MOVE_TICKS: u32 = 1;
-/// Ticker beats to rest at the destination before lifting (6 × 4ms = 24ms),
-/// enough for the velocity tracker to decay without a sluggish tail.
-const SCROLL_HOLD_TICKS: u32 = 6;
+/// Ticker beats to keep the finger stationary before lifting (32 × 4ms =
+/// 128ms). Android's VelocityTracker horizon is ~100ms; releasing sooner made
+/// it launch a slow post-wheel fling when the synthetic finger lifted.
+const SCROLL_HOLD_TICKS: u32 = 32;
+/// Re-send the endpoint as stationary Move samples during the hold so the
+/// phone explicitly observes zero velocity before Up.
+const SCROLL_STILL_SAMPLE_TICKS: u32 = 8;
 /// Minimum quiet gap between separate scroll gestures (4 × 4ms = 16ms).
 const SCROLL_RESTART_TICKS: u32 = 4;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
@@ -864,15 +868,21 @@ impl MirrorView {
                 }
             } else if gesture.holding {
                 gesture.hold_ticks += 1;
-                if gesture.hold_ticks >= SCROLL_HOLD_TICKS
-                    && let Some(&last) = gesture.points.last()
-                {
-                    outgoing.push(MirrorInputCommand::Touch {
-                        action: TouchAction::Up,
-                        x: last.x,
-                        y: last.y,
-                    });
-                    finished = true;
+                if let Some(&last) = gesture.points.last() {
+                    if gesture.hold_ticks >= SCROLL_HOLD_TICKS {
+                        outgoing.push(MirrorInputCommand::Touch {
+                            action: TouchAction::Up,
+                            x: last.x,
+                            y: last.y,
+                        });
+                        finished = true;
+                    } else if gesture.hold_ticks.is_multiple_of(SCROLL_STILL_SAMPLE_TICKS) {
+                        outgoing.push(MirrorInputCommand::Touch {
+                            action: TouchAction::Move,
+                            x: last.x,
+                            y: last.y,
+                        });
+                    }
                 }
             }
         }
@@ -3101,6 +3111,21 @@ mod tests {
             "paced drag has distinct moves and a release hold: {ticks} ticks"
         );
         assert_swipe(&h.commands(), 1176, 1224);
+        assert!(
+            h.commands()
+                .iter()
+                .filter(|command| matches!(
+                    command,
+                    MirrorInputCommand::Touch {
+                        action: TouchAction::Move,
+                        y: 1224,
+                        ..
+                    }
+                ))
+                .count()
+                >= 3,
+            "endpoint is re-sent as stationary Moves to zero the phone's fling velocity"
+        );
 
         // Three lines are one standard Windows detent: 3 × 24 = 72 pixels.
         h.sent.lock().unwrap().clear();
