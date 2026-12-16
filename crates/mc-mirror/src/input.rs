@@ -158,10 +158,10 @@ impl ScrollRemainder {
 /// Largest wheel magnitude sent in one remote mouse event.
 ///
 /// Some Android views (notably `WebViews` inside article pages) ignore or clamp
-/// a single wheel event carrying a huge delta, while native lists accept it.
-/// The host's configured amount is therefore paid out as small, ordinary
-/// wheel clicks instead of one oversized protocol value.
-pub const WHEEL_CHUNK_MAX: i32 = 3;
+/// a single wheel event carrying a huge or multi-click delta, while native
+/// lists accept it. Each unit is therefore emitted as one ordinary single-click
+/// wheel event, back-to-back so the gesture stays immediate.
+pub const WHEEL_CHUNK_MAX: i32 = 1;
 
 /// Pending whole wheel clicks queued across animation ticks.
 ///
@@ -476,7 +476,7 @@ mod tests {
         let mut queue = WheelQueue::default();
         assert!(queue.is_empty());
         // One default 120-line detent arrives as whole clicks, then is emitted
-        // as three-click events until the full amount is preserved.
+        // as ordinary single-click events until the full amount is preserved.
         queue.push(0, -120);
         let mut remaining = 0;
         let mut events = 0;
@@ -488,13 +488,17 @@ mod tests {
             events += 1;
         }
         assert_eq!(remaining, -120);
-        assert_eq!(events, 40);
+        assert_eq!(events, 120);
 
         // Horizontal and vertical values drain independently and keep signs.
         queue.push(7, -2);
-        assert_eq!(queue.take_chunk(3), (3, -2));
-        assert_eq!(queue.take_chunk(3), (3, 0));
-        assert_eq!(queue.take_chunk(3), (1, 0));
+        assert_eq!(queue.take_chunk(1), (1, -1));
+        assert_eq!(queue.take_chunk(1), (1, -1));
+        assert_eq!(queue.take_chunk(1), (1, 0));
+        assert_eq!(queue.take_chunk(1), (1, 0));
+        assert_eq!(queue.take_chunk(1), (1, 0));
+        assert_eq!(queue.take_chunk(1), (1, 0));
+        assert_eq!(queue.take_chunk(1), (1, 0));
         assert!(queue.is_empty());
 
         // Saturated additions stay representable and never wrap direction.

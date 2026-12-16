@@ -679,18 +679,19 @@ fn hevc_sps_color_info(nal_payload: &[u8]) -> Option<ColorInfo> {
 pub mod pixels {
     use super::Nv12Frame;
 
-    /// Largest power-of-two integer factor whose result still covers at least
-    /// three quarters of the requested `max_w × max_h` box; `1` when it already
-    /// fits. The remaining ~1–1.5× upscale is cheap bilinear sampling in the
-    /// GPU renderer, while each halving of the output cuts the CPU conversion
-    /// and upload work by roughly four. (A strict "must cover 100% of the
-    /// canvas" rule flipped a 610 px wide mirror window to full 1216 px
-    /// conversion just above the 608 px half-size boundary.)
+    /// Largest power-of-two integer factor whose result still covers the full
+    /// requested `max_w × max_h` box; `1` when the source is already smaller.
+    ///
+    /// The renderer may downscale the decoded texture, but never upsample it:
+    /// allowing a half-size frame to cover only 75% of a high-DPI canvas made
+    /// Chinese text visibly blurry. Callers pass the physical-pixel canvas
+    /// size, so 1080×2400 stays at full resolution on 150%/175% displays and
+    /// only halves on 100%/125% where the result is still ≥ the target.
     #[must_use]
     pub fn downscale_factor(width: u32, height: u32, max_w: u32, max_h: u32) -> u32 {
         let mut factor = 1_u32;
-        let target_w = (max_w.max(1) * 3).div_ceil(4);
-        let target_h = (max_h.max(1) * 3).div_ceil(4);
+        let target_w = max_w.max(1);
+        let target_h = max_h.max(1);
         while width / (factor * 2) >= target_w && height / (factor * 2) >= target_h {
             factor *= 2;
         }
@@ -1723,6 +1724,11 @@ mod tests {
     fn downscale_picks_an_integral_factor_that_fits() {
         assert_eq!(downscale_factor(1080, 2400, 540, 1200), 2);
         assert_eq!(downscale_factor(1080, 2400, 270, 600), 4);
+        assert_eq!(downscale_factor(1080, 2400, 504, 1120), 2);
+        // A high-DPI canvas must not receive a half-size texture that the GPU
+        // then has to upscale (the source of blurry text in mirror windows).
+        assert_eq!(downscale_factor(1080, 2400, 705, 1568), 1);
+        assert_eq!(downscale_factor(1080, 2400, 605, 1344), 1);
         assert_eq!(downscale_factor(1080, 2400, 4000, 4000), 1);
         // A viewport wider than the frame: halving would under-cover the
         // height, so the frame stays at full size and the view scales it.

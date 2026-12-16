@@ -40,10 +40,6 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
-/// At most two small wheel events (3 clicks each) per 4ms tick. A default
-/// 120-click detent therefore reaches the phone over ~80ms in ordinary-size
-/// events that WebViews accept, while still feeling responsive.
-const WHEEL_CHUNKS_PER_TICK: usize = 2;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
@@ -282,10 +278,17 @@ pub struct MirrorView {
     canvas: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Canvas size last handed to the decoder, so resizes are forwarded once.
     fitted_for: Rc<Cell<Size<u32>>>,
+    /// Physical-pixel canvas size last handed to the decoder. GPUI paints
+    /// logical bounds, but at 150%/175% DPI those cover far more real pixels;
+    /// the decoder must fit that physical box or the framebuffer is upscaled.
+    decoder_fit: Rc<Cell<Size<u32>>>,
     /// Last logical canvas size reported to `ResizeApplication` (app windows only).
     last_app_resize: Rc<Cell<Size<u32>>>,
     /// Debounce timer for sending `ResizeApplication` after edge drag.
     pending_app_resize_at: Option<Instant>,
+    /// Whether the first standalone-app stream has forced a tablet viewport
+    /// correction (HyperOS may ignore the viewport in the initial Open request).
+    initial_app_viewport_synced: bool,
     /// The atlas image painted by the previous frame, dropped by the next.
     painted: Rc<Cell<Option<Arc<gpui::RenderImage>>>>,
     /// Sequence of the frame last painted.
@@ -293,7 +296,7 @@ pub struct MirrorView {
     /// Whether the left button is down on the phone.
     pressed: bool,
     scroll: ScrollRemainder,
-    /// Whole remote wheel clicks waiting to be paid out in bounded-size events.
+    /// Whole remote wheel clicks waiting to be split into single-click events.
     wheel_queue: WheelQueue,
     /// Phone pixel under the latest wheel event (the drain target).
     wheel_target: (i32, i32),
@@ -341,12 +344,6 @@ impl Focusable for MirrorView {
 }
 
 impl MirrorView {
-    /// Builds the view on a link with default configuration (used by headless tests).
-    #[cfg(all(test, feature = "headless-tests"))]
-    pub fn new(link: MirrorLink, cx: &mut Context<Self>) -> Self {
-        Self::new_with_config(link, MirrorWindowConfig::default(), cx)
-    }
-
     /// Builds the view with explicit window configuration and starts the repaint ticker.
     pub fn new_with_config(
         link: MirrorLink,
@@ -382,7 +379,6 @@ impl MirrorView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let mut dirty = view.fold_events();
-                    view.flush_wheel();
                     if view.try_open_pending_subscreen(cx) {
                         dirty = true;
                     }
@@ -441,8 +437,10 @@ impl MirrorView {
             })),
             canvas: Rc::new(Cell::new(None)),
             fitted_for: Rc::new(Cell::new(size(0, 0))),
+            decoder_fit: Rc::new(Cell::new(size(0, 0))),
             last_app_resize: Rc::new(Cell::new(size(0, 0))),
             pending_app_resize_at: None,
+            initial_app_viewport_synced: false,
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
@@ -618,6 +616,7 @@ impl MirrorView {
             self.video = *current;
             changed = true;
         }
+        changed |= self.sync_initial_app_viewport();
         changed
     }
 
@@ -697,18 +696,15 @@ impl MirrorView {
         (self.link.send)(command);
     }
 
-    /// Emits the next bounded wheel events from the queue. Each remote event
-    /// carries at most [`WHEEL_CHUNK_MAX`] clicks, avoiding the single huge
-    /// `scroll_delta` that WebView-based pages silently ignored.
+    /// Emits every queued click immediately as single-click wheel events.
+    ///
+    /// A delayed ticker payout kept the total travel but felt extremely
+    /// sluggish (and could lag behind fast scrolling), so pacing is removed.
+    /// Splitting still avoids the oversized `scroll_delta` that WebView-based
+    /// pages ignore, while back-to-back small events keep the gesture instant.
     fn flush_wheel(&mut self) {
-        if self.wheel_queue.is_empty() {
-            return;
-        }
         let (x, y) = self.wheel_target;
-        for _ in 0..WHEEL_CHUNKS_PER_TICK {
-            if self.wheel_queue.is_empty() {
-                break;
-            }
+        while !self.wheel_queue.is_empty() {
             let (dx, dy) = self.wheel_queue.take_chunk(WHEEL_CHUNK_MAX);
             for action in wheel_actions(dx, dy) {
                 self.send(MirrorInputCommand::Mouse {
@@ -833,6 +829,37 @@ impl MirrorView {
             width: vp.width,
             height: vp.height,
             density: vp.density,
+        });
+        true
+    }
+
+    /// HyperOS can ignore the requested size/density on the initial
+    /// `RequestAppScreen(Open)` and create its default virtual display, which
+    /// leaves parts of the app in phone layout. The macOS client immediately
+    /// follows the first Streaming event with a same-orientation type-12
+    /// Resize that re-applies the saved tablet density/viewport. Do the same
+    /// once per standalone window, before its first decoded frame is shown.
+    fn sync_initial_app_viewport(&mut self) -> bool {
+        if !self.config.is_app_window || self.initial_app_viewport_synced {
+            return false;
+        }
+        if !matches!(self.phase, Phase::Streaming { .. }) {
+            return false;
+        }
+        let Some(bounds) = self.canvas.get() else {
+            return false;
+        };
+        let w = f32::from(bounds.size.width).round().max(1.0) as u32;
+        let h = f32::from(bounds.size.height).round().max(1.0) as u32;
+        let viewport =
+            app_viewport_for_logical_size(f64::from(w), f64::from(h), self.config.display_scale);
+        self.last_app_resize.set(size(w, h));
+        self.pending_app_resize_at = None;
+        self.initial_app_viewport_synced = true;
+        self.send(MirrorInputCommand::ResizeApplication {
+            width: viewport.width,
+            height: viewport.height,
+            density: viewport.density,
         });
         true
     }
@@ -1473,6 +1500,7 @@ impl Render for MirrorView {
         let paint_fit_cell = Rc::clone(&self.fit);
         let canvas_cell = Rc::clone(&self.canvas);
         let fitted_for = Rc::clone(&self.fitted_for);
+        let decoder_fit = Rc::clone(&self.decoder_fit);
         let painted = Rc::clone(&self.painted);
         let painted_seq = Rc::clone(&self.painted_seq);
         let link = self.link.clone();
@@ -1482,16 +1510,25 @@ impl Render for MirrorView {
         let resize_flag_prepaint = Rc::clone(&resize_flag);
 
         let picture = canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, window, _cx| {
                 let view_w = f32::from(bounds.size.width);
                 let view_h = f32::from(bounds.size.height);
                 fit_cell.set(fit_rect(view_w, view_h, video.width, video.height));
                 canvas_cell.set(Some(bounds));
-                let max_w = view_w.max(1.0) as u32;
-                let max_h = view_h.max(1.0) as u32;
-                if fitted_for.get().width != max_w || fitted_for.get().height != max_h {
-                    fitted_for.set(size(max_w, max_h));
-                    (link.resize)(size(max_w, max_h));
+                let logical_w = view_w.max(1.0) as u32;
+                let logical_h = view_h.max(1.0) as u32;
+                // Decode for the real device-pixel target, not logical DIPs.
+                // At 175% scaling a 403-DIP canvas is ~705 physical pixels;
+                // fitting 540px there forces visible upscaling and blur.
+                let scale = window.scale_factor();
+                let physical_w = (view_w * scale).round().max(1.0) as u32;
+                let physical_h = (view_h * scale).round().max(1.0) as u32;
+                if decoder_fit.get().width != physical_w || decoder_fit.get().height != physical_h {
+                    decoder_fit.set(size(physical_w, physical_h));
+                    (link.resize)(size(physical_w, physical_h));
+                }
+                if fitted_for.get().width != logical_w || fitted_for.get().height != logical_h {
+                    fitted_for.set(size(logical_w, logical_h));
                     if is_app_window && prev_size.width > 0 {
                         resize_flag_prepaint.set(true);
                     }
@@ -2076,8 +2113,7 @@ impl Render for MirrorView {
                     if whole_x != 0 || whole_y != 0 {
                         this.wheel_target = (x, y);
                         this.wheel_queue.push(whole_x, whole_y);
-                        // Send the first small chunks now; the 4ms repaint ticker
-                        // drains the rest at a bounded rate.
+                        // Send all single-click events back-to-back right now.
                         this.flush_wheel();
                     }
                 }),
@@ -2163,6 +2199,22 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_config(
+                MirrorWindowConfig::default(),
+                gpui::size(px(420.), px(950.)),
+            )
+        }
+
+        fn new_standalone_app() -> Self {
+            let config = MirrorWindowConfig {
+                is_app_window: true,
+                display_scale: AppDisplayScale::Compact,
+                ..Default::default()
+            };
+            Self::with_config(config, gpui::size(px(960.), px(640.)))
+        }
+
+        fn with_config(config: MirrorWindowConfig, window_size: gpui::Size<gpui::Pixels>) -> Self {
             let serial = headless_serial();
             let sent: Arc<Mutex<Vec<MirrorInputCommand>>> = Arc::default();
             let mut link = MirrorLink::detached();
@@ -2189,11 +2241,11 @@ mod tests {
             }));
             let mut cx = TestAppContext::single();
             let for_view = link.clone();
-            let (view, _) = cx.add_window_view(|_window, cx| MirrorView::new(for_view, cx));
+            let (view, _) =
+                cx.add_window_view(|_window, cx| MirrorView::new_with_config(for_view, config, cx));
             let handle = cx.update(|app| app.windows().into_iter().next().expect("window"));
             let cx = VisualTestContext::from_window(handle, &cx).into_mut();
-            // Window height includes the 54px bottom dock => 896px canvas.
-            cx.simulate_resize(gpui::size(px(420.), px(950.)));
+            cx.simulate_resize(window_size);
             cx.run_until_parked();
             let mut harness = Self {
                 view,
@@ -2221,20 +2273,8 @@ mod tests {
             self.sent.lock().map(|q| q.clone()).unwrap_or_default()
         }
 
-        /// Runs the 4ms ticker until all paced wheel chunks have been sent.
+        /// All wheel chunks are emitted synchronously with the scroll event.
         fn drain_wheel(&mut self) {
-            for _ in 0..400 {
-                let empty = self
-                    .cx
-                    .read(|app| self.view.read(app).wheel_queue.is_empty());
-                if empty {
-                    break;
-                }
-                self.cx
-                    .executor()
-                    .advance_clock(Duration::from_millis(TICK_MS + 1));
-                self.cx.run_until_parked();
-            }
             assert!(
                 self.cx
                     .read(|app| self.view.read(app).wheel_queue.is_empty()),
@@ -2329,6 +2369,62 @@ mod tests {
             Some((420.0, 950.0)),
         );
         assert_eq!(restored, (420.0, 950.0));
+    }
+
+    #[test]
+    fn standalone_app_forces_tablet_viewport_after_first_stream() {
+        let mut h = Harness::new_standalone_app();
+        let canvas =
+            h.cx.read(|app| h.view.read(app).canvas_bounds())
+                .expect("app canvas laid out");
+        assert_eq!(
+            (canvas.size.width.as_f32(), canvas.size.height.as_f32()),
+            (960.0, 586.0)
+        );
+        assert!(
+            !h.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, MirrorInputCommand::ResizeApplication { .. })),
+            "no viewport is sent before the virtual display is streaming"
+        );
+
+        h.streaming();
+        let resizes: Vec<_> = h
+            .commands()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                MirrorInputCommand::ResizeApplication {
+                    width,
+                    height,
+                    density,
+                } => Some((width, height, density)),
+                _ => None,
+            })
+            .collect();
+        let expected = app_viewport_for_logical_size(960.0, 586.0, AppDisplayScale::Compact);
+        assert_eq!(
+            resizes,
+            vec![(expected.width, expected.height, expected.density)],
+            "HyperOS ignores Open density; the first stream forces the saved 180-dpi tablet viewport"
+        );
+        assert_eq!(
+            (expected.width, expected.height, expected.density),
+            (3456, 2112, 180)
+        );
+        assert!(
+            h.cx.read(|app| h.view.read(app).initial_app_viewport_synced),
+            "initial correction is marked applied"
+        );
+
+        // Neither the next repaint nor the debounce ticker duplicates it.
+        h.sent.lock().unwrap().clear();
+        h.tick();
+        assert!(
+            !h.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, MirrorInputCommand::ResizeApplication { .. })),
+            "identical viewport is not resent"
+        );
     }
 
     #[test]
@@ -2537,8 +2633,9 @@ mod tests {
         );
 
         // Scroll wheel maps to WheelForward. A standard three-line Windows
-        // detent produces 120 phone wheel clicks, paid out in small events so
-        // WebView content pages do not ignore an oversized scroll_delta.
+        // detent produces 120 phone wheel clicks, split immediately into
+        // ordinary single-click events so WebView pages do not ignore an
+        // oversized scroll_delta and the gesture has no artificial delay.
         let assert_forward_total = |commands: &[MirrorInputCommand], expected: i32| {
             let mut total = 0_i32;
             for command in commands {
@@ -2553,8 +2650,8 @@ mod tests {
                 };
                 assert_eq!((*x, *y), (540, 1200));
                 assert!(
-                    (1..=3).contains(scroll_delta),
-                    "each remote wheel event is bounded: {scroll_delta}"
+                    *scroll_delta == WHEEL_CHUNK_MAX,
+                    "each remote wheel event is one ordinary click: {scroll_delta}"
                 );
                 total += scroll_delta;
             }
@@ -2568,10 +2665,7 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert!(
-            h.commands().len() <= 2,
-            "first tick sends at most two chunks"
-        );
+        assert_eq!(h.commands().len(), 80, "all chunks are sent immediately");
         h.drain_wheel();
         assert_forward_total(&h.commands(), 80);
 
@@ -2734,7 +2828,9 @@ mod tests {
         h.cx.simulate_resize(gpui::size(px(300.), px(670.)));
         h.draw();
         h.draw();
-        assert_eq!(*sizes.lock().unwrap(), vec![gpui::size(300, 616)]);
+        // The headless window is at 2x scale: the decoder receives the real
+        // 600×1232 device-pixel canvas, not the 300×616 logical box.
+        assert_eq!(*sizes.lock().unwrap(), vec![gpui::size(600, 1232)]);
     }
 
     #[test]
