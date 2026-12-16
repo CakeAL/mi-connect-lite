@@ -2241,12 +2241,11 @@ pub fn info_bar(
     severity: Severity,
     title: Option<&str>,
     message: &str,
+    action: Option<(&str, ClickHandler)>,
     p: &Palette,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let (bg, circle) = severity.colours(p);
-    // The standard icon: the severity colour as a circle, the glyph in the
-    // inverse text colour on top of it.
     let (glyph, filled) = severity.glyph();
     let badge = div()
         .w(px(16.))
@@ -2258,6 +2257,16 @@ pub fn info_bar(
         .items_center()
         .justify_center()
         .child(icon(glyph, 12.0, p.on_accent, filled));
+    let action_el = action.map(|(label, handler)| {
+        div().pt(px(2.)).child(hyperlink_button(
+            SharedString::from("info-bar-action"),
+            None,
+            label,
+            true,
+            p,
+            handler,
+        ))
+    });
     div()
         .debug_selector(|| "info-bar".into())
         .w_full()
@@ -2291,7 +2300,8 @@ pub fn info_bar(
                     text(BODY)
                         .text_color(argb(p.text))
                         .child(message.to_owned()),
-                ),
+                )
+                .children(action_el),
         )
         .child(icon_button(
             SharedString::from("info-bar-close"),

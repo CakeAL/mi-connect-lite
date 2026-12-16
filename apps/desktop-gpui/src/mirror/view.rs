@@ -52,6 +52,8 @@ pub struct MirrorWindowConfig {
     pub display_scale: AppDisplayScale,
     /// Whether Windows Hello biometric unlock is enabled in Settings.
     pub windows_hello_enabled: bool,
+    /// Whether the Windows OEM HEVC Video Extension (or another HEVC MFT) is installed.
+    pub hevc_available: bool,
     /// Optional peer mirror options for querying recent apps from the toolbar.
     pub query_options: Option<MirrorOptions>,
     /// Optional callback invoked when the user changes display scale or default volume.
@@ -70,6 +72,7 @@ impl Default for MirrorWindowConfig {
             is_app_window: false,
             display_scale: AppDisplayScale::default(),
             windows_hello_enabled: true,
+            hevc_available: true,
             query_options: None,
             on_scale_changed: None,
             on_show_main: None,
@@ -243,6 +246,8 @@ pub struct MirrorView {
     package_input: Entity<TextInput>,
     /// Marked IME range (minimal stub so Windows IME commits reach `replace_text_in_range`).
     ime_marked: Option<String>,
+    /// Whether the missing-HEVC warning bar has been dismissed for this window.
+    hevc_warning_dismissed: bool,
 }
 
 impl Focusable for MirrorView {
@@ -350,6 +355,7 @@ impl MirrorView {
             recent_loading: false,
             package_input,
             ime_marked: None,
+            hevc_warning_dismissed: false,
         }
     }
 
@@ -707,6 +713,7 @@ impl MirrorView {
             is_app_window: true,
             display_scale: scale,
             windows_hello_enabled: self.config.windows_hello_enabled,
+            hevc_available: self.config.hevc_available,
             query_options: None,
             on_scale_changed: self.config.on_scale_changed.clone(),
             on_show_main: self.config.on_show_main.clone(),
@@ -1254,6 +1261,18 @@ impl Render for MirrorView {
                         .child(detail),
                 );
             }
+            if let Phase::Stopped(reason) = &phase
+                && super::decoder::is_hevc_missing_error(reason)
+            {
+                column = column.child(div().pt(px(8.)).child(tool_btn(
+                    "mirror-overlay-install-hevc",
+                    "前往 Microsoft Store 安装 HEVC 扩展（OEM）",
+                    true,
+                    cx.listener(|_, _, _, _| {
+                        super::decoder::open_hevc_extension_store();
+                    }),
+                )));
+            }
             Some(
                 div()
                     .absolute()
@@ -1267,6 +1286,57 @@ impl Render for MirrorView {
         } else {
             None
         };
+
+        let hevc_bar: Option<gpui::AnyElement> =
+            (!self.config.hevc_available && !self.hevc_warning_dismissed).then(|| {
+                div()
+                    .debug_selector(|| "mirror-hevc-warning".into())
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(rgba(0x362814FF))
+                    .border_b_1()
+                    .border_color(rgba(0x664B20FF))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_color(rgba(0xFFE2A8FF))
+                            .child(
+                                "未检测到 Windows HEVC 视频扩展，手机输出 HEVC 画面时将无法解码",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .child(tool_btn(
+                                "mirror-install-hevc",
+                                "前往商店安装",
+                                true,
+                                cx.listener(|_, _, _, _| {
+                                    super::decoder::open_hevc_extension_store();
+                                }),
+                            ))
+                            .child(tool_btn(
+                                "mirror-dismiss-hevc",
+                                "忽略",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.hevc_warning_dismissed = true;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            });
 
         // Trust / Windows Hello unlock bar shown when the phone reports keyguard locked.
         let trust_bar: Option<gpui::AnyElement> = self.trust.locked.then(|| {
@@ -1733,6 +1803,7 @@ impl Render for MirrorView {
                     .gap(px(6.))
                     .children(toolbar_items),
             )
+            .children(hevc_bar)
             .children(trust_bar)
             .children(notice_bar)
             .children(drag_out_bar)

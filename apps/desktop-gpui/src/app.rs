@@ -164,6 +164,8 @@ struct Banner {
     severity: ui::Severity,
     title: Option<String>,
     message: String,
+    /// Optional inline action button `(label, target_uri_or_url)`.
+    action: Option<(String, String)>,
     /// When set, the bar clears itself once this instant has passed.
     expires: Option<Instant>,
 }
@@ -175,6 +177,7 @@ impl Banner {
             severity: ui::Severity::Success,
             title: Some(title.to_owned()),
             message: message.into(),
+            action: None,
             expires: Some(Instant::now() + Duration::from_secs(8)),
         }
     }
@@ -185,6 +188,23 @@ impl Banner {
             severity: ui::Severity::Error,
             title: None,
             message: message.into(),
+            action: None,
+            expires: None,
+        }
+    }
+
+    /// A warning bar with an external URI action (e.g. Microsoft Store HEVC extension).
+    fn warning_with_action(
+        title: &str,
+        message: impl Into<String>,
+        action_label: &str,
+        action_target: &str,
+    ) -> Self {
+        Self {
+            severity: ui::Severity::Warning,
+            title: Some(title.to_owned()),
+            message: message.into(),
+            action: Some((action_label.to_owned(), action_target.to_owned())),
             expires: None,
         }
     }
@@ -1164,6 +1184,25 @@ impl RootView {
         AppDisplayScale::parse(&self.settings.app_display_scale).unwrap_or_default()
     }
 
+    /// Checks whether the Windows OEM HEVC Video Extension is installed; if absent,
+    /// surfaces a warning banner with a one-click Microsoft Store link and returns `false`.
+    fn check_hevc_and_warn(&mut self, cx: &mut Context<Self>) -> bool {
+        let available = crate::mirror::decoder::is_hevc_decoder_available();
+        if !available {
+            self.banner = Some(Banner::warning_with_action(
+                "未安装 HEVC 视频扩展",
+                "未检测到 Windows HEVC 解码器（OEM 扩展），若手机发送 HEVC 画面将无法解码。",
+                "前往 Microsoft Store 安装",
+                crate::mirror::decoder::HEVC_EXTENSION_STORE_URL,
+            ));
+            self.push_log(LogEntry::warn(
+                "未检测到 Windows HEVC 视频扩展，请前往 Microsoft Store 安装 OEM HEVC 扩展",
+            ));
+            cx.notify();
+        }
+        available
+    }
+
     /// Opens the mirror window for a phone, or raises it when already open.
     ///
     /// The window owns the session: closing it tears the control channel down.
@@ -1179,6 +1218,7 @@ impl RootView {
             self.push_log(LogEntry::warn(format!("无法投屏到 {}：地址无效", peer.ip)));
             return;
         };
+        let hevc_available = self.check_hevc_and_warn(cx);
         self.pause_mesh_for_media();
         let query_opts = options.clone();
         let session = crate::mirror::MirrorSession::start(
@@ -1195,6 +1235,7 @@ impl RootView {
             is_app_window: false,
             display_scale: self.current_app_display_scale(),
             windows_hello_enabled: self.settings.windows_hello_unlock,
+            hevc_available,
             query_options: Some(query_opts),
             on_scale_changed: Some(Arc::new(|scale: AppDisplayScale| {
                 let mut s = Settings::load();
@@ -1274,6 +1315,7 @@ impl RootView {
             )));
             return;
         };
+        let hevc_available = self.check_hevc_and_warn(cx);
         self.pause_mesh_for_media();
         let scale = self.current_app_display_scale();
         let viewport = mc_core::mirror::initial_app_viewport(scale);
@@ -1298,6 +1340,7 @@ impl RootView {
                     is_app_window: true,
                     display_scale: scale,
                     windows_hello_enabled: self.settings.windows_hello_unlock,
+                    hevc_available,
                     query_options: None,
                     on_scale_changed: Some(Arc::new(|next_scale: AppDisplayScale| {
                         let mut s = Settings::load();
@@ -1414,6 +1457,7 @@ impl RootView {
             cx.notify();
             return;
         };
+        let hevc_available = self.check_hevc_and_warn(cx);
         self.pause_mesh_for_media();
         let title = format!("手机相机 · {}", peer.name);
         let session = crate::camera::CameraSession::start(
@@ -1441,8 +1485,15 @@ impl RootView {
                 }),
                 ..Default::default()
             },
-            |_window, cx| {
-                cx.new(|cx| crate::camera::view::CameraView::with_session(view_title, session, cx))
+            move |_window, cx| {
+                cx.new(|cx| {
+                    crate::camera::view::CameraView::with_session(
+                        view_title,
+                        session,
+                        hevc_available,
+                        cx,
+                    )
+                })
             },
         );
         cx.spawn(async move |this, cx| match opened.await {
@@ -1805,6 +1856,7 @@ impl RootView {
                             severity: ui::Severity::Warning,
                             title: Some("等待手机授权".to_owned()),
                             message: message.clone(),
+                            action: None,
                             expires: None,
                         });
                     }
@@ -4177,6 +4229,17 @@ impl Render for RootView {
         };
 
         let banner = self.banner.as_ref().map(|banner| {
+            let action = banner.action.as_ref().map(|(label, target)| {
+                let target = target.clone();
+                let handler = Box::new(cx.listener(move |_, _, _, _| {
+                    if target == crate::mirror::decoder::HEVC_EXTENSION_STORE_URL {
+                        crate::mirror::decoder::open_hevc_extension_store();
+                    } else {
+                        Self::open_external(&target);
+                    }
+                })) as ui::ClickHandler;
+                (label.as_str(), handler)
+            });
             div()
                 .px(px(ui::PAGE_PAD))
                 .pt(px(4.))
@@ -4185,6 +4248,7 @@ impl Render for RootView {
                     banner.severity,
                     banner.title.as_deref(),
                     &banner.message,
+                    action,
                     p,
                     dismiss_banner,
                 ))

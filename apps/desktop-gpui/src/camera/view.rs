@@ -76,6 +76,8 @@ pub struct CameraView {
     fitted_for: Rc<Cell<Size<u32>>>,
     painted: Rc<Cell<Option<Arc<gpui::RenderImage>>>>,
     painted_seq: Rc<Cell<u64>>,
+    hevc_available: bool,
+    hevc_warning_dismissed: bool,
 }
 
 impl CameraView {
@@ -112,13 +114,21 @@ impl CameraView {
             fitted_for: Rc::new(Cell::new(size(0, 0))),
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
+            hevc_available: true,
+            hevc_warning_dismissed: false,
         }
     }
 
     /// Creates a camera view that owns `session` until the window closes.
-    pub fn with_session(title: String, session: CameraSession, cx: &mut Context<Self>) -> Self {
+    pub fn with_session(
+        title: String,
+        session: CameraSession,
+        hevc_available: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self::new(title, session.link(), cx);
         view.owner = Some(session);
+        view.hevc_available = hevc_available;
         view
     }
 
@@ -363,55 +373,67 @@ impl Render for CameraView {
             },
         );
 
-        let overlay: Option<gpui::AnyElement> =
-            if !(matches!(self.phase, CameraPhase::Streaming { .. }) && has_frame) {
-                let (title, detail) = match &self.phase {
-                    CameraPhase::Connecting => (
-                        "正在连接手机相机…".to_owned(),
-                        Some("请在手机上允许跨设备相机调用（同账号设备）".to_owned()),
-                    ),
-                    CameraPhase::Streaming {
-                        width,
-                        height,
-                        facing,
-                        ..
-                    } => (
-                        "等待相机画面…".to_owned(),
-                        Some(format!("{facing} · {width} × {height}")),
-                    ),
-                    CameraPhase::Stopped(reason) => {
-                        ("手机相机已停止".to_owned(), Some(reason.clone()))
-                    }
-                };
-                Some(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(0xFFFFFFFF))
-                                .child(title),
-                        )
-                        .children(detail.map(|d| {
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgba(0xC8C8C8FF))
-                                .text_center()
-                                .max_w(px(400.))
-                                .child(d)
-                        }))
-                        .into_any_element(),
-                )
-            } else {
-                None
+        let overlay: Option<gpui::AnyElement> = if !(matches!(
+            self.phase,
+            CameraPhase::Streaming { .. }
+        ) && has_frame)
+        {
+            let (title, detail) = match &self.phase {
+                CameraPhase::Connecting => (
+                    "正在连接手机相机…".to_owned(),
+                    Some("请在手机上允许跨设备相机调用（同账号设备）".to_owned()),
+                ),
+                CameraPhase::Streaming {
+                    width,
+                    height,
+                    facing,
+                    ..
+                } => (
+                    "等待相机画面…".to_owned(),
+                    Some(format!("{facing} · {width} × {height}")),
+                ),
+                CameraPhase::Stopped(reason) => ("手机相机已停止".to_owned(), Some(reason.clone())),
             };
+            let is_hevc_err = matches!(&self.phase, CameraPhase::Stopped(r) if crate::mirror::decoder::is_hevc_missing_error(r));
+            Some(
+                div()
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(0xFFFFFFFF))
+                            .child(title),
+                    )
+                    .children(detail.map(|d| {
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgba(0xC8C8C8FF))
+                            .text_center()
+                            .max_w(px(400.))
+                            .child(d)
+                    }))
+                    .children(is_hevc_err.then(|| {
+                        div().pt(px(8.)).child(bar_button(
+                            "cam-overlay-install-hevc",
+                            "前往 Microsoft Store 安装 HEVC 扩展（OEM）",
+                            true,
+                            cx.listener(|_, _, _, _| {
+                                crate::mirror::decoder::open_hevc_extension_store();
+                            }),
+                        ))
+                    }))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let mode_label = match self.presentation.mode {
             CameraOrientationMode::Auto => "比例：自动",
@@ -491,12 +513,63 @@ impl Render for CameraView {
             ));
         }
 
+        let hevc_bar: Option<gpui::AnyElement> =
+            (!self.hevc_available && !self.hevc_warning_dismissed).then(|| {
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(rgba(0x362814FF))
+                    .border_b_1()
+                    .border_color(rgba(0x664B20FF))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_color(rgba(0xFFE2A8FF))
+                            .child(
+                                "手机相机输出 HEVC 视频流，请先安装 Windows HEVC 视频扩展（OEM）",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .child(bar_button(
+                                "cam-install-hevc",
+                                "前往商店安装",
+                                true,
+                                cx.listener(|_, _, _, _| {
+                                    crate::mirror::decoder::open_hevc_extension_store();
+                                }),
+                            ))
+                            .child(bar_button(
+                                "cam-dismiss-hevc",
+                                "忽略",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.hevc_warning_dismissed = true;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            });
+
         div()
             .id("camera-root")
             .size_full()
             .flex()
             .flex_col()
             .bg(rgba(0x101010FF))
+            .children(hevc_bar)
             .child(
                 div()
                     .relative()
