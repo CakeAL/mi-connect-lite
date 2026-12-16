@@ -1541,14 +1541,40 @@ pub use pixels::convert_picture_with_color;
 /// conversion.
 struct GpuDecode {
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    manager: IMFDXGIDeviceManager,
+    /// Held in `Option` so [`Drop`] can release it before asking DXGI to trim.
+    context: Option<ID3D11DeviceContext>,
+    manager: Option<IMFDXGIDeviceManager>,
     staging: Option<StagingSurface>,
     /// Direct3D11 video interfaces for NV12 → BGRA scaling/conversion on the GPU.
     video_device: Option<ID3D11VideoDevice>,
     video_context: Option<ID3D11VideoContext>,
     /// Swapchain-backed overlay presentation (zero-copy path).
     overlay: Option<OverlayPresenter>,
+}
+
+impl Drop for GpuDecode {
+    fn drop(&mut self) {
+        // The NVIDIA driver keeps freed D3D11 video textures and VideoProcessor
+        // surfaces in a process-wide cache: without this trim, every mirror
+        // session leaves several MiB committed (and the cache grows per
+        // session) even after the last COM reference is gone. Release every
+        // child first, then ask DXGI to drop that cache while the device is
+        // still alive; the final device release happens right after this.
+        self.overlay = None;
+        self.staging = None;
+        self.video_context = None;
+        self.video_device = None;
+        self.manager = None;
+        self.context = None;
+        unsafe {
+            if let Ok(dxgi) = self
+                .device
+                .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>()
+            {
+                dxgi.Trim();
+            }
+        }
+    }
 }
 
 /// A CPU-readable copy of the decoder's GPU NV12 output.
@@ -1594,8 +1620,8 @@ impl GpuDecode {
             let video_context = context.cast::<ID3D11VideoContext>().ok();
             Ok(Self {
                 device,
-                context,
-                manager,
+                context: Some(context),
+                manager: Some(manager),
                 staging: None,
                 video_device,
                 video_context,
@@ -1701,11 +1727,10 @@ impl GpuDecode {
             texture.GetDesc(&mut desc);
             self.ensure_staging(width, height, desc.Format)?;
             let staging = &self.staging.as_ref().expect("staging just created").texture;
-            self.context
-                .CopySubresourceRegion(staging, 0, 0, 0, 0, texture, subresource, None);
+            let context = self.context.as_ref().expect("device context alive");
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, subresource, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let row_pitch = mapped.RowPitch as usize;
             let source = mapped.pData as *const u8;
             let w = width as usize;
@@ -1731,7 +1756,7 @@ impl GpuDecode {
                     );
                 }
             }
-            self.context.Unmap(staging, 0);
+            context.Unmap(staging, 0);
             Ok(Nv12Frame {
                 width,
                 height,
@@ -2225,7 +2250,7 @@ impl MfVideoDecoder {
                 if d3d11_aware {
                     transform.ProcessMessage(
                         MFT_MESSAGE_SET_D3D_MANAGER,
-                        gpu.manager.as_raw() as usize,
+                        gpu.manager.as_ref().expect("device manager alive").as_raw() as usize,
                     )?;
                     gpu_attached = true;
                 }

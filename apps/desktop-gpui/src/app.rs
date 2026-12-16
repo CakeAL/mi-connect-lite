@@ -4,7 +4,7 @@
 //! in-process service handle and the login flow wiring.
 
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -401,6 +401,33 @@ static SERVICE_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Opening a dialog deactivates the panel window; the focus-loss auto-hide
 /// must not dismiss the panel underneath its own modal dialog.
 static NATIVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Mirror/camera activity seen by the latest poll, including pending launches.
+/// The delayed idle trim backs out when this becomes non-zero again.
+static MEDIA_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Drops the idle working set once the last media window has closed.
+///
+/// The decoder frees the driver-owned buffers through `IDXGIDevice3::Trim`;
+/// this additionally lets Windows page out the UI/runtime pages that were
+/// touched while streaming. The short delay leaves room for the asynchronous
+/// decoder teardown, and the trim is skipped if a new session opened meanwhile.
+fn schedule_idle_working_set_trim() {
+    let _ = std::thread::Builder::new()
+        .name("mcl-idle-trim".to_owned())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_millis(600));
+            if MEDIA_ACTIVE.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    usize::MAX,
+                    usize::MAX,
+                );
+            }
+        });
+}
 
 /// Keeps the receiver from binding a port: the screenshot mode runs next to
 /// the resident instance and must not touch the network or the user's files.
@@ -1275,6 +1302,7 @@ impl RootView {
         // waits for the phone to unlock; keep the clipboard mesh paused too.
         let any_media =
             any_open || !self.pending_app_windows.is_empty() || self.app_windows_opening > 0;
+        MEDIA_ACTIVE.store(usize::from(any_media), Ordering::Release);
         if self.had_media_window && !any_media {
             self.had_media_window = false;
             self.clipboard_retry
@@ -1282,6 +1310,7 @@ impl RootView {
             self.push_log(LogEntry::info(
                 "投屏/相机窗口已关闭，即将恢复同账号同步连接与通知订阅",
             ));
+            schedule_idle_working_set_trim();
             return true;
         }
         self.had_media_window = any_media;
