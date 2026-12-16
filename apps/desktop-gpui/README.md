@@ -110,7 +110,7 @@ C:\mcl-target\release\MiConnectLite.exe --screenshot pic
 - **视频解码**：H.264 使用 Windows 系统自带 `CLSID_CMSH264DecoderMFT`；HEVC 通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「来自设备制造商的 HEVC 视频扩展」或显卡 MFT），启动投屏/独立应用/应用接力/手机相机时自动检测是否已安装，未安装时在主面板与投屏/相机窗口提醒并提供一键跳转 `ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq` 安装。NV12 → 纯 Rust BT.709 转 BGRA 与整数框滤波下采样融合为单遍（不分配全分辨率 BGRA 中间帧），旋转/裁切/镜像与缩放全部在解码线程完成；`[profile.dev] opt-level = 2` 让普通 `cargo build` 的调试构建也保持同样的实时性能。
 - **音频播放**：`mirror/audio.rs` 通过 Media Foundation 解码 AAC-LC（或直通 S16LE PCM）并经 Win32 `waveOut` 播放；默认静音，仅调节本机音量。
 - **渲染**：`canvas` + `window.paint_image`，每帧新纹理、旧帧 `drop_image` 回收；4ms 定时器发现新帧才 `notify`。
-- **交互与输入**：左键触控/拖动、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。
+- **交互与输入**：左键触控/拖动、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。滚轮默认每格滚动 30 行，可在「设置 → 投屏与安全 → 妙享桌面滚轮速度」选择 30 / 45 / 60 / 90 / 120 / 180，修改立即作用于已打开的投屏窗口并持久化。
 - **独立应用、接力、拖拽与解锁**：支持拉取手机最近应用（`query_recent`）、手输包名、四档 16px 对齐显示密度（`Ctrl+- / Ctrl+= / Ctrl+0`）、应用接力、文件/文件夹拖入投屏与手机拖出文件定位，以及 Windows Hello + CNG RSA-2048 跨端解锁。
 - **手机相机与本地流**：`CameraView` 支持镜头切换、镜像翻转、自动/9:16 竖屏裁切/16:9 横屏、旋转 90°/重置、置顶，以及开启本地 `127.0.0.1` HTTP MPEG-TS 流供 OBS 媒体源拉流。
 - **无头测试**：覆盖 Media Foundation H.264 端到端编解码、BGRA 旋转/裁切/镜像、HEVC 商店链接与缺失错误检测、AAC ADTS 封装与音量缩放、BLE `FC66` 解析、CNG RSA-2048 270B 公钥与 256B 签名、轮转日志、`TextInput` 编辑、投屏与相机视图交互（共 61 项通过，1 项联网测试默认 ignore）。

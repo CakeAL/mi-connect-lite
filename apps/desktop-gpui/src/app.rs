@@ -3,7 +3,7 @@
 //! UI pieces come from `crate::ui`; this module holds the state, the
 //! in-process service handle and the login flow wiring.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use mc_core::mirror::AppDisplayScale;
 use crate::input::{TextInput, TextInputEvent};
 use crate::login::{self, LoginEvent, QrMatrix};
 use crate::service::{Service, ServiceEvent};
-use crate::settings::Settings;
+use crate::settings::{DEFAULT_MIRROR_WHEEL_LINES, MIRROR_WHEEL_LINE_PRESETS, Settings};
 use crate::ui::{self, argb, opaque};
 
 /// GitHub repository shown in the About card.
@@ -47,6 +47,15 @@ const OPEN_SLIDE: f32 = 12.0;
 /// Dismissal is quicker and travels less.
 const CLOSE_ANIMATION: Duration = Duration::from_millis(130);
 const CLOSE_SLIDE: f32 = 8.0;
+/// Debug selectors for the wheel-speed preset buttons, in `MIRROR_WHEEL_LINE_PRESETS` order.
+const MIRROR_WHEEL_SPEED_IDS: [&str; 6] = [
+    "mirror-wheel-30",
+    "mirror-wheel-45",
+    "mirror-wheel-60",
+    "mirror-wheel-90",
+    "mirror-wheel-120",
+    "mirror-wheel-180",
+];
 
 /// Which tab of the main window is showing.
 ///
@@ -460,6 +469,8 @@ pub struct RootView {
     demo: bool,
     /// Open mirror windows by peer DID, so a second 投屏 raises the window.
     mirror_windows: Vec<(String, gpui::WindowHandle<crate::mirror::view::MirrorView>)>,
+    /// Wheel scroll amount shared with all open mirror windows.
+    mirror_wheel_lines: Arc<AtomicU32>,
     /// Open phone camera windows by peer DID.
     camera_windows: Vec<(String, gpui::WindowHandle<crate::camera::view::CameraView>)>,
     /// Whether any mirror or camera window was open on the previous poll tick.
@@ -602,6 +613,7 @@ impl RootView {
         })
         .detach();
 
+        let mirror_wheel_lines = Arc::new(AtomicU32::new(settings.effective_mirror_wheel_lines()));
         let view = Self {
             appearance,
             close_hovered: false,
@@ -641,6 +653,7 @@ impl RootView {
             log_epoch: 0,
             demo: false,
             mirror_windows: Vec::new(),
+            mirror_wheel_lines,
             camera_windows: Vec::new(),
             had_media_window: false,
             clipboard_retry: ClipboardRetryState::default(),
@@ -1184,6 +1197,18 @@ impl RootView {
         AppDisplayScale::parse(&self.settings.app_display_scale).unwrap_or_default()
     }
 
+    /// Applies and persists a Settings wheel-speed choice, updating open
+    /// mirror windows through their shared atomic.
+    fn set_mirror_wheel_lines(&mut self, lines: u32) {
+        let lines = lines.clamp(
+            DEFAULT_MIRROR_WHEEL_LINES,
+            crate::settings::MAX_MIRROR_WHEEL_LINES,
+        );
+        self.settings.mirror_wheel_lines = lines;
+        self.mirror_wheel_lines.store(lines, Ordering::Relaxed);
+        self.settings.save();
+    }
+
     /// Checks whether the Windows OEM HEVC Video Extension is installed; if absent,
     /// surfaces a warning banner with a one-click Microsoft Store link and returns `false`.
     fn check_hevc_and_warn(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1231,6 +1256,7 @@ impl RootView {
             title: title.clone(),
             peer_name: peer.name.clone(),
             initial_volume: self.settings.mirror_default_volume,
+            wheel_scroll_lines: Arc::clone(&self.mirror_wheel_lines),
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: false,
             display_scale: self.current_app_display_scale(),
@@ -1336,6 +1362,7 @@ impl RootView {
                     title: title.clone(),
                     peer_name: peer.name.clone(),
                     initial_volume: volume,
+                    wheel_scroll_lines: Arc::clone(&self.mirror_wheel_lines),
                     inbox_dir: self.settings.inbox_dir(),
                     is_app_window: true,
                     display_scale: scale,
@@ -3207,6 +3234,28 @@ impl RootView {
                 .into_any_element()
         };
         let notif_on = self.settings.notification_sync;
+        let wheel_lines = self.mirror_wheel_lines.load(Ordering::Relaxed);
+        let mut wheel_buttons = Vec::new();
+        for (id, lines) in MIRROR_WHEEL_SPEED_IDS
+            .into_iter()
+            .zip(MIRROR_WHEEL_LINE_PRESETS)
+        {
+            let variant = if lines == wheel_lines {
+                ui::ButtonVariant::Accent
+            } else {
+                ui::ButtonVariant::Standard
+            };
+            wheel_buttons.push(ui::button(
+                id,
+                &lines.to_string(),
+                variant,
+                p,
+                cx.listener(move |this, _, _window, cx| {
+                    this.set_mirror_wheel_lines(lines);
+                    cx.notify();
+                }),
+            ));
+        }
 
         self.scroll_page(
             "settings-scroll",
@@ -3479,6 +3528,30 @@ impl RootView {
                                     cx.notify();
                                 }),
                             ))
+                            .into_any_element(),
+                        divider(),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(heading("妙享桌面滚轮速度"))
+                                    .child(caption(
+                                        "每个鼠标滚轮刻度在手机画面中滚动的行数，数值越大越快（默认 30）",
+                                        p.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .children(wheel_buttons),
+                            )
                             .into_any_element(),
                         divider(),
                         div()
@@ -5640,6 +5713,49 @@ mod headless {
             panel.read(|view| view.notification_sync.state == "disabled"),
             "the sync state follows the switch"
         );
+    }
+
+    #[test]
+    fn mirror_wheel_speed_can_be_chosen_in_settings() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.open_tab(Tab::Settings);
+        panel.scroll(page_selector(Tab::Settings), -100.0);
+
+        // The default is 30 lines per detent, matching the Settings label.
+        assert_eq!(
+            panel.read(|view| view.mirror_wheel_lines.load(Ordering::Relaxed)),
+            DEFAULT_MIRROR_WHEEL_LINES
+        );
+        assert_eq!(
+            panel.read(|view| view.settings.mirror_wheel_lines),
+            DEFAULT_MIRROR_WHEEL_LINES
+        );
+
+        // Every preset is laid out inside the scrolled viewport and can be hit.
+        let page = panel.bounds(page_selector(Tab::Settings));
+        for id in MIRROR_WHEEL_SPEED_IDS {
+            let bounds = panel.bounds(id);
+            assert!(
+                top(bounds) >= top(page) && bottom(bounds) <= bottom(page),
+                "wheel preset {id} is outside the page: {bounds:?} vs {page:?}"
+            );
+        }
+
+        // Choosing 90 updates the shared amount open mirror windows read from
+        // and persists it for the next launch.
+        panel.click("mirror-wheel-90");
+        assert_eq!(panel.read(|view| view.settings.mirror_wheel_lines), 90);
+        assert_eq!(
+            panel.read(|view| view.mirror_wheel_lines.load(Ordering::Relaxed)),
+            90
+        );
+        assert_eq!(Settings::load().mirror_wheel_lines, 90);
+
+        // Restore the default so the isolated settings file does not leak
+        // into another test that happens to load it.
+        panel.click("mirror-wheel-30");
+        assert_eq!(Settings::load().mirror_wheel_lines, 30);
+        assert_fixed_frame(&mut panel);
     }
 
     #[test]

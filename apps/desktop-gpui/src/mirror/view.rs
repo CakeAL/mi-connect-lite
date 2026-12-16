@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -51,6 +51,9 @@ pub struct MirrorWindowConfig {
     pub peer_name: String,
     /// Initial local audio volume (`0.0` muted .. `1.0`).
     pub initial_volume: f32,
+    /// Shared wheel scroll amount for mirror windows (phone wheel units per
+    /// standard three-line Windows detent), updated live from Settings.
+    pub wheel_scroll_lines: Arc<AtomicU32>,
     /// Inbox directory where files dragged out from the phone are saved.
     pub inbox_dir: PathBuf,
     /// Whether this window is a standalone application / relay subscreen.
@@ -75,6 +78,9 @@ impl Default for MirrorWindowConfig {
             title: "投屏".to_owned(),
             peer_name: "小米手机".to_owned(),
             initial_volume: 0.0,
+            wheel_scroll_lines: Arc::new(AtomicU32::new(
+                crate::settings::DEFAULT_MIRROR_WHEEL_LINES,
+            )),
             inbox_dir: crate::settings::Settings::default_inbox_dir(),
             is_app_window: false,
             display_scale: AppDisplayScale::default(),
@@ -723,6 +729,7 @@ impl MirrorView {
             title: title.clone(),
             peer_name: self.config.peer_name.clone(),
             initial_volume: volume,
+            wheel_scroll_lines: Arc::clone(&self.config.wheel_scroll_lines),
             inbox_dir: self.config.inbox_dir.clone(),
             is_app_window: true,
             display_scale: scale,
@@ -1751,8 +1758,11 @@ impl Render for MirrorView {
                     let Some((x, y)) = this.phone_point(event.position) else {
                         return;
                     };
+                    let wheel_lines = this.config.wheel_scroll_lines.load(Ordering::Relaxed);
                     let (dx, dy) = match event.delta {
-                        ScrollDelta::Lines(delta) => wheel_clicks_from_lines(delta.x, delta.y),
+                        ScrollDelta::Lines(delta) => {
+                            wheel_clicks_from_lines(delta.x, delta.y, wheel_lines)
+                        }
                         ScrollDelta::Pixels(delta) => {
                             (f32::from(delta.x) / 40.0, f32::from(delta.y) / 40.0)
                         }
@@ -2032,8 +2042,8 @@ mod tests {
             }
         );
 
-        // Scroll wheel maps to MouseAction::WheelForward, amplified by the
-        // line-to-click gain so remote scrolling keeps up with desktop lists.
+        // Scroll wheel maps to MouseAction::WheelForward. A standard three-line
+        // Windows detent produces the configured 30 phone wheel clicks.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2048,11 +2058,11 @@ mod tests {
                 action: MouseAction::WheelForward,
                 x: 540,
                 y: 1200,
-                scroll_delta: 6
+                scroll_delta: 20
             }]
         );
 
-        // A default three-line Windows detent scrolls nine clicks, not three.
+        // Three lines are one standard Windows detent: the default is 30.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2067,7 +2077,32 @@ mod tests {
                 action: MouseAction::WheelForward,
                 x: 540,
                 y: 1200,
-                scroll_delta: 9
+                scroll_delta: 30
+            }]
+        );
+
+        // A new Settings choice applies immediately to an already-open window.
+        let view = h.view.clone();
+        h.cx.update(|_, app| {
+            view.update(app, |view, _| {
+                view.config.wheel_scroll_lines.store(60, Ordering::Relaxed);
+            });
+        });
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(
+            h.commands(),
+            vec![MirrorInputCommand::Mouse {
+                action: MouseAction::WheelForward,
+                x: 540,
+                y: 1200,
+                scroll_delta: 60
             }]
         );
     }

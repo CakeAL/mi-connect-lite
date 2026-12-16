@@ -49,6 +49,11 @@ pub struct Settings {
     /// Default local audio playback volume for mirror windows (`0.0` muted .. `1.0`).
     #[serde(default)]
     pub mirror_default_volume: f32,
+    /// Phone wheel-scroll units produced by one standard Windows wheel detent
+    /// in mirror windows. Larger values scroll faster; shown as「行/格」in
+    /// Settings. Kept clamped through [`Self::effective_mirror_wheel_lines`].
+    #[serde(default = "default_mirror_wheel_lines")]
+    pub mirror_wheel_lines: u32,
     /// Whether Windows Hello biometric unlock is advertised to the phone.
     #[serde(default = "default_true")]
     pub windows_hello_unlock: bool,
@@ -60,6 +65,17 @@ pub struct Settings {
 const fn default_true() -> bool {
     true
 }
+
+const fn default_mirror_wheel_lines() -> u32 {
+    DEFAULT_MIRROR_WHEEL_LINES
+}
+
+/// Default (and minimum) scroll amount per mouse-wheel detent in mirror windows.
+pub const DEFAULT_MIRROR_WHEEL_LINES: u32 = 30;
+/// Largest scroll amount offered by the Settings presets.
+pub const MAX_MIRROR_WHEEL_LINES: u32 = 180;
+/// Preset scroll amounts offered in Settings, from slowest to fastest.
+pub const MIRROR_WHEEL_LINE_PRESETS: [u32; 6] = [30, 45, 60, 90, 120, 180];
 
 fn default_app_display_scale() -> String {
     mc_core::mirror::AppDisplayScale::default()
@@ -82,6 +98,7 @@ impl Default for Settings {
             use_account: true,
             app_display_scale: default_app_display_scale(),
             mirror_default_volume: 0.0,
+            mirror_wheel_lines: DEFAULT_MIRROR_WHEEL_LINES,
             windows_hello_unlock: true,
             last_update_check_unix: None,
         }
@@ -132,6 +149,13 @@ impl Settings {
             .as_ref()
             .map_or_else(Self::default_inbox_dir, PathBuf::from)
     }
+
+    /// Mirror wheel scroll amount clamped to the range Settings offers.
+    #[must_use]
+    pub fn effective_mirror_wheel_lines(&self) -> u32 {
+        self.mirror_wheel_lines
+            .clamp(DEFAULT_MIRROR_WHEEL_LINES, MAX_MIRROR_WHEEL_LINES)
+    }
 }
 
 /// Port the receiver binds unless the user overrides it.
@@ -141,4 +165,27 @@ impl Settings {
 #[must_use]
 pub const fn default_listen_port() -> u16 {
     60562
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_wheel_defaults_to_thirty_and_clamps_hand_edited_values() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.mirror_wheel_lines, 30);
+        assert_eq!(settings.effective_mirror_wheel_lines(), 30);
+
+        settings.mirror_wheel_lines = 0;
+        assert_eq!(settings.effective_mirror_wheel_lines(), 30);
+        settings.mirror_wheel_lines = 999;
+        assert_eq!(settings.effective_mirror_wheel_lines(), 180);
+    }
+
+    #[test]
+    fn old_settings_without_the_wheel_field_still_get_the_new_default() {
+        let settings: Settings = serde_json::from_str("{}").expect("defaults fill every field");
+        assert_eq!(settings.mirror_wheel_lines, DEFAULT_MIRROR_WHEEL_LINES);
+    }
 }

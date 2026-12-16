@@ -176,24 +176,26 @@ pub struct WheelAction {
     pub delta: i32,
 }
 
-/// How strongly line-based wheel events are amplified for the phone.
+/// Number of Windows wheel lines in one standard mouse-wheel detent.
 ///
-/// Windows reports one mouse-wheel detent as the configured number of lines
-/// (three by default). Forwarding those lines unchanged to Android made a
-/// detent move only a few rows, noticeably less than a native desktop list.
-/// Multiply line deltas before accumulating them so one detent produces a
-/// comfortable amount of travel on the remote screen. Pixel-based deltas
-/// are already measured in host pixels and must not go through this gain.
-pub const WINDOWS_WHEEL_LINE_GAIN: f32 = 3.0;
+/// GPUI's Windows backend reports wheel input in lines using the system's
+/// "lines to scroll each time" setting, which defaults to three. A mirror
+/// client's user-facing wheel amount is defined per detent, so line deltas
+/// are normalized by this value.
+pub const WHEEL_LINES_PER_DETENT: f32 = 3.0;
 
-/// Converts line-based host scroll deltas into phone wheel units.
+/// Converts line-based host scroll deltas into phone wheel clicks.
 ///
+/// `clicks_per_detent` is the configured amount for one standard Windows
+/// detent (three lines). The conversion scales proportionally, so fractional
+/// lines from smooth-scrolling devices are preserved for [`ScrollRemainder`].
 /// Positive values keep the host's sign convention: `dy > 0` scrolls
-/// up/forward and `dx > 0` scrolls left. The fractional part is preserved so
-/// [`ScrollRemainder`] can carry it between smooth-scrolling events.
+/// up/forward and `dx > 0` scrolls left.
 #[must_use]
-pub fn wheel_clicks_from_lines(dx: f32, dy: f32) -> (f32, f32) {
-    (dx * WINDOWS_WHEEL_LINE_GAIN, dy * WINDOWS_WHEEL_LINE_GAIN)
+#[allow(clippy::cast_precision_loss)]
+pub fn wheel_clicks_from_lines(dx: f32, dy: f32, clicks_per_detent: u32) -> (f32, f32) {
+    let per_line = clicks_per_detent as f32 / WHEEL_LINES_PER_DETENT;
+    (dx * per_line, dy * per_line)
 }
 
 /// Turns whole wheel clicks per axis into actions, in send order.
@@ -408,17 +410,22 @@ mod tests {
 
     #[test]
     fn windows_wheel_lines_are_amplified_and_keep_fractions() {
-        // A default Windows detent is three lines; one detent should not crawl.
-        assert_eq!(wheel_clicks_from_lines(0.0, 3.0), (0.0, 9.0));
-        assert_eq!(wheel_clicks_from_lines(0.0, -3.0), (0.0, -9.0));
+        // A standard Windows detent is three lines and maps to the configured
+        // number of phone wheel clicks as a whole, in either direction.
+        assert_eq!(wheel_clicks_from_lines(0.0, 3.0, 30), (0.0, 30.0));
+        assert_eq!(wheel_clicks_from_lines(0.0, -3.0, 30), (0.0, -30.0));
+        assert_eq!(wheel_clicks_from_lines(0.0, 3.0, 60), (0.0, 60.0));
 
-        // Horizontal wheel and fine-grained line deltas get the same gain.
-        assert_eq!(wheel_clicks_from_lines(1.0, 0.0), (3.0, 0.0));
+        // Horizontal wheel events use the same per-detent scale.
+        assert_eq!(wheel_clicks_from_lines(3.0, 0.0, 30), (30.0, 0.0));
+
+        // Fractions of a line survive for smooth-scrolling devices; the
+        // remainder accumulator turns them into whole clicks later.
         let mut rem = ScrollRemainder::default();
-        let (dx, dy) = wheel_clicks_from_lines(0.0, 0.2);
-        assert!(dy > 0.5 && dy < 0.7, "fractional line delta: {dy}");
+        let (dx, dy) = wheel_clicks_from_lines(0.0, 0.05, 30);
+        assert_eq!((dx, dy), (0.0, 0.5));
         assert_eq!(rem.take(dx, dy), (0, 0));
-        let (_, dy) = wheel_clicks_from_lines(0.0, 0.2);
+        let (_, dy) = wheel_clicks_from_lines(0.0, 0.05, 30);
         assert_eq!(rem.take(0.0, dy), (0, 1));
     }
 
