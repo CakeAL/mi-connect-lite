@@ -4388,8 +4388,10 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
         return Some(ServiceKind::Synergy);
     }
     if ServiceName::parse(raw).is_some_and(|name| {
-        matches!(name.app(), AppId::HyperConnect | AppId::MiShareConnectivity)
-            && name.service() == FILE_TRANSFER_SERVICE
+        matches!(
+            name.app(),
+            AppId::HyperConnect | AppId::MiShareConnectivity | AppId::PcManager
+        ) && name.service() == FILE_TRANSFER_SERVICE
     }) {
         return Some(ServiceKind::FileTransfer);
     }
@@ -4417,6 +4419,24 @@ mod tests {
     use mc_proto::channel::PortResponse;
     use mc_proto::file_send::FileInfo;
     use mc_proto::hello::DeviceInfo;
+
+    #[test]
+    fn pcmanager_file_offer_is_recognized_as_file_transfer() {
+        assert_eq!(
+            classify_service("pcmanager:miLyraShareTransfer"),
+            Some(ServiceKind::FileTransfer),
+            "phone -> Windows file offers use the PC manager app id"
+        );
+        assert_eq!(
+            classify_service("com.miui.mishare.connectivity:miLyraShareTransfer"),
+            Some(ServiceKind::FileTransfer)
+        );
+        assert_eq!(
+            classify_service("pcmanager:synergy"),
+            Some(ServiceKind::Synergy)
+        );
+        assert_eq!(classify_service("pcmanager:unknown"), None);
+    }
 
     #[test]
     fn clipboard_packet_preview_truncates_the_sent_text() {

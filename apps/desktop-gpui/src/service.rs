@@ -302,6 +302,12 @@ impl Service {
         self.send_command(ServiceCommand::ReloadNotificationConfig)
     }
 
+    /// Asks the running receiver to open the same-account `00150323` mesh to
+    /// `peer`; this is the transport used by both clipboard and notification sync.
+    pub fn connect_mesh(&self, peer: std::net::SocketAddr) -> bool {
+        self.send_command(ServiceCommand::ConnectMesh(peer))
+    }
+
     /// Posts one command to the receiver loop.
     fn send_command(&self, command: ServiceCommand) -> bool {
         self.commands

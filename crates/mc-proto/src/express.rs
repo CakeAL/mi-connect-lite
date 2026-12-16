@@ -47,6 +47,8 @@ pub enum AppId {
     HyperConnect,
     /// `com.miui.mishare.connectivity` — the phone's share service.
     MiShareConnectivity,
+    /// `pcmanager` — the Windows PC manager's file-transfer service id.
+    PcManager,
     /// An application id this build does not know.
     Other,
 }
@@ -58,6 +60,7 @@ impl AppId {
         match self {
             Self::HyperConnect => "com.xiaomi.hyperConnect",
             Self::MiShareConnectivity => "com.miui.mishare.connectivity",
+            Self::PcManager => "pcmanager",
             Self::Other => "",
         }
     }
@@ -71,6 +74,7 @@ impl AppId {
         match value {
             "com.xiaomi.hyperConnect" => Self::HyperConnect,
             "com.miui.mishare.connectivity" => Self::MiShareConnectivity,
+            "pcmanager" => Self::PcManager,
             _ => Self::Other,
         }
     }
@@ -186,6 +190,12 @@ mod tests {
             phone.to_wire(),
             "com.miui.mishare.connectivity:miLyraShareTransfer"
         );
+
+        // Phones addressing a Windows PC advertise the PC manager's app id.
+        let pc = ServiceName::parse("pcmanager:miLyraShareTransfer").unwrap();
+        assert_eq!(pc.app(), AppId::PcManager);
+        assert!(pc.is_file_transfer());
+        assert_eq!(pc.to_wire(), "pcmanager:miLyraShareTransfer");
     }
 
     #[test]

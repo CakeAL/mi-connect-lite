@@ -379,6 +379,8 @@ pub struct RootView {
     pending_send_name: String,
     /// While an mDNS discovery round is running.
     discovering: bool,
+    /// Next periodic peer refresh while clipboard/notification sync is enabled.
+    next_mesh_discovery_at: Option<Instant>,
     /// Hover flags for Fluent fade transitions, keyed by element name.
     hovered: std::cell::RefCell<std::collections::HashMap<String, ui::HoverFlag>>,
 
@@ -523,6 +525,7 @@ impl RootView {
             picked: Vec::new(),
             pending_send_name: String::new(),
             discovering: false,
+            next_mesh_discovery_at: None,
             hovered: std::cell::RefCell::new(std::collections::HashMap::new()),
             tab_previous: Tab::Share,
             tab_epoch: 0,
@@ -991,6 +994,7 @@ impl RootView {
                     if self.service.discover() {
                         self.discovering = true;
                     }
+                    self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
                     self.log
                         .push(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
                 }
@@ -998,6 +1002,7 @@ impl RootView {
                     self.status = Status::Stopped;
                     self.peers.clear();
                     self.discovering = false;
+                    self.next_mesh_discovery_at = None;
                     self.did.clear();
                     self.account_hash.clear();
                     self.notification_sync = NotificationSync::default();
@@ -1045,6 +1050,28 @@ impl RootView {
                     self.discovering = false;
                     self.log
                         .push(LogEntry::info(format!("发现 {count} 台附近设备")));
+                    if self.settings.clipboard || self.settings.notification_sync {
+                        // Windows previously only answered phone-initiated
+                        // links; without opening the mesh ourselves the
+                        // clipboard bridge has no connected channel, so it never
+                        // records or sends a copy. Follow up on discovery with the
+                        // first same-account peer, like the macOS client.
+                        let mesh_peer =
+                            self.peers
+                                .iter()
+                                .find(|peer| peer.same_account)
+                                .and_then(|peer| {
+                                    format!("{}:{}", peer.ip, peer.port)
+                                        .parse::<std::net::SocketAddr>()
+                                        .ok()
+                                });
+                        if let Some(addr) = mesh_peer
+                            && self.service.connect_mesh(addr)
+                        {
+                            self.log.push(LogEntry::info("正在建立同账号剪贴板连接…"));
+                        }
+                    }
+                    self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
                 }
                 ServiceEvent::SendFinished { files, bytes, peer } => {
                     let size = format_bytes(bytes);
@@ -1219,6 +1246,21 @@ impl RootView {
                 }
             }
         }
+        if self.service.is_running()
+            && (self.settings.clipboard || self.settings.notification_sync)
+            && !self.discovering
+            && self
+                .next_mesh_discovery_at
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            // mDNS can go quiet while the phone sleeps. Refresh periodically
+            // so a wake-up finds the same-account mesh and starts clipboard sync
+            // without requiring a manual "refresh" click.
+            if self.service.discover() {
+                self.discovering = true;
+                self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
+            }
+        }
         if self.log.len() > 200 {
             let drop = self.log.len() - 200;
             self.log.drain(0..drop);
@@ -1311,6 +1353,11 @@ impl RootView {
             "手机锁屏通知同步已{}",
             if enabled { "开启" } else { "关闭" }
         )));
+        if enabled && self.service.is_running() && !self.discovering && self.service.discover() {
+            // Discovery may already have completed while sync was off; run
+            // another round so the handler opens the same-account mesh.
+            self.discovering = true;
+        }
     }
 
     /// Restarts the receiver so fresh settings take effect.
