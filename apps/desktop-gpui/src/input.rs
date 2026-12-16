@@ -326,7 +326,7 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let clean: String = new_text
@@ -356,6 +356,7 @@ impl EntityInputHandler for TextInput {
         self.selected_all = false;
         self.marked_range = None;
         cx.emit(TextInputEvent::Changed(self.value.clone()));
+        window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 
@@ -364,7 +365,7 @@ impl EntityInputHandler for TextInput {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.pending_echo = None;
@@ -396,6 +397,7 @@ impl EntityInputHandler for TextInput {
                 .min(self.value.len());
         }
         cx.emit(TextInputEvent::Changed(self.value.clone()));
+        window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 

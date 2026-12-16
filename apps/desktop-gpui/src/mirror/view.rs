@@ -23,8 +23,8 @@ use mc_daemon::native_mirror::{
     DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
 };
 use mc_mirror::input::{
-    FitRect, ScrollRemainder, android_key, escape_command, fit_rect, to_phone_point, wheel_actions,
-    wheel_clicks_from_lines,
+    FitRect, ScrollRemainder, WHEEL_CHUNK_MAX, WheelQueue, android_key, escape_command, fit_rect,
+    to_phone_point, wheel_actions, wheel_clicks_from_lines,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -40,6 +40,10 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
+/// At most two small wheel events (3 clicks each) per 4ms tick. A default
+/// 120-click detent therefore reaches the phone over ~80ms in ordinary-size
+/// events that WebViews accept, while still feeling responsive.
+const WHEEL_CHUNKS_PER_TICK: usize = 2;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
@@ -289,6 +293,10 @@ pub struct MirrorView {
     /// Whether the left button is down on the phone.
     pressed: bool,
     scroll: ScrollRemainder,
+    /// Whole remote wheel clicks waiting to be paid out in bounded-size events.
+    wheel_queue: WheelQueue,
+    /// Phone pixel under the latest wheel event (the drain target).
+    wheel_target: (i32, i32),
     /// Whether the window is pinned always-on-top.
     pinned: bool,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
@@ -319,6 +327,9 @@ pub struct MirrorView {
     package_input: Entity<TextInput>,
     /// Marked IME range (minimal stub so Windows IME commits reach `replace_text_in_range`).
     ime_marked: Option<String>,
+    /// Text already committed by the WM_KEYDOWN path; consumes the duplicate
+    /// WM_CHAR that Windows posts for the same printable key.
+    pending_text_echo: Option<String>,
     /// Whether the missing-HEVC warning bar has been dismissed for this window.
     hevc_warning_dismissed: bool,
 }
@@ -371,6 +382,7 @@ impl MirrorView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let mut dirty = view.fold_events();
+                    view.flush_wheel();
                     if view.try_open_pending_subscreen(cx) {
                         dirty = true;
                     }
@@ -435,6 +447,8 @@ impl MirrorView {
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
             scroll: ScrollRemainder::default(),
+            wheel_queue: WheelQueue::default(),
+            wheel_target: (0, 0),
             pinned: false,
             volume: initial_volume,
             last_settings_volume: initial_volume,
@@ -449,6 +463,7 @@ impl MirrorView {
             recent_loading: false,
             package_input,
             ime_marked: None,
+            pending_text_echo: None,
             hevc_warning_dismissed: false,
         }
     }
@@ -680,6 +695,30 @@ impl MirrorView {
 
     fn send(&self, command: MirrorInputCommand) {
         (self.link.send)(command);
+    }
+
+    /// Emits the next bounded wheel events from the queue. Each remote event
+    /// carries at most [`WHEEL_CHUNK_MAX`] clicks, avoiding the single huge
+    /// `scroll_delta` that WebView-based pages silently ignored.
+    fn flush_wheel(&mut self) {
+        if self.wheel_queue.is_empty() {
+            return;
+        }
+        let (x, y) = self.wheel_target;
+        for _ in 0..WHEEL_CHUNKS_PER_TICK {
+            if self.wheel_queue.is_empty() {
+                break;
+            }
+            let (dx, dy) = self.wheel_queue.take_chunk(WHEEL_CHUNK_MAX);
+            for action in wheel_actions(dx, dy) {
+                self.send(MirrorInputCommand::Mouse {
+                    action: action.action,
+                    x,
+                    y,
+                    scroll_delta: action.delta.unsigned_abs() as i32,
+                });
+            }
+        }
     }
 
     fn send_nav_button(&self, command_type: CommandType) {
@@ -991,6 +1030,7 @@ impl MirrorView {
         if self.app_picker_open {
             return;
         }
+        self.pending_text_echo = None;
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
@@ -1058,28 +1098,23 @@ impl MirrorView {
             return;
         }
 
-        if let Some(ak) = android_key(key, shift, ctrl) {
+        // Match macOS `interpretKeyEvents`: printable text is committed as
+        // text (keycode 0) so EditTexts accept letters, digits and IME output.
+        // Hardware keycodes remain for navigation/editing keys and shortcuts.
+        if let Some(ch) = printable_key_char(&event.keystroke, ctrl, alt) {
+            self.send(MirrorInputCommand::Key {
+                code: 0,
+                meta: 0,
+                down: true,
+                text: ch.to_owned(),
+            });
+            self.pending_text_echo = Some(ch.to_owned());
+        } else if let Some(ak) = android_key(key, shift, ctrl) {
             self.send(MirrorInputCommand::Key {
                 code: ak.code,
                 meta: ak.meta,
                 down: true,
                 text: String::new(),
-            });
-            return;
-        }
-
-        // Printable symbols / non-ASCII text not mapped to an Android hardware keycode.
-        if !ctrl
-            && !alt
-            && let Some(ch) = &event.keystroke.key_char
-            && !ch.is_empty()
-            && !ch.chars().all(char::is_control)
-        {
-            self.send(MirrorInputCommand::Key {
-                code: 0,
-                meta: 0,
-                down: true,
-                text: ch.clone(),
             });
         }
     }
@@ -1091,6 +1126,10 @@ impl MirrorView {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
+        if printable_key_char(&event.keystroke, ctrl, event.keystroke.modifiers.alt).is_some() {
+            // Printed text was committed on key-down and has no hardware key-up.
+            return;
+        }
         if let Some(ak) = android_key(key, shift, ctrl) {
             self.send(MirrorInputCommand::Key {
                 code: ak.code,
@@ -1266,12 +1305,26 @@ impl EntityInputHandler for MirrorView {
         _cx: &mut Context<Self>,
     ) {
         self.ime_marked = None;
-        if !new_text.is_empty() && !self.app_picker_open {
+        let clean: String = new_text.chars().filter(|ch| !ch.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        // WM_CHAR repeats the character that WM_KEYDOWN's `key_char` already
+        // committed. Consume only that exact echo; IME commits arrive here
+        // directly and are forwarded as text.
+        if self
+            .pending_text_echo
+            .take()
+            .is_some_and(|echo| echo == clean)
+        {
+            return;
+        }
+        if !self.app_picker_open {
             self.send(MirrorInputCommand::Key {
                 code: 0,
                 meta: 0,
                 down: true,
-                text: new_text.to_owned(),
+                text: clean,
             });
         }
     }
@@ -1284,6 +1337,7 @@ impl EntityInputHandler for MirrorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        self.pending_text_echo = None;
         self.ime_marked = (!new_text.is_empty()).then(|| new_text.to_owned());
     }
 
@@ -1305,6 +1359,16 @@ impl EntityInputHandler for MirrorView {
     ) -> Option<usize> {
         Some(0)
     }
+}
+
+/// Printable text carried by a GPUI keystroke, matching the macOS
+/// `NSTextInputClient` path that commits text rather than a hardware keycode.
+fn printable_key_char(keystroke: &gpui::Keystroke, ctrl: bool, alt: bool) -> Option<&str> {
+    if ctrl || alt {
+        return None;
+    }
+    let ch = keystroke.key_char.as_deref()?;
+    (!ch.is_empty() && !ch.chars().all(char::is_control)).then_some(ch)
 }
 
 const fn scale_label(scale: AppDisplayScale) -> &'static str {
@@ -2009,13 +2073,12 @@ impl Render for MirrorView {
                         return;
                     }
                     let (whole_x, whole_y) = this.scroll.take(dx, dy);
-                    for action in wheel_actions(whole_x, whole_y) {
-                        this.send(MirrorInputCommand::Mouse {
-                            action: action.action,
-                            x,
-                            y,
-                            scroll_delta: action.delta.unsigned_abs() as i32,
-                        });
+                    if whole_x != 0 || whole_y != 0 {
+                        this.wheel_target = (x, y);
+                        this.wheel_queue.push(whole_x, whole_y);
+                        // Send the first small chunks now; the 4ms repaint ticker
+                        // drains the rest at a bounded rate.
+                        this.flush_wheel();
                     }
                 }),
             )
@@ -2033,10 +2096,28 @@ impl Render for MirrorView {
             .children(overlay)
             .children(app_picker_overlay);
 
+        let ime_focus = self.focus_handle.clone();
+        let ime_view = cx.entity();
+        let ime_sink = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    gpui::ElementInputHandler::new(bounds, ime_view.clone()),
+                    cx,
+                );
+            },
+        )
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .size_full();
+
         div()
             .id("mirror-root")
             .track_focus(&self.focus_handle)
             .key_context("Mirror")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2047,6 +2128,7 @@ impl Render for MirrorView {
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, _cx| {
                 this.handle_key_up(event);
             }))
+            .child(ime_sink)
             .children(hevc_bar)
             .children(trust_bar)
             .children(notice_bar)
@@ -2137,6 +2219,27 @@ mod tests {
 
         fn commands(&self) -> Vec<MirrorInputCommand> {
             self.sent.lock().map(|q| q.clone()).unwrap_or_default()
+        }
+
+        /// Runs the 4ms ticker until all paced wheel chunks have been sent.
+        fn drain_wheel(&mut self) {
+            for _ in 0..400 {
+                let empty = self
+                    .cx
+                    .read(|app| self.view.read(app).wheel_queue.is_empty());
+                if empty {
+                    break;
+                }
+                self.cx
+                    .executor()
+                    .advance_clock(Duration::from_millis(TICK_MS + 1));
+                self.cx.run_until_parked();
+            }
+            assert!(
+                self.cx
+                    .read(|app| self.view.read(app).wheel_queue.is_empty()),
+                "wheel queue did not drain"
+            );
         }
 
         fn launch(&mut self, package: &str, label: &str) {
@@ -2433,8 +2536,30 @@ mod tests {
             }
         );
 
-        // Scroll wheel maps to MouseAction::WheelForward. A standard three-line
-        // Windows detent produces the configured 120 phone wheel clicks.
+        // Scroll wheel maps to WheelForward. A standard three-line Windows
+        // detent produces 120 phone wheel clicks, paid out in small events so
+        // WebView content pages do not ignore an oversized scroll_delta.
+        let assert_forward_total = |commands: &[MirrorInputCommand], expected: i32| {
+            let mut total = 0_i32;
+            for command in commands {
+                let MirrorInputCommand::Mouse {
+                    action: MouseAction::WheelForward,
+                    x,
+                    y,
+                    scroll_delta,
+                } = command
+                else {
+                    panic!("unexpected wheel command: {command:?}");
+                };
+                assert_eq!((*x, *y), (540, 1200));
+                assert!(
+                    (1..=3).contains(scroll_delta),
+                    "each remote wheel event is bounded: {scroll_delta}"
+                );
+                total += scroll_delta;
+            }
+            assert_eq!(total, expected);
+        };
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2443,15 +2568,12 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(
-            h.commands(),
-            vec![MirrorInputCommand::Mouse {
-                action: MouseAction::WheelForward,
-                x: 540,
-                y: 1200,
-                scroll_delta: 80
-            }]
+        assert!(
+            h.commands().len() <= 2,
+            "first tick sends at most two chunks"
         );
+        h.drain_wheel();
+        assert_forward_total(&h.commands(), 80);
 
         // Three lines are one standard Windows detent: the default is 120.
         h.sent.lock().unwrap().clear();
@@ -2462,15 +2584,8 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(
-            h.commands(),
-            vec![MirrorInputCommand::Mouse {
-                action: MouseAction::WheelForward,
-                x: 540,
-                y: 1200,
-                scroll_delta: 120
-            }]
-        );
+        h.drain_wheel();
+        assert_forward_total(&h.commands(), 120);
 
         // A new Settings choice applies immediately to an already-open window.
         let view = h.view.clone();
@@ -2487,15 +2602,73 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
+        h.drain_wheel();
+        assert_forward_total(&h.commands(), 240);
+    }
+
+    #[test]
+    fn printable_keys_and_ime_commits_reach_phone_once() {
+        let mut h = Harness::new();
+        h.streaming();
+        let view = h.view.clone();
+        let focus = h.cx.read(|app| h.view.read(app).focus_handle.clone());
+        h.cx.update(|window, app| window.focus(&focus, app));
+
+        // Printable letters are committed as text (Android keycode 0), like
+        // macOS NSTextInputClient.insertText, not as an empty hardware key.
+        h.cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::none(),
+                key: "a".to_owned(),
+                key_char: Some("a".to_owned()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
         assert_eq!(
             h.commands(),
-            vec![MirrorInputCommand::Mouse {
-                action: MouseAction::WheelForward,
-                x: 540,
-                y: 1200,
-                scroll_delta: 240
+            vec![MirrorInputCommand::Key {
+                code: 0,
+                meta: 0,
+                down: true,
+                text: "a".to_owned()
             }]
         );
+        // The Windows WM_CHAR echo duplicates the key-down character unless
+        // consumed here.
+        h.cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.replace_text_in_range(None, "a", window, cx);
+            });
+        });
+        assert_eq!(h.commands().len(), 1, "the character is committed once");
+
+        // A pure WM_CHAR (e.g. Chinese IME commit) does not go through
+        // key_char and must still be forwarded as text.
+        h.cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.replace_text_in_range(None, "你", window, cx);
+            });
+        });
+        assert_eq!(
+            h.commands().last(),
+            Some(&MirrorInputCommand::Key {
+                code: 0,
+                meta: 0,
+                down: true,
+                text: "你".to_owned()
+            })
+        );
+        // A hardware key-up for printed text must not emit an unmatched key-up.
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(KeyUpEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::none(),
+                key: "a".to_owned(),
+                key_char: Some("a".to_owned()),
+            },
+        });
+        assert!(h.commands().is_empty());
     }
 
     #[test]

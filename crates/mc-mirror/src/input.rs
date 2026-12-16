@@ -155,6 +155,48 @@ impl ScrollRemainder {
     }
 }
 
+/// Largest wheel magnitude sent in one remote mouse event.
+///
+/// Some Android views (notably `WebViews` inside article pages) ignore or clamp
+/// a single wheel event carrying a huge delta, while native lists accept it.
+/// The host's configured amount is therefore paid out as small, ordinary
+/// wheel clicks instead of one oversized protocol value.
+pub const WHEEL_CHUNK_MAX: i32 = 3;
+
+/// Pending whole wheel clicks queued across animation ticks.
+///
+/// Keeping the queue in the shared crate makes the sign convention, chunk cap
+/// and saturation behavior testable without a window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WheelQueue {
+    x: i32,
+    y: i32,
+}
+
+impl WheelQueue {
+    /// Adds whole wheel clicks for later bounded ticks.
+    pub fn push(&mut self, dx: i32, dy: i32) {
+        self.x = self.x.saturating_add(dx);
+        self.y = self.y.saturating_add(dy);
+    }
+
+    /// Whether any clicks are still waiting to be sent.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.x == 0 && self.y == 0
+    }
+
+    /// Removes up to `max_magnitude` clicks per axis for one remote event.
+    pub fn take_chunk(&mut self, max_magnitude: i32) -> (i32, i32) {
+        let limit = max_magnitude.max(1);
+        let dx = self.x.clamp(-limit, limit);
+        let dy = self.y.clamp(-limit, limit);
+        self.x -= dx;
+        self.y -= dy;
+        (dx, dy)
+    }
+}
+
 #[allow(clippy::cast_possible_truncation)]
 fn trunc_toward_zero(value: f32) -> i32 {
     let truncated = if value >= 0.0 {
@@ -427,6 +469,38 @@ mod tests {
         assert_eq!(rem.take(dx, dy), (0, 0));
         let (_, dy) = wheel_clicks_from_lines(0.0, 0.05, 30);
         assert_eq!(rem.take(0.0, dy), (0, 1));
+    }
+
+    #[test]
+    fn wheel_queue_pays_large_amounts_out_in_small_events() {
+        let mut queue = WheelQueue::default();
+        assert!(queue.is_empty());
+        // One default 120-line detent arrives as whole clicks, then is emitted
+        // as three-click events until the full amount is preserved.
+        queue.push(0, -120);
+        let mut remaining = 0;
+        let mut events = 0;
+        while !queue.is_empty() {
+            let (dx, dy) = queue.take_chunk(WHEEL_CHUNK_MAX);
+            assert_eq!(dx, 0);
+            assert!((-WHEEL_CHUNK_MAX..=WHEEL_CHUNK_MAX).contains(&dy));
+            remaining += dy;
+            events += 1;
+        }
+        assert_eq!(remaining, -120);
+        assert_eq!(events, 40);
+
+        // Horizontal and vertical values drain independently and keep signs.
+        queue.push(7, -2);
+        assert_eq!(queue.take_chunk(3), (3, -2));
+        assert_eq!(queue.take_chunk(3), (3, 0));
+        assert_eq!(queue.take_chunk(3), (1, 0));
+        assert!(queue.is_empty());
+
+        // Saturated additions stay representable and never wrap direction.
+        queue.push(i32::MAX, i32::MIN);
+        assert_eq!(queue.take_chunk(3), (3, -3));
+        assert!(!queue.is_empty());
     }
 
     #[test]
