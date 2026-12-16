@@ -127,9 +127,9 @@ fn pixel_index(value: f32, size: u32) -> i32 {
 /// Phone pixels travelled by a synthetic finger per macOS-style scroll line.
 ///
 /// Windows normally reports three lines per detent, so one notch becomes a
-/// 48-DIP swipe. This matches the modest travel of the macOS mouse wheel
+/// 36-DIP swipe. This matches the modest travel of the macOS mouse wheel
 /// instead of amplifying a notch into hundreds of pixels.
-pub const WHEEL_SWIPE_PIXELS_PER_LINE: f32 = 16.0;
+pub const WHEEL_SWIPE_PIXELS_PER_LINE: f32 = 12.0;
 
 /// Builds a touch-drag path that scrolls the same direction as a mouse wheel.
 ///
@@ -185,7 +185,10 @@ pub fn wheel_swipe_path(
     let (start_x, end_x) = axis(pointer_x.clamp(0, max_x), px, max_x);
     let (start_y, end_y) = axis(pointer_y.clamp(0, max_y), py, max_y);
     let distance = px.abs().max(py.abs());
-    let steps = (distance / 24).clamp(4, 24);
+    // Fine-grained samples keep each touch move below a fling-sized jump.
+    // The UI plays these points over time instead of injecting them all at the
+    // same timestamp.
+    let steps = (distance / 8).clamp(6, 24);
     let mut points = Vec::with_capacity(steps as usize + 1);
     for step in 0..=steps {
         let ix =
@@ -228,17 +231,23 @@ pub fn touchpad_swipe_path(
     video_h: u32,
     view_w: f32,
 ) -> Vec<PhonePoint> {
+    let (lines_x, lines_y) = touchpad_scroll_lines(delta_x, delta_y, video_w, view_w);
+    wheel_swipe_path(pointer_x, pointer_y, lines_x, lines_y, video_w, video_h)
+}
+
+/// Converts a precision-touchpad pixel delta into the same line-equivalent
+/// units consumed by [`wheel_swipe_path`], scaling view points to phone pixels.
+/// Returns `(0.0, 0.0)` for invalid sizes or non-finite input.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn touchpad_scroll_lines(delta_x: f32, delta_y: f32, video_w: u32, view_w: f32) -> (f32, f32) {
     if !delta_x.is_finite() || !delta_y.is_finite() || view_w <= 0.0 || video_w == 0 {
-        return Vec::new();
+        return (0.0, 0.0);
     }
     let phone_pixels_per_view_pixel = video_w as f32 / view_w;
-    wheel_swipe_path(
-        pointer_x,
-        pointer_y,
+    (
         delta_x * phone_pixels_per_view_pixel / WHEEL_SWIPE_PIXELS_PER_LINE,
         delta_y * phone_pixels_per_view_pixel / WHEEL_SWIPE_PIXELS_PER_LINE,
-        video_w,
-        video_h,
     )
 }
 
@@ -371,25 +380,25 @@ mod tests {
 
     #[test]
     fn raw_scroll_lines_become_a_macos_speed_touch_swipe() {
-        // One standard Windows detent is three lines → 48 phone pixels at
-        // 16px/line. No user gain or click conversion is involved. Wheel down
+        // One standard Windows detent is three lines → 36 phone pixels at
+        // 12px/line. No user gain or click conversion is involved. Wheel down
         // (negative) swipes the finger upward, so content scrolls down.
-        assert_eq!(WHEEL_SWIPE_PIXELS_PER_LINE, 16.0);
+        assert_eq!(WHEEL_SWIPE_PIXELS_PER_LINE, 12.0);
         let down = wheel_swipe_path(540, 1200, 0.0, -3.0, 1080, 2400);
-        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1224 }));
-        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1176 }));
+        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1218 }));
+        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1182 }));
         assert!(down.windows(2).all(|pair| pair[0].y >= pair[1].y));
         assert!(down.len() >= 5);
 
         // Positive wheel scrolls forward/up: finger travels downward.
         let up = wheel_swipe_path(540, 1200, 0.0, 2.0, 1080, 2400);
-        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1184 }));
-        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1216 }));
+        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1188 }));
+        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1212 }));
 
         // Horizontal lines keep their sign: scroll left moves finger right.
         let sideways = wheel_swipe_path(540, 1200, 1.5, 0.0, 1080, 2400);
-        assert_eq!(sideways.first(), Some(&PhonePoint { x: 528, y: 1200 }));
-        assert_eq!(sideways.last(), Some(&PhonePoint { x: 552, y: 1200 }));
+        assert_eq!(sideways.first(), Some(&PhonePoint { x: 531, y: 1200 }));
+        assert_eq!(sideways.last(), Some(&PhonePoint { x: 549, y: 1200 }));
 
         // A hostile or high-resolution delta stays inside the phone and spans
         // at most one screen.
