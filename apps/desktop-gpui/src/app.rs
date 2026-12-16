@@ -4187,11 +4187,11 @@ impl Render for RootView {
             cx.notify();
         });
         let quit = cx.listener(|this, _, _window, cx| {
-            // Same path as the tray menu's 退出: raise the flag and let the
-            // close interceptor wind the receiver down gracefully.
+            // The status bar's power button must also ask GPUI's message loop
+            // to exit. Raising the close-intercept flag alone generates no
+            // close message, so it left the resident app running in the tray.
             this.log.push(LogEntry::info("正在退出…"));
-            crate::tray::QUIT_REQUESTED.store(true, Ordering::SeqCst);
-            cx.notify();
+            crate::request_quit(cx);
         });
 
         // A short fade on tab change: Fluent pages cross-fade rather than
@@ -5064,6 +5064,40 @@ mod headless {
             "the panel ends hidden"
         );
         assert_fixed_frame(&mut panel);
+    }
+
+    /// The status bar's power button must really ask GPUI to exit. Setting
+    /// `tray::QUIT_REQUESTED` alone only opens the close interceptor; nothing
+    /// generated the close message, so the app stayed resident in the tray.
+    #[test]
+    fn power_button_dispatches_app_quit() {
+        struct ResetQuitFlags;
+        impl Drop for ResetQuitFlags {
+            fn drop(&mut self) {
+                crate::QUITTING.store(false, Ordering::SeqCst);
+                crate::tray::QUIT_REQUESTED.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        crate::QUITTING.store(false, Ordering::SeqCst);
+        crate::tray::QUIT_REQUESTED.store(false, Ordering::SeqCst);
+        let _reset = ResetQuitFlags;
+
+        panel.click("status-quit");
+
+        assert!(
+            crate::tray::quit_requested(),
+            "the power button must arm the close interceptor"
+        );
+        assert!(
+            crate::QUITTING.load(Ordering::SeqCst),
+            "the power button must dispatch app quit, not flip the close guard alone"
+        );
+        assert!(
+            panel.read(|view| view.log.iter().any(|entry| entry.message == "正在退出…")),
+            "the power button click must reach the quit handler"
+        );
     }
 
     /// Win11 overlay scrollbar geometry: a 12px column at the right edge of

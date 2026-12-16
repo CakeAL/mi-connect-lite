@@ -960,6 +960,7 @@ unsafe fn show_menu(tray_hwnd: HWND) {
                 SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
             }
             CMD_QUIT => {
+                crate::QUITTING.store(true, Ordering::SeqCst);
                 QUIT_REQUESTED.store(true, Ordering::SeqCst);
                 if let Some(hwnd) = find_panel_hwnd() {
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));

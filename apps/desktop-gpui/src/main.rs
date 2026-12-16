@@ -105,7 +105,19 @@ impl gpui::AssetSource for Icons {
 pub const APP_USER_MODEL_ID: &str = "CakeAL.MiConnectLite";
 
 /// Set while a graceful quit is in progress.
-static QUITTING: AtomicBool = AtomicBool::new(false);
+pub(crate) static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Asks GPUI's main message loop to terminate after a user-requested quit.
+///
+/// `tray::QUIT_REQUESTED` only allows the next window-close message through
+/// the close interceptor; setting it does not generate that message. The
+/// status bar's power button calls this so clicking it really ends the
+/// resident process instead of silently leaving it running in the tray.
+pub(crate) fn request_quit(app: &App) {
+    QUITTING.store(true, Ordering::SeqCst);
+    tray::QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    app.quit();
+}
 
 /// Named mutex guard: a second launch activates the existing panel instead.
 struct SingleInstance(#[allow(dead_code)] windows::Win32::Foundation::HANDLE);
