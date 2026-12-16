@@ -1462,9 +1462,9 @@ pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundl
 }
 
 /// Builds a `00150323` `module_id = 0` `SyncFrame` with optional `NotificationTrans`
-/// support. When `notification_sync` is `true`, advertises `TYPE_PAD` (`2`) and
-/// `com.milink.service:NotificationTrans` so `HyperOS` routes lock-screen
-/// notifications over local LAN `00150323` `notifi_trans` instead of cloud push.
+/// support. When `notification_sync` is `true`, adds the
+/// `com.milink.service:NotificationTrans` service metadata while keeping the
+/// real platform `device_type` (OtherPc 21 on Windows, MacBook 14 on macOS).
 pub(crate) fn build_mesh_sync_frame_with_options(
     local_name: &str,
     bundle: &IdentityCertBundle,
@@ -1587,11 +1587,13 @@ fn encode_trusted_device_info(
     let mut full_did = format!("{:0<64}", bundle.did_short);
     full_did.truncate(64);
 
-    let device_type = if notification_sync {
-        u64::from(mc_proto::discovery::TYPE_PAD)
-    } else {
-        u64::from(mc_proto::platform::lyra_device_type())
-    };
+    // Always advertise the real platform type, including notification-sync
+    // frames. Switching the same DID to TYPE_PAD (2) while notification sync
+    // was enabled made the phone's DevRepo alternate between a tablet/MacBook
+    // identity and OtherPc, and concurrent identities broke direct transfers.
+    // NotificationTrans is already identified by its ServiceInfoFrame; it must
+    // not overwrite the visible Windows device type.
+    let device_type = u64::from(mc_proto::platform::lyra_device_type());
 
     let mut dev = mc_proto::pb::Encoder::new();
     dev.text(1, &local_name)
@@ -3285,7 +3287,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_device_info_uses_pad_only_for_notification_sync() {
+    fn notification_sync_keeps_the_platform_device_type() {
         let bundle = test_identity_bundle();
         let device = encode_trusted_device_info("Test Computer", &bundle, false);
         let fields = mc_proto::pb::decode(&device).expect("decode device info");
@@ -3294,11 +3296,17 @@ mod tests {
             Some(u64::from(mc_proto::platform::lyra_device_type()))
         );
 
-        let pad_device = encode_trusted_device_info("Test Computer", &bundle, true);
-        let pad_fields = mc_proto::pb::decode(&pad_device).expect("decode pad device info");
+        let notify_device = encode_trusted_device_info("Test Computer", &bundle, true);
+        assert_ne!(
+            notify_device, device,
+            "notification frame still adds NotificationTrans service metadata"
+        );
+        let notify_fields =
+            mc_proto::pb::decode(&notify_device).expect("decode notify device info");
         assert_eq!(
-            mc_proto::pb::varint(&pad_fields, 2),
-            Some(u64::from(mc_proto::discovery::TYPE_PAD))
+            mc_proto::pb::varint(&notify_fields, 2),
+            Some(u64::from(mc_proto::platform::lyra_device_type())),
+            "notifications must not overwrite the visible Windows identity with TYPE_PAD"
         );
 
         // Windows re-registers with `OtherPc` only after a DEVICE_OFFLINE change

@@ -740,6 +740,17 @@ impl RootView {
         })
         .detach();
 
+        // A legacy Windows install may still carry the old MacBook-typed (14)
+        // certificate, so Hello follows 14 while newer frames say OtherPc 21.
+        // Re-enroll silently with the stored account so every advertisement
+        // consistently identifies this machine as a Windows PC.
+        if !cfg!(test) {
+            login::migrate_platform_identity_if_needed(
+                Arc::clone(&view.login_events),
+                view.login_generation,
+                Arc::new(|| {}),
+            );
+        }
         view.spawn_poller(cx);
         view
     }
@@ -2360,6 +2371,23 @@ impl RootView {
                         format!("{user}，设备号 {did}，正在重启服务…"),
                     ));
                     self.restart_service();
+                }
+                LoginEvent::IdentityMigrated { user, did } => {
+                    self.login_in_flight = false;
+                    self.account_name = Some(user.clone());
+                    self.log.push(LogEntry::success(format!(
+                        "已将旧版 MacBook 设备证书迁移为 Windows 电脑身份：{user}，设备号 {did}"
+                    )));
+                    self.banner = Some(Banner::transient(
+                        "设备身份已更新",
+                        format!("{user}，设备号 {did}，正在重启服务…"),
+                    ));
+                    self.restart_service();
+                }
+                LoginEvent::MigrationFailed(error) => {
+                    self.log.push(LogEntry::warn(format!(
+                        "自动更新旧版设备身份失败：{error}；可在登录页重新登录"
+                    )));
                 }
                 LoginEvent::Failed(error) => {
                     self.login = LoginView::Failed;

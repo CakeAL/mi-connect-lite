@@ -62,8 +62,78 @@ pub enum LoginEvent {
         /// Short device id issued with the certificates.
         did: String,
     },
+    /// A legacy MacBook-typed certificate was automatically replaced with the
+    /// current platform type using the already stored account session.
+    IdentityMigrated {
+        /// Masked account id.
+        user: String,
+        /// Short device id issued with the new platform-typed certificates.
+        did: String,
+    },
+    /// Automatic identity migration could not reach the enrollment service.
+    MigrationFailed(String),
     /// The login could not complete.
     Failed(String),
+}
+
+/// Re-enrolls an existing legacy certificate when its Xiaomi-signed type does
+/// not match this platform (for example a Windows install still carrying the
+/// old MacBook-typed type 14 certificate). Runs on a background thread using
+/// the stored account session; does nothing when no legacy bundle exists.
+pub fn migrate_platform_identity_if_needed(
+    events: Arc<Mutex<Vec<(usize, LoginEvent)>>>,
+    generation: usize,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+) {
+    let cert_path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
+    let expected = u32::from(mc_proto::platform::lyra_device_type());
+    let Ok(bundle) = mc_identity::cloud_cert::IdentityCertBundle::load(&cert_path) else {
+        return;
+    };
+    if bundle.device_type == expected {
+        return;
+    }
+    let account_path = mc_identity::account::StoredAccount::default_path();
+    let Ok(stored) = mc_identity::account::StoredAccount::load(&account_path) else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("mcl-identity-migrate".to_owned())
+        .spawn(move || {
+            push(&events, generation, LoginEvent::Enrolling);
+            let outcome = (|| -> Result<String, String> {
+                let cloud_session =
+                    mc_identity::cloud_cert::CloudSession::from_stored_account(&account_path)
+                        .map_err(|error| format!("无法建立云端会话：{error}"))?;
+                let renewed = mc_identity::cloud_cert::enroll_device_certs(
+                    mc_identity::cloud_cert::DEFAULT_CLOUD_ORIGIN,
+                    &cloud_session,
+                )
+                .map_err(|error| format!("设备身份重新签发失败：{error}"))?;
+                if renewed.device_type != expected {
+                    return Err(format!(
+                        "设备身份类型仍为 {}，期望 {expected}",
+                        renewed.device_type
+                    ));
+                }
+                renewed
+                    .save(&cert_path)
+                    .map_err(|error| format!("无法保存新证书：{error}"))?;
+                Ok(renewed.did_short)
+            })();
+            match outcome {
+                Ok(did) => push(
+                    &events,
+                    generation,
+                    LoginEvent::IdentityMigrated {
+                        user: mask(&stored.user_id),
+                        did,
+                    },
+                ),
+                Err(error) => push(&events, generation, LoginEvent::MigrationFailed(error)),
+            }
+            on_change();
+        });
 }
 
 /// Runs the QR login flow on a background thread.

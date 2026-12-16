@@ -11,7 +11,7 @@
 //! Android and the wire protocol use; a bottom-left host (`AppKit` flips `y`
 //! before calling in.
 
-use crate::wire::{CommandType, TouchAction};
+use crate::wire::{CommandType, MouseAction, TouchAction};
 
 /// An axis-aligned rectangle in view pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -233,6 +233,76 @@ pub fn touchpad_swipe_path(
 ) -> Vec<PhonePoint> {
     let (lines_x, lines_y) = touchpad_scroll_lines(delta_x, delta_y, video_w, view_w);
     wheel_swipe_path(pointer_x, pointer_y, lines_x, lines_y, video_w, video_h)
+}
+
+/// Carries fractional raw wheel-line remainders between host events, matching
+/// the macOS client's `wheelRemainder`. No amplification or detent conversion
+/// is applied: the configured Windows line delta is sent as native wheel ticks.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct WheelRemainder {
+    x: f32,
+    y: f32,
+}
+
+impl WheelRemainder {
+    /// Folds in raw scroll lines and returns the whole wheel ticks to send.
+    pub fn take(&mut self, dx: f32, dy: f32) -> (i32, i32) {
+        self.x += dx;
+        self.y += dy;
+        let whole_x = trunc_toward_zero(self.x);
+        let whole_y = trunc_toward_zero(self.y);
+        self.x -= whole_x as f32;
+        self.y -= whole_y as f32;
+        (whole_x, whole_y)
+    }
+}
+
+/// One native Android wheel event with its signed tick count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WheelAction {
+    /// Android mouse action (`WheelForward/Backward/Left/Right`).
+    pub action: MouseAction,
+    /// Signed tick count; the wire carries its absolute value.
+    pub delta: i32,
+}
+
+/// Turns whole raw wheel ticks into Android mouse-wheel actions, exactly like
+/// the macOS client's non-precise `scrollWheel` branch: positive `dy` scrolls
+/// up/forward and positive `dx` scrolls left. No synthetic touch is involved.
+#[must_use]
+pub fn wheel_actions(dx: i32, dy: i32) -> Vec<WheelAction> {
+    let mut out = Vec::new();
+    if dx != 0 {
+        out.push(WheelAction {
+            action: if dx > 0 {
+                MouseAction::WheelLeft
+            } else {
+                MouseAction::WheelRight
+            },
+            delta: dx,
+        });
+    }
+    if dy != 0 {
+        out.push(WheelAction {
+            action: if dy > 0 {
+                MouseAction::WheelForward
+            } else {
+                MouseAction::WheelBackward
+            },
+            delta: dy,
+        });
+    }
+    out
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn trunc_toward_zero(value: f32) -> i32 {
+    let truncated = if value >= 0.0 {
+        value.floor()
+    } else {
+        value.ceil()
+    };
+    truncated.clamp(-1e9, 1e9) as i32
 }
 
 /// Converts a precision-touchpad pixel delta into the same line-equivalent
@@ -559,6 +629,35 @@ mod tests {
         assert!(trackpad_pinch_scale(1.0, 0.1) > 1.1);
         assert!(trackpad_pinch_scale(1.0, -0.1) < 1.0);
         assert_eq!(trackpad_pinch_scale(f32::NAN, 0.1), 1.0);
+    }
+
+    #[test]
+    fn raw_wheel_lines_use_native_macos_actions_with_remainder() {
+        let mut remainder = WheelRemainder::default();
+        assert_eq!(remainder.take(0.0, 3.0), (0, 3));
+        assert_eq!(remainder.take(0.0, 0.4), (0, 0));
+        assert_eq!(remainder.take(0.0, 0.6), (0, 1));
+        assert_eq!(remainder.take(1.5, 0.0), (1, 0));
+        assert_eq!(
+            wheel_actions(0, -3),
+            vec![WheelAction {
+                action: MouseAction::WheelBackward,
+                delta: -3
+            }]
+        );
+        assert_eq!(
+            wheel_actions(2, 3),
+            vec![
+                WheelAction {
+                    action: MouseAction::WheelLeft,
+                    delta: 2
+                },
+                WheelAction {
+                    action: MouseAction::WheelForward,
+                    delta: 3
+                }
+            ]
+        );
     }
 
     #[test]

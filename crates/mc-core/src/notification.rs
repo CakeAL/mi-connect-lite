@@ -7,9 +7,10 @@
 //! Notification transport and subscription flow:
 //!
 //! 1. Local device advertises `com.milink.service:NotificationTrans` in its
-//!    `00150323` `TrustedDeviceInfo` with `device_type = 2` (`TYPE_PAD`) so the
-//!    phone's `NearbyDeviceHelper.isNearbyWlanSupported` selects local LAN
-//!    delivery (`transNotificationToNearby`) instead of cloud `MiPush`.
+//!    `00150323` `TrustedDeviceInfo` while keeping its real platform type
+//!    (`21` OtherPc on Windows, `14` MacBook on macOS). The notification
+//!    capability is identified by the service metadata rather than by
+//!    overwriting the visible device type with `TYPE_PAD` (`2`).
 //! 2. After `00150323` `MeshSynced`, the client publishes `sub` requests in small
 //!    batches on topic `"notifi_trans"` (`base = [0x00]`, `extend = JSON`):
 //!    `{"className":"noti_trans","methodName":"sub","data":{"app_list":[{"packageName":"..."}]}}`.

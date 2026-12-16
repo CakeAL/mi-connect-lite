@@ -5885,10 +5885,9 @@ mod tests {
         .unwrap();
         let _logi_ack = next_msg(&mut phone_ep, &mut now);
 
-        // 3. Receive SyncFrame (verify TYPE_PAD=2 & NotificationTrans) and reply ReplySyncFrame.
+        // 3. Receive SyncFrame (verify platform device type + NotificationTrans) and reply.
         if cfg!(windows) {
-            // Windows retires any cached device entry first; notification sync
-            // still advertises TYPE_PAD so the phone routes notifications over LAN.
+            // Windows retires any cached legacy macOS/pad identity first.
             let offline_msg = next_msg(&mut phone_ep, &mut now);
             assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
             let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
@@ -5915,7 +5914,7 @@ mod tests {
             mc_proto::pb::decode(mc_proto::pb::bytes(&sync_inner, 2).unwrap()).unwrap();
         assert_eq!(
             mc_proto::pb::varint(&dev_fields, 2),
-            Some(u64::from(mc_proto::discovery::TYPE_PAD))
+            Some(u64::from(mc_proto::platform::lyra_device_type()))
         );
         let reply_sync =
             crate::native_send::build_mesh_reply_sync_frame("Xiaomi 16", &phone_bundle);

@@ -104,8 +104,8 @@ Android 平板和苹果手机会使用不同的字段；对于本机的 `14` 类
   - 标题变为「我的 笔记本」（默认的 `pc_device_model_name`）；
   - 若额外提供厂商 ID，可能显示「小米笔记本」「Redmi笔记本」等，但不是任意可填写的名称。
 - 旧缓存清理：Windows 构建在建立 Mesh 后的首个 `SyncFrame` / `ReplySyncFrame` 之前先发 `ChangeNotifyFrame(DEVICE_OFFLINE)`，让手机 `lyra-net-repo` 清掉旧版本上报的 14 后再以 21 上线；通知同步开关切换沿用已有的离线 → `SyncFrame` 流程。
-- **通知同步例外**：开启「手机锁屏通知同步」时，`SyncFrame` 仍按既有协议上报 `TYPE_PAD`（2）并附带 `NotificationTrans` 服务，以保留手机端的局域网通知路由（`NearbyDeviceHelper.isNearbyWlanSupported` 依赖该类型）。此时同账号卡片可能按平板类型选图标；关闭通知同步后恢复 21。该权衡与后续是否改成 21 尚待真机确认。
-- 云证书 CN 中的设备类型随平台：Windows 新签发用 `21`（`enroll_device_certs` 取 `mc_proto::platform::lyra_device_type()`，`fetch_cert3` 校验返回 CN 的设备类型等于请求值）；macOS 仍为 14。已有旧 Windows 证书（CN=14）继续走兼容路径（Hello 跟随证书为 14），重新登录会重新签发 21。
+- **通知同步不再改写身份类型**：此前开启「手机锁屏通知同步」时 `SyncFrame` 会改成 `TYPE_PAD`（2），导致同一 DID 在手机缓存的类型与主帧 21 冲突，现象是设备卡片有时显示 MacBook/平板、有时显示「我的笔记本」，且直接传输失败。现在所有 SyncFrame/ReplySyncFrame 始终上报平台类型 21，通知能力仅由 `NotificationTrans` ServiceInfoFrame 携带。该改法优先保证身份稳定和直接传输；通知 LAN 路由是否仍被 HyperOS 接受需真机复验。
+- 云证书 CN 中的设备类型随平台：Windows 新签发用 `21`（`enroll_device_certs` 取 `mc_proto::platform::lyra_device_type()`，`fetch_cert3` 校验返回 CN 的设备类型等于请求值）；macOS 仍为 14。旧 Windows 证书（CN=14）曾使 Hello 继续上报 14（mDNS/SyncFrame 却上报 21），导致手机偶发识别为 MacBook。Windows 壳现会在启动时检查证书类型：若与本平台 21 不符且存在已保存账号会话，后台自动重新签发 21 的新证书并重启服务；不再要求用户先退出再手动登录。
 - **验证状态**：Rust 单元测试与本地环回测试通过。2026-12-16 真机结果：旧证书 CN=14 而 Hello=21 时 `native-send` 稳定复现 `peer rejected AccountPairHandshake ClientFinished with alert status 202`；全量临时 14 时一次 `native-send` 完整成功。用现有账号会话在临时 profile 成功签发 `deviceType=21` 的 Cert3（CN 以 21 结尾），以该新身份 `native-send` 向 Xiaomi 16 完整成功（`trust_level = 10`，手机接受并写入 34B 文件）。**尚未在真实 Xiaomi 手机上验证 Windows 图标是否出现，以及 `DeviceManager` 是否以 21 放行妙享桌面、拖拽和 `com.xiaomi.mirror:synergy`**。此前 `device_type=2` 时手机曾拒绝协同通道：`channel_confirm_lookup ... result=unsupported device_type=2`、`reason=peer_device_type_unsupported refuse_code=3`。**不能把「图标能显示」当作「功能可用」。**
 
 ## 相关实现与验证记录

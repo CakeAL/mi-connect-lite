@@ -23,8 +23,8 @@ use mc_daemon::native_mirror::{
     DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
 };
 use mc_mirror::input::{
-    FitRect, PhonePoint, PinchTransform, android_key, escape_command, fit_rect, to_phone_point,
-    touchpad_scroll_pixels, trackpad_pinch_scale, wheel_swipe_path,
+    FitRect, PhonePoint, PinchTransform, WheelRemainder, android_key, escape_command, fit_rect,
+    to_phone_point, touchpad_scroll_pixels, trackpad_pinch_scale, wheel_actions,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -310,6 +310,9 @@ pub struct MirrorView {
     painted_seq: Rc<Cell<u64>>,
     /// Whether the left button is down on the phone.
     pressed: bool,
+    /// Fractional raw wheel lines retained between host events, matching macOS
+    /// `wheelRemainder`; no amplification is applied.
+    wheel_remainder: WheelRemainder,
     /// Continuous precision-touchpad scroll finger while GPUI reports Pixels.
     trackpad_scroll: Option<TrackpadScrollState>,
     /// Active native touchpad pinch transform, or `None` outside a gesture.
@@ -458,6 +461,7 @@ impl MirrorView {
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
+            wheel_remainder: WheelRemainder::default(),
             trackpad_scroll: None,
             trackpad_pinch: None,
             pinned: false,
@@ -709,39 +713,23 @@ impl MirrorView {
         (self.link.send)(command);
     }
 
-    /// Applies a mouse-wheel notch immediately as a complete touch drag.
+    /// Forwards raw mouse-wheel lines as native Android wheel events, matching
+    /// macOS `scrollWheel`: keep only the fractional remainder between events,
+    /// then send one signed WheelForward/Backward/Left/Right action immediately.
     ///
-    /// A ticker-animated gesture kept the page moving after the wheel stopped,
-    /// and a natural finger Up launches Android's own fling on top. Instead send
-    /// Down, all sampled Moves and a final **Cancel** synchronously: Android has
-    /// already applied every Move, Cancel stops the gesture at the exact target
-    /// without scheduling a click, double-tap or fling. The position is final
-    /// before the next wheel event arrives.
+    /// No synthetic touch gesture, ticker, momentum, or configured amplification
+    /// is involved. Precision touchpads take the separate native touch path.
     fn queue_wheel_scroll(&mut self, x: i32, y: i32, delta_x: f32, delta_y: f32) {
-        if !delta_x.is_finite() || !delta_y.is_finite() || (delta_x == 0.0 && delta_y == 0.0) {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
             return;
         }
-        let points = wheel_swipe_path(x, y, delta_x, delta_y, self.video.width, self.video.height);
-        let Some((&first, rest)) = points.split_first() else {
-            return;
-        };
-        self.send(MirrorInputCommand::Touch {
-            action: TouchAction::Down,
-            x: first.x,
-            y: first.y,
-        });
-        for point in rest {
-            self.send(MirrorInputCommand::Touch {
-                action: TouchAction::Move,
-                x: point.x,
-                y: point.y,
-            });
-        }
-        if let Some(&last) = points.last() {
-            self.send(MirrorInputCommand::Touch {
-                action: TouchAction::Cancel,
-                x: last.x,
-                y: last.y,
+        let (whole_x, whole_y) = self.wheel_remainder.take(delta_x, delta_y);
+        for action in wheel_actions(whole_x, whole_y) {
+            self.send(MirrorInputCommand::Mouse {
+                action: action.action,
+                x,
+                y,
+                scroll_delta: action.delta.unsigned_abs() as i32,
             });
         }
     }
@@ -2406,7 +2394,7 @@ mod tests {
     use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext};
     use image::{Frame as ImageFrame, Rgba, RgbaImage};
     use mc_daemon::native_mirror::{MirrorInputCommand, MirrorStateEvent};
-    use mc_mirror::wire::{CommandType, TouchAction};
+    use mc_mirror::wire::{CommandType, MouseAction, TouchAction};
     use std::sync::Mutex;
 
     /// The drawn view with its recording link.
@@ -2849,43 +2837,9 @@ mod tests {
             }
         );
 
-        // A wheel tick passes its raw lines to the shared swipe helper and
-        // becomes a normal touch drag centred under the cursor. Positive lines
-        // move the finger downward. One ordinary 3-line Windows detent travels
-        // 72 phone pixels, with no user gain or lines-per-detent conversion.
-        // The whole Down → Move… → Cancel sequence is emitted synchronously so
-        // the page reaches the final offset immediately. Cancel (not Up) makes
-        // sure there is no click/double-tap recognition and no Android fling.
-        let assert_swipe = |commands: &[MirrorInputCommand], from_y: i32, to_y: i32| {
-            let touches: Vec<_> = commands
-                .iter()
-                .map(|command| {
-                    let MirrorInputCommand::Touch { action, x, y } = command else {
-                        panic!("wheel must emit only touch gestures: {command:?}");
-                    };
-                    (*action, *x, *y)
-                })
-                .collect();
-            assert!(touches.len() >= 5, "gesture has intermediate move samples");
-            assert_eq!(touches.first().map(|t| t.0), Some(TouchAction::Down));
-            assert_eq!(touches.last().map(|t| t.0), Some(TouchAction::Cancel));
-            assert!(
-                touches[1..touches.len() - 1]
-                    .iter()
-                    .all(|touch| touch.0 == TouchAction::Move)
-            );
-            assert!(touches.iter().all(|touch| touch.1 == 540));
-            assert_eq!(touches.first().map(|t| t.2), Some(from_y));
-            assert_eq!(touches.last().map(|t| t.2), Some(to_y));
-            let rising = from_y < to_y;
-            assert!(touches.windows(2).all(|pair| {
-                if rising {
-                    pair[0].2 <= pair[1].2
-                } else {
-                    pair[0].2 >= pair[1].2
-                }
-            }));
-        };
+        // Mouse wheel follows macOS scrollWheel: send the raw whole line delta
+        // directly as one native Android wheel action immediately. It does not
+        // become a touch drag, has no amplification and no residual motion.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2894,19 +2848,18 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_swipe(&h.commands(), 1176, 1224);
-        assert!(
-            !h.commands().iter().any(|command| matches!(
-                command,
-                MirrorInputCommand::Touch {
-                    action: TouchAction::Up,
-                    ..
-                }
-            )),
-            "Cancel terminates the drag without an Up that Android would fling"
+        assert_eq!(
+            h.commands(),
+            vec![MirrorInputCommand::Mouse {
+                action: MouseAction::WheelForward,
+                x: 540,
+                y: 1200,
+                scroll_delta: 2
+            }]
         );
 
-        // Three lines are one standard Windows detent: 3 × 24 = 72 pixels.
+        // The standard Windows 3-line detent is forwarded as exactly 3 ticks,
+        // not amplified into 120 click units or synthetic touch pixels.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2915,7 +2868,34 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_swipe(&h.commands(), 1164, 1236);
+        assert_eq!(
+            h.commands(),
+            vec![MirrorInputCommand::Mouse {
+                action: MouseAction::WheelForward,
+                x: 540,
+                y: 1200,
+                scroll_delta: 3
+            }]
+        );
+
+        // Raw lines keep their sign; opposite direction is WheelBackward.
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Lines(gpui::point(0.0, -1.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(
+            h.commands(),
+            vec![MirrorInputCommand::Mouse {
+                action: MouseAction::WheelBackward,
+                x: 540,
+                y: 1200,
+                scroll_delta: 1
+            }]
+        );
 
         // Precision touchpad pixel deltas are a continuous native stream and
         // bypass both wheel lines and ticker animation. Each GPUI phase maps
@@ -3052,7 +3032,7 @@ mod tests {
     }
 
     #[test]
-    fn rapid_mouse_wheel_notches_are_immediate_cancelled_swipes() {
+    fn mouse_wheel_events_are_native_immediate_ticks_without_amplification() {
         let mut h = Harness::new();
         h.streaming();
         let centre =
@@ -3069,31 +3049,29 @@ mod tests {
                 source: gpui::ScrollSource::Pointer,
             });
         }
-        let touches: Vec<_> = h
-            .commands()
-            .into_iter()
-            .map(|command| match command {
-                MirrorInputCommand::Touch { action, x, y } => (action, x, y),
-                other => panic!("unexpected non-touch scroll command: {other:?}"),
-            })
-            .collect();
         assert_eq!(
-            touches.len(),
-            3 * 8,
-            "each notch is a complete immediate swipe"
-        );
-        for swipe in touches.chunks(8) {
-            assert_eq!(swipe.first().map(|t| t.0), Some(TouchAction::Down));
-            assert!(swipe[1..7].iter().all(|touch| touch.0 == TouchAction::Move));
-            assert_eq!(swipe.last().map(|t| t.0), Some(TouchAction::Cancel));
-            assert_eq!(swipe.first().map(|t| t.2), Some(1176));
-            assert_eq!(swipe.last().map(|t| t.2), Some(1224));
-            assert!(swipe.windows(2).all(|pair| pair[0].2 <= pair[1].2));
-        }
-        assert!(touches.iter().all(|touch| touch.1 == 540));
-        assert!(
-            !touches.iter().any(|touch| touch.0 == TouchAction::Up),
-            "no wheel notch ends in Up/fling or tap recognition"
+            h.commands(),
+            vec![
+                MirrorInputCommand::Mouse {
+                    action: MouseAction::WheelForward,
+                    x: 540,
+                    y: 1200,
+                    scroll_delta: 2
+                },
+                MirrorInputCommand::Mouse {
+                    action: MouseAction::WheelForward,
+                    x: 540,
+                    y: 1200,
+                    scroll_delta: 2
+                },
+                MirrorInputCommand::Mouse {
+                    action: MouseAction::WheelForward,
+                    x: 540,
+                    y: 1200,
+                    scroll_delta: 2
+                }
+            ],
+            "three raw notches are three immediate native ticks; no queued movement remains"
         );
     }
 
