@@ -241,14 +241,112 @@ pub fn touchpad_swipe_path(
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn touchpad_scroll_lines(delta_x: f32, delta_y: f32, video_w: u32, view_w: f32) -> (f32, f32) {
+    let (pixels_x, pixels_y) = touchpad_scroll_pixels(delta_x, delta_y, video_w, view_w);
+    (
+        pixels_x / WHEEL_SWIPE_PIXELS_PER_LINE,
+        pixels_y / WHEEL_SWIPE_PIXELS_PER_LINE,
+    )
+}
+
+/// Converts a precision-touchpad pixel delta directly into phone pixels.
+/// Touchpad scrolling is continuous and bypasses the wheel line conversion.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn touchpad_scroll_pixels(delta_x: f32, delta_y: f32, video_w: u32, view_w: f32) -> (f32, f32) {
     if !delta_x.is_finite() || !delta_y.is_finite() || view_w <= 0.0 || video_w == 0 {
         return (0.0, 0.0);
     }
     let phone_pixels_per_view_pixel = video_w as f32 / view_w;
     (
-        delta_x * phone_pixels_per_view_pixel / WHEEL_SWIPE_PIXELS_PER_LINE,
-        delta_y * phone_pixels_per_view_pixel / WHEEL_SWIPE_PIXELS_PER_LINE,
+        delta_x * phone_pixels_per_view_pixel,
+        delta_y * phone_pixels_per_view_pixel,
     )
+}
+
+/// Geometry of a two-finger pinch anchored at a fixed phone-pixel center.
+///
+/// Ports the macOS `MirrorTrackpadTransform` pinch rule: wide initial span,
+/// radius proportional to the screen's short edge, clamped inside the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinchTransform {
+    center_x: f32,
+    center_y: f32,
+    initial_radius: f32,
+    initial_angle: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl PinchTransform {
+    /// Creates a pinch anchor from the phone-pixel location under the gesture.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn new(anchor_x: i32, anchor_y: i32, phone_w: u32, phone_h: u32) -> Self {
+        let max_x = phone_w.saturating_sub(1) as f32;
+        let max_y = phone_h.saturating_sub(1) as f32;
+        let short = max_x.min(max_y).max(0.0);
+        let initial_radius = short * 0.22;
+        let initial_angle = if phone_w < phone_h {
+            std::f32::consts::PI / 3.0
+        } else {
+            std::f32::consts::PI / 6.0
+        };
+        let spread = initial_radius * 1.8;
+        let inset_x = spread * initial_angle.cos();
+        let inset_y = spread * initial_angle.sin();
+        let center_x =
+            (anchor_x as f32).clamp(inset_x.min(max_x / 2.0), (max_x - inset_x).max(max_x / 2.0));
+        let center_y =
+            (anchor_y as f32).clamp(inset_y.min(max_y / 2.0), (max_y - inset_y).max(max_y / 2.0));
+        Self {
+            center_x,
+            center_y,
+            initial_radius,
+            initial_angle,
+            max_x,
+            max_y,
+        }
+    }
+
+    /// Returns the two finger positions for a cumulative scale factor.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn points(&self, scale: f32) -> [PhonePoint; 2] {
+        let scale = scale.clamp(0.1, 8.0);
+        let horizontal = self.initial_angle.cos();
+        let vertical = -self.initial_angle.sin();
+        let width = self.center_x.min(self.max_x - self.center_x).max(0.0);
+        let height = self.center_y.min(self.max_y - self.center_y).max(0.0);
+        let radius = (self.initial_radius * scale.max(0.18))
+            .min(width / horizontal.abs().max(f32::EPSILON))
+            .min(height / vertical.abs().max(f32::EPSILON));
+        let dx = radius * horizontal;
+        let dy = radius * vertical;
+        [
+            PhonePoint {
+                x: (self.center_x - dx).round().clamp(0.0, self.max_x) as i32,
+                y: (self.center_y - dy).round().clamp(0.0, self.max_y) as i32,
+            },
+            PhonePoint {
+                x: (self.center_x + dx).round().clamp(0.0, self.max_x) as i32,
+                y: (self.center_y + dy).round().clamp(0.0, self.max_y) as i32,
+            },
+        ]
+    }
+}
+
+/// Boosts one incremental pinch ratio toward the macOS feel. The input is the
+/// per-event `PinchEvent::delta` (0.1 = 10% fingers spread), and the result is
+/// a cumulative scale multiplier to apply to [`PinchTransform::points`].
+#[must_use]
+pub fn trackpad_pinch_scale(scale: f32, delta: f32) -> f32 {
+    if scale.is_nan() {
+        return 1.0;
+    }
+    if !scale.is_finite() || !delta.is_finite() {
+        return scale.clamp(0.1, 8.0);
+    }
+    (scale * (1.0 + delta).max(0.1).powf(1.65)).clamp(0.1, 8.0)
 }
 
 /// A key event to send to the phone.
@@ -428,6 +526,39 @@ mod tests {
             touchpad_swipe_path(540, 1200, 1.0, 0.0, 1080, 2400, 0.0),
             Vec::<PhonePoint>::new()
         );
+        // Precision touchpad scrolling bypasses line conversion altogether:
+        // 12 logical pixels in a 403-DIP canvas is ~32 phone pixels.
+        let (px, py) = touchpad_scroll_pixels(12.0, -6.0, 1080, 403.0);
+        assert!(px > 32.0 && px < 32.2, "{px}");
+        assert!(py < -16.0 && py > -16.1, "{py}");
+    }
+
+    #[test]
+    fn pinch_transform_spreads_and_clamps_like_macos() {
+        let transform = PinchTransform::new(540, 1200, 1080, 2400);
+        let rest = transform.points(1.0);
+        let spread = transform.points(1.8);
+        let pinch_in = transform.points(0.5);
+        let horizontal_distance = |points: [PhonePoint; 2]| {
+            (i64::from(points[0].x) - i64::from(points[1].x)).abs()
+                + (i64::from(points[0].y) - i64::from(points[1].y)).abs()
+        };
+        assert!(horizontal_distance(spread) > horizontal_distance(rest));
+        assert!(horizontal_distance(rest) > horizontal_distance(pinch_in));
+        for points in [rest, spread, pinch_in] {
+            assert!(
+                points
+                    .iter()
+                    .all(|point| { (0..1080).contains(&point.x) && (0..2400).contains(&point.y) })
+            );
+        }
+        // A pointer near the corner is re-centered enough to keep both
+        // synthetic fingers inside the phone at the initial span.
+        let corner = PinchTransform::new(0, 0, 1080, 2400).points(1.0);
+        assert!(corner.iter().all(|point| point.x >= 0 && point.y >= 0));
+        assert!(trackpad_pinch_scale(1.0, 0.1) > 1.1);
+        assert!(trackpad_pinch_scale(1.0, -0.1) < 1.0);
+        assert_eq!(trackpad_pinch_scale(f32::NAN, 0.1), 1.0);
     }
 
     #[test]

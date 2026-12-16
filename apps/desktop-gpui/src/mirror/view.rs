@@ -23,8 +23,8 @@ use mc_daemon::native_mirror::{
     DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
 };
 use mc_mirror::input::{
-    FitRect, PhonePoint, android_key, escape_command, fit_rect, to_phone_point,
-    touchpad_scroll_lines, wheel_swipe_path,
+    FitRect, PhonePoint, PinchTransform, android_key, escape_command, fit_rect, to_phone_point,
+    touchpad_scroll_pixels, trackpad_pinch_scale, wheel_swipe_path,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -40,15 +40,15 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
-/// Ticker beats between synthetic finger moves (3 × 4ms = 12ms). Together with
-/// the release hold this keeps a scroll gesture well above Android's tap
-/// timeout and prevents a 0ms Down/Up pair being classified as a click.
-const SCROLL_MOVE_TICKS: u32 = 3;
-/// Ticker beats to rest at the destination before lifting (14 × 4ms = 56ms),
-/// so the velocity tracker decays to zero instead of launching a fast fling.
-const SCROLL_HOLD_TICKS: u32 = 14;
-/// Minimum quiet ticker gap between two separate scroll gestures (40ms).
-const SCROLL_RESTART_TICKS: u32 = 10;
+/// Ticker beats between synthetic finger moves (one 4ms beat). Moves are still
+/// separate timestamped events beyond Android's touch slop, but the wheel is
+/// immediate instead of feeling artificially animated/slow.
+const SCROLL_MOVE_TICKS: u32 = 1;
+/// Ticker beats to rest at the destination before lifting (6 × 4ms = 24ms),
+/// enough for the velocity tracker to decay without a sluggish tail.
+const SCROLL_HOLD_TICKS: u32 = 6;
+/// Minimum quiet gap between separate scroll gestures (4 × 4ms = 16ms).
+const SCROLL_RESTART_TICKS: u32 = 4;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
@@ -63,6 +63,21 @@ struct ScrollGesture {
     move_ticks: u32,
     hold_ticks: u32,
     holding: bool,
+}
+
+/// Live geometry for a continuous Windows Precision Touchpad pinch.
+struct TrackpadPinchState {
+    transform: PinchTransform,
+    scale: f32,
+    points: [PhonePoint; 2],
+}
+
+/// One continuously moving precision-touchpad scroll finger. Fractional phone
+/// pixels accumulate between GPUI events instead of being rounded away.
+struct TrackpadScrollState {
+    x: f32,
+    y: f32,
+    sent: PhonePoint,
 }
 
 /// Content size for a primary mirror window after the phone rotates.
@@ -319,6 +334,10 @@ pub struct MirrorView {
     scroll_pointer: (i32, i32),
     /// Prevent an immediate second Down after an Up (double-tap suppression).
     scroll_cooldown_ticks: u32,
+    /// Continuous precision-touchpad scroll finger while GPUI reports Pixels.
+    trackpad_scroll: Option<TrackpadScrollState>,
+    /// Active native touchpad pinch transform, or `None` outside a gesture.
+    trackpad_pinch: Option<TrackpadPinchState>,
     /// Whether the window is pinned always-on-top.
     pinned: bool,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
@@ -468,6 +487,8 @@ impl MirrorView {
             scroll_pending_lines: (0.0, 0.0),
             scroll_pointer: (0, 0),
             scroll_cooldown_ticks: 0,
+            trackpad_scroll: None,
+            trackpad_pinch: None,
             pinned: false,
             volume: initial_volume,
             last_settings_volume: initial_volume,
@@ -1180,6 +1201,181 @@ impl MirrorView {
             }
         }
         cx.notify();
+    }
+
+    fn send_touch_frame(&self, action: u32, points: &[PhonePoint]) {
+        self.send(MirrorInputCommand::TouchFrame(ProtoFinger {
+            session_id: 0,
+            screen_id: 0,
+            action,
+            coords: points
+                .iter()
+                .enumerate()
+                .map(|(index, point)| FingerCoord {
+                    x: point.x,
+                    y: point.y,
+                    pointer_id: i32::try_from(index).unwrap_or(0),
+                })
+                .collect(),
+            x_precision: 1,
+            y_precision: 1,
+            pointer_count: i32::try_from(points.len()).unwrap_or(0),
+        }));
+    }
+
+    fn cancel_trackpad_scroll(&mut self) {
+        if let Some(state) = self.trackpad_scroll.take() {
+            self.send(MirrorInputCommand::Touch {
+                action: TouchAction::Cancel,
+                x: state.sent.x,
+                y: state.sent.y,
+            });
+        }
+    }
+
+    fn cancel_trackpad_pinch(&mut self) {
+        if let Some(state) = self.trackpad_pinch.take() {
+            self.send_touch_frame(TouchAction::Cancel as u32, &state.points);
+        }
+    }
+
+    /// Native precision-touchpad scrolling is already a stream of pixel deltas
+    /// at the trackpad's refresh rate. Forward it as a live drag immediately
+    /// (no wheel lines, no ticker animation) exactly like the macOS client's
+    /// trackpad branch; Android performs the normal fling on release.
+    fn handle_trackpad_scroll(
+        &mut self,
+        x: i32,
+        y: i32,
+        delta_x: f32,
+        delta_y: f32,
+        phase: gpui::TouchPhase,
+        view_w: f32,
+    ) {
+        if self.pressed || self.trackpad_pinch.is_some() {
+            return;
+        }
+        use gpui::TouchPhase;
+        match phase {
+            TouchPhase::Started => {
+                self.cancel_scroll_gesture();
+                self.cancel_trackpad_scroll();
+                self.trackpad_scroll = Some(TrackpadScrollState {
+                    x: x as f32,
+                    y: y as f32,
+                    sent: PhonePoint { x, y },
+                });
+                self.send(MirrorInputCommand::Touch {
+                    action: TouchAction::Down,
+                    x,
+                    y,
+                });
+            }
+            TouchPhase::Moved => {
+                if self.trackpad_scroll.is_none() {
+                    self.cancel_scroll_gesture();
+                    self.trackpad_scroll = Some(TrackpadScrollState {
+                        x: x as f32,
+                        y: y as f32,
+                        sent: PhonePoint { x, y },
+                    });
+                    self.send(MirrorInputCommand::Touch {
+                        action: TouchAction::Down,
+                        x,
+                        y,
+                    });
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if let Some(state) = self.trackpad_scroll.take() {
+                    let action = if phase == TouchPhase::Cancelled {
+                        TouchAction::Cancel
+                    } else {
+                        TouchAction::Up
+                    };
+                    self.send(MirrorInputCommand::Touch {
+                        action,
+                        x: state.sent.x,
+                        y: state.sent.y,
+                    });
+                }
+                return;
+            }
+        }
+        let (move_x, move_y) = touchpad_scroll_pixels(delta_x, delta_y, self.video.width, view_w);
+        let Some(state) = self.trackpad_scroll.as_mut() else {
+            return;
+        };
+        let max_x = self.video.width.saturating_sub(1).min(i32::MAX as u32) as f32;
+        let max_y = self.video.height.saturating_sub(1).min(i32::MAX as u32) as f32;
+        state.x = (state.x + move_x).clamp(0.0, max_x);
+        state.y = (state.y + move_y).clamp(0.0, max_y);
+        let next = PhonePoint {
+            x: state.x.round() as i32,
+            y: state.y.round() as i32,
+        };
+        if next != state.sent {
+            state.sent = next;
+            self.send(MirrorInputCommand::Touch {
+                action: TouchAction::Move,
+                x: next.x,
+                y: next.y,
+            });
+        }
+    }
+
+    /// Native Windows Precision Touchpad pinch. GPUI's DirectManipulation
+    /// backend emits an incremental `PinchEvent::delta` per update; port the
+    /// macOS two-finger transform so zoom-in spreads and zoom-out closes the
+    /// fingers around the cursor while staying inside the phone screen.
+    fn handle_trackpad_pinch(&mut self, event: &gpui::PinchEvent) {
+        use gpui::TouchPhase;
+        const ACTION_POINTER_DOWN: u32 = 5;
+        const ACTION_POINTER_UP: u32 = 6;
+        match event.phase {
+            TouchPhase::Started => {
+                if self.pressed || self.trackpad_pinch.is_some() {
+                    return;
+                }
+                let Some((x, y)) = self.phone_point(event.position) else {
+                    return;
+                };
+                self.cancel_scroll_gesture();
+                self.cancel_trackpad_scroll();
+                let transform = PinchTransform::new(x, y, self.video.width, self.video.height);
+                let points = transform.points(1.0);
+                self.send_touch_frame(TouchAction::Down as u32, &points[..1]);
+                self.send_touch_frame(ACTION_POINTER_DOWN | (1 << 8), &points);
+                self.trackpad_pinch = Some(TrackpadPinchState {
+                    transform,
+                    scale: 1.0,
+                    points,
+                });
+            }
+            TouchPhase::Moved => {
+                let Some(state) = self.trackpad_pinch.as_mut() else {
+                    return;
+                };
+                let scale = trackpad_pinch_scale(state.scale, event.delta);
+                let points = state.transform.points(scale);
+                state.scale = scale;
+                if points != state.points {
+                    state.points = points;
+                    self.send_touch_frame(TouchAction::Move as u32, &points);
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let Some(state) = self.trackpad_pinch.take() else {
+                    return;
+                };
+                if event.phase == TouchPhase::Cancelled {
+                    self.send_touch_frame(TouchAction::Cancel as u32, &state.points);
+                } else {
+                    self.send_touch_frame(ACTION_POINTER_UP | (1 << 8), &state.points);
+                    self.send_touch_frame(TouchAction::Up as u32, &state.points[..1]);
+                }
+            }
+        }
     }
 
     fn send_pinch_gesture(&self, cx: i32, cy: i32, zoom_in: bool) {
@@ -2214,6 +2410,8 @@ impl Render for MirrorView {
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.cancel_scroll_gesture();
+                    this.cancel_trackpad_scroll();
+                    this.cancel_trackpad_pinch();
                     if let Some((x, y)) = this.phone_point(event.position) {
                         this.pressed = true;
                         this.send(MirrorInputCommand::Touch {
@@ -2263,17 +2461,19 @@ impl Render for MirrorView {
                     let Some((x, y)) = this.phone_point(event.position) else {
                         return;
                     };
-                    // Use the host's raw delta, as macOS does. Mouse-wheel lines
-                    // and precision-touchpad pixels are scaled inside the shared
-                    // helper; Windows no longer applies its old amplified
-                    // lines-per-detent wheel setting.
-                    let (delta_x, delta_y) = match event.delta {
+                    // Mouse wheel lines use the shared bounded swipe helper;
+                    // precision-touchpad pixels are a continuous native stream
+                    // and are forwarded immediately as live Move events, like
+                    // the macOS trackpad branch.
+                    match event.delta {
                         ScrollDelta::Lines(delta) => {
                             if event.modifiers.control && delta.y.abs() > 0.05 {
                                 this.send_pinch_gesture(x, y, delta.y > 0.0);
                                 return;
                             }
-                            (delta.x, delta.y)
+                            if !this.pressed {
+                                this.queue_wheel_scroll(x, y, delta.x, delta.y);
+                            }
                         }
                         ScrollDelta::Pixels(delta) => {
                             let dx = f32::from(delta.x);
@@ -2285,19 +2485,21 @@ impl Render for MirrorView {
                             let Some(bounds) = this.canvas.get() else {
                                 return;
                             };
-                            touchpad_scroll_lines(
+                            this.handle_trackpad_scroll(
+                                x,
+                                y,
                                 dx,
                                 dy,
-                                this.video.width,
+                                event.touch_phase,
                                 f32::from(bounds.size.width),
-                            )
+                            );
                         }
-                    };
-                    if !this.pressed {
-                        this.queue_wheel_scroll(x, y, delta_x, delta_y);
                     }
                 }),
             )
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, _cx| {
+                this.handle_trackpad_pinch(event);
+            }))
             .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
                     this.handle_drag_move(event, cx);
@@ -2829,8 +3031,9 @@ mod tests {
         // move the finger downward. One ordinary 3-line Windows detent travels
         // only 36 phone pixels, close to the macOS wheel feel, with no user
         // gain or lines-per-detent conversion. The gesture is paced over real
-        // time: initially only Down is sent, then Move samples at 12ms
-        // intervals, a 56ms hold, and finally Up.
+        // time: initially only Down is sent, then Move samples every 4ms tick,
+        // a 24ms hold, and finally Up. Fast enough to feel immediate while
+        // every movement is still a separate timestamped Android touch event.
         let assert_swipe = |commands: &[MirrorInputCommand], from_y: i32, to_y: i32| {
             let touches: Vec<_> = commands
                 .iter()
@@ -2880,8 +3083,8 @@ mod tests {
         );
         let ticks = h.finish_scroll_gesture();
         assert!(
-            ticks >= 20,
-            "paced drag lasts well over Android's tap window"
+            ticks >= 12,
+            "paced drag has distinct moves and a release hold: {ticks} ticks"
         );
         assert_swipe(&h.commands(), 1188, 1212);
 
@@ -2905,28 +3108,73 @@ mod tests {
         h.finish_scroll_gesture();
         assert_swipe(&h.commands(), 1182, 1218);
 
-        // Precision touchpad pixel deltas bypass line-based wheel scaling and
-        // are mapped from view pixels to phone pixels, like macOS trackpad
-        // scrolling. A 12-DIP vertical gesture at a 420-DIP canvas width moves
-        // the synthetic finger by 1080/420×12 ≈ 31 phone pixels.
+        // Precision touchpad pixel deltas are a continuous native stream and
+        // bypass both wheel lines and ticker animation. Each GPUI phase maps
+        // immediately to Down/Move/Up with 1080/420 view-to-phone scaling.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
             delta: ScrollDelta::Pixels(gpui::point(px(0.0), px(12.0))),
             modifiers: Modifiers::none(),
-            touch_phase: TouchPhase::Moved,
+            touch_phase: TouchPhase::Started,
             source: gpui::ScrollSource::Pointer,
         });
         assert_eq!(
-            h.commands().first(),
-            Some(&MirrorInputCommand::Touch {
-                action: TouchAction::Down,
-                x: 540,
-                y: 1185
-            })
+            h.commands(),
+            vec![
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Down,
+                    x: 540,
+                    y: 1200
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: 540,
+                    y: 1231
+                }
+            ],
+            "trackpad starts dragging and moves on the same event, without waiting for the ticker"
         );
-        h.finish_scroll_gesture();
-        assert_swipe(&h.commands(), 1185, 1216);
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Pixels(gpui::point(px(0.0), px(8.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Pixels(gpui::point(px(0.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Ended,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(
+            h.commands(),
+            vec![
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Down,
+                    x: 540,
+                    y: 1200
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: 540,
+                    y: 1231
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: 540,
+                    y: 1251
+                },
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Up,
+                    x: 540,
+                    y: 1251
+                }
+            ]
+        );
+        assert!(h.cx.read(|app| h.view.read(app).trackpad_scroll.is_none()));
     }
 
     #[test]
@@ -3026,7 +3274,10 @@ mod tests {
             "rapid notches extend the pending path without another Down"
         );
         let ticks = h.finish_scroll_gesture();
-        assert!(ticks >= 40, "three notches remain paced over time");
+        assert!(
+            ticks >= 22,
+            "three notches remain paced over separate ticks"
+        );
         let touches: Vec<_> = h
             .commands()
             .into_iter()
@@ -3052,6 +3303,100 @@ mod tests {
         );
         assert!(touches.iter().filter(|t| t.0 == TouchAction::Move).count() >= 18);
         assert!(touches.windows(2).all(|pair| pair[0].2 <= pair[1].2));
+    }
+
+    #[test]
+    fn native_trackpad_pinch_sends_continuous_two_finger_transform() {
+        let mut h = Harness::new();
+        h.streaming();
+        let centre =
+            h.cx.read(|app| h.view.read(app).canvas_bounds())
+                .expect("canvas laid out")
+                .center();
+        let frames = |h: &Harness| -> Vec<ProtoFinger> {
+            h.commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    MirrorInputCommand::TouchFrame(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect()
+        };
+        let span = |frame: &ProtoFinger| -> i64 {
+            let first = frame.coords[0];
+            let second = frame.coords[1];
+            i64::from((first.x - second.x).abs()) + i64::from((first.y - second.y).abs())
+        };
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::PinchEvent {
+            position: centre,
+            delta: 0.0,
+            modifiers: Modifiers::none(),
+            phase: TouchPhase::Started,
+        });
+        let started = frames(&h);
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0].action, TouchAction::Down as u32);
+        assert_eq!(started[0].coords.len(), 1);
+        assert_eq!(started[0].pointer_count, 1);
+        assert_eq!(started[1].action, 5 | (1 << 8));
+        assert_eq!(started[1].coords.len(), 2);
+        assert_eq!(started[1].pointer_count, 2);
+        let rest_span = span(&started[1]);
+        assert!(rest_span > 400, "macOS-style wide initial pinch span");
+
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::PinchEvent {
+            position: centre,
+            delta: 0.1,
+            modifiers: Modifiers::none(),
+            phase: TouchPhase::Moved,
+        });
+        let zoom_in = frames(&h);
+        assert_eq!(zoom_in.len(), 1);
+        assert_eq!(zoom_in[0].action, TouchAction::Move as u32);
+        assert_eq!(zoom_in[0].coords.len(), 2);
+        assert!(
+            span(&zoom_in[0]) > rest_span,
+            "positive delta spreads fingers"
+        );
+
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::PinchEvent {
+            position: centre,
+            delta: 0.0,
+            modifiers: Modifiers::none(),
+            phase: TouchPhase::Ended,
+        });
+        let ended = frames(&h);
+        assert_eq!(ended.len(), 2);
+        assert_eq!(ended[0].action, 6 | (1 << 8));
+        assert_eq!(ended[0].coords.len(), 2);
+        assert_eq!(ended[1].action, TouchAction::Up as u32);
+        assert_eq!(ended[1].coords.len(), 1);
+        assert!(h.cx.read(|app| h.view.read(app).trackpad_pinch.is_none()));
+
+        // A separate gesture can pinch inward: the span shrinks below rest.
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::PinchEvent {
+            position: centre,
+            delta: 0.0,
+            modifiers: Modifiers::none(),
+            phase: TouchPhase::Started,
+        });
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::PinchEvent {
+            position: centre,
+            delta: -0.2,
+            modifiers: Modifiers::none(),
+            phase: TouchPhase::Moved,
+        });
+        let zoom_out = frames(&h);
+        assert_eq!(zoom_out.len(), 1);
+        assert!(
+            span(&zoom_out[0]) < rest_span,
+            "negative delta closes fingers"
+        );
     }
 
     #[test]
