@@ -17,7 +17,7 @@ use mc_core::clipboard::{
     AccountPrerequisites, AutoConnectConditions, ClipboardRetryEvent, ClipboardRetryState,
     ConnectionAttempt, ConnectionDemand, ServiceLinkState, should_auto_connect,
 };
-use mc_core::mirror::AppDisplayScale;
+use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport};
 
 use crate::input::{TextInput, TextInputEvent};
 use crate::login::{self, LoginEvent, QrMatrix};
@@ -286,6 +286,34 @@ impl NotificationSync {
     }
 }
 
+/// A direct standalone-app launch waiting for its private primary mirror
+/// session to stream and for the phone keyguard to clear.
+struct PendingAppWindow {
+    peer: Peer,
+    package: String,
+    app_label: String,
+    primary: crate::mirror::MirrorSession,
+    opener: crate::mirror::SubscreenOpener,
+    host: Arc<Mutex<crate::mirror::AppHostStatus>>,
+    viewport: AppViewport,
+    scale: AppDisplayScale,
+    volume: f32,
+    fit: gpui::Size<u32>,
+    hevc_available: bool,
+    started_at: Instant,
+}
+
+impl PendingAppWindow {
+    /// Human-readable target for banners and logs.
+    fn label(&self) -> String {
+        if self.app_label.is_empty() {
+            "应用接力".to_owned()
+        } else {
+            self.app_label.clone()
+        }
+    }
+}
+
 /// Formats a byte count for display (e.g. `1.4 MB`).
 fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -462,6 +490,8 @@ pub struct RootView {
     demo: bool,
     /// Open mirror windows by peer DID, so a second 投屏 raises the window.
     mirror_windows: Vec<(String, gpui::WindowHandle<crate::mirror::view::MirrorView>)>,
+    /// Direct app-window launches waiting for the phone to stream and unlock.
+    pending_app_windows: Vec<PendingAppWindow>,
     /// Wheel scroll amount shared with all open mirror windows.
     mirror_wheel_lines: Arc<AtomicU32>,
     /// Local mirror-volume preference shared with all open mirror windows.
@@ -690,6 +720,7 @@ impl RootView {
             log_epoch: 0,
             demo: false,
             mirror_windows: Vec::new(),
+            pending_app_windows: Vec::new(),
             mirror_wheel_lines,
             mirror_default_volume,
             camera_windows: Vec::new(),
@@ -812,6 +843,7 @@ impl RootView {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let _ = this.update(cx, |view, cx| {
                     let mut changed = view.poll();
+                    changed |= view.advance_app_launches(cx);
                     changed |= view.reconcile_media_windows(cx);
                     changed |= view.tick_scrollbars(cx);
                     for activation in crate::tray::take_toast_activations() {
@@ -1194,7 +1226,10 @@ impl RootView {
         self.camera_windows
             .retain(|(_, handle)| handle.update(cx, |_, _, _| {}).is_ok());
         let any_open = !self.mirror_windows.is_empty() || !self.camera_windows.is_empty();
-        if self.had_media_window && !any_open {
+        // A direct app-window launch already owns a mirror session while it
+        // waits for the phone to unlock; keep the clipboard mesh paused too.
+        let any_media = any_open || !self.pending_app_windows.is_empty();
+        if self.had_media_window && !any_media {
             self.had_media_window = false;
             self.clipboard_retry
                 .apply(ClipboardRetryEvent::ResumeAfterMirror, self.now_secs());
@@ -1203,8 +1238,8 @@ impl RootView {
             ));
             return true;
         }
-        self.had_media_window = any_open;
-        if !any_open {
+        self.had_media_window = any_media;
+        if !any_media {
             self.maybe_auto_connect_clipboard();
         }
         false
@@ -1445,6 +1480,11 @@ impl RootView {
     }
 
     /// Opens an app-relay (empty `package`) or standalone app window directly for `peer`.
+    ///
+    /// The request is queued until the private primary mirror is streaming and
+    /// the phone keyguard has cleared. Opening a subscreen earlier makes the
+    /// phone show its lock screen (or the previous task for relay) instead of
+    /// the requested app.
     fn start_app_window(
         &mut self,
         peer: Peer,
@@ -1452,6 +1492,22 @@ impl RootView {
         app_label: String,
         cx: &mut Context<Self>,
     ) {
+        // If the phone is already mirrored, route the app/relay request
+        // through that primary session. Besides avoiding a second phone
+        // mirror connection, its view already owns the keyguard/Windows Hello
+        // flow and will open the subscreen once the phone is unlocked.
+        let package_for_view = package.clone();
+        let label_for_view = app_label.clone();
+        if let Some((_, handle)) = self.mirror_windows.iter().find(|(key, _)| key == &peer.did)
+            && handle
+                .update(cx, |view, window, cx| {
+                    window.activate_window();
+                    view.request_subscreen(package_for_view, label_for_view, cx);
+                })
+                .is_ok()
+        {
+            return;
+        }
         let Some(options) = self.build_mirror_options(&peer) else {
             self.push_log(LogEntry::warn(format!(
                 "无法打开应用窗口：{} 地址无效",
@@ -1462,89 +1518,190 @@ impl RootView {
         let hevc_available = self.check_hevc_and_warn(cx);
         self.pause_mesh_for_media();
         let scale = self.current_app_display_scale();
-        let viewport = mc_core::mirror::initial_app_viewport(scale);
+        let viewport = initial_app_viewport(scale);
         let primary = crate::mirror::MirrorSession::start(options, gpui::size(420, 880), 0.0);
-        let opener = primary.link().open_subscreen.clone();
-        let Some(opener) = opener else {
+        let Some(opener) = primary.link().open_subscreen.clone() else {
             return;
         };
         let volume = self.settings.mirror_default_volume;
-        match opener(package, viewport, volume, gpui::size(960, 640)) {
-            Ok(subscreen) => {
-                let title = if app_label.is_empty() {
-                    format!("应用接力 · {}", peer.name)
-                } else {
-                    format!("{app_label} · {}", peer.name)
-                };
-                let config = crate::mirror::view::MirrorWindowConfig {
-                    title: title.clone(),
-                    peer_name: peer.name.clone(),
-                    initial_volume: volume,
-                    wheel_scroll_lines: Arc::clone(&self.mirror_wheel_lines),
-                    default_volume: Arc::clone(&self.mirror_default_volume),
-                    inbox_dir: self.settings.inbox_dir(),
-                    is_app_window: true,
-                    display_scale: scale,
-                    windows_hello_enabled: self.settings.windows_hello_unlock,
-                    hevc_available,
-                    query_options: None,
-                    on_scale_changed: Some(Arc::new(|next_scale: AppDisplayScale| {
-                        let mut s = Settings::load();
-                        s.app_display_scale = next_scale.as_str().to_owned();
-                        s.save();
-                    })),
-                    on_show_main: None,
-                };
-                let bounds = gpui::Bounds::new(
-                    gpui::point(px(160.), px(120.)),
-                    gpui::size(px(960.), px(640.)),
-                );
-                let did = peer.did.clone();
-                let opened = cx.open_window(
-                    gpui::WindowOptions {
-                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(gpui::size(px(360.), px(360.))),
-                        is_resizable: true,
-                        show: true,
-                        kind: gpui::WindowKind::Normal,
-                        titlebar: Some(gpui::TitlebarOptions {
-                            title: Some(title.into()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    |_window, cx| {
-                        cx.new(|cx| {
-                            crate::mirror::view::MirrorView::with_subscreen(
-                                subscreen,
-                                Some(primary),
-                                config,
-                                cx,
-                            )
-                        })
-                    },
-                );
-                cx.spawn(async move |this, cx| {
-                    if let Ok(handle) = opened.await {
-                        let _ = this.update(cx, |this, cx| {
-                            this.mirror_windows.push((format!("app:{did}"), handle));
-                            this.had_media_window = true;
-                            this.push_log(LogEntry::info(format!(
-                                "已打开独立应用窗口（{}）",
-                                peer.name
-                            )));
-                            cx.notify();
-                        });
+        let host = primary.start_app_host(self.settings.windows_hello_unlock);
+        let pending = PendingAppWindow {
+            peer,
+            package,
+            app_label,
+            primary,
+            opener,
+            host,
+            viewport,
+            scale,
+            volume,
+            fit: gpui::size(960, 640),
+            hevc_available,
+            started_at: Instant::now(),
+        };
+        self.push_log(LogEntry::info(format!(
+            "正在打开 {} 独立应用窗口，等待手机投屏就绪…",
+            pending.label()
+        )));
+        self.pending_app_windows.push(pending);
+        cx.notify();
+    }
+
+    /// Advances queued direct app-window launches once their private primary
+    /// session is streaming and the phone is unlocked.
+    fn advance_app_launches(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_app_windows.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.pending_app_windows.len() {
+            let status = self.pending_app_windows[index]
+                .host
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            if let Some(reason) = status.stopped.clone() {
+                let pending = self.pending_app_windows.remove(index);
+                self.banner = Some(Banner::error(format!(
+                    "无法打开 {}：{reason}",
+                    pending.label()
+                )));
+                self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+                changed = true;
+                continue;
+            }
+            if status.ready() {
+                let pending = self.pending_app_windows.remove(index);
+                match (pending.opener)(
+                    pending.package.clone(),
+                    pending.viewport,
+                    pending.volume,
+                    pending.fit,
+                ) {
+                    Ok(subscreen) => self.open_app_subscreen_window(pending, subscreen, cx),
+                    Err(error) => {
+                        self.banner = Some(Banner::error(format!("无法启动独立应用窗口：{error}")));
+                        self.push_log(LogEntry::error(format!("独立应用窗口失败：{error}")));
                     }
+                }
+                changed = true;
+                continue;
+            }
+            if now.duration_since(self.pending_app_windows[index].started_at)
+                >= Duration::from_secs(25)
+            {
+                let pending = self.pending_app_windows.remove(index);
+                let reason = if status.authenticating {
+                    "等待 Windows Hello 解锁确认超时，请重试"
+                } else if status.locked {
+                    "手机仍处于锁屏状态，请先解锁手机；首次使用需先在手机上完成跨端解锁绑定"
+                } else {
+                    "等待手机投屏就绪超时，请确认手机已允许投屏并保持解锁"
+                };
+                self.banner = Some(Banner::error(format!(
+                    "无法打开 {}：{reason}",
+                    pending.label()
+                )));
+                self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+                changed = true;
+                continue;
+            }
+            index += 1;
+        }
+        changed
+    }
+
+    /// Creates the visible app window after its subscreen request succeeded.
+    fn open_app_subscreen_window(
+        &mut self,
+        pending: PendingAppWindow,
+        subscreen: crate::mirror::SubscreenSession,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingAppWindow {
+            peer,
+            app_label,
+            primary,
+            scale,
+            volume,
+            hevc_available,
+            ..
+        } = pending;
+        let title = if app_label.is_empty() {
+            format!("应用接力 · {}", peer.name)
+        } else {
+            format!("{app_label} · {}", peer.name)
+        };
+        let config = crate::mirror::view::MirrorWindowConfig {
+            title: title.clone(),
+            peer_name: peer.name.clone(),
+            initial_volume: volume,
+            wheel_scroll_lines: Arc::clone(&self.mirror_wheel_lines),
+            default_volume: Arc::clone(&self.mirror_default_volume),
+            inbox_dir: self.settings.inbox_dir(),
+            is_app_window: true,
+            display_scale: scale,
+            windows_hello_enabled: self.settings.windows_hello_unlock,
+            hevc_available,
+            query_options: None,
+            on_scale_changed: Some(Arc::new(|next_scale: AppDisplayScale| {
+                let mut s = Settings::load();
+                s.app_display_scale = next_scale.as_str().to_owned();
+                s.save();
+            })),
+            on_show_main: None,
+        };
+        let bounds = gpui::Bounds::new(
+            gpui::point(px(160.), px(120.)),
+            gpui::size(px(960.), px(640.)),
+        );
+        let did = peer.did.clone();
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(360.), px(360.))),
+                is_resizable: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_window, cx| {
+                cx.new(|cx| {
+                    crate::mirror::view::MirrorView::with_subscreen(
+                        subscreen,
+                        Some(primary),
+                        config,
+                        cx,
+                    )
                 })
-                .detach();
+            },
+        );
+        cx.spawn(async move |this, cx| match opened.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.mirror_windows.push((format!("app:{did}"), handle));
+                    this.had_media_window = true;
+                    this.push_log(LogEntry::info(format!(
+                        "已打开独立应用窗口（{}）",
+                        peer.name
+                    )));
+                    cx.notify();
+                });
             }
             Err(error) => {
-                self.banner = Some(Banner::error(format!("无法启动独立应用窗口：{error}")));
-                self.push_log(LogEntry::error(format!("独立应用窗口失败：{error}")));
-                cx.notify();
+                let _ = this.update(cx, |this, cx| {
+                    this.push_log(LogEntry::error(format!("无法创建独立应用窗口：{error}")));
+                    cx.notify();
+                });
             }
-        }
+        })
+        .detach();
     }
 
     /// Handles clicking a synced Windows Toast phone notification by launching

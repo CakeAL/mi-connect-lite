@@ -308,6 +308,9 @@ pub struct MirrorView {
     drag_out_file: Option<DragOutNotice>,
     /// Whether the Recent Apps / Package launcher drawer is open.
     app_picker_open: bool,
+    /// A subscreen requested while the primary was still connecting or the
+    /// phone was locked; opened automatically as soon as mirror is ready.
+    pending_subscreen: Option<(String, String)>,
     /// Recently used phone apps fetched via `query_recent`.
     recent_apps: RecentAppsSlot,
     /// Whether `query_recent` is currently loading.
@@ -368,6 +371,9 @@ impl MirrorView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let mut dirty = view.fold_events();
+                    if view.try_open_pending_subscreen(cx) {
+                        dirty = true;
+                    }
                     let settings_volume =
                         f32::from_bits(view.config.default_volume.load(Ordering::Relaxed));
                     if (settings_volume - view.last_settings_volume).abs() > 0.000_1 {
@@ -438,6 +444,7 @@ impl MirrorView {
             notice: None,
             drag_out_file: None,
             app_picker_open: false,
+            pending_subscreen: None,
             recent_apps: Arc::default(),
             recent_loading: false,
             package_input,
@@ -557,25 +564,13 @@ impl MirrorView {
                     payload_hex,
                     ..
                 } => {
-                    let req_id = *request_id;
-                    let op = operation.clone();
-                    let payload = payload_hex.clone();
-                    let require_hello = self.config.windows_hello_enabled;
-                    let send = Arc::clone(&self.link.send);
-                    std::thread::Builder::new()
-                        .name("mcl-windows-hello".to_owned())
-                        .spawn(move || {
-                            let path = crate::trust::default_key_path();
-                            let outcome =
-                                crate::trust::handle_request(&path, &op, &payload, require_hello);
-                            send(MirrorInputCommand::SubmitTrustResponse {
-                                request_id: req_id,
-                                ok: outcome.ok,
-                                data_hex: outcome.data_hex,
-                                error_code: outcome.error_code,
-                            });
-                        })
-                        .ok();
+                    crate::mirror::spawn_trust_auth_response(
+                        *request_id,
+                        operation,
+                        payload_hex,
+                        self.config.windows_hello_enabled,
+                        Arc::clone(&self.link.send),
+                    );
                 }
                 MirrorStateEvent::DragStatus { phase, message, .. } => {
                     if phase == "failed" || phase == "cancelled" {
@@ -811,6 +806,17 @@ impl MirrorView {
         }
     }
 
+    /// Runs an app or relay request from an existing primary mirror window.
+    /// It is deferred until the phone is streaming and unlocked.
+    pub(crate) fn request_subscreen(
+        &mut self,
+        package: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.launch_subscreen(package, label, cx);
+    }
+
     fn toggle_app_picker(&mut self, cx: &mut Context<Self>) {
         self.app_picker_open = !self.app_picker_open;
         if self.app_picker_open
@@ -836,7 +842,44 @@ impl MirrorView {
         cx.notify();
     }
 
+    /// Whether the primary is streaming and the phone keyguard is cleared, so
+    /// requesting an app subscreen will open the app rather than the lock screen.
+    fn app_launch_ready(&self) -> bool {
+        matches!(self.phase, Phase::Streaming { .. })
+            && !self.trust.locked
+            && !self.trust.authenticating
+    }
+
+    /// Opens a subscreen that was requested while the phone was still
+    /// connecting or locked; called from the repaint ticker after folding events.
+    fn try_open_pending_subscreen(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.app_launch_ready() {
+            return false;
+        }
+        let Some((package, label)) = self.pending_subscreen.take() else {
+            return false;
+        };
+        self.open_subscreen_now(package, label, cx);
+        true
+    }
+
     fn launch_subscreen(&mut self, package: String, label: String, cx: &mut Context<Self>) {
+        if !self.app_launch_ready() {
+            let waiting_for_unlock = self.trust.locked || self.trust.authenticating;
+            self.app_picker_open = false;
+            self.pending_subscreen = Some((package, label));
+            self.set_notice(if waiting_for_unlock {
+                "手机已锁屏，请先完成跨端解锁或解锁手机，解锁后会自动打开应用".to_owned()
+            } else {
+                "手机投屏还在连接，就绪后会自动打开应用".to_owned()
+            });
+            cx.notify();
+            return;
+        }
+        self.open_subscreen_now(package, label, cx);
+    }
+
+    fn open_subscreen_now(&mut self, package: String, label: String, cx: &mut Context<Self>) {
         let Some(opener) = self.link.open_subscreen.clone() else {
             self.set_notice("请从主投屏窗口打开独立应用".to_owned());
             cx.notify();
@@ -1977,6 +2020,7 @@ mod tests {
         link: MirrorLink,
         sent: Arc<Mutex<Vec<MirrorInputCommand>>>,
         volumes: Arc<Mutex<Vec<f32>>>,
+        opened: Arc<Mutex<Vec<String>>>,
         _serial: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -1998,6 +2042,14 @@ mod tests {
                     queue.push(volume);
                 }
             });
+            let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+            let opened_recorder = Arc::clone(&opened);
+            link.open_subscreen = Some(Arc::new(move |package, _viewport, _volume, _fit| {
+                if let Ok(mut queue) = opened_recorder.lock() {
+                    queue.push(package);
+                }
+                Err("test opener".to_owned())
+            }));
             let mut cx = TestAppContext::single();
             let for_view = link.clone();
             let (view, _) = cx.add_window_view(|_window, cx| MirrorView::new(for_view, cx));
@@ -2012,6 +2064,7 @@ mod tests {
                 link,
                 sent,
                 volumes,
+                opened,
                 _serial: serial,
             };
             harness.draw();
@@ -2029,6 +2082,26 @@ mod tests {
 
         fn commands(&self) -> Vec<MirrorInputCommand> {
             self.sent.lock().map(|q| q.clone()).unwrap_or_default()
+        }
+
+        fn launch(&mut self, package: &str, label: &str) {
+            let view = self.view.clone();
+            let package = package.to_owned();
+            let label = label.to_owned();
+            self.cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.launch_subscreen(package, label, cx);
+                });
+            });
+        }
+
+        /// Advances the view's repaint ticker by one interval.
+        fn tick(&mut self) {
+            self.cx
+                .executor()
+                .advance_clock(Duration::from_millis(TICK_MS + 1));
+            self.cx.run_until_parked();
+            self.draw();
         }
 
         fn streaming(&mut self) {
@@ -2384,5 +2457,69 @@ mod tests {
         h.draw();
         h.draw();
         assert_eq!(*sizes.lock().unwrap(), vec![gpui::size(300, 600)]);
+    }
+
+    #[test]
+    fn app_and_relay_launch_wait_for_streaming_and_unlock() {
+        let mut h = Harness::new();
+
+        // The user picked QQ while the primary was still connecting. Opening
+        // it now would request an app display before the main display exists.
+        h.launch("com.tencent.mobileqq", "QQ");
+        h.tick();
+        assert!(
+            h.opened.lock().unwrap().is_empty(),
+            "must not request a subscreen before the primary is streaming"
+        );
+
+        h.streaming();
+        h.tick();
+        assert_eq!(
+            *h.opened.lock().unwrap(),
+            vec!["com.tencent.mobileqq".to_owned()],
+            "the queued QQ launch runs once the primary is streaming and unlocked"
+        );
+
+        // App relay is the empty-package action. A locked phone must receive
+        // the unlock flow first; switching tasks on the keyguard would move
+        // the lock screen to the new window.
+        h.link
+            .events
+            .lock()
+            .unwrap()
+            .push(MirrorStateEvent::TrustStatus {
+                locked: true,
+                bound: true,
+                enable_status: 1,
+                authenticating: false,
+                message: "手机已锁屏".to_owned(),
+            });
+        h.draw();
+        h.launch("", "");
+        h.tick();
+        assert_eq!(
+            h.opened.lock().unwrap().len(),
+            1,
+            "relay must stay queued while the phone is locked"
+        );
+
+        h.link
+            .events
+            .lock()
+            .unwrap()
+            .push(MirrorStateEvent::TrustStatus {
+                locked: false,
+                bound: true,
+                enable_status: 1,
+                authenticating: false,
+                message: String::new(),
+            });
+        h.draw();
+        h.tick();
+        assert_eq!(
+            *h.opened.lock().unwrap(),
+            vec!["com.tencent.mobileqq".to_owned(), String::new()],
+            "relay opens after the phone unlocks"
+        );
     }
 }

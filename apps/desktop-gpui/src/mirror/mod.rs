@@ -50,6 +50,99 @@ pub type SubscreenOpener = Arc<
     dyn Fn(String, AppViewport, f32, Size<u32>) -> Result<SubscreenSession, String> + Send + Sync,
 >;
 
+/// State of a private primary session used to open a standalone app window
+/// directly (from a phone-notification click or the「接力」button).
+#[derive(Debug, Clone, Default)]
+pub struct AppHostStatus {
+    /// Primary video is streaming, so the phone has finished configuring mirror.
+    pub streaming: bool,
+    /// Phone keyguard is still showing.
+    pub locked: bool,
+    /// Windows Hello / phone unlock is in progress.
+    pub authenticating: bool,
+    /// Latest human-readable lock/trust message from the phone.
+    pub message: String,
+    /// Set once the primary mirror session stops.
+    pub stopped: Option<String>,
+}
+
+impl AppHostStatus {
+    /// Whether it is safe to ask the phone to open an app subscreen now.
+    ///
+    /// A subscreen request issued while the phone is still locked (or before
+    /// the primary display is ready) is answered with the keyguard instead of
+    /// the requested app. Wait for both conditions first.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.streaming && !self.locked && !self.authenticating && self.stopped.is_none()
+    }
+}
+
+/// Folds private-host events into `status`, returning Windows Hello requests
+/// that the driver must answer.
+fn fold_app_host_events(
+    status: &mut AppHostStatus,
+    events: impl IntoIterator<Item = MirrorStateEvent>,
+) -> Vec<(u64, String, String)> {
+    let mut auth_requests = Vec::new();
+    for event in events {
+        match event {
+            MirrorStateEvent::Streaming { .. } => status.streaming = true,
+            MirrorStateEvent::TrustStatus {
+                locked,
+                authenticating,
+                message,
+                ..
+            } => {
+                status.locked = locked;
+                status.authenticating = authenticating;
+                status.message = message;
+            }
+            MirrorStateEvent::TrustAuthRequest {
+                request_id,
+                operation,
+                payload_hex,
+                ..
+            } => auth_requests.push((request_id, operation, payload_hex)),
+            MirrorStateEvent::Stopped { reason } => status.stopped = Some(reason),
+            _ => {}
+        }
+    }
+    auth_requests
+}
+
+/// Answers a phone `MiTrustService` bind/auth request through Windows Hello.
+///
+/// Shared by visible mirror windows and the private host session behind a
+/// direct app-window launch.
+pub(crate) fn spawn_trust_auth_response(
+    request_id: u64,
+    operation: &str,
+    payload_hex: &str,
+    windows_hello_enabled: bool,
+    send: Arc<dyn Fn(MirrorInputCommand) + Send + Sync>,
+) {
+    let operation = operation.to_owned();
+    let payload_hex = payload_hex.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("mcl-windows-hello".to_owned())
+        .spawn(move || {
+            let path = crate::trust::default_key_path();
+            let outcome = crate::trust::handle_request(
+                &path,
+                &operation,
+                &payload_hex,
+                windows_hello_enabled,
+            );
+            send(MirrorInputCommand::SubmitTrustResponse {
+                request_id,
+                ok: outcome.ok,
+                data_hex: outcome.data_hex,
+                error_code: outcome.error_code,
+            });
+        });
+}
+
 /// What the view needs from a session: input forwarding, audio volume, subscreen
 /// creation (for main mirror sessions), and state/frame slots.
 #[derive(Clone)]
@@ -389,6 +482,50 @@ impl MirrorSession {
     pub fn link(&self) -> MirrorLink {
         self.link.clone()
     }
+
+    /// Services a private primary session that has no visible primary window.
+    ///
+    /// Direct app-window launches still need a primary mirror channel, and the
+    /// phone may ask it for a Windows Hello response before releasing the
+    /// keyguard. This loop handles those requests and publishes when the
+    /// primary display is streaming and unlocked.
+    #[must_use]
+    pub fn start_app_host(&self, windows_hello_enabled: bool) -> Arc<Mutex<AppHostStatus>> {
+        let link = self.link.clone();
+        let status = Arc::new(Mutex::new(AppHostStatus::default()));
+        let thread_status = Arc::clone(&status);
+        let _ = std::thread::Builder::new()
+            .name("mcl-app-host".to_owned())
+            .spawn(move || {
+                loop {
+                    let events = link
+                        .events
+                        .lock()
+                        .map(|mut queue| std::mem::take(&mut *queue))
+                        .unwrap_or_default();
+                    let Ok(mut state) = thread_status.lock() else {
+                        break;
+                    };
+                    let auth_requests = fold_app_host_events(&mut state, events);
+                    let stopped = state.stopped.is_some();
+                    drop(state);
+                    for (request_id, operation, payload_hex) in auth_requests {
+                        spawn_trust_auth_response(
+                            request_id,
+                            &operation,
+                            &payload_hex,
+                            windows_hello_enabled,
+                            Arc::clone(&link.send),
+                        );
+                    }
+                    if stopped {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+        status
+    }
 }
 
 impl Drop for MirrorSession {
@@ -416,4 +553,78 @@ fn make_frame_sink(slot: FrameSlot) -> Arc<dyn Fn(decoder::Frame) + Send + Sync>
             current.replace(painted);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_host_waits_for_streaming_and_unlock_and_surfaces_hello_requests() {
+        let mut status = AppHostStatus::default();
+        assert!(!status.ready());
+
+        let auth = fold_app_host_events(
+            &mut status,
+            [MirrorStateEvent::Streaming {
+                width: 1080,
+                height: 2400,
+                codec: "hevc".to_owned(),
+            }],
+        );
+        assert!(auth.is_empty());
+        assert!(status.ready(), "an unlocked phone can open the app now");
+
+        let auth = fold_app_host_events(
+            &mut status,
+            [
+                MirrorStateEvent::TrustStatus {
+                    locked: true,
+                    bound: true,
+                    enable_status: 1,
+                    authenticating: true,
+                    message: "等待 Windows Hello".to_owned(),
+                },
+                MirrorStateEvent::TrustAuthRequest {
+                    request_id: 7,
+                    operation: "auth".to_owned(),
+                    peer_did: "28DD5FF0".to_owned(),
+                    payload_hex: "aabb".to_owned(),
+                },
+            ],
+        );
+        assert!(
+            !status.ready(),
+            "a locked phone must not be asked for an app"
+        );
+        assert_eq!(
+            auth,
+            vec![(7, "auth".to_owned(), "aabb".to_owned())],
+            "the private host must answer the Hello challenge"
+        );
+
+        fold_app_host_events(
+            &mut status,
+            [MirrorStateEvent::TrustStatus {
+                locked: false,
+                bound: true,
+                enable_status: 1,
+                authenticating: false,
+                message: String::new(),
+            }],
+        );
+        assert!(status.ready(), "unlocking releases the pending app launch");
+
+        fold_app_host_events(
+            &mut status,
+            [MirrorStateEvent::Stopped {
+                reason: "phone denied mirror permission".to_owned(),
+            }],
+        );
+        assert!(!status.ready());
+        assert_eq!(
+            status.stopped.as_deref(),
+            Some("phone denied mirror permission")
+        );
+    }
 }
