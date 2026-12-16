@@ -23,8 +23,8 @@ use mc_daemon::native_mirror::{
     DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
 };
 use mc_mirror::input::{
-    FitRect, PhonePoint, PinchTransform, WheelRemainder, android_key, escape_command, fit_rect,
-    to_phone_point, touchpad_scroll_pixels, trackpad_pinch_scale, wheel_actions,
+    FitRect, PhonePoint, PinchTransform, android_key, escape_command, fit_rect, to_phone_point,
+    touchpad_scroll_pixels, trackpad_pinch_scale, wheel_swipe_path,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -40,6 +40,11 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
+/// Wheel Moves are sent synchronously so the page reaches its target at once.
+/// Only lifting is delayed: hold the endpoint for 128ms (> Android
+/// VelocityTracker's ~100ms horizon) and re-send stationary Moves every 32ms.
+const WHEEL_RELEASE_HOLD_TICKS: u32 = 32;
+const WHEEL_RELEASE_STILL_TICKS: u32 = 8;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
@@ -50,6 +55,13 @@ pub(crate) const APP_WINDOW_WIDTH: f32 = 960.0;
 pub(crate) const APP_WINDOW_CANVAS_HEIGHT: f32 = 640.0;
 pub(crate) const APP_WINDOW_HEIGHT: f32 = APP_WINDOW_CANVAS_HEIGHT + MIRROR_CHROME_H;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// State for the already-positioned wheel drag whose finger is still resting
+/// on the endpoint waiting for zero velocity before a fling-free Up.
+struct WheelRelease {
+    endpoint: PhonePoint,
+    hold_ticks: u32,
+}
 
 /// Live geometry for a continuous Windows Precision Touchpad pinch.
 struct TrackpadPinchState {
@@ -310,9 +322,9 @@ pub struct MirrorView {
     painted_seq: Rc<Cell<u64>>,
     /// Whether the left button is down on the phone.
     pressed: bool,
-    /// Fractional raw wheel lines retained between host events, matching macOS
-    /// `wheelRemainder`; no amplification is applied.
-    wheel_remainder: WheelRemainder,
+    /// Mouse-wheel touch whose movement finished synchronously; only its
+    /// stationary release tail is driven by the ticker.
+    wheel_release: Option<WheelRelease>,
     /// Continuous precision-touchpad scroll finger while GPUI reports Pixels.
     trackpad_scroll: Option<TrackpadScrollState>,
     /// Active native touchpad pinch transform, or `None` outside a gesture.
@@ -396,6 +408,7 @@ impl MirrorView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let mut dirty = view.fold_events();
+                    view.advance_wheel_release();
                     if view.try_open_pending_subscreen(cx) {
                         dirty = true;
                     }
@@ -461,7 +474,7 @@ impl MirrorView {
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
-            wheel_remainder: WheelRemainder::default(),
+            wheel_release: None,
             trackpad_scroll: None,
             trackpad_pinch: None,
             pinned: false,
@@ -713,23 +726,119 @@ impl MirrorView {
         (self.link.send)(command);
     }
 
-    /// Forwards raw mouse-wheel lines as native Android wheel events, matching
-    /// macOS `scrollWheel`: keep only the fractional remainder between events,
-    /// then send one signed WheelForward/Backward/Left/Right action immediately.
+    /// Maps raw wheel lines to a touch drag that Android WebViews accept, but
+    /// sends **every Move synchronously**. The page therefore jumps to its final
+    /// offset during this call; no ticker animation moves it afterwards.
     ///
-    /// No synthetic touch gesture, ticker, momentum, or configured amplification
-    /// is involved. Precision touchpads take the separate native touch path.
+    /// Only the finger lift is deferred: Android would otherwise derive a fling
+    /// from the just-finished movement. The endpoint stays down while stationary
+    /// samples clear VelocityTracker, then Up releases without momentum.
     fn queue_wheel_scroll(&mut self, x: i32, y: i32, delta_x: f32, delta_y: f32) {
-        if !delta_x.is_finite() || !delta_y.is_finite() {
+        if !delta_x.is_finite() || !delta_y.is_finite() || (delta_x == 0.0 && delta_y == 0.0) {
             return;
         }
-        let (whole_x, whole_y) = self.wheel_remainder.take(delta_x, delta_y);
-        for action in wheel_actions(whole_x, whole_y) {
-            self.send(MirrorInputCommand::Mouse {
-                action: action.action,
-                x,
-                y,
-                scroll_delta: action.delta.unsigned_abs() as i32,
+        let active = self.wheel_release.as_ref().map(|state| state.endpoint);
+        let anchor = active.unwrap_or(PhonePoint { x, y });
+        let raw = wheel_swipe_path(
+            anchor.x,
+            anchor.y,
+            delta_x,
+            delta_y,
+            self.video.width,
+            self.video.height,
+        );
+        let Some((&entered, rest)) = raw.split_first() else {
+            return;
+        };
+        if active.is_none() {
+            self.send(MirrorInputCommand::Touch {
+                action: TouchAction::Down,
+                x: entered.x,
+                y: entered.y,
+            });
+        }
+        // For an already-down finger translate the new path so its first
+        // sample is the current endpoint; for a new gesture raw already starts
+        // at Down. Everything after the entered sample is moved right now.
+        let offset_x = if active.is_some() {
+            anchor.x - entered.x
+        } else {
+            0
+        };
+        let offset_y = if active.is_some() {
+            anchor.y - entered.y
+        } else {
+            0
+        };
+        let mut endpoint = anchor;
+        let mut moves = Vec::with_capacity(rest.len());
+        for point in rest {
+            let next = PhonePoint {
+                x: point.x.saturating_add(offset_x),
+                y: point.y.saturating_add(offset_y),
+            };
+            if next.x < 0
+                || next.y < 0
+                || next.x >= self.video.width as i32
+                || next.y >= self.video.height as i32
+            {
+                // The endpoint reached the screen edge. Keep what was already
+                // applied; further same-direction ticks cannot move content.
+                break;
+            }
+            moves.push(next);
+            endpoint = next;
+        }
+        if moves.is_empty() {
+            return;
+        }
+        for point in moves {
+            self.send(MirrorInputCommand::Touch {
+                action: TouchAction::Move,
+                x: point.x,
+                y: point.y,
+            });
+        }
+        self.wheel_release = Some(WheelRelease {
+            endpoint,
+            hold_ticks: 0,
+        });
+    }
+
+    fn advance_wheel_release(&mut self) {
+        let mut outgoing = Vec::new();
+        let mut finished = false;
+        if let Some(state) = self.wheel_release.as_mut() {
+            state.hold_ticks += 1;
+            if state.hold_ticks >= WHEEL_RELEASE_HOLD_TICKS {
+                outgoing.push(MirrorInputCommand::Touch {
+                    action: TouchAction::Up,
+                    x: state.endpoint.x,
+                    y: state.endpoint.y,
+                });
+                finished = true;
+            } else if state.hold_ticks.is_multiple_of(WHEEL_RELEASE_STILL_TICKS) {
+                outgoing.push(MirrorInputCommand::Touch {
+                    action: TouchAction::Move,
+                    x: state.endpoint.x,
+                    y: state.endpoint.y,
+                });
+            }
+        }
+        for command in outgoing {
+            self.send(command);
+        }
+        if finished {
+            self.wheel_release = None;
+        }
+    }
+
+    fn cancel_wheel_release(&mut self) {
+        if let Some(state) = self.wheel_release.take() {
+            self.send(MirrorInputCommand::Touch {
+                action: TouchAction::Cancel,
+                x: state.endpoint.x,
+                y: state.endpoint.y,
             });
         }
     }
@@ -1091,6 +1200,7 @@ impl MirrorView {
         use gpui::TouchPhase;
         match phase {
             TouchPhase::Started => {
+                self.cancel_wheel_release();
                 self.cancel_trackpad_scroll();
                 self.trackpad_scroll = Some(TrackpadScrollState {
                     x: x as f32,
@@ -1105,6 +1215,7 @@ impl MirrorView {
             }
             TouchPhase::Moved => {
                 if self.trackpad_scroll.is_none() {
+                    self.cancel_wheel_release();
                     self.trackpad_scroll = Some(TrackpadScrollState {
                         x: x as f32,
                         y: y as f32,
@@ -1172,6 +1283,7 @@ impl MirrorView {
                     return;
                 };
                 self.cancel_trackpad_scroll();
+                self.cancel_wheel_release();
                 let transform = PinchTransform::new(x, y, self.video.width, self.video.height);
                 let points = transform.points(1.0);
                 self.send_touch_frame(TouchAction::Down as u32, &points[..1]);
@@ -2241,6 +2353,7 @@ impl Render for MirrorView {
                     window.focus(&this.focus_handle, cx);
                     this.cancel_trackpad_scroll();
                     this.cancel_trackpad_pinch();
+                    this.cancel_wheel_release();
                     if let Some((x, y)) = this.phone_point(event.position) {
                         this.pressed = true;
                         this.send(MirrorInputCommand::Touch {
@@ -2394,7 +2507,7 @@ mod tests {
     use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext};
     use image::{Frame as ImageFrame, Rgba, RgbaImage};
     use mc_daemon::native_mirror::{MirrorInputCommand, MirrorStateEvent};
-    use mc_mirror::wire::{CommandType, MouseAction, TouchAction};
+    use mc_mirror::wire::{CommandType, TouchAction};
     use std::sync::Mutex;
 
     /// The drawn view with its recording link.
@@ -2505,6 +2618,25 @@ mod tests {
                 .advance_clock(Duration::from_millis(TICK_MS + 1));
             self.cx.run_until_parked();
             self.draw();
+        }
+
+        /// Pumps only the invisible stationary release tail until Up is sent.
+        fn finish_wheel_release(&mut self) -> usize {
+            let mut ticks = 0;
+            while self
+                .cx
+                .read(|app| self.view.read(app).wheel_release.is_some())
+                && ticks < 200
+            {
+                self.tick();
+                ticks += 1;
+            }
+            assert!(
+                self.cx
+                    .read(|app| self.view.read(app).wheel_release.is_none()),
+                "wheel release tail did not finish"
+            );
+            ticks
         }
 
         fn streaming(&mut self) {
@@ -2837,9 +2969,32 @@ mod tests {
             }
         );
 
-        // Mouse wheel follows macOS scrollWheel: send the raw whole line delta
-        // directly as one native Android wheel action immediately. It does not
-        // become a touch drag, has no amplification and no residual motion.
+        // Mouse wheel is mapped to a WebView-compatible drag whose every Move
+        // is sent synchronously: immediately after the event the last command
+        // is already at the destination. Only the finger lift waits for zero
+        // velocity, so no ticker animation moves the page afterwards.
+        let assert_drag = |commands: &[MirrorInputCommand], from_y: i32, to_y: i32| {
+            let touches: Vec<_> = commands
+                .iter()
+                .map(|command| {
+                    let MirrorInputCommand::Touch { action, x, y } = command else {
+                        panic!("wheel drag must use touch: {command:?}");
+                    };
+                    (*action, *x, *y)
+                })
+                .collect();
+            assert_eq!(touches.first().map(|t| t.0), Some(TouchAction::Down));
+            assert_eq!(touches.last().map(|t| t.0), Some(TouchAction::Up));
+            assert!(
+                touches[1..touches.len() - 1]
+                    .iter()
+                    .all(|t| t.0 == TouchAction::Move)
+            );
+            assert!(touches.iter().all(|touch| touch.1 == 540));
+            assert_eq!(touches.first().map(|t| t.2), Some(from_y));
+            assert_eq!(touches.last().map(|t| t.2), Some(to_y));
+            assert!(touches.windows(2).all(|pair| pair[0].2 <= pair[1].2));
+        };
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2848,18 +3003,35 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(
-            h.commands(),
-            vec![MirrorInputCommand::Mouse {
-                action: MouseAction::WheelForward,
-                x: 540,
-                y: 1200,
-                scroll_delta: 2
-            }]
-        );
+        let moving = h.commands();
+        assert!(matches!(
+            moving[0],
+            MirrorInputCommand::Touch {
+                action: TouchAction::Down,
+                ..
+            }
+        ));
+        assert!(moving.len() > 2, "all movement samples are emitted now");
+        assert!(matches!(
+            moving.last(),
+            Some(MirrorInputCommand::Touch {
+                action: TouchAction::Move,
+                y: 1224,
+                ..
+            })
+        ));
+        assert!(!moving.iter().any(|c| matches!(
+            c,
+            MirrorInputCommand::Touch {
+                action: TouchAction::Up | TouchAction::Cancel,
+                ..
+            }
+        )));
+        let ticks = h.finish_wheel_release();
+        assert!(ticks >= 25, "only the stationary lift tail waits: {ticks}");
+        assert_drag(&h.commands(), 1176, 1224);
 
-        // The standard Windows 3-line detent is forwarded as exactly 3 ticks,
-        // not amplified into 120 click units or synthetic touch pixels.
+        // Three lines are one standard Windows detent: 3 × 24 = 72 pixels.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2868,17 +3040,18 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(
-            h.commands(),
-            vec![MirrorInputCommand::Mouse {
-                action: MouseAction::WheelForward,
-                x: 540,
-                y: 1200,
-                scroll_delta: 3
-            }]
-        );
+        assert!(matches!(
+            h.commands().last(),
+            Some(MirrorInputCommand::Touch {
+                action: TouchAction::Move,
+                y: 1236,
+                ..
+            })
+        ));
+        h.finish_wheel_release();
+        assert_drag(&h.commands(), 1164, 1236);
 
-        // Raw lines keep their sign; opposite direction is WheelBackward.
+        // Opposite raw lines move the finger the other way.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2887,15 +3060,26 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(
-            h.commands(),
-            vec![MirrorInputCommand::Mouse {
-                action: MouseAction::WheelBackward,
-                x: 540,
-                y: 1200,
-                scroll_delta: 1
-            }]
-        );
+        assert!(matches!(
+            h.commands().last(),
+            Some(MirrorInputCommand::Touch {
+                action: TouchAction::Move,
+                y: 1188,
+                ..
+            })
+        ));
+        h.finish_wheel_release();
+        let touches: Vec<_> = h
+            .commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                MirrorInputCommand::Touch { action, y, .. } => Some((action, y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(touches.first(), Some(&(TouchAction::Down, 1212)));
+        assert_eq!(touches.last(), Some(&(TouchAction::Up, 1188)));
+        assert!(touches.windows(2).all(|pair| pair[0].1 >= pair[1].1));
 
         // Precision touchpad pixel deltas are a continuous native stream and
         // bypass both wheel lines and ticker animation. Each GPUI phase maps
@@ -3032,7 +3216,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheel_events_are_native_immediate_ticks_without_amplification() {
+    fn rapid_mouse_wheel_events_move_immediately_then_release_without_fling() {
         let mut h = Harness::new();
         h.streaming();
         let centre =
@@ -3049,30 +3233,65 @@ mod tests {
                 source: gpui::ScrollSource::Pointer,
             });
         }
-        assert_eq!(
-            h.commands(),
-            vec![
-                MirrorInputCommand::Mouse {
-                    action: MouseAction::WheelForward,
-                    x: 540,
-                    y: 1200,
-                    scroll_delta: 2
-                },
-                MirrorInputCommand::Mouse {
-                    action: MouseAction::WheelForward,
-                    x: 540,
-                    y: 1200,
-                    scroll_delta: 2
-                },
-                MirrorInputCommand::Mouse {
-                    action: MouseAction::WheelForward,
-                    x: 540,
-                    y: 1200,
-                    scroll_delta: 2
-                }
-            ],
-            "three raw notches are three immediate native ticks; no queued movement remains"
+        let moving = h.commands();
+        assert!(moving.len() > 10, "all three notches moved synchronously");
+        assert!(matches!(
+            moving.first(),
+            Some(MirrorInputCommand::Touch {
+                action: TouchAction::Down,
+                y: 1176,
+                ..
+            })
+        ));
+        assert!(matches!(
+            moving.last(),
+            Some(MirrorInputCommand::Touch {
+                action: TouchAction::Move,
+                y: 1320,
+                ..
+            })
+        ));
+        assert!(!moving.iter().any(|c| matches!(
+            c,
+            MirrorInputCommand::Touch {
+                action: TouchAction::Up | TouchAction::Cancel,
+                ..
+            }
+        )));
+        let ticks = h.finish_wheel_release();
+        assert!(
+            ticks >= 25,
+            "stationary release tail lasts over 100ms: {ticks}"
         );
+        let touches: Vec<_> = h
+            .commands()
+            .into_iter()
+            .map(|command| match command {
+                MirrorInputCommand::Touch { action, x, y } => (action, x, y),
+                other => panic!("unexpected scroll command: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            touches.iter().filter(|t| t.0 == TouchAction::Down).count(),
+            1,
+            "rapid notches extend one already-down finger"
+        );
+        assert_eq!(touches.iter().filter(|t| t.0 == TouchAction::Up).count(), 1);
+        assert!(
+            touches[1..touches.len() - 1]
+                .iter()
+                .all(|t| t.0 == TouchAction::Move)
+        );
+        assert!(touches.iter().all(|touch| touch.1 == 540));
+        assert_eq!(
+            touches.first().map(|t| (t.0, t.2)),
+            Some((TouchAction::Down, 1176))
+        );
+        assert_eq!(
+            touches.last().map(|t| (t.0, t.2)),
+            Some((TouchAction::Up, 1320))
+        );
+        assert!(touches.windows(2).all(|pair| pair[0].2 <= pair[1].2));
     }
 
     #[test]
