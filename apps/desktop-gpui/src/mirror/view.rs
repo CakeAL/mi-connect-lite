@@ -52,6 +52,12 @@ const SCROLL_RESTART_TICKS: u32 = 4;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
+/// Initial standalone-app canvas follows macOS's 3:2 tablet shape. GPUI's
+/// window bounds are the client area on Windows (the native titlebar is
+/// outside), so add only the bottom dock to the 960×640 canvas.
+pub(crate) const APP_WINDOW_WIDTH: f32 = 960.0;
+pub(crate) const APP_WINDOW_CANVAS_HEIGHT: f32 = 640.0;
+pub(crate) const APP_WINDOW_HEIGHT: f32 = APP_WINDOW_CANVAS_HEIGHT + MIRROR_CHROME_H;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A touch drag played over real time by the 4ms ticker. Keeping one finger
@@ -1147,8 +1153,8 @@ impl MirrorView {
         } else {
             format!("{label} · {}", self.config.peer_name)
         };
-        let win_w = 960.0_f32;
-        let win_h = 640.0_f32;
+        let win_w = APP_WINDOW_WIDTH;
+        let win_h = APP_WINDOW_HEIGHT;
         let volume = self.volume;
         let sub_config = MirrorWindowConfig {
             title: title.clone(),
@@ -1165,7 +1171,12 @@ impl MirrorView {
             on_show_main: self.config.on_show_main.clone(),
         };
         self.app_picker_open = false;
-        match opener(package, viewport, volume, size(win_w as u32, win_h as u32)) {
+        match opener(
+            package,
+            viewport,
+            volume,
+            size(APP_WINDOW_WIDTH as u32, APP_WINDOW_CANVAS_HEIGHT as u32),
+        ) {
             Ok(subsession) => {
                 let bounds =
                     gpui::Bounds::new(point(px(160.), px(120.)), size(px(win_w), px(win_h)));
@@ -2593,7 +2604,10 @@ mod tests {
                 display_scale: AppDisplayScale::Compact,
                 ..Default::default()
             };
-            Self::with_config(config, gpui::size(px(960.), px(640.)))
+            Self::with_config(
+                config,
+                gpui::size(px(APP_WINDOW_WIDTH), px(APP_WINDOW_HEIGHT)),
+            )
         }
 
         fn with_config(config: MirrorWindowConfig, window_size: gpui::Size<gpui::Pixels>) -> Self {
@@ -2773,7 +2787,7 @@ mod tests {
                 .expect("app canvas laid out");
         assert_eq!(
             (canvas.size.width.as_f32(), canvas.size.height.as_f32()),
-            (960.0, 586.0)
+            (960.0, 640.0)
         );
         assert!(
             !h.commands()
@@ -2795,7 +2809,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let expected = app_viewport_for_logical_size(960.0, 586.0, AppDisplayScale::Compact);
+        let expected = app_viewport_for_logical_size(960.0, 640.0, AppDisplayScale::Compact);
         assert_eq!(
             resizes,
             vec![(expected.width, expected.height, expected.density)],
@@ -2803,7 +2817,7 @@ mod tests {
         );
         assert_eq!(
             (expected.width, expected.height, expected.density),
-            (3456, 2112, 180)
+            (3456, 2304, 180)
         );
         assert!(
             h.cx.read(|app| h.view.read(app).initial_app_viewport_synced),
@@ -3029,7 +3043,7 @@ mod tests {
         // A wheel tick passes its raw lines to the shared swipe helper and
         // becomes a normal touch drag centred under the cursor. Positive lines
         // move the finger downward. One ordinary 3-line Windows detent travels
-        // only 36 phone pixels, close to the macOS wheel feel, with no user
+        // 72 phone pixels, close to the macOS wheel feel, with no user
         // gain or lines-per-detent conversion. The gesture is paced over real
         // time: initially only Down is sent, then Move samples every 4ms tick,
         // a 24ms hold, and finally Up. Fast enough to feel immediate while
@@ -3077,7 +3091,7 @@ mod tests {
             vec![MirrorInputCommand::Touch {
                 action: TouchAction::Down,
                 x: 540,
-                y: 1188
+                y: 1176
             }],
             "wheel down starts a drag; it does not emit an instant tap"
         );
@@ -3086,9 +3100,9 @@ mod tests {
             ticks >= 12,
             "paced drag has distinct moves and a release hold: {ticks} ticks"
         );
-        assert_swipe(&h.commands(), 1188, 1212);
+        assert_swipe(&h.commands(), 1176, 1224);
 
-        // Three lines are one standard Windows detent: 3 × 12 = 36 pixels.
+        // Three lines are one standard Windows detent: 3 × 24 = 72 pixels.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -3102,11 +3116,11 @@ mod tests {
             Some(&MirrorInputCommand::Touch {
                 action: TouchAction::Down,
                 x: 540,
-                y: 1182
+                y: 1164
             })
         );
         h.finish_scroll_gesture();
-        assert_swipe(&h.commands(), 1182, 1218);
+        assert_swipe(&h.commands(), 1164, 1236);
 
         // Precision touchpad pixel deltas are a continuous native stream and
         // bypass both wheel lines and ticker animation. Each GPUI phase maps
@@ -3270,7 +3284,7 @@ mod tests {
             .collect();
         assert_eq!(
             touches,
-            vec![(TouchAction::Down, 540, 1188)],
+            vec![(TouchAction::Down, 540, 1176)],
             "rapid notches extend the pending path without another Down"
         );
         let ticks = h.finish_scroll_gesture();
@@ -3295,11 +3309,11 @@ mod tests {
         assert_eq!(touches.iter().filter(|t| t.0 == TouchAction::Up).count(), 1);
         assert_eq!(
             touches.first().map(|t| (t.0, t.2)),
-            Some((TouchAction::Down, 1188))
+            Some((TouchAction::Down, 1176))
         );
         assert_eq!(
             touches.last().map(|t| (t.0, t.2)),
-            Some((TouchAction::Up, 1260))
+            Some((TouchAction::Up, 1320))
         );
         assert!(touches.iter().filter(|t| t.0 == TouchAction::Move).count() >= 18);
         assert!(touches.windows(2).all(|pair| pair[0].2 <= pair[1].2));

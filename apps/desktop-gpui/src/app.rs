@@ -1729,7 +1729,10 @@ impl RootView {
         };
         let bounds = gpui::Bounds::new(
             gpui::point(px(160.), px(120.)),
-            gpui::size(px(960.), px(640.)),
+            gpui::size(
+                px(crate::mirror::view::APP_WINDOW_WIDTH),
+                px(crate::mirror::view::APP_WINDOW_HEIGHT),
+            ),
         );
         let did = peer.did.clone();
         self.app_windows_opening += 1;

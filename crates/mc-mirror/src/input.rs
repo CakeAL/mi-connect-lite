@@ -127,9 +127,9 @@ fn pixel_index(value: f32, size: u32) -> i32 {
 /// Phone pixels travelled by a synthetic finger per macOS-style scroll line.
 ///
 /// Windows normally reports three lines per detent, so one notch becomes a
-/// 36-DIP swipe. This matches the modest travel of the macOS mouse wheel
+/// 72-DIP swipe. This matches the travel of the macOS mouse wheel
 /// instead of amplifying a notch into hundreds of pixels.
-pub const WHEEL_SWIPE_PIXELS_PER_LINE: f32 = 12.0;
+pub const WHEEL_SWIPE_PIXELS_PER_LINE: f32 = 24.0;
 
 /// Builds a touch-drag path that scrolls the same direction as a mouse wheel.
 ///
@@ -478,25 +478,25 @@ mod tests {
 
     #[test]
     fn raw_scroll_lines_become_a_macos_speed_touch_swipe() {
-        // One standard Windows detent is three lines → 36 phone pixels at
-        // 12px/line. No user gain or click conversion is involved. Wheel down
+        // One standard Windows detent is three lines → 72 phone pixels at
+        // 24px/line. No user gain or click conversion is involved. Wheel down
         // (negative) swipes the finger upward, so content scrolls down.
-        assert_eq!(WHEEL_SWIPE_PIXELS_PER_LINE, 12.0);
+        assert_eq!(WHEEL_SWIPE_PIXELS_PER_LINE, 24.0);
         let down = wheel_swipe_path(540, 1200, 0.0, -3.0, 1080, 2400);
-        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1218 }));
-        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1182 }));
+        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1236 }));
+        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1164 }));
         assert!(down.windows(2).all(|pair| pair[0].y >= pair[1].y));
         assert!(down.len() >= 5);
 
         // Positive wheel scrolls forward/up: finger travels downward.
         let up = wheel_swipe_path(540, 1200, 0.0, 2.0, 1080, 2400);
-        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1188 }));
-        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1212 }));
+        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1176 }));
+        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1224 }));
 
         // Horizontal lines keep their sign: scroll left moves finger right.
         let sideways = wheel_swipe_path(540, 1200, 1.5, 0.0, 1080, 2400);
-        assert_eq!(sideways.first(), Some(&PhonePoint { x: 531, y: 1200 }));
-        assert_eq!(sideways.last(), Some(&PhonePoint { x: 549, y: 1200 }));
+        assert_eq!(sideways.first(), Some(&PhonePoint { x: 522, y: 1200 }));
+        assert_eq!(sideways.last(), Some(&PhonePoint { x: 558, y: 1200 }));
 
         // A hostile or high-resolution delta stays inside the phone and spans
         // at most one screen.
