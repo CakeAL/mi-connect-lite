@@ -599,8 +599,12 @@ fn process_command<P: Pasteboard>(
                 }
             }
             let mut endpoint = Endpoint::new();
-            let hello =
-                HelloRole::Initiator.build(options.identity, options.name, &bundle.uid_hash_hex);
+            let hello = HelloRole::Initiator.build_for_bundle(
+                options.identity,
+                options.name,
+                &bundle.uid_hash_hex,
+                Some(bundle),
+            );
             match endpoint
                 .send_datagrams(&hello.to_bytes(), now)
                 .map_err(|e| e.to_string())
@@ -1324,7 +1328,12 @@ fn run_receiver<P: Pasteboard>(
                     same_account,
                 });
             }
-            let response = HelloRole::Responder.build(options.identity, options.name, account_hash);
+            let response = HelloRole::Responder.build_for_bundle(
+                options.identity,
+                options.name,
+                account_hash,
+                options.identity_bundle.as_ref(),
+            );
             send(
                 socket,
                 from,

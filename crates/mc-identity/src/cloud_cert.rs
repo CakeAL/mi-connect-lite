@@ -8,7 +8,7 @@
 //! 2. Fetch the account's intermediate CA certificate (`Cert2`) from
 //!    `/appgateway/miot/miconnect_server/MiconnectService/common/lv2Cert`.
 //! 3. Build a PKCS#10 CSR with subject
-//!    `CN=lyra.<b64url(SHA256(did_long + user_id))>.<did_long>.14` and submit it to
+//!    `CN=lyra.<b64url(SHA256(did_long + user_id))>.<did_long>.<platform type>` and submit it to
 //!    `/appgateway/miot/miconnect_server/MiconnectService/common/lyra/getCert` to
 //!    obtain our Xiaomi-signed leaf certificate (`Cert3`).
 //! 4. Persist the keypair, `DidLong`, `Cert2`, and `Cert3` under
@@ -206,7 +206,7 @@ pub struct IdentityCertBundle {
     pub did_short: String,
     /// Device unique identifier (`uniDid`) submitted during enrollment.
     pub uni_did: String,
-    /// Device type enrolled in the certificate (14 for computer).
+    /// Device type enrolled in the certificate (`14` `MacBook`, `21` `OtherPc` on Windows).
     pub device_type: u32,
     /// Lowercase hex P-256 private scalar (32 bytes = 64 hex chars).
     pub private_key_hex: String,
@@ -563,7 +563,37 @@ pub fn fetch_cert3(
         "preUid": 0,
     });
     let reply = post_miot_json(origin, PATH_CERT3, &payload, session)?;
-    extract_cert_pem(&reply, "lyra/getCert")
+    let cert3_pem = extract_cert_pem(&reply, "lyra/getCert")?;
+    let issued_type = cert3_pem_device_type(&cert3_pem)?;
+    if issued_type != device_type {
+        return Err(CloudCertError::MalformedResponse(format!(
+            "Cert3 CN device type {issued_type} does not match requested {device_type}"
+        )));
+    }
+    Ok(cert3_pem)
+}
+
+/// Reads the trailing device-type component from a `lyra.<hash>.<did>.<type>[.<flag>]` CN.
+fn cert3_cn_device_type(common_name: &str) -> Option<u32> {
+    let mut parts = common_name.split('.');
+    if parts.next()? != "lyra" {
+        return None;
+    }
+    let _uid_did_hash = parts.next()?;
+    let _did = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
+/// Extracts and validates the device type embedded in a signed `Cert3`'s subject CN.
+fn cert3_pem_device_type(cert3_pem: &str) -> Result<u32, CloudCertError> {
+    let parsed = crate::account_pair::extract_cert_cn_and_p256_pubkey(cert3_pem.as_bytes())
+        .map_err(|error| CloudCertError::MalformedResponse(error.to_string()))?;
+    cert3_cn_device_type(&parsed.common_name).ok_or_else(|| {
+        CloudCertError::MalformedResponse(format!(
+            "unexpected Cert3 subject CN `{}`",
+            parsed.common_name
+        ))
+    })
 }
 
 /// Enrolls a fresh P-256 keypair + `DidLong` with Xiaomi's cloud CA and returns an
@@ -575,7 +605,7 @@ pub fn enroll_device_certs(
     let key = DeviceKey::generate();
     let did = generate_did_long();
     let uni_did = generate_uni_did();
-    let device_type = u32::from(TYPE_COMPUTER);
+    let device_type = u32::from(mc_proto::platform::lyra_device_type());
 
     let cert2_pem = fetch_cert2(origin, session)?;
     let cert3_pem = fetch_cert3(origin, session, &did, device_type, &uni_did, &key)?;
@@ -812,6 +842,21 @@ mod tests {
         assert_eq!(parts[2], "Gis8TVpr");
         assert_eq!(parts[3], "14");
         assert!(!parts[1].contains('='));
+    }
+
+    #[test]
+    fn cert3_cn_device_type_reads_the_requested_type() {
+        let did = DidLong::parse("Gis8TVpr").expect("valid did");
+        for device_type in [14, 21] {
+            let cn = cert3_subject_cn(&did, "2400000000", device_type);
+            assert_eq!(cert3_cn_device_type(&cn), Some(device_type));
+        }
+        assert_eq!(
+            cert3_cn_device_type("lyra.hash.did.21.flag"),
+            Some(21),
+            "an optional trailing CN field must not hide the device type"
+        );
+        assert_eq!(cert3_cn_device_type("not-a-lyra-cn"), None);
     }
 
     #[test]

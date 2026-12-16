@@ -126,15 +126,20 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   `ic_windows_pc` 图标；Windows 还会在首个 `SyncFrame` / `ReplySyncFrame` 前发
   `DEVICE_OFFLINE` 清掉旧版本缓存的类型 14。开启手机锁屏通知同步时 `SyncFrame` 仍上报
   `TYPE_PAD`（2）以保留局域网通知路由。云证书 CN 的设备类型仍为 14。
-  **Hello field 5 保持 14**：2026-12-16 真机实测 Hello 上报 21 会被 Xiaomi 16 在
-  `AccountPairHandshake ClientFinished` 以 `alert status 202` 拒绝；改为 14（与 Cert3 CN
-  一致）后同账号握手恢复，并继续进入文件 offer。`HelloRole::build` 固定为该值。
+  **证书与 Hello 必须同类型**：2026-12-16 真机实测 Hello field 5 报 21、而 Cert3 CN
+  结尾是旧的 14 时，Xiaomi 16 会在 `AccountPairHandshake ClientFinished` 返回
+  `alert status 202`。长期方案已接入：Windows 的 `enroll_device_certs` 以
+  `lyra_device_type()` 申请证书（`deviceType` 与 CN 后缀均为 21，`fetch_cert3` 会校验
+  签发结果与请求一致）；Hello 改为跟随本地 `IdentityCertBundle.device_type`，新 21 证书
+  发 Hello=21，旧 14 证书发 Hello=14 继续兼容。旧证书在退出后重新登录（或
+  `mcl cert-enroll --force`）会因类型不匹配重新签发 21，生成新密钥/DID。
   CLI `--name` / FFI 缺省名同样不再用 `MacBook (mcl)`。macOS 的协议取值保持不变。
   见 `mc_proto::platform` 与 `mc_daemon::platform`。
-  **验证记录（2026-12-16）**：Hello=21 复现 202；临时全量 14 时一次 `native-send` 完整
-  成功（含手机接受与写入）；最终保留广播/SyncFrame=21、Hello=14 时 `AccountPairHandshake`
-  认证通过并到达文件 offer。21 类型下的 Windows 图标、投屏与拖拽兼容性仍待 Xiaomi 手机
-  现场确认。
+  **验证记录（2026-12-16）**：用现有账号会话在临时 profile 成功签发 `deviceType=21` 的
+  Cert3（CN 以 21 结尾）；用该新身份向 Xiaomi 16 `native-send` 完整成功（同账号
+  `trust_level=10`，手机接受并写入 34B 测试文件）。旧 14 证书 + Hello=14 的兼容路径也
+  已验证到文件 offer。21 类型下的 Windows 图标、投屏与拖拽兼容性仍待 Xiaomi 手机现场
+  确认。
 - **✕ 关闭**：标题栏关闭按钮走 Win32 非客户区命中（`WindowControlArea::Close` → `WM_CLOSE`），
   gpui 的 `on_window_should_close` 回调里窗口仍在更新栈上，重入 `WindowHandle::update` 会
   报 "window not found"（导致点 ✕ 无反应）；现在回调里用 `App::defer` 延到本次更新结束再

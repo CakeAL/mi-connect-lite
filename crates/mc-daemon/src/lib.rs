@@ -182,6 +182,42 @@ enum HelloRole {
 
 impl HelloRole {
     fn build(self, identity: DidShort, name: &str, account_hash: &str) -> Hello {
+        self.build_with_device_type(
+            identity,
+            name,
+            account_hash,
+            u64::from(mc_proto::platform::lyra_device_type()),
+        )
+    }
+
+    /// Builds Hello using the enrolled certificate's device type.
+    ///
+    /// `AccountPair` checks this plaintext field against the Xiaomi-signed `Cert3`
+    /// CN. A Windows build enrolled before the 21-type rollout still has a
+    /// 14-type cert and must keep using 14 until it re-enrolls; new Windows
+    /// enrollments get 21 in both the CN and Hello. Peers without a bundle use
+    /// the platform default.
+    fn build_for_bundle(
+        self,
+        identity: DidShort,
+        name: &str,
+        account_hash: &str,
+        bundle: Option<&mc_identity::cloud_cert::IdentityCertBundle>,
+    ) -> Hello {
+        let device_type = bundle.map_or(
+            u64::from(mc_proto::platform::lyra_device_type()),
+            |bundle| u64::from(bundle.device_type),
+        );
+        self.build_with_device_type(identity, name, account_hash, device_type)
+    }
+
+    fn build_with_device_type(
+        self,
+        identity: DidShort,
+        name: &str,
+        account_hash: &str,
+        device_type: u64,
+    ) -> Hello {
         let (role, body_field) = match self {
             Self::Initiator => (1, 3),
             Self::Responder => (2, 4),
@@ -197,12 +233,7 @@ impl HelloRole {
                 device_id: identity.to_text(),
                 marker: 1,
                 account_hash: account_hash.to_owned(),
-                // AccountPair compares this plaintext Hello field with the
-                // Xiaomi-signed Cert3 CN (always issued as MacBook/14). Sending
-                // OtherPc/21 here makes the phone abort ClientFinished with
-                // alert 202; keep Hello at 14 and advertise OtherPc in the
-                // advert/SyncFrame paths that select the Windows icon.
-                device_type: u64::from(mc_proto::discovery::TYPE_COMPUTER),
+                device_type,
                 name,
                 app_version: VERSION.to_owned(),
                 // Field 15 identifies the hardware family to the peer. Left at the
@@ -331,14 +362,13 @@ mod tests {
         assert_eq!(hello.device.name, "MiConnectLite-Windows");
         assert_eq!(
             hello.device.device_type,
-            u64::from(mc_proto::discovery::TYPE_COMPUTER),
-            "Hello must match the Cert3 CN device type so AccountPair is accepted"
+            u64::from(mc_proto::platform::lyra_device_type())
         );
         let parsed = Hello::parse(&hello.to_bytes()).expect("round trip");
         assert_eq!(parsed.device.name, "MiConnectLite-Windows");
         assert_eq!(parsed.device.device_type, hello.device.device_type);
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 14);
+            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
             assert_eq!(hello.device.hardware, "Windows");
             assert_eq!(hello.device.sdk_version, "windows");
             let raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
@@ -363,11 +393,11 @@ mod tests {
         let parsed = ComputerAdvert::parse(&raw).expect("advert");
         assert_eq!(
             hello.device.device_type,
-            u64::from(mc_proto::discovery::TYPE_COMPUTER)
+            u64::from(mc_proto::platform::lyra_device_type())
         );
         assert_eq!(parsed.device_type, mc_proto::platform::lyra_device_type());
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 14);
+            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
             assert_eq!(parsed.device_type, 21);
             let expected = crate::platform::effective_device_name("");
             assert_ne!(expected, "");
@@ -384,6 +414,45 @@ mod tests {
             assert_eq!(hello.device.name, "");
             assert_eq!(parsed.name, "");
         }
+    }
+
+    #[test]
+    fn hello_matches_the_enrolled_certificate_type() {
+        let did = DidShort::parse("0F1E2D3C").expect("literal did");
+        for device_type in [14, 21] {
+            let bundle = mc_identity::cloud_cert::IdentityCertBundle {
+                user_id: "2400000000".to_owned(),
+                uid_hash_hex: "A1B2".to_owned(),
+                did_long: did.to_text(),
+                did_short: did.to_text(),
+                uni_did: "00000000-0000-4000-8000-000000000001".to_owned(),
+                device_type,
+                private_key_hex: String::new(),
+                cert2_pem: String::new(),
+                cert3_pem: String::new(),
+                enrolled_at_unix: 0,
+            };
+            let hello = HelloRole::Initiator.build_for_bundle(
+                did,
+                "MiConnectLite-Windows",
+                "A1B2",
+                Some(&bundle),
+            );
+            assert_eq!(hello.device.device_type, u64::from(device_type));
+            let reply = HelloRole::Responder.build_for_bundle(
+                did,
+                "MiConnectLite-Windows",
+                "A1B2",
+                Some(&bundle),
+            );
+            assert_eq!(reply.device.device_type, u64::from(device_type));
+        }
+        let anonymous =
+            HelloRole::Initiator.build_for_bundle(did, "MiConnectLite-Windows", "0000", None);
+        assert_eq!(
+            anonymous.device.device_type,
+            u64::from(mc_proto::platform::lyra_device_type())
+        );
     }
 
     #[test]

@@ -352,7 +352,12 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         .identity_bundle
         .as_ref()
         .map_or("0000", |b| b.uid_hash_hex.as_str());
-    let hello = HelloRole::Initiator.build(options.identity, &device_name, account_hash);
+    let hello = HelloRole::Initiator.build_for_bundle(
+        options.identity,
+        &device_name,
+        account_hash,
+        options.identity_bundle.as_ref(),
+    );
     primary.send(&hello.to_bytes())?;
     println!(
         "-> hello to {} ({}, account {account_hash})",
@@ -950,7 +955,8 @@ fn open_mesh_initiator(
     deadline: Instant,
 ) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
-    let hello = HelloRole::Initiator.build(identity, name, &bundle.uid_hash_hex);
+    let hello =
+        HelloRole::Initiator.build_for_bundle(identity, name, &bundle.uid_hash_hex, Some(bundle));
     primary.send(&hello.to_bytes())?;
 
     let peer_hello = primary.wait_until(deadline, |msg| {
@@ -1662,7 +1668,8 @@ pub(crate) fn negotiate_service_channel(
 ) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
-    let hello = HelloRole::Initiator.build(identity, name, account_hash);
+    let hello =
+        HelloRole::Initiator.build_for_bundle(identity, name, account_hash, identity_bundle);
     primary.send(&hello.to_bytes())?;
 
     let peer_hello = primary.wait_until(deadline, |msg| {

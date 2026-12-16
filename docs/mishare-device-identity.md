@@ -97,7 +97,7 @@ Android 平板和苹果手机会使用不同的字段；对于本机的 `14` 类
 - macOS 客户端继续上报 `device_type = 14`：手机端判定为 `isMacBook()`，卡片标题是「我的 MacBook」，图标是 `ic_device_mac`；不增加「伪装成 Windows 电脑」选项。
 - Windows 构建（`cfg!(windows)`）通过 `mc_proto::platform::lyra_device_type()` 统一上报 **`21`（OtherPc）**：
   - mDNS 的 `ComputerAdvert` 以 `00 40 15` / `00 41 15` 广播；`ComputerAdvert::parse` 同时接受 14 与 21，`computer_record` 会把广播类型固定为当前平台类型；
-  - Hello 的 `DeviceInfo.device_type`（field 5）**保持 14**（与云证书 CN 一致）。2026-12-16 在 Xiaomi 16 上实测：Hello 上报 21 会让手机在 `AccountPairHandshake ClientFinished` 以 `alert status 202` 拒绝；改回 14 后同账号握手恢复并进入文件 offer；
+  - Hello 的 `DeviceInfo.device_type`（field 5）**跟随本地证书类型**（新 Windows 证书 21、旧证书 14）。2026-12-16 在 Xiaomi 16 上实测：Hello 报 21 而证书 CN 为 14 时，手机会在 `AccountPairHandshake ClientFinished` 以 `alert status 202` 拒绝；Hello=14 后旧证书握手恢复。Windows 新签发现在以 `deviceType=21` 申请证书并校验返回 CN 类型，Hello=21 可与证书匹配；
   - `00150323` 的 `SyncFrame` / `ReplySyncFrame` 中 `TrustedDeviceInfo.device_type`（field 2）为 21。
 - 手机端由此走到 `isOtherPc()` 分支：
   - 图标变为手机内置的 **`ic_windows_pc`**，无需客户端提供图片；
@@ -105,8 +105,8 @@ Android 平板和苹果手机会使用不同的字段；对于本机的 `14` 类
   - 若额外提供厂商 ID，可能显示「小米笔记本」「Redmi笔记本」等，但不是任意可填写的名称。
 - 旧缓存清理：Windows 构建在建立 Mesh 后的首个 `SyncFrame` / `ReplySyncFrame` 之前先发 `ChangeNotifyFrame(DEVICE_OFFLINE)`，让手机 `lyra-net-repo` 清掉旧版本上报的 14 后再以 21 上线；通知同步开关切换沿用已有的离线 → `SyncFrame` 流程。
 - **通知同步例外**：开启「手机锁屏通知同步」时，`SyncFrame` 仍按既有协议上报 `TYPE_PAD`（2）并附带 `NotificationTrans` 服务，以保留手机端的局域网通知路由（`NearbyDeviceHelper.isNearbyWlanSupported` 依赖该类型）。此时同账号卡片可能按平板类型选图标；关闭通知同步后恢复 21。该权衡与后续是否改成 21 尚待真机确认。
-- 云证书 CN 中的设备类型保持 `14`（`cloud_cert.rs` 仍用 `TYPE_COMPUTER` 申请 Cert3），没有随上报类型修改。
-- **验证状态**：Rust 单元测试与本地环回测试通过。2026-12-16 真机结果：Hello=21 时 `native-send` 稳定复现 `peer rejected AccountPairHandshake ClientFinished with alert status 202`；临时全量 14 时一次 `native-send` 完整成功；最终保留广播/SyncFrame=21、Hello=14 时同账号握手通过（`trust_level = 10`）并到达文件 offer。**尚未在真实 Xiaomi 手机上验证 Windows 图标是否出现，以及 `DeviceManager` 是否以 21 放行妙享桌面、拖拽和 `com.xiaomi.mirror:synergy`**。此前 `device_type=2` 时手机曾拒绝协同通道：`channel_confirm_lookup ... result=unsupported device_type=2`、`reason=peer_device_type_unsupported refuse_code=3`。**不能把「图标能显示」当作「功能可用」。**
+- 云证书 CN 中的设备类型随平台：Windows 新签发用 `21`（`enroll_device_certs` 取 `mc_proto::platform::lyra_device_type()`，`fetch_cert3` 校验返回 CN 的设备类型等于请求值）；macOS 仍为 14。已有旧 Windows 证书（CN=14）继续走兼容路径（Hello 跟随证书为 14），重新登录会重新签发 21。
+- **验证状态**：Rust 单元测试与本地环回测试通过。2026-12-16 真机结果：旧证书 CN=14 而 Hello=21 时 `native-send` 稳定复现 `peer rejected AccountPairHandshake ClientFinished with alert status 202`；全量临时 14 时一次 `native-send` 完整成功。用现有账号会话在临时 profile 成功签发 `deviceType=21` 的 Cert3（CN 以 21 结尾），以该新身份 `native-send` 向 Xiaomi 16 完整成功（`trust_level = 10`，手机接受并写入 34B 文件）。**尚未在真实 Xiaomi 手机上验证 Windows 图标是否出现，以及 `DeviceManager` 是否以 21 放行妙享桌面、拖拽和 `com.xiaomi.mirror:synergy`**。此前 `device_type=2` 时手机曾拒绝协同通道：`channel_confirm_lookup ... result=unsupported device_type=2`、`reason=peer_device_type_unsupported refuse_code=3`。**不能把「图标能显示」当作「功能可用」。**
 
 ## 相关实现与验证记录
 

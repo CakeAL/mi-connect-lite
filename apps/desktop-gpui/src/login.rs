@@ -128,9 +128,14 @@ fn run(events: &Arc<Mutex<Vec<(usize, LoginEvent)>>>, generation: usize) -> Resu
         .map_err(|error| format!("无法保存账号：{error}"))?;
 
     // Same-account discovery requires Xiaomi-signed Cert2/Cert3. Reuse an
-    // existing bundle when present, otherwise enroll a fresh device keypair.
+    // existing bundle only when its enrolled type matches this platform;
+    // a legacy Windows cert (14) is re-enrolled as OtherPc (21), generating a
+    // fresh keypair/Did that Hello and the Cert3 CN both advertise.
     let cert_path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
-    let existing = mc_identity::cloud_cert::IdentityCertBundle::load(&cert_path).ok();
+    let expected_device_type = u32::from(mc_proto::platform::lyra_device_type());
+    let existing = mc_identity::cloud_cert::IdentityCertBundle::load(&cert_path)
+        .ok()
+        .filter(|bundle| bundle.device_type == expected_device_type);
     let did = match existing {
         Some(bundle) => bundle.did_short.clone(),
         None => {
