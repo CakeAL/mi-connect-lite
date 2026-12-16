@@ -31,8 +31,11 @@ use crate::input::{TextInput, TextInputEvent};
 
 use super::{MirrorLink, MirrorSession, SubscreenSession};
 
-/// How often the view looks for a new frame or state, in milliseconds.
-const TICK_MS: u64 = 33;
+/// How often the view polls for a new frame or state, in milliseconds.
+///
+/// ~60 Hz so a 30–60 fps phone stream is picked up promptly instead of being
+/// capped to 30 Hz (33 ms) and adding up to a frame of avoidable latency.
+const TICK_MS: u64 = 16;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration describing what kind of mirror window [`MirrorView`] displays.

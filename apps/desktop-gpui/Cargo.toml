@@ -65,3 +65,12 @@ qrcode = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+
+# The Windows shell renders live 1200×2668 video on the same CPU code path in
+# dev and release builds. An unoptimised dev build used to spend hundreds of
+# milliseconds per frame in the scalar NV12→BGRA conversion + box filter
+# (several fps), which looks like severe mirror lag even though the Media
+# Foundation decoder is fast. Keep dev assertions and symbols, but optimise the
+# code so a plain `cargo build` is usable for real mirroring too.
+[profile.dev]
+opt-level = 2

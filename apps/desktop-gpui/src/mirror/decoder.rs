@@ -8,12 +8,13 @@
 //! the Media Foundation plumbing in one place and the pixel math in pure,
 //! tested functions:
 //!
-//! 1. [`nv12_to_bgra`] — the decoder's NV12 output to the BGRA byte order
-//!    gpui's sprite atlas expects (BT.709 limited range);
-//! 2. [`transform_bgra`] — optional clockwise rotation, center-crop, and
-//!    horizontal mirror flip (used by the phone camera preview);
-//! 3. [`box_downscale_bgra`] — an integer box filter, so a 1080×2400 phone
-//!    frame becomes a ~540×1200 image before it ever touches the UI thread.
+//! 1. [`pixels::convert_picture`] — the phone's NV12 output to the BGRA byte
+//!    order gpui's sprite atlas expects (BT.709 limited range), fused with
+//!    the integer box downscale so no full-resolution BGRA intermediate is
+//!    allocated;
+//! 2. [`pixels::transform_bgra`] — optional clockwise rotation, center-crop,
+//!    and horizontal mirror flip (used by the phone camera preview);
+//! 3. [`pixels::box_downscale_bgra`] — the reference integer box filter.
 //!
 //! Everything Media Foundation runs on one thread with its own COM
 //! apartment; the UI only ever sees the finished [`Frame`].
@@ -286,11 +287,9 @@ fn run(
                         continue;
                     }
                     for picture in pictures {
-                        let bgra = nv12_to_bgra(&picture);
-                        let (transformed, tw, th) =
-                            transform_bgra(&bgra, picture.width, picture.height, transform);
-                        let factor = downscale_factor(tw, th, fit.0, fit.1);
-                        let (scaled, w, h) = box_downscale_bgra(&transformed, tw, th, factor);
+                        // Hot path: decode → (fused) scale → BGRA happens here,
+                        // synchronously, before the next access unit is read.
+                        let (scaled, w, h) = convert_picture(&picture, fit, transform);
                         seq += 1;
                         on_frame(Frame {
                             seq,
@@ -346,23 +345,161 @@ pub mod pixels {
                 let uv = uv_row + (col & !1);
                 let u = i32::from(frame.uv[uv]) - 128;
                 let v = i32::from(frame.uv[uv + 1]) - 128;
-                // Y scaled to full range, then the BT.709 matrix (13-bit fixed point).
-                let yy = (y - 16) * 1192; // 1.164 * 1024 ≈ 1192
-                let r = (yy + 1836 * v + 512) >> 10; // 1.793
-                let g = (yy - 547 * u - 213 * v + 512) >> 10; // 0.213 / 0.533
-                let b = (yy + 2165 * u + 512) >> 10; // 2.112
                 let o = o_row + col * 4;
-                out[o] = clamp_u8(b);
-                out[o + 1] = clamp_u8(g);
-                out[o + 2] = clamp_u8(r);
-                out[o + 3] = 255;
+                out[o..o + 4].copy_from_slice(&yuv_to_bgra(y, u, v));
             }
         }
         out
     }
 
+    /// BT.709 limited-range YUV (U/V already biased by −128) → BGRA for one pixel.
+    #[inline]
+    fn yuv_to_bgra(y: i32, u: i32, v: i32) -> [u8; 4] {
+        // Y scaled to full range, then the BT.709 matrix (13-bit fixed point).
+        let yy = (y - 16) * 1192; // 1.164 * 1024 ≈ 1192
+        let r = (yy + 1836 * v + 512) >> 10; // 1.793
+        let g = (yy - 547 * u - 213 * v + 512) >> 10; // 0.213 / 0.533
+        let b = (yy + 2165 * u + 512) >> 10; // 2.112
+        [clamp_u8(b), clamp_u8(g), clamp_u8(r), 255]
+    }
+
     fn clamp_u8(value: i32) -> u8 {
         value.clamp(0, 255) as u8
+    }
+
+    /// NV12 → box-downscaled BGRA in one pass.
+    ///
+    /// The old pipeline converted every full-resolution NV12 pixel to BGRA,
+    /// copied the whole frame again, and only then averaged `factor × factor`
+    /// blocks. For a 1200×2668 phone mirror at 2× that is three touches of a
+    /// 12.8 MB buffer per frame. Here the Y plane is averaged per block and
+    /// the matching UV samples are averaged per block, then the (much fewer)
+    /// output pixels alone go through the colour matrix. No full-size BGRA
+    /// intermediate is allocated.
+    ///
+    /// `factor` is a power of two ≥ 1 (what [`downscale_factor`] produces);
+    /// anything else takes the faithful two-step fallback.
+    #[must_use]
+    pub fn nv12_to_bgra_scaled(frame: &Nv12Frame, factor: u32) -> (Vec<u8>, u32, u32) {
+        if factor <= 1 {
+            return (nv12_to_bgra(frame), frame.width, frame.height);
+        }
+        let f = factor as usize;
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if !f.is_power_of_two()
+            || w < f
+            || h < f
+            || frame.stride_y < w
+            || frame.stride_uv < w
+            || frame.y.len() < frame.stride_y * h
+            || frame.uv.len() < frame.stride_uv * (h / 2)
+        {
+            let bgra = nv12_to_bgra(frame);
+            return box_downscale_bgra(&bgra, frame.width, frame.height, factor);
+        }
+        let out_w = w / f;
+        let out_h = h / f;
+        let mut out = vec![0u8; out_w * out_h * 4];
+        let y_count = (f * f) as u32;
+        let cf = f / 2;
+        let c_count = (cf * cf) as u32;
+        for oy in 0..out_h {
+            let y0 = oy * f;
+            let o_row = oy * out_w * 4;
+            let c0y = oy * cf;
+            for ox in 0..out_w {
+                let x0 = ox * f;
+                let mut sum_y = 0_u32;
+                for dy in 0..f {
+                    let row = (y0 + dy) * frame.stride_y + x0;
+                    for &value in &frame.y[row..row + f] {
+                        sum_y += u32::from(value);
+                    }
+                }
+                let y = ((sum_y + y_count / 2) / y_count) as i32;
+                let c0x = ox * cf;
+                let mut sum_u = 0_u32;
+                let mut sum_v = 0_u32;
+                for dy in 0..cf {
+                    let row = (c0y + dy) * frame.stride_uv + c0x * 2;
+                    for pair in frame.uv[row..row + cf * 2].as_chunks::<2>().0 {
+                        sum_u += u32::from(pair[0]);
+                        sum_v += u32::from(pair[1]);
+                    }
+                }
+                let u = ((sum_u + c_count / 2) / c_count) as i32 - 128;
+                let v = ((sum_v + c_count / 2) / c_count) as i32 - 128;
+                let o = o_row + ox * 4;
+                out[o..o + 4].copy_from_slice(&yuv_to_bgra(y, u, v));
+            }
+        }
+        (out, out_w as u32, out_h as u32)
+    }
+
+    /// Whether a transform is the identity (the common mirror path).
+    fn is_identity(transform: super::FrameTransform) -> bool {
+        transform.rotation_degrees.is_multiple_of(360)
+            && transform.crop.is_none()
+            && !transform.mirror_horizontal
+    }
+
+    /// Output dimensions of [`transform_bgra`] (without touching pixels).
+    fn transformed_dimensions(
+        width: u32,
+        height: u32,
+        transform: super::FrameTransform,
+    ) -> (u32, u32) {
+        let rot = transform.rotation_degrees % 360;
+        let (rw, rh) = match rot {
+            90 | 270 => (height, width),
+            _ => (width, height),
+        };
+        if let Some(crop) = transform.crop {
+            let cw = crop.width.min(rw.saturating_sub(crop.x)).max(1);
+            let ch = crop.height.min(rh.saturating_sub(crop.y)).max(1);
+            return (cw, ch);
+        }
+        (rw, rh)
+    }
+
+    /// Converts one decoded NV12 picture into the frame the UI expects:
+    /// optional rotation/crop/mirror, box-downscaled to fit `fit`.
+    ///
+    /// The identity transform takes the fused single-pass path (no
+    /// full-resolution BGRA intermediate). Camera transforms downscale first
+    /// and apply the same rotation/crop/mirror to the smaller image; when no
+    /// downscale is needed they use the straightforward full-size path.
+    #[must_use]
+    pub fn convert_picture(
+        frame: &Nv12Frame,
+        fit: (u32, u32),
+        transform: super::FrameTransform,
+    ) -> (Vec<u8>, u32, u32) {
+        if is_identity(transform) {
+            let factor = downscale_factor(frame.width, frame.height, fit.0, fit.1);
+            return nv12_to_bgra_scaled(frame, factor);
+        }
+        let (tw, th) = transformed_dimensions(frame.width, frame.height, transform);
+        let factor = downscale_factor(tw, th, fit.0, fit.1);
+        if factor > 1 {
+            let (small, sw, sh) = nv12_to_bgra_scaled(frame, factor);
+            let scaled = super::FrameTransform {
+                rotation_degrees: transform.rotation_degrees,
+                crop: transform.crop.map(|crop| super::CameraCropRect {
+                    x: crop.x / factor,
+                    y: crop.y / factor,
+                    width: (crop.width / factor).max(1),
+                    height: (crop.height / factor).max(1),
+                }),
+                mirror_horizontal: transform.mirror_horizontal,
+            };
+            return transform_bgra(&small, sw, sh, scaled);
+        }
+        let bgra = nv12_to_bgra(frame);
+        let (transformed, tw, th) = transform_bgra(&bgra, frame.width, frame.height, transform);
+        let factor = downscale_factor(tw, th, fit.0, fit.1);
+        box_downscale_bgra(&transformed, tw, th, factor)
     }
 
     /// Averages each `factor × factor` block into one pixel.
@@ -495,7 +632,7 @@ pub mod pixels {
     }
 }
 
-pub use pixels::{box_downscale_bgra, downscale_factor, nv12_to_bgra, transform_bgra};
+pub use pixels::convert_picture;
 
 /// The Media Foundation H.264 / HEVC video decoder MFT.
 struct MfVideoDecoder {
@@ -744,7 +881,9 @@ impl MfVideoDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::pixels::{box_downscale_bgra, downscale_factor, nv12_to_bgra};
+    use super::pixels::{
+        box_downscale_bgra, downscale_factor, nv12_to_bgra, nv12_to_bgra_scaled, transform_bgra,
+    };
     use super::*;
 
     fn nv12(width: u32, height: u32, y: u8, u: u8, v: u8) -> Nv12Frame {
@@ -810,6 +949,87 @@ mod tests {
     }
 
     #[test]
+    fn fused_nv12_downscale_matches_the_two_step_pipeline() {
+        // Mostly flat with one brighter 2×2 block, so the affine BT.709
+        // conversion does not clip anywhere.
+        let mut frame = nv12(8, 4, 100, 128, 128);
+        for row in [0usize, 1] {
+            for col in [0usize, 1] {
+                frame.y[row * 8 + col] = 180;
+            }
+        }
+        let (fused, w, h) = nv12_to_bgra_scaled(&frame, 2);
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(fused.len(), 4 * 2 * 4);
+        let reference = nv12_to_bgra(&frame);
+        let (expected, ew, eh) = box_downscale_bgra(&reference, 8, 4, 2);
+        assert_eq!((ew, eh), (w, h));
+        // Averaging Y first and converting once can differ by at most one
+        // level of rounding from converting first and averaging afterwards.
+        for (a, b) in fused.iter().zip(expected.iter()) {
+            assert!((i32::from(*a) - i32::from(*b)).abs() <= 1, "{a} vs {b}");
+        }
+        // A flat picture is bit-exact through both routes.
+        let flat = nv12(8, 4, 81, 90, 240);
+        assert_eq!(
+            nv12_to_bgra_scaled(&flat, 2).0,
+            box_downscale_bgra(&nv12_to_bgra(&flat), 8, 4, 2).0
+        );
+    }
+
+    #[test]
+    fn fused_scale_handles_other_factors() {
+        let frame = nv12(10, 6, 120, 128, 128);
+        let (fused, w, h) = nv12_to_bgra_scaled(&frame, 4);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(fused.len(), 2 * 4);
+        // A non power-of-two factor takes the faithful two-step fallback.
+        let (fallback, w, h) = nv12_to_bgra_scaled(&frame, 3);
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(
+            fallback,
+            box_downscale_bgra(&nv12_to_bgra(&frame), 10, 6, 3).0
+        );
+    }
+
+    #[test]
+    fn convert_picture_fuses_identity_and_scales_before_camera_transforms() {
+        let mut frame = nv12(8, 4, 120, 128, 128);
+        for row in 0..4 {
+            for col in 0..8 {
+                frame.y[row * 8 + col] = 60 + (col * 10) as u8;
+            }
+        }
+        let (out, w, h) = convert_picture(&frame, (4, 2), FrameTransform::default());
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(out, nv12_to_bgra_scaled(&frame, 2).0);
+
+        let mirrored = FrameTransform {
+            rotation_degrees: 0,
+            crop: None,
+            mirror_horizontal: true,
+        };
+        let (flipped, mw, mh) = convert_picture(&frame, (4, 2), mirrored);
+        assert_eq!((mw, mh), (4, 2));
+        for row in 0..mh as usize {
+            for col in 0..mw as usize {
+                let a = (row * mw as usize + col) * 4;
+                let b = (row * mw as usize + (mw as usize - 1 - col)) * 4;
+                assert_eq!(&flipped[a..a + 4], &out[b..b + 4]);
+            }
+        }
+
+        let rotated = FrameTransform {
+            rotation_degrees: 90,
+            crop: None,
+            mirror_horizontal: false,
+        };
+        let (turned, rw, rh) = convert_picture(&frame, (2, 4), rotated);
+        assert_eq!((rw, rh), (2, 4));
+        assert_eq!(turned.len(), 2 * 4 * 4);
+    }
+
+    #[test]
     fn transform_bgra_rotates_crops_and_mirrors_correctly() {
         // 2x3 image with unique pixels P0..P5.
         let src: Vec<u8> = (0_u8..6).flat_map(|i| [i, i + 10, i + 20, 255]).collect();
@@ -858,6 +1078,160 @@ mod tests {
         assert!(!is_hevc_missing_error("stopped"));
         // Probing Media Foundation must cleanly return a boolean without panicking.
         let _ = is_hevc_decoder_available();
+    }
+
+    /// Manual performance probe for the fused mirror conversion.
+    /// Run with `cargo test --locked mirror::decoder::tests::bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual performance probe"]
+    fn bench_convert_picture_at_phone_mirror_resolution() {
+        let (w, h) = (1200_u32, 2668_u32);
+        let y: Vec<u8> = (0..w as usize * h as usize)
+            .map(|i| ((i * 37) % 219 + 16) as u8)
+            .collect();
+        let uv: Vec<u8> = (0..w as usize * (h as usize / 2))
+            .map(|i| ((i * 13) % 200 + 28) as u8)
+            .collect();
+        let frame = Nv12Frame {
+            width: w,
+            height: h,
+            y,
+            uv,
+            stride_y: w as usize,
+            stride_uv: w as usize,
+        };
+        let iterations = 30_u32;
+        for fit in [(500_u32, 900_u32), (600, 1334), (1200, 2668)] {
+            let start = std::time::Instant::now();
+            let mut last = (0_u32, 0_u32);
+            for _ in 0..iterations {
+                let (out, ow, oh) = convert_picture(&frame, fit, FrameTransform::default());
+                assert_eq!(out.len(), (ow * oh * 4) as usize);
+                last = (ow, oh);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iterations);
+            println!(
+                "convert_picture {w}x{h} fit={fit:?} -> {}x{}: {ms:.2} ms/frame ({:.1} fps ceiling)",
+                last.0,
+                last.1,
+                1000.0 / ms
+            );
+        }
+    }
+
+    fn annex_b_access_units(data: &[u8]) -> Vec<Vec<u8>> {
+        // Split Annex-B into NAL units first, then group them into access units.
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i + 3 <= data.len() {
+            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                starts.push(i + 3);
+                i += 3;
+            } else if i + 4 <= data.len()
+                && data[i] == 0
+                && data[i + 1] == 0
+                && data[i + 2] == 0
+                && data[i + 3] == 1
+            {
+                starts.push(i + 4);
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        let mut nals: Vec<&[u8]> = Vec::new();
+        for (k, &start) in starts.iter().enumerate() {
+            let mut end = if k + 1 < starts.len() {
+                starts[k + 1]
+            } else {
+                data.len()
+            };
+            while end > start && data[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > start {
+                nals.push(&data[start..end]);
+            }
+        }
+        let mut aus = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        let mut has_vcl = false;
+        for nal in nals {
+            let nal_type = (nal[0] >> 1) & 0x3F;
+            let is_vcl = nal_type < 32;
+            let is_aud = nal_type == 35;
+            let is_param = matches!(nal_type, 32..=34);
+            let first_slice = is_vcl && nal.len() > 2 && (nal[2] & 0x80) != 0;
+            if !current.is_empty()
+                && (is_aud || (is_param && has_vcl) || (is_vcl && first_slice && has_vcl))
+            {
+                aus.push(std::mem::take(&mut current));
+                has_vcl = false;
+            }
+            current.extend_from_slice(&[0, 0, 0, 1]);
+            current.extend_from_slice(nal);
+            if is_vcl {
+                has_vcl = true;
+            }
+        }
+        if !current.is_empty() {
+            aus.push(current);
+        }
+        aus
+    }
+
+    /// Manual end-to-end probe: feed an Annex-B HEVC capture through the real
+    /// `Decoder` worker (Media Foundation decode + fused conversion).
+    /// Set `MCL_HEVC_CAPTURE` to a captured file; otherwise the test skips.
+    /// Run with `cargo test --locked bench_decoder_pipeline -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual end-to-end probe; needs MCL_HEVC_CAPTURE"]
+    fn bench_decoder_pipeline_on_captured_phone_stream() {
+        let Ok(path) = std::env::var("MCL_HEVC_CAPTURE") else {
+            eprintln!("MCL_HEVC_CAPTURE not set; skipped");
+            return;
+        };
+        let data = std::fs::read(&path).expect("read captured HEVC");
+        let aus = annex_b_access_units(&data);
+        assert!(aus.len() > 10, "capture has only {} AUs", aus.len());
+        let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last = Arc::new(std::sync::Mutex::new((0_u32, 0_u32)));
+        let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let count_cb = Arc::clone(&count);
+        let last_cb = Arc::clone(&last);
+        let errors_cb = Arc::clone(&errors);
+        let decoder = Decoder::spawn(
+            1200,
+            2668,
+            (500, 900),
+            Arc::new(move |frame: Frame| {
+                count_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *last_cb.lock().unwrap() = (frame.width, frame.height);
+            }),
+            Arc::new(move |message: String| errors_cb.lock().unwrap().push(message)),
+        );
+        let start = std::time::Instant::now();
+        for au in &aus {
+            assert!(decoder.send(Command::Feed(VideoAccessUnit {
+                codec: VideoCodec::Hevc,
+                pts_90khz: None,
+                is_keyframe: true,
+                annex_b: au.clone(),
+            })));
+        }
+        drop(decoder);
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        let decoded = count.load(std::sync::atomic::Ordering::Relaxed);
+        let dims = *last.lock().unwrap();
+        let errors = errors.lock().unwrap();
+        println!(
+            "decoder pipeline: {decoded} frames from {} AUs in {elapsed:.1} ms = {:.2} ms/frame (dims {dims:?}, errors {:?})",
+            aus.len(),
+            elapsed / decoded.max(1) as f64,
+            *errors
+        );
+        assert!(errors.is_empty(), "decoder errors: {errors:?}");
+        assert!(decoded > 0, "no frames decoded");
     }
 
     /// End to end through Media Foundation with no phone: the system's own
