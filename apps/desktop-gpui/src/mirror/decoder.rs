@@ -908,7 +908,41 @@ pub mod pixels {
 
     /// [`Self::nv12_to_bgra_scaled`] using the stream's colour description.
     #[must_use]
-    fn nv12_to_bgra_scaled_with(
+    pub(super) fn nv12_to_bgra_scaled_with(
+        frame: &Nv12Frame,
+        factor: u32,
+        color: super::ColorInfo,
+    ) -> (Vec<u8>, u32, u32) {
+        // The app-window ("tablet") stream is 3072×2048 and lands on factor 2,
+        // where the scalar fused loop alone costs 11–17 ms/frame. The SSE2 path
+        // averages 2×2 luma blocks and does the colour matrix eight output
+        // pixels at a time with 6-bit fixed point.
+        #[cfg(target_arch = "x86_64")]
+        if factor >= 2
+            && factor.is_power_of_two()
+            && frame.width >= 2
+            && frame.height >= 2
+            && frame.stride_y >= frame.width as usize
+            && frame.stride_uv >= frame.width as usize
+            && frame.y.len() >= frame.stride_y * frame.height as usize
+            && frame.uv.len() >= frame.stride_uv * (frame.height as usize / 2)
+            && std::arch::is_x86_feature_detected!("ssse3")
+        {
+            let out = unsafe { nv12_to_bgra_half_sse2(frame, color) };
+            let (half_w, half_h) = (frame.width / 2, frame.height / 2);
+            if factor == 2 {
+                return (out, half_w, half_h);
+            }
+            // Larger factors (smaller windows) would otherwise become slower
+            // than the factor-2 SIMD path: halve once with SIMD, then box
+            // filter the already BGRA image by the remaining factor.
+            return box_downscale_bgra(&out, half_w, half_h, factor / 2);
+        }
+        nv12_to_bgra_scaled_scalar(frame, factor, color)
+    }
+
+    /// Scalar reference for [`Self::nv12_to_bgra_scaled_with`].
+    pub(super) fn nv12_to_bgra_scaled_scalar(
         frame: &Nv12Frame,
         factor: u32,
         color: super::ColorInfo,
@@ -978,6 +1012,113 @@ pub mod pixels {
         (out, out_w as u32, out_h as u32)
     }
 
+    /// SSE2/SSSE3 fused 2× box downscale + colour conversion.
+    ///
+    /// Coefficients are Q6 (`×64`) fixed point; the tiny rounding difference
+    /// from the scalar i32 matrix is at most ~1–2 levels per channel.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2,ssse3")]
+    unsafe fn nv12_to_bgra_half_sse2(frame: &Nv12Frame, color: super::ColorInfo) -> Vec<u8> {
+        use super::ColorMatrix::{Bt601, Bt709, Bt2020};
+        use std::arch::x86_64::*;
+        unsafe {
+            let (y_offset, y_coef, r_v, g_u, g_v, b_u): (i16, i16, i16, i16, i16, i16) =
+                match (color.matrix, color.full_range) {
+                    (Bt709, false) => (16, 75, 115, 14, 34, 135),
+                    (Bt709, true) => (0, 64, 101, 12, 30, 119),
+                    (Bt601, false) => (16, 75, 102, 25, 52, 129),
+                    (Bt601, true) => (0, 64, 90, 22, 46, 113),
+                    (Bt2020, false) => (16, 75, 107, 12, 42, 137),
+                    (Bt2020, true) => (0, 64, 94, 11, 37, 120),
+                };
+            let w = frame.width as usize;
+            let h = frame.height as usize;
+            let out_w = w / 2;
+            let out_h = h / 2;
+            let mut out = vec![0_u8; out_w * out_h * 4];
+            if out_w == 0 || out_h == 0 {
+                return out;
+            }
+            let zero = _mm_setzero_si128();
+            let ones = _mm_set1_epi8(1);
+            let c128 = _mm_set1_epi16(128);
+            let y_off = _mm_set1_epi16(y_offset);
+            let y_co = _mm_set1_epi16(y_coef);
+            let rv = _mm_set1_epi16(r_v);
+            let gu = _mm_set1_epi16(g_u);
+            let gv = _mm_set1_epi16(g_v);
+            let bu = _mm_set1_epi16(b_u);
+            let half32 = _mm_set1_epi16(32);
+            let round2 = _mm_set1_epi16(2);
+            let alpha = _mm_set1_epi8(-1);
+            let matrix = yuv_matrix(color);
+
+            for oy in 0..out_h {
+                let top = frame.y.as_ptr().add((oy * 2) * frame.stride_y);
+                let bot = top.add(frame.stride_y);
+                let uv_row = frame.uv.as_ptr().add(oy * frame.stride_uv);
+                let dst = out.as_mut_ptr().add(oy * out_w * 4);
+                let mut ox = 0_usize;
+                while ox + 8 <= out_w {
+                    let x = ox * 2;
+                    let t = _mm_loadu_si128(top.add(x).cast::<__m128i>());
+                    let b = _mm_loadu_si128(bot.add(x).cast::<__m128i>());
+                    let uvv = _mm_loadu_si128(uv_row.add(x).cast::<__m128i>());
+                    // Pairwise sums of two adjacent luma bytes per row, add the
+                    // two rows, then average: (a+b+c+d+2)>>2.
+                    let st = _mm_maddubs_epi16(t, ones);
+                    let sb = _mm_maddubs_epi16(b, ones);
+                    let avg = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(st, sb), round2), 2);
+                    // Separate interleaved U/V into two i16 vectors (8 pixels each).
+                    let uv_lo = _mm_sub_epi16(_mm_unpacklo_epi8(uvv, zero), c128);
+                    let uv_hi = _mm_sub_epi16(_mm_unpackhi_epi8(uvv, zero), c128);
+                    let u_lo = _mm_srai_epi32(_mm_slli_epi32(uv_lo, 16), 16);
+                    let v_lo = _mm_srai_epi32(uv_lo, 16);
+                    let u_hi = _mm_srai_epi32(_mm_slli_epi32(uv_hi, 16), 16);
+                    let v_hi = _mm_srai_epi32(uv_hi, 16);
+                    let u16 = _mm_packs_epi32(u_lo, u_hi);
+                    let v16 = _mm_packs_epi32(v_lo, v_hi);
+                    // Q6 colour matrix, saturating adds so extreme chroma clamps to
+                    // 255 instead of wrapping.
+                    let yy = _mm_mullo_epi16(_mm_sub_epi16(avg, y_off), y_co);
+                    let rr = _mm_adds_epi16(yy, _mm_mullo_epi16(v16, rv));
+                    let gg = _mm_subs_epi16(
+                        _mm_subs_epi16(yy, _mm_mullo_epi16(u16, gu)),
+                        _mm_mullo_epi16(v16, gv),
+                    );
+                    let bb = _mm_adds_epi16(yy, _mm_mullo_epi16(u16, bu));
+                    let r = _mm_packus_epi16(_mm_srai_epi16(_mm_adds_epi16(rr, half32), 6), zero);
+                    let g = _mm_packus_epi16(_mm_srai_epi16(_mm_adds_epi16(gg, half32), 6), zero);
+                    let b = _mm_packus_epi16(_mm_srai_epi16(_mm_adds_epi16(bb, half32), 6), zero);
+                    // Interleave into BGRA: [b0 g0 r0 255] × 4 per store.
+                    let bg = _mm_unpacklo_epi8(b, g);
+                    let ra = _mm_unpacklo_epi8(r, alpha);
+                    let lo = _mm_unpacklo_epi16(bg, ra);
+                    let hi = _mm_unpackhi_epi16(bg, ra);
+                    _mm_storeu_si128(dst.add(ox * 4).cast::<__m128i>(), lo);
+                    _mm_storeu_si128(dst.add(ox * 4 + 16).cast::<__m128i>(), hi);
+                    ox += 8;
+                }
+                // Tail (out_w % 8) in scalar code.
+                while ox < out_w {
+                    let x = ox * 2;
+                    let y = (u32::from(frame.y[(oy * 2) * frame.stride_y + x])
+                        + u32::from(frame.y[(oy * 2) * frame.stride_y + x + 1])
+                        + u32::from(frame.y[(oy * 2 + 1) * frame.stride_y + x])
+                        + u32::from(frame.y[(oy * 2 + 1) * frame.stride_y + x + 1])
+                        + 2)
+                        / 4;
+                    let u = i32::from(frame.uv[oy * frame.stride_uv + x]) - 128;
+                    let v = i32::from(frame.uv[oy * frame.stride_uv + x + 1]) - 128;
+                    let px = yuv_to_bgra(y as i32, u, v, matrix);
+                    out[oy * out_w * 4 + ox * 4..oy * out_w * 4 + ox * 4 + 4].copy_from_slice(&px);
+                    ox += 1;
+                }
+            }
+            out
+        }
+    }
+
     /// Whether a transform is the identity (the common mirror path).
     fn is_identity(transform: super::FrameTransform) -> bool {
         transform.rotation_degrees.is_multiple_of(360)
@@ -1030,11 +1171,11 @@ pub mod pixels {
         color: super::ColorInfo,
     ) -> (Vec<u8>, u32, u32) {
         if is_identity(transform) {
-            let factor = downscale_factor(frame.width, frame.height, fit.0, fit.1);
+            let factor = display_downscale_factor(frame.width, frame.height, fit.0, fit.1);
             return nv12_to_bgra_scaled_with(frame, factor, color);
         }
         let (tw, th) = transformed_dimensions(frame.width, frame.height, transform);
-        let factor = downscale_factor(tw, th, fit.0, fit.1);
+        let factor = display_downscale_factor(tw, th, fit.0, fit.1);
         if factor > 1 {
             let (small, sw, sh) = nv12_to_bgra_scaled_with(frame, factor, color);
             let scaled = super::FrameTransform {
@@ -1053,6 +1194,20 @@ pub mod pixels {
         let (transformed, tw, th) = transform_bgra(&bgra, frame.width, frame.height, transform);
         let factor = downscale_factor(tw, th, fit.0, fit.1);
         box_downscale_bgra(&transformed, tw, th, factor)
+    }
+
+    /// Like [`downscale_factor`], but prefers the SIMD-accelerated factor-2
+    /// path over more aggressive scalar box filters (factor 4/8). Shrinking a
+    /// window used to pick factor 4 while the large-window factor-2 path ran
+    /// 5× faster with SSE2; keeping the half-size frame and letting the GPU
+    /// renderer downscale it is both smoother and sharper.
+    fn display_downscale_factor(width: u32, height: u32, max_w: u32, max_h: u32) -> u32 {
+        let factor = downscale_factor(width, height, max_w, max_h);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            return factor.min(2);
+        }
+        factor
     }
 
     /// Averages each `factor × factor` block into one pixel.
@@ -1786,6 +1941,70 @@ mod tests {
     }
 
     #[test]
+    fn sse2_half_scale_matches_the_scalar_colour_conversion() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("ssse3") {
+                return;
+            }
+            // out_w = 20: exercises the 8-pixel vector loop twice plus the tail.
+            let (w, h) = (40_u32, 24_u32);
+            let y: Vec<u8> = (0..(w * h) as usize)
+                .map(|i| ((i * 53 + i / 97 * 11) % 235 + 16) as u8)
+                .collect();
+            let uv: Vec<u8> = (0..(w * (h / 2)) as usize)
+                .map(|i| ((i * 29 + 7) % 224 + 16) as u8)
+                .collect();
+            let frame = Nv12Frame {
+                width: w,
+                height: h,
+                y,
+                uv,
+                stride_y: w as usize,
+                stride_uv: w as usize,
+            };
+            for color in [
+                ColorInfo::default(),
+                ColorInfo {
+                    matrix: ColorMatrix::Bt601,
+                    full_range: false,
+                },
+                ColorInfo {
+                    matrix: ColorMatrix::Bt601,
+                    full_range: true,
+                },
+                ColorInfo {
+                    matrix: ColorMatrix::Bt709,
+                    full_range: true,
+                },
+                ColorInfo {
+                    matrix: ColorMatrix::Bt2020,
+                    full_range: false,
+                },
+                ColorInfo {
+                    matrix: ColorMatrix::Bt2020,
+                    full_range: true,
+                },
+            ] {
+                let (simd, sw, sh) = super::pixels::nv12_to_bgra_scaled_with(&frame, 2, color);
+                let (scalar, cw, ch) = super::pixels::nv12_to_bgra_scaled_scalar(&frame, 2, color);
+                assert_eq!((sw, sh), (cw, ch));
+                assert_eq!((sw, sh), (w / 2, h / 2));
+                assert_eq!(simd.len(), scalar.len());
+                assert!(simd.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+                let mut max_diff = 0_i32;
+                for (a, b) in simd.iter().zip(scalar.iter()) {
+                    max_diff = max_diff.max((i32::from(*a) - i32::from(*b)).abs());
+                }
+                assert!(
+                    max_diff <= 4,
+                    "color {color:?}: SIMD differs from scalar by {max_diff} levels"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn downscale_picks_an_integral_factor_that_fits() {
         assert_eq!(downscale_factor(1080, 2400, 540, 1200), 2);
         assert_eq!(downscale_factor(1080, 2400, 270, 600), 4);
@@ -2012,6 +2231,46 @@ mod tests {
         };
         let iterations = 30_u32;
         for fit in [(500_u32, 900_u32), (600, 1334), (1200, 2668)] {
+            let start = std::time::Instant::now();
+            let mut last = (0_u32, 0_u32);
+            for _ in 0..iterations {
+                let (out, ow, oh) = convert_picture(&frame, fit, FrameTransform::default());
+                assert_eq!(out.len(), (ow * oh * 4) as usize);
+                last = (ow, oh);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iterations);
+            println!(
+                "convert_picture {w}x{h} fit={fit:?} -> {}x{}: {ms:.2} ms/frame ({:.1} fps ceiling)",
+                last.0,
+                last.1,
+                1000.0 / ms
+            );
+        }
+        // Standalone app-window ("tablet") stream: 3072×2048 at 60–90 fps.
+        let (w, h) = (3072_u32, 2048_u32);
+        let y: Vec<u8> = (0..w as usize * h as usize)
+            .map(|i| ((i * 37) % 219 + 16) as u8)
+            .collect();
+        let uv: Vec<u8> = (0..w as usize * (h as usize / 2))
+            .map(|i| ((i * 13) % 200 + 28) as u8)
+            .collect();
+        let frame = Nv12Frame {
+            width: w,
+            height: h,
+            y,
+            uv,
+            stride_y: w as usize,
+            stride_uv: w as usize,
+        };
+        for fit in [
+            (1920_u32, 1280_u32),
+            (1600, 1067),
+            (1080, 721),
+            (900, 600),
+            (700, 467),
+            (500, 333),
+            (400, 267),
+        ] {
             let start = std::time::Instant::now();
             let mut last = (0_u32, 0_u32);
             for _ in 0..iterations {
