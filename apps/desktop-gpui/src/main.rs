@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use app::RootView;
 use gpui::{
-    App, AppContext, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    App, AppContext, Bounds, SharedString, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
 /// The shell's embedded icon assets, served to gpui's SVG element.
@@ -164,6 +164,9 @@ fn main() {
                     is_resizable: false,
                     show: false,
                     kind: WindowKind::PopUp,
+                    // The panel fades in over the desktop, so the window must
+                    // not clear to opaque white before the first painted frame.
+                    window_background: WindowBackgroundAppearance::Transparent,
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from("MiConnect Lite")),
                         appears_transparent: true,
