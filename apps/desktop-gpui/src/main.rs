@@ -1,4 +1,4 @@
-//! MiConnect Lite - Windows desktop shell built on GPUI.
+//! MiConnectLite - Windows desktop shell built on GPUI.
 //!
 //! The shell drives the pure-Rust Lyra protocol stack in-process: the receiver
 //! runs on a worker thread, the QR login runs on another, and every control is
@@ -168,7 +168,7 @@ fn main() {
                     // not clear to opaque white before the first painted frame.
                     window_background: WindowBackgroundAppearance::Transparent,
                     titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("MiConnect Lite")),
+                        title: Some(SharedString::from("MiConnectLite")),
                         appears_transparent: true,
                         ..Default::default()
                     }),
@@ -208,7 +208,7 @@ fn main() {
             // sequence (tray/screenshot) behind the first panel so the handle is
             // always installed before tray callbacks can look it up.
             cx.spawn(async move |_cx| {
-                let panel = panel.await.expect("open the MiConnect Lite panel");
+                let panel = panel.await.expect("open the MiConnectLite panel");
                 let _ = PANEL_HANDLE.set(panel);
 
                 if let Some(dir) = screenshot_dir {

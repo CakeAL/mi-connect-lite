@@ -133,7 +133,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   每帧 `drop_image` 回收；鼠标点击/拖动/滚轮经 `mc_mirror::input` 映射转发。仅接 H.264，
   HEVC、键盘、触控板手势、底部导航、置顶、音频、远程解锁未做；其余缺口见下一节。
   等待真机验收（手机侧确认弹窗、实际帧率）
-- **README 截图**：`mcl-desktop-gpui --screenshot <dir>` 离屏渲染——面板停在虚拟屏幕外、`SW_SHOWNA`
+- **README 截图**：`MiConnectLite --screenshot <dir>` 离屏渲染——面板停在虚拟屏幕外、`SW_SHOWNA`
   不激活、跳过单实例/托盘/接收服务，每页铺演示场景后 `PrintWindow` 抓图并自行退出
 - **通知同步跟随上游**：Windows 壳不另写一套逻辑——协议、分批订阅、残留对账退订、名单过滤与验证码
   提取全在共享 crate（`mc_core::notification` / `mc_daemon::receive_probe`），与 macOS 端同一条路径；

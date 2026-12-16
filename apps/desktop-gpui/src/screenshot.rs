@@ -1,4 +1,4 @@
-//! Off-screen screenshot mode: `mcl-desktop-gpui --screenshot <dir>`.
+//! Off-screen screenshot mode: `MiConnectLite --screenshot <dir>`.
 //!
 //! Renders the real panel for the README without ever putting a window on
 //! screen or taking focus: the panel is created hidden, parked outside the

@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2024"
 publish = false
 
+[[bin]]
+name = "MiConnectLite"
+path = "src/main.rs"
+
 # Independent workspace: the GPUI desktop shell is not part of the protocol CI.
 [workspace]
 

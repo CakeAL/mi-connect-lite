@@ -1,4 +1,4 @@
-# MiConnect Lite 桌面壳（GPUI，Windows）
+# MiConnectLite 桌面壳（GPUI，Windows）
 
 纯 Rust 的 GPUI 托盘壳：进程内直接驱动 `crates/*` 协议栈——接收服务跑在后台线程、
 扫码登录跑在另一个线程，二维码本地栅格化渲染在窗口里。没有 WebView、没有 XAML、
@@ -71,7 +71,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Clean
 ```
 
 产物固定输出到 `C:\mcl-target\debug\` 或 `C:\mcl-target\release\` 下的
-`mcl-desktop-gpui.exe`。
+`MiConnectLite.exe`。
 
 ### 为什么需要 build.ps1
 
@@ -94,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File gate.ps1
 ### 离屏截图（`--screenshot`）
 
 ```powershell
-C:\mcl-target\release\mcl-desktop-gpui.exe --screenshot pic
+C:\mcl-target\release\MiConnectLite.exe --screenshot pic
 ```
 
 生成 `windows-{share,clipboard,account,settings}.png`：面板在虚拟屏幕之外创建并以 `SW_SHOWNA` 显示

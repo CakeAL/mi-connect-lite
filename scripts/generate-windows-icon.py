@@ -1,4 +1,4 @@
-# Re-renders the MiConnect Lite brand icon from the geometry in
+# Re-renders the MiConnectLite brand icon from the geometry in
 # scripts/generate-app-icon.swift (macOS) so the Windows shell and the
 # tray/exe icon carry the same mark: orange gradient squircle, white
 # bidirectional transfer arrows, faint signal arcs in the bottom-right.

@@ -1,11 +1,11 @@
-﻿# MiConnect Lite GPUI shell build script (Windows).
+﻿# MiConnectLite GPUI shell build script (Windows).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File build.ps1           # debug build
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Release  # release build
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Test     # build + unit tests
 #
-# Output: C:\mcl-target\<profile>\mcl-desktop-gpui.exe
+# Output: C:\mcl-target\<profile>\MiConnectLite.exe
 #
 # Why this script exists: with a non-ASCII repo path, aws-lc-sys NASM/CMake
 # fails on source/artifact paths, so all C-toolchain artifacts go to the
@@ -78,7 +78,7 @@ Set-Location $PSScriptRoot
 
 # --- Build ---
 # A running instance locks the exe; stop it before relinking.
-Get-Process mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process MiConnectLite, mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 $profileArg = if ($Release) { "--release" } else { "" }
 if ($Test) {
@@ -89,4 +89,4 @@ cmd /c "cargo build --locked $profileArg 2>&1" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $dir = if ($Release) { "release" } else { "debug" }
-Write-Host ("Done: C:\mcl-target\{0}\mcl-desktop-gpui.exe" -f $dir)
+Write-Host ("Done: C:\mcl-target\{0}\MiConnectLite.exe" -f $dir)

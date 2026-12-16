@@ -191,7 +191,7 @@ jobs:
       - name: Verify and package Windows build
         shell: pwsh
         run: |
-          $exe = Join-Path $env:CARGO_TARGET_DIR "release\mcl-desktop-gpui.exe"
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\MiConnectLite.exe"
           if (-not (Test-Path -LiteralPath $exe)) { throw "missing built exe: $exe" }
           $info = Get-Item -LiteralPath $exe
           if ($info.Length -lt 1MB) { throw "unexpectedly small exe: $($info.Length) bytes" }
@@ -210,7 +210,7 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          $exe = Join-Path $env:CARGO_TARGET_DIR "release\mcl-desktop-gpui.exe"
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\MiConnectLite.exe"
           $shots = Join-Path $env:RUNNER_TEMP "mcl-shots"
           $proc = Start-Process -FilePath $exe -ArgumentList @("--screenshot", $shots) -PassThru
           $peak = 0L

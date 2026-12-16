@@ -38,7 +38,7 @@ static MAIN_PID: OnceLock<u32> = OnceLock::new();
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Window title of the GPUI panel window.
-const PANEL_TITLE: &str = "MiConnect Lite";
+const PANEL_TITLE: &str = "MiConnectLite";
 /// Base message id for tray callback events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 /// Menu command: show the panel.
@@ -110,7 +110,7 @@ fn tray_thread(icon_path: PathBuf) {
         .unwrap_or_default();
 
         let mut tips = [0_u16; 128];
-        for (slot, unit) in tips.iter_mut().zip("MiConnect Lite".encode_utf16()) {
+        for (slot, unit) in tips.iter_mut().zip("MiConnectLite".encode_utf16()) {
             *slot = unit;
         }
         let mut nid = NOTIFYICONDATAW {

@@ -1947,7 +1947,7 @@ impl RootView {
                             "launch-at-login",
                             (
                                 "登录时自动启动",
-                                "登录 Windows 时在后台启动 MiConnect Lite（写入当前用户的启动项）",
+                                "登录 Windows 时在后台启动 MiConnectLite（写入当前用户的启动项）",
                             ),
                             self.settings.launch_at_login,
                             p,
@@ -1959,7 +1959,7 @@ impl RootView {
                             "autostart",
                             (
                                 "启动时自动开启接收服务",
-                                "MiConnect Lite 启动后立即广播并接收，不必再点「启动」",
+                                "MiConnectLite 启动后立即广播并接收，不必再点「启动」",
                             ),
                             self.settings.autostart_service,
                             p,
@@ -2031,7 +2031,7 @@ impl RootView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .child(heading("MiConnect Lite"))
+                                .child(heading("MiConnectLite"))
                                 .child(caption(
                                     &format!(
                                         "版本 {} · 非官方的跨平台互操作客户端",

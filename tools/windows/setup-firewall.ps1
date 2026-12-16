@@ -1,4 +1,4 @@
-﻿# MiConnect Lite - Windows 网络放行脚本
+﻿# MiConnectLite - Windows 网络放行脚本
 #
 # 以管理员身份运行一次即可：
 #   powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
@@ -15,7 +15,7 @@ $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 $log = Join-Path $env:TEMP 'mcl-firewall-setup.log'
 function W($m) { $m | Tee-Object -FilePath $log -Append }
 
-W "=== MiConnect Lite 网络放行 ==="
+W "=== MiConnectLite 网络放行 ==="
 W "仓库: $repoRoot"
 
 # 1. 切换当前活动网络为专用
@@ -64,4 +64,4 @@ W "[OK] 已放行动态端口段 (UDP+TCP, 专用网络)"
 
 W "=== 完成 ==="
 Write-Host ""
-Write-Host "下一步：重新启动 MiConnect Lite，然后手机打开小米互传发送文件。" -ForegroundColor Green
+Write-Host "下一步：重新启动 MiConnectLite，然后手机打开小米互传发送文件。" -ForegroundColor Green

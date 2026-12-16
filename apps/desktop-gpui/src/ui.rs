@@ -362,7 +362,7 @@ pub fn titlebar(
                         .text_size(px(CAPTION.size))
                         .line_height(px(CAPTION.line))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("MiConnect Lite"),
+                        .child("MiConnectLite"),
                 )
                 .child(
                     text(CAPTION)
