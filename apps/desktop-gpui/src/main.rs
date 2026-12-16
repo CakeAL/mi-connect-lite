@@ -11,6 +11,7 @@
 
 mod app;
 mod autostart;
+mod drop_shelf;
 mod login;
 mod mirror;
 mod screenshot;
@@ -207,7 +208,7 @@ fn main() {
             // Window creation is asynchronous since GPUI 0.3. Keep the startup
             // sequence (tray/screenshot) behind the first panel so the handle is
             // always installed before tray callbacks can look it up.
-            cx.spawn(async move |_cx| {
+            cx.spawn(async move |cx| {
                 let panel = panel.await.expect("open the MiConnectLite panel");
                 let _ = PANEL_HANDLE.set(panel);
 
@@ -215,6 +216,43 @@ fn main() {
                     tray::bind_process_id();
                     screenshot::spawn(dir);
                     return;
+                }
+                if let Ok(root) = panel.entity(cx) {
+                    let (shelf_x, shelf_y) = tray::shelf_origin_dips().unwrap_or((200.0, 12.0));
+                    let bounds = Bounds::new(
+                        point(px(shelf_x), px(shelf_y)),
+                        size(px(drop_shelf::SHELF_W), px(drop_shelf::SHELF_H)),
+                    );
+                    let shelf = cx
+                        .open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                                is_resizable: false,
+                                is_minimizable: false,
+                                focus: false,
+                                show: false,
+                                kind: WindowKind::PopUp,
+                                window_background: WindowBackgroundAppearance::Transparent,
+                                titlebar: Some(TitlebarOptions {
+                                    title: Some(SharedString::from(tray::SHELF_TITLE)),
+                                    appears_transparent: true,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            move |window, cx| {
+                                cx.new(|cx| drop_shelf::DropShelfView::new(root, window, cx))
+                            },
+                        )
+                        .await;
+                    match shelf {
+                        Ok(handle) => {
+                            let _ = panel.update(cx, |root, _window, _cx| {
+                                root.attach_shelf(handle);
+                            });
+                        }
+                        Err(error) => eprintln!("<- 无法创建快速发送小窗：{error}"),
+                    }
                 }
                 if let Err(error) = tray::start() {
                     eprintln!("<- 托盘图标不可用：{error}");

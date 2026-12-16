@@ -297,6 +297,11 @@ static FILES_DONE: AtomicBool = AtomicBool::new(false);
 /// Whether the view may really start the receiver. Headless layout tests
 /// clear it so that exercising the start/stop button never binds a socket.
 static SERVICE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Set while a native file/folder picker owned by the panel is open.
+///
+/// Opening a dialog deactivates the panel window; the focus-loss auto-hide
+/// must not dismiss the panel underneath its own modal dialog.
+static NATIVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Keeps the receiver from binding a port: the screenshot mode runs next to
 /// the resident instance and must not touch the network or the user's files.
@@ -352,6 +357,10 @@ pub struct RootView {
     /// on the next `SW_SHOW` is blank and the open animation starts from
     /// nothing instead of flashing stale content.
     revealed: bool,
+    /// Whether the panel window was active since it was last shown. Focus-loss
+    /// auto-hide ignores deactivation until the panel has actually been active
+    /// once, so showing it without foreground rights does not dismiss it.
+    panel_was_active: bool,
     /// While the close animation is playing; the window is hidden when it ends.
     closing: bool,
     /// Bumped every time a close starts, so the close animation restarts.
@@ -379,6 +388,12 @@ pub struct RootView {
     scroll_last_offset: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
     /// Last painted switch state per switch id, for the knob animation.
     switch_paints: std::cell::RefCell<std::collections::HashMap<&'static str, SwitchPaint>>,
+    /// Hidden compact send shelf created at startup; shown by a global file drag.
+    shelf_window: Option<gpui::WindowHandle<crate::drop_shelf::DropShelfView>>,
+    /// Whether the shelf window is currently on screen.
+    shelf_visible: bool,
+    /// When to auto-hide the shelf (after drag release or a started send).
+    shelf_hide_at: Option<Instant>,
 }
 
 impl RootView {
@@ -402,6 +417,22 @@ impl RootView {
         if autostart {
             view.start_service();
         }
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.panel_was_active = true;
+                return;
+            }
+            if !this.panel_was_active {
+                return;
+            }
+            this.panel_was_active = false;
+            // Clicking another window (or the desktop) dismisses the panel,
+            // matching a Win11 flyout. Never hide under our own file dialog.
+            if this.revealed && !this.closing && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst) {
+                this.request_close(cx);
+            }
+        })
+        .detach();
         view
     }
 
@@ -444,6 +475,7 @@ impl RootView {
             banner: None,
             notification_sync: NotificationSync::default(),
             revealed: false,
+            panel_was_active: false,
             closing: false,
             close_epoch: 0,
             log_epoch: 0,
@@ -454,6 +486,9 @@ impl RootView {
             scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll_last_offset: std::cell::RefCell::new(std::collections::HashMap::new()),
             switch_paints: std::cell::RefCell::new(std::collections::HashMap::new()),
+            shelf_window: None,
+            shelf_visible: false,
+            shelf_hide_at: None,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -470,6 +505,73 @@ impl RootView {
     #[cfg(all(test, feature = "headless-tests"))]
     fn current_tab(&self) -> Tab {
         self.tab
+    }
+
+    /// Registers the hidden shelf window created alongside the panel.
+    pub(crate) fn attach_shelf(
+        &mut self,
+        shelf: gpui::WindowHandle<crate::drop_shelf::DropShelfView>,
+    ) {
+        self.shelf_window = Some(shelf);
+    }
+
+    /// Snapshot of the nearby devices for the shelf's render.
+    pub(crate) fn shelf_peers(&self) -> Vec<crate::service::Discovered> {
+        self.peers.clone()
+    }
+
+    /// Whether discovery is currently running (shown on the shelf).
+    pub(crate) fn shelf_discovering(&self) -> bool {
+        self.discovering
+    }
+
+    /// Whether the receiver service is running (shown on the shelf).
+    pub(crate) fn shelf_is_running(&self) -> bool {
+        self.service.is_running()
+    }
+
+    /// Starts a send initiated by dropping files on the compact send shelf.
+    ///
+    /// Uses the same in-process service and peer list as the main panel. If
+    /// several devices are nearby the first one (same-account devices sort
+    /// first) is used automatically.
+    pub(crate) fn shelf_send_files(
+        &mut self,
+        files: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        if files.is_empty() {
+            return Err("只能发送常规文件".to_owned());
+        }
+        if self.service.is_busy() {
+            return Err("已有任务正在进行，请稍候再试".to_owned());
+        }
+        let Some(peer) = self.peers.first().cloned() else {
+            if self.service.is_running() && !self.discovering && self.service.discover() {
+                self.discovering = true;
+            }
+            return Err("未发现附近的小米设备，请先打开手机上的「小米互传」".to_owned());
+        };
+        let count = files.len();
+        let label = if count == 1 {
+            files[0].file_name().map_or_else(
+                || "文件".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        } else {
+            format!("{count} 个文件")
+        };
+        self.pending_send_name.clone_from(&label);
+        if !self.service.send(&peer, files) {
+            return Err("发送失败：接收服务未启动或正忙".to_owned());
+        }
+        self.log.push(LogEntry::info(format!(
+            "正在发送 {label} 到 {}…",
+            peer.name
+        )));
+        self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(2400));
+        cx.notify();
+        Ok(format!("正在发送 {label} 到 {}…", peer.name))
     }
 
     /// Background poll loop that folds worker events into the view.
@@ -506,6 +608,47 @@ impl RootView {
                     }
                     if crate::tray::take_hide_request() {
                         view.request_close(cx);
+                    }
+                    let shelf_visible = crate::tray::is_shelf_window_visible();
+                    if view.shelf_visible != shelf_visible {
+                        view.shelf_visible = shelf_visible;
+                        if !shelf_visible {
+                            view.shelf_hide_at = None;
+                        }
+                    }
+                    if crate::tray::take_shelf_show_request() {
+                        if view.revealed && !view.closing {
+                            view.request_close(cx);
+                        }
+                        crate::tray::show_shelf_window();
+                        view.shelf_visible = true;
+                        view.shelf_hide_at = None;
+                        if let Some(shelf) = view.shelf_window {
+                            let _ = shelf.update(cx, |shelf, _window, _cx| shelf.reset());
+                        }
+                        if view.peers.is_empty() && !view.discovering && view.service.discover() {
+                            view.discovering = true;
+                        }
+                        changed = true;
+                    }
+                    if crate::tray::take_shelf_release_request() && view.shelf_visible {
+                        let _ = view
+                            .shelf_hide_at
+                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(360));
+                    }
+                    if view
+                        .shelf_hide_at
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        view.shelf_hide_at = None;
+                        crate::tray::hide_shelf_window();
+                        view.shelf_visible = false;
+                        changed = true;
+                    }
+                    if view.shelf_visible
+                        && let Some(shelf) = view.shelf_window
+                    {
+                        let _ = shelf.update(cx, |_shelf, _window, cx| cx.notify());
                     }
                     if changed {
                         cx.notify();
@@ -1549,11 +1692,13 @@ impl RootView {
         if self.service.is_busy() || !SERVICE_ENABLED.load(Ordering::SeqCst) {
             return;
         }
+        NATIVE_DIALOG_ACTIVE.store(true, Ordering::SeqCst);
         std::thread::spawn(|| {
             let picked = crate::tray::pick_files("选择要发送的文件").unwrap_or_default();
             if let Ok(mut slot) = FILES_RESULT.lock() {
                 *slot = Some(picked);
             }
+            NATIVE_DIALOG_ACTIVE.store(false, Ordering::SeqCst);
             FILES_DONE.store(true, Ordering::SeqCst);
         });
     }
@@ -1826,12 +1971,14 @@ impl RootView {
             if !SERVICE_ENABLED.load(Ordering::SeqCst) {
                 return; // headless tests must not open a native dialog
             }
+            NATIVE_DIALOG_ACTIVE.store(true, Ordering::SeqCst);
             std::thread::spawn(|| {
                 let picked = crate::tray::pick_folder("选择文件接收目录")
                     .map(|dir| dir.to_string_lossy().into_owned());
                 if let Ok(mut slot) = PICK_RESULT.lock() {
                     *slot = Some(picked);
                 }
+                NATIVE_DIALOG_ACTIVE.store(false, Ordering::SeqCst);
                 PICK_DONE.store(true, Ordering::SeqCst);
             });
         });
