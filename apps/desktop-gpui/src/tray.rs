@@ -338,13 +338,15 @@ pub fn fit_own_window_content(
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
 
-    let Ok(handle) = window.window_handle() else {
-        return false;
+    let hwnd = {
+        let Ok(handle) = window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+            return false;
+        };
+        HWND(raw.hwnd.get() as *mut core::ffi::c_void)
     };
-    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
-        return false;
-    };
-    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
     unsafe {
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
         let scale = if dpi > 0 {
@@ -387,17 +389,31 @@ pub fn fit_own_window_content(
         let max_y = (work.bottom - target_h).max(work.top);
         let x = (old_cx - target_w / 2).clamp(work.left, max_x);
         let y = (old_cy - target_h / 2).clamp(work.top, max_y);
-        SetWindowPos(
+        // Move only here; let GPUI's own `Window::resize` change the size. A
+        // synchronous SetWindowPos resize re-enters GPUI's renderer resize
+        // from inside the effect cycle and left the swap chain/UI at a stale
+        // size (white area after shrinking back from landscape). GPUI's resize
+        // queues the native size change on its foreground executor, so the
+        // renderer, input hitboxes and window bounds always agree.
+        let moved = SetWindowPos(
             hwnd,
             None,
             x,
             y,
-            target_w,
-            target_h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
         )
-        .is_ok()
+        .is_ok();
+        if !moved {
+            return false;
+        }
     }
+    window.resize(gpui::size(
+        gpui::px(content_width.max(1.0)),
+        gpui::px(content_height.max(1.0)),
+    ));
+    true
 }
 
 /// Hides the send shelf; the window and its view stay alive for the next drag.

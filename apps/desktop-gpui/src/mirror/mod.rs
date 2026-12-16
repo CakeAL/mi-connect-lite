@@ -255,7 +255,19 @@ impl MediaPipeline {
                     match &event {
                         MirrorStateEvent::Configured { width, height, .. }
                         | MirrorStateEvent::Streaming { width, height, .. } => {
-                            *slot = size(*width, *height);
+                            // Decoded frames own orientation changes. A late or
+                            // stale control-channel SIZE_CHANGED must not flip
+                            // the window back while the new-orientation frames
+                            // are already on screen; apply state dimensions only
+                            // in the current shape (or before anything is known).
+                            let next = size(*width, *height);
+                            if next.width > 0
+                                && next.height > 0
+                                && (slot.width == 0
+                                    || (slot.width > slot.height) == (next.width > next.height))
+                            {
+                                *slot = next;
+                            }
                         }
                         _ => {}
                     }

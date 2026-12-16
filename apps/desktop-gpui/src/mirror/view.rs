@@ -465,16 +465,16 @@ impl MirrorView {
         let landscape = self.video.width > self.video.height;
         let first = self.last_auto_landscape.is_none();
         let previous = self.last_auto_landscape.replace(landscape);
-        if first && !landscape {
-            // The opening window is already a tall portrait frame.
-            return;
-        }
         if !first && previous == Some(landscape) {
             return;
         }
         let size = window.viewport_size();
         let restore = if landscape {
             self.portrait_content_size = Some((f32::from(size.width), f32::from(size.height)));
+            None
+        } else if first {
+            // First portrait frame: fit the opening window to the phone aspect
+            // too, otherwise the default 420-wide window leaves side bars.
             None
         } else {
             self.portrait_content_size.take()
@@ -2192,6 +2192,17 @@ mod tests {
 
     #[test]
     fn landscape_rotation_grows_the_window_and_restores_the_portrait_size() {
+        // First portrait frame: trim a 420-wide default window to the phone's
+        // aspect instead of leaving the 1080/2400 canvas letterboxed sideways.
+        let (portrait_w, portrait_h) =
+            fitted_mirror_content_size(1080, 2400, 420.0, 950.0, 1920.0, 1040.0, None);
+        assert!(portrait_w < 420.0 && portrait_w > 390.0, "{portrait_w}");
+        assert!((portrait_h - 950.0).abs() < 1.0, "{portrait_h}");
+        assert!(
+            (portrait_w / (portrait_h - MIRROR_CHROME_H) - 1080.0 / 2400.0).abs() < 0.002,
+            "portrait canvas fills the window width: {portrait_w}x{portrait_h}"
+        );
+
         let (w, h) = fitted_mirror_content_size(2400, 1080, 420.0, 950.0, 1920.0, 1040.0, None);
         assert!(w > h, "landscape window should be wider than tall: {w}x{h}");
         assert!(
