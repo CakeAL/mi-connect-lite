@@ -3,6 +3,7 @@
 //! The shell drives mc_daemon::receive_probe directly on a worker thread, so
 //! there is no child process, no console window and no IPC hop.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -205,6 +206,17 @@ fn queue_event(events: &Mutex<Vec<QueuedEvent>>, generation: Option<u64>, event:
     if let Ok(mut queue) = events.lock() {
         queue.push(QueuedEvent { generation, event });
     }
+}
+
+/// Whether `ip` belongs to this host and therefore cannot be a remote peer.
+///
+/// Discovery on a multi-homed or VPN host can hear our own advertisement (or
+/// an old cached device id of this same computer). Probing it makes the
+/// receiver see a phantom peer appear and disappear, continuously resetting
+/// the real phone's mesh and notification-subscription state.
+fn peer_is_local(ip: &str, local_ips: &[IpAddr]) -> bool {
+    ip.parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback() || local_ips.contains(&address))
 }
 
 impl Service {
@@ -494,6 +506,10 @@ impl Service {
         let started_at = self.started_at;
         let account = self.account_hash();
         let device_name = self.name.clone();
+        let local_ips: Vec<IpAddr> = mc_discovery::socket::local_ipv4()
+            .into_iter()
+            .map(IpAddr::V4)
+            .collect();
         let spawned = thread::Builder::new()
             .name("mcl-discover".to_owned())
             .spawn(move || {
@@ -504,7 +520,7 @@ impl Service {
                     .name("mcl-ble-scan".to_owned())
                     .spawn(|| crate::ble::scan_fc66(Duration::from_millis(2500)))
                     .ok();
-                let mdns_peers =
+                let mdns_peers: Vec<DiscoveredPeer> =
                     native_send::discover_peers(identity, non_zero, Duration::from_secs(3))
                         .unwrap_or_else(|error| {
                             queue_event(
@@ -513,13 +529,28 @@ impl Service {
                                 ServiceEvent::Log(format!("mDNS 发现失败：{error}")),
                             );
                             Vec::new()
-                        });
-                let ble_hints = ble_handle
+                        })
+                        .into_iter()
+                        .filter(|peer| !peer_is_local(&peer.ip, &local_ips))
+                        .collect();
+                let ble_hints: Vec<mc_ble::BleHint> = ble_handle
                     .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|hint| !local_ips.contains(&IpAddr::V4(hint.ip)))
+                    .collect();
 
                 let cache_path = native_send::default_peer_cache_path();
-                let cached = native_send::load_cached_peers(&cache_path);
+                let all_cached = native_send::load_cached_peers(&cache_path);
+                let cached: Vec<DiscoveredPeer> = all_cached
+                    .iter()
+                    .filter(|peer| !peer_is_local(&peer.ip, &local_ips))
+                    .cloned()
+                    .collect();
+                if cached.len() != all_cached.len() {
+                    // Purge stale ids of this computer from the on-disk cache.
+                    let _ = native_send::write_cached_peers(&cache_path, &cached);
+                }
                 let local_did = identity.to_text();
                 let plan = plan_probes(&mdns_peers, ble_hints, &cached, Some(&local_did), non_zero);
 
@@ -539,13 +570,17 @@ impl Service {
                     let _ = native_send::save_cached_peers(&cache_path, &fresh);
                 }
 
-                let merged = if let Ok(mut guard) = snapshot.lock() {
+                let mut merged = if let Ok(mut guard) = snapshot.lock() {
                     guard.refresh(fresh, started_at.elapsed().as_secs_f64(), None);
+                    guard
+                        .peers
+                        .retain(|peer| !peer_is_local(&peer.ip, &local_ips));
                     guard.peers.clone()
                 } else {
                     sort_peers(&mut fresh);
                     fresh
                 };
+                merged.retain(|peer| !peer_is_local(&peer.ip, &local_ips));
 
                 let discovered: Vec<Discovered> = merged
                     .into_iter()
@@ -969,5 +1004,18 @@ mod tests {
             !service.is_running(),
             "a finished worker must no longer count as online"
         );
+    }
+
+    #[test]
+    fn discovery_ignores_this_hosts_addresses() {
+        let local: Vec<IpAddr> = ["10.147.19.26", "192.168.1.2"]
+            .into_iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        assert!(peer_is_local("10.147.19.26", &local));
+        assert!(peer_is_local("192.168.1.2", &local));
+        assert!(peer_is_local("127.0.0.1", &local));
+        assert!(!peer_is_local("192.168.1.6", &local));
+        assert!(!peer_is_local("not-an-ip", &local));
     }
 }

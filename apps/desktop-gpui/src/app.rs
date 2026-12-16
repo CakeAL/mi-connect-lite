@@ -263,7 +263,7 @@ struct RevealState {
 }
 
 /// Lock-screen notification subscription state, mirrored from the receiver.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct NotificationSync {
     state: String,
     subscribed_count: usize,
@@ -280,7 +280,8 @@ impl NotificationSync {
                 "请在手机上点击「允许」以开启通知同步".to_owned()
             }
             "switch_off" => "手机端的跨设备通知开关未开启".to_owned(),
-            "waiting_mesh" | "subscribing" => "正在等待同账号手机上线…".to_owned(),
+            "waiting_mesh" => "正在等待同账号手机上线…".to_owned(),
+            "subscribing" => "正在向手机申请通知同步…".to_owned(),
             "error" => format!("同步失败：{}", self.message),
             _ => "开启后，同账号手机锁屏时收到的通知会显示为 Windows 通知".to_owned(),
         }
@@ -498,6 +499,8 @@ pub struct RootView {
     )>,
     /// Direct app-window launches waiting for the phone to stream and unlock.
     pending_app_windows: Vec<PendingAppWindow>,
+    /// App windows whose async `open_window` call has not resolved yet.
+    app_windows_opening: usize,
     /// Wheel scroll amount shared with all open mirror windows.
     mirror_wheel_lines: Arc<AtomicU32>,
     /// Local mirror-volume preference shared with all open mirror windows.
@@ -516,6 +519,9 @@ pub struct RootView {
     clipboard_user_disconnected: bool,
     /// Whether the `00150323` mesh is currently synced with a same-account phone.
     mesh_synced: bool,
+    /// DID of the peer owning the current mesh; unrelated peer disconnects must
+    /// not clear this state or trigger a reconnect loop.
+    mesh_peer_did: Option<String>,
     /// Last checked Windows toast notification permission state.
     notif_permission: crate::tray::NotificationPermission,
     /// Editable device name input in Settings.
@@ -728,6 +734,7 @@ impl RootView {
             mirror_windows: Vec::new(),
             app_picker_windows: Vec::new(),
             pending_app_windows: Vec::new(),
+            app_windows_opening: 0,
             mirror_wheel_lines,
             mirror_default_volume,
             camera_windows: Vec::new(),
@@ -737,6 +744,7 @@ impl RootView {
             clipboard_connecting: false,
             clipboard_user_disconnected: false,
             mesh_synced: false,
+            mesh_peer_did: None,
             notif_permission: crate::tray::NotificationPermission::Unknown,
             device_name_input,
             mirror_wheel_input,
@@ -1122,7 +1130,10 @@ impl RootView {
         let conditions = AutoConnectConditions {
             connection_demand: demand,
             service_running: self.service.is_running(),
-            mirror_open: !self.mirror_windows.is_empty() || !self.camera_windows.is_empty(),
+            mirror_open: !self.mirror_windows.is_empty()
+                || !self.camera_windows.is_empty()
+                || !self.pending_app_windows.is_empty()
+                || self.app_windows_opening > 0,
             attempt: ConnectionAttempt {
                 connecting: self.clipboard_connecting,
                 user_disconnected: self.clipboard_user_disconnected,
@@ -1209,6 +1220,7 @@ impl RootView {
         self.clipboard_user_disconnected = true;
         self.clipboard_connecting = false;
         self.mesh_synced = false;
+        self.mesh_peer_did = None;
         let _ = self.service.disconnect_mesh();
         self.push_log(LogEntry::info("已手动断开跨设备剪贴板连接"));
         cx.notify();
@@ -1219,6 +1231,7 @@ impl RootView {
         if self.mesh_synced || self.clipboard_connecting {
             let _ = self.service.disconnect_mesh();
             self.mesh_synced = false;
+            self.mesh_peer_did = None;
             self.clipboard_connecting = false;
             self.push_log(LogEntry::info(
                 "投屏/相机期间已暂停剪贴板共享连接，结束后自动恢复",
@@ -1235,7 +1248,8 @@ impl RootView {
         let any_open = !self.mirror_windows.is_empty() || !self.camera_windows.is_empty();
         // A direct app-window launch already owns a mirror session while it
         // waits for the phone to unlock; keep the clipboard mesh paused too.
-        let any_media = any_open || !self.pending_app_windows.is_empty();
+        let any_media =
+            any_open || !self.pending_app_windows.is_empty() || self.app_windows_opening > 0;
         if self.had_media_window && !any_media {
             self.had_media_window = false;
             self.clipboard_retry
@@ -1785,6 +1799,7 @@ impl RootView {
             gpui::size(px(960.), px(640.)),
         );
         let did = peer.did.clone();
+        self.app_windows_opening += 1;
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -1812,6 +1827,7 @@ impl RootView {
         cx.spawn(async move |this, cx| match opened.await {
             Ok(handle) => {
                 let _ = this.update(cx, |this, cx| {
+                    this.app_windows_opening = this.app_windows_opening.saturating_sub(1);
                     this.mirror_windows.push((format!("app:{did}"), handle));
                     this.had_media_window = true;
                     this.push_log(LogEntry::info(format!(
@@ -1823,6 +1839,7 @@ impl RootView {
             }
             Err(error) => {
                 let _ = this.update(cx, |this, cx| {
+                    this.app_windows_opening = this.app_windows_opening.saturating_sub(1);
                     this.push_log(LogEntry::error(format!("无法创建独立应用窗口：{error}")));
                     cx.notify();
                 });
@@ -1965,6 +1982,7 @@ impl RootView {
                     .apply(ClipboardRetryEvent::ServiceStarted, self.now_secs());
                 self.clipboard_connecting = false;
                 self.mesh_synced = false;
+                self.mesh_peer_did = None;
                 if self.settings.windows_hello_unlock {
                     let pub_hex =
                         crate::trust::load_public_key_hex(&crate::trust::default_key_path());
@@ -1991,6 +2009,7 @@ impl RootView {
         self.next_mesh_discovery_at = None;
         self.clipboard_connecting = false;
         self.mesh_synced = false;
+        self.mesh_peer_did = None;
         self.did.clear();
         self.account_hash.clear();
         self.notification_sync = NotificationSync::default();
@@ -2112,22 +2131,47 @@ impl RootView {
                     )));
                 }
                 ServiceEvent::PeerDisconnected { did } => {
-                    self.mesh_synced = false;
-                    self.clipboard_connecting = false;
-                    self.clipboard_retry
-                        .apply(ClipboardRetryEvent::PeerDisconnected, self.now_secs());
+                    // Discovery can report unrelated devices (including this
+                    // host's own stale ids). Only the peer that owns the live
+                    // mesh may tear down clipboard/notification connection state.
+                    let was_mesh_peer = self
+                        .mesh_peer_did
+                        .as_deref()
+                        .is_some_and(|peer| peer.eq_ignore_ascii_case(&did));
+                    if was_mesh_peer {
+                        self.mesh_peer_did = None;
+                        self.mesh_synced = false;
+                        self.clipboard_connecting = false;
+                        self.clipboard_retry
+                            .apply(ClipboardRetryEvent::PeerDisconnected, self.now_secs());
+                    }
                     self.push_log(LogEntry::info(format!("设备已断开：{did}")));
                 }
                 ServiceEvent::MeshSynced { did } => {
                     self.mesh_synced = true;
+                    self.mesh_peer_did = Some(did.clone());
                     self.clipboard_connecting = false;
                     self.clipboard_retry
                         .apply(ClipboardRetryEvent::ConnectSucceeded, self.now_secs());
+                    if self.settings.notification_sync
+                        && self.notification_sync.state == "waiting_mesh"
+                    {
+                        let next = NotificationSync {
+                            state: "subscribing".to_owned(),
+                            subscribed_count: 0,
+                            message: String::new(),
+                        };
+                        if next != self.notification_sync {
+                            self.notification_sync = next;
+                            self.push_log(LogEntry::info("通知同步：正在向手机申请通知同步…"));
+                        }
+                    }
                     self.push_log(LogEntry::success(format!("同账号 Mesh 已同步：{did}")));
                 }
                 ServiceEvent::ClipboardFailed { error } => {
                     self.clipboard_connecting = false;
                     self.mesh_synced = false;
+                    self.mesh_peer_did = None;
                     self.clipboard_retry
                         .apply(ClipboardRetryEvent::ConnectFailed, self.now_secs());
                     self.push_log(LogEntry::warn(format!("剪贴板连接失败：{error}")));
@@ -2300,11 +2344,21 @@ impl RootView {
                             expires: None,
                         });
                     }
-                    self.notification_sync = NotificationSync {
+                    let next = NotificationSync {
                         state,
                         subscribed_count,
                         message,
                     };
+                    if next != self.notification_sync {
+                        let summary = next.summary();
+                        let error = next.state == "error";
+                        self.notification_sync = next;
+                        self.push_log(if error {
+                            LogEntry::error(format!("通知同步：{summary}"))
+                        } else {
+                            LogEntry::info(format!("通知同步：{summary}"))
+                        });
+                    }
                 }
                 ServiceEvent::ClipboardReceived {
                     source_did,
@@ -2490,7 +2544,14 @@ impl RootView {
                 .push(LogEntry::info("通知同步设置将在服务启动后生效"));
         }
         self.notification_sync = NotificationSync {
-            state: if enabled { "waiting_mesh" } else { "disabled" }.to_owned(),
+            state: if !enabled {
+                "disabled"
+            } else if self.mesh_synced {
+                "subscribing"
+            } else {
+                "waiting_mesh"
+            }
+            .to_owned(),
             ..NotificationSync::default()
         };
         self.log.push(LogEntry::info(format!(
@@ -6012,6 +6073,61 @@ mod headless {
         assert!(reconciled.4.is_empty());
         assert!(!reconciled.5, "a dead worker must no longer show as online");
         assert_fixed_frame(&mut panel);
+    }
+
+    #[test]
+    fn unrelated_peer_disconnects_leave_phone_mesh_and_notification_state_intact() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.settings.notification_sync = true;
+            view.notification_sync = NotificationSync {
+                state: "waiting_mesh".to_owned(),
+                ..NotificationSync::default()
+            };
+
+            view.service.push_event_for_test(ServiceEvent::MeshSynced {
+                did: "9160C327".to_owned(),
+            });
+            assert!(view.poll());
+            assert!(view.mesh_synced);
+            assert_eq!(view.mesh_peer_did.as_deref(), Some("9160C327"));
+            assert_eq!(view.notification_sync.state, "subscribing");
+            assert_eq!(view.notification_sync.summary(), "正在向手机申请通知同步…");
+
+            view.service
+                .push_event_for_test(ServiceEvent::NotificationSync {
+                    state: "active".to_owned(),
+                    subscribed_count: 39,
+                    message: String::new(),
+                });
+            assert!(view.poll());
+            assert_eq!(view.notification_sync.state, "active");
+            assert_eq!(view.notification_sync.subscribed_count, 39);
+
+            // A stale/self peer disconnecting must not mark the real phone's
+            // mesh as gone or make notifications look offline.
+            view.service
+                .push_event_for_test(ServiceEvent::PeerDisconnected {
+                    did: "EEB3364B".to_owned(),
+                });
+            assert!(view.poll());
+            assert!(view.mesh_synced);
+            assert_eq!(view.mesh_peer_did.as_deref(), Some("9160C327"));
+            assert_eq!(view.notification_sync.state, "active");
+            assert!(
+                view.log
+                    .iter()
+                    .any(|entry| entry.message == "设备已断开：EEB3364B")
+            );
+
+            view.service
+                .push_event_for_test(ServiceEvent::PeerDisconnected {
+                    did: "9160c327".to_owned(),
+                });
+            assert!(view.poll());
+            assert!(!view.mesh_synced);
+            assert!(view.mesh_peer_did.is_none());
+        });
     }
 
     fn peer(did: &str, name: &str, ip: &str, same_account: bool) -> Peer {

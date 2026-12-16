@@ -61,6 +61,7 @@ windows = { version = "0.101", features = [
 mc-ble = { path = "../../crates/mc-ble" }
 mc-core = { path = "../../crates/mc-core" }
 mc-daemon = { path = "../../crates/mc-daemon" }
+mc-discovery = { path = "../../crates/mc-discovery" }
 mc-clipboard = { path = "../../crates/mc-clipboard" }
 mc-identity = { path = "../../crates/mc-identity" }
 mc-mirror = { path = "../../crates/mc-mirror" }

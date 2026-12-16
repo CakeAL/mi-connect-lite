@@ -1138,6 +1138,7 @@ fn run_receiver<P: Pasteboard>(
             let mut sent_peer = None;
             let mut pending = false;
             let mut missing_apps = false;
+            let mut send_failed = false;
             for session in links.values_mut() {
                 let Some(mesh) = session
                     .mesh
@@ -1169,15 +1170,21 @@ fn run_receiver<P: Pasteboard>(
                     continue;
                 }
                 let sub_payload = encode_subscribe_request(mesh.subscription.current());
-                if session
-                    .send_notification_topic(socket, now, options.identity, &sub_payload)
-                    .is_ok()
-                {
-                    sent_peer = Some(session.peer_did.clone());
-                    println!(
-                        "-> mesh 00150323 sent notifi_trans sub to {}",
-                        session.peer_did
-                    );
+                match session.send_notification_topic(socket, now, options.identity, &sub_payload) {
+                    Ok(()) => {
+                        sent_peer = Some(session.peer_did.clone());
+                        println!(
+                            "-> mesh 00150323 sent notifi_trans sub to {}",
+                            session.peer_did
+                        );
+                    }
+                    Err(error) => {
+                        send_failed = true;
+                        eprintln!(
+                            "-> mesh 00150323 failed to send notifi_trans sub to {}: {error}",
+                            session.peer_did
+                        );
+                    }
                 }
             }
             if let Some(peer_did) = sent_peer {
@@ -1191,16 +1198,25 @@ fn run_receiver<P: Pasteboard>(
                     notif_state.emit_state(&peer_did, on_event);
                 }
                 notif_state.next_subscribe_at = Some(Instant::now() + NOTIFY_RETRY_INTERVAL);
-            } else {
-                notif_state.next_subscribe_at =
-                    pending.then(|| Instant::now() + Duration::from_millis(100));
-                if missing_apps && !pending {
-                    notif_state.state = NotificationSyncState::Error {
-                        message: "订阅名单为空，请在 notification-apps.json 中启用至少一个应用"
-                            .to_owned(),
-                    };
-                    notif_state.emit_state("", on_event);
-                }
+            } else if pending {
+                notif_state.next_subscribe_at = Some(Instant::now() + Duration::from_millis(100));
+            } else if missing_apps {
+                notif_state.next_subscribe_at = None;
+                notif_state.state = NotificationSyncState::Error {
+                    message: "订阅名单为空，请在 notification-apps.json 中启用至少一个应用"
+                        .to_owned(),
+                };
+                notif_state.emit_state("", on_event);
+            } else if send_failed {
+                // A transient send error previously cleared next_subscribe_at
+                // and left the UI on "subscribing" forever until a new mesh
+                // sync happened. Keep retrying within the normal bound.
+                notif_state.retry_attempts = notif_state.retry_attempts.saturating_add(1);
+                notif_state.next_subscribe_at = Some(Instant::now() + NOTIFY_RETRY_INTERVAL);
+            } else if !matches!(notif_state.state, NotificationSyncState::Active { .. }) {
+                notif_state.next_subscribe_at = None;
+                notif_state.state = NotificationSyncState::WaitingMesh;
+                notif_state.emit_state("", on_event);
             }
         }
 

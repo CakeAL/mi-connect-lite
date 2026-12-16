@@ -3221,6 +3221,7 @@ dependencies = [
  "mc-clipboard",
  "mc-core",
  "mc-daemon",
+ "mc-discovery",
  "mc-identity",
  "mc-mirror",
  "mc-proto",
