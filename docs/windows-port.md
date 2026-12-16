@@ -16,7 +16,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 | 自启服务（service.rs + install） | launchd agent | HKCU Run 键（reg.exe） | 小 |
 | mDNS socket | SO_REUSEPORT | cfg 门控；SO_REUSEADDR 已可共享 5353 | 极小 |
 | BLE 扫描（mc-ble） | `BlePeerScanner`（CoreBluetooth） | WinRT `BluetoothLEAdvertisementWatcher` 被动解析 `FC66` | 小 |
-| 投屏与相机壳（macos/MiConnectLite + mc-ffi） | Swift AppKit/AVFoundation | GPUI 窗口 + Media Foundation（H.264/HEVC MFT）+ `ffmpeg.exe` HEVC 管道回退 + `waveOut` 音频 + 键鼠/导航/置顶/独立应用/接力/跨端拖拽/Windows Hello/手机相机与本地 MPEG-TS 流 | 持续中 |
+| 投屏与相机壳（macos/MiConnectLite + mc-ffi） | Swift AppKit/AVFoundation | GPUI 窗口 + Media Foundation（H.264/HEVC MFT，缺失 HEVC 扩展自动检测并一键跳转商店）+ `waveOut` 音频 + 键鼠/导航/置顶/独立应用/接力/跨端拖拽/Windows Hello/手机相机与本地 MPEG-TS 流 | 持续中 |
 
 ## 二、Windows 验证结果（本分支实测）
 
@@ -153,7 +153,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   飞出来」；`tab_epoch == 0` 的首帧页面直接静态绘制，只有窗口本身淡入上滑，切页仍淡入
 - **投屏（妙享桌面）与手机相机**：
   - 设备卡片提供「投屏」「接力」「手机相机」「设为首选」入口；主投屏与独立应用窗口共用 `MirrorView`，手机相机使用独立 `CameraView`。
-  - **视频解码**：H.264 走 Windows 系统自带 `CMSH264DecoderMFT`；HEVC 优先通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「HEVC 视频扩展」或显卡 MFT），本机无 HEVC MFT 时自动回退到同目录或 `PATH` 中的 `ffmpeg.exe` 无窗管道软解（仍缺失时给出明确安装/放置提示）；均在解码线程完成旋转/裁切/镜像/缩放到 `canvas` + `paint_image`（每帧 `drop_image` 回收）。
+  - **视频解码**：H.264 走 Windows 系统自带 `CMSH264DecoderMFT`；HEVC 通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「来自设备制造商的 HEVC 视频扩展」或显卡 MFT），启动投屏/独立应用/应用接力/手机相机时自动检测是否已安装，未安装时在主面板 InfoBar 与投屏/相机窗口提示并提供一键跳转 `ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq` 安装；均在解码线程完成旋转/裁切/镜像/缩放到 `canvas` + `paint_image`（每帧 `drop_image` 回收）。
   - **音频播放**：`MirrorController::start_with_audio` 接入 `mirror/audio.rs`（Media Foundation AAC-LC → PCM / S16LE PCM → Win32 `waveOut`），仅控本机音量（默认静音，可在设置页与投屏顶栏切换）。
   - **键鼠/导航/置顶/手势**：支持左键触控、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 文本输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。
   - **独立应用窗口与应用接力**：复用 `mc-core::mirror` 四档 16px 对齐虚拟分辨率（省电 2× / 均衡 3× / 高清 3.6× / 超紧凑 4×，`Ctrl+- / Ctrl+= / Ctrl+0` 切换）、拖边防抖 `ResizeApplication`、最近应用查询（`query_recent`）与手动包名输入。
@@ -209,7 +209,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 | 剪贴板自动连接/退避重试、手动连接与断开、与投屏互斥及结束后恢复 | 已实现（待真机验收）：完整接入共享 `mc-core::clipboard` 退避状态机、手动连接/断开、手动地址直连及投屏/相机互斥自动恢复 |
 | 点击通知直达手机独立应用窗口 | 已实现（待真机验收）：WinRT Toast 绑定 `Activated` 回调，点击已同步的手机通知直接拉起对应应用独立窗口 |
 | 通知权限与横幅状态检测 | 已实现：通过 `ToastNotifier.Setting` 检测通知禁用状态，在设置页提示并一键打开 `ms-settings:notifications` |
-| 妙享桌面 HEVC 解码 | 已实现（待真机验收）：优先枚举 Media Foundation HEVC MFT，本机未安装「HEVC 视频扩展」时自动回退至同目录或 `PATH` 中的 `ffmpeg.exe` 无窗管道软解 |
+| 妙享桌面 HEVC 解码 | 已实现（待真机验收）：通过 Media Foundation `MFTEnumEx` 枚举已安装的 HEVC MFT 解码；启动投屏/独立应用/应用接力/手机相机时自动检测是否已安装 HEVC 扩展，缺失时提醒并提供一键跳转 `ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq`（来自设备制造商的 HEVC 视频扩展） |
 | 独立应用窗口（最近应用、按包名打开、显示密度四档） | 已实现（待真机验收）：拉取 `query_recent`、手输包名、接入 `mc-core::mirror` 四档密度与 `Ctrl+- / Ctrl+= / Ctrl+0` 快捷键 |
 | 应用接力 | 已实现（待真机验收）：设备卡片「接力」或投屏应用菜单直接迁移前台应用到独立窗口 |
 | 跨端文件拖拽（拖入/拖出） | 已实现（待真机验收）：拖入投屏窗口走 `ProtoDrag` + `synergy` 传流；手机拖出文件落盘接收目录并提供一键定位 |
@@ -232,7 +232,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   Windows 壳缺失功能（BLE `FC66` 解析、历史设备缓存与并发探测、设备 Pin 与手动直连、
   文件夹递归发送、资源管理器 `/select` 精准定位、剪贴板退避重试/手动控制/投屏互斥、
   Toast 权限检测与点击激活、`TextInput` 广播名编辑、2 MiB 轮转落盘日志、投屏 HEVC
-  MFT + `ffmpeg.exe` 回退、AAC/PCM `waveOut` 音频、键盘/IME/粘贴/导航/置顶/捏合手势、
+  MFT（含启动自动检测与商店一键跳转）、AAC/PCM `waveOut` 音频、键盘/IME/粘贴/导航/置顶/捏合手势、
   独立应用窗口/四档密度/接力、跨端拖拽、Windows Hello CNG RSA-2048 解锁、手机相机
   预览窗口与本地 HTTP MPEG-TS 流）。
   上述改动全部通过 `gate.ps1`（`cargo fmt --check`、`clippy -D warnings`、主工作区
