@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod decoder;
 pub(crate) mod diag;
+pub mod picker;
 pub mod view;
 
 use std::sync::mpsc;
@@ -241,7 +242,7 @@ impl MediaPipeline {
                         *width,
                         *height,
                         fit,
-                        make_frame_sink(Arc::clone(&frame)),
+                        make_frame_sink(Arc::clone(&frame), Arc::clone(&video_size)),
                         Arc::new(move |message: String| {
                             eprintln!("<- mirror decoder: {message}");
                             if let Ok(mut queue) = err_events.lock() {
@@ -539,8 +540,29 @@ impl Drop for MirrorSession {
 }
 
 /// Wraps decoded frames as atlas images into a frame slot.
-fn make_frame_sink(slot: FrameSlot) -> Arc<dyn Fn(decoder::Frame) + Send + Sync> {
+fn make_frame_sink(
+    slot: FrameSlot,
+    video_size: Arc<Mutex<Size<u32>>>,
+) -> Arc<dyn Fn(decoder::Frame) + Send + Sync> {
     Arc::new(move |frame: decoder::Frame| {
+        // The decoded picture is the earliest reliable signal that the phone
+        // rotated. Flip the configured phone dimensions here instead of waiting
+        // for a control-channel SIZE_CHANGED that can arrive seconds later; the
+        // mirror window then grows to landscape on the very next 4ms tick. Keep
+        // the configured magnitude because Media Foundation may report macroblock
+        // aligned coded edges (e.g. 1088 instead of 2400/1080).
+        if frame.source_width > 0
+            && frame.source_height > 0
+            && let Ok(mut current) = video_size.lock()
+        {
+            let source_landscape = frame.source_width > frame.source_height;
+            let current_landscape = current.width > current.height;
+            if current.width == 0 || current.height == 0 {
+                *current = size(frame.source_width, frame.source_height);
+            } else if source_landscape != current_landscape {
+                *current = size(current.height, current.width);
+            }
+        }
         let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
             return;
         };

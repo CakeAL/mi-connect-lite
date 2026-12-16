@@ -89,6 +89,11 @@ pub struct Frame {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+    /// Coded source width before fit-downscaling; tracks phone rotation even
+    /// when the control-channel size notification is late.
+    pub source_width: u32,
+    /// Coded source height before fit-downscaling.
+    pub source_height: u32,
     /// `width * height * 4` bytes in B, G, R, A order.
     pub bgra: Vec<u8>,
 }
@@ -358,6 +363,8 @@ fn run(
                     seq,
                     width: w,
                     height: h,
+                    source_width: picture.width,
+                    source_height: picture.height,
                     bgra: scaled,
                 });
             }

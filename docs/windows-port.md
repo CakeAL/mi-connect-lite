@@ -152,10 +152,10 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **开场动画只有一层**：进程第一帧的页面淡入与窗口弹出动效同时起播会让内容看起来「慢半拍
   飞出来」；`tab_epoch == 0` 的首帧页面直接静态绘制，只有窗口本身淡入上滑，切页仍淡入
 - **投屏（妙享桌面）与手机相机**：
-  - 设备卡片提供「投屏」「独立应用」「接力」「手机相机」「设为首选」入口；「独立应用」打开主投屏后自动展开最近应用/手输包名选择器。主投屏与独立应用窗口共用 `MirrorView`，手机相机使用独立 `CameraView`。
+  - 设备卡片提供「投屏」「独立应用」「接力」「手机相机」「设为首选」入口；「独立应用」只打开一个与 macOS `RecentAppsView` 等价的紧凑选择窗口（最近应用列表 + 刷新 + 手输 Android 包名），不会弹出或切到主屏投屏页面；选定后才用隐藏的私有主会话打开独立应用窗口。主投屏与独立应用窗口共用 `MirrorView`，手机相机使用独立 `CameraView`。
   - **视频解码**：H.264 走 Windows 系统自带 `CMSH264DecoderMFT`；HEVC 通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「来自设备制造商的 HEVC 视频扩展」或显卡 MFT），启动投屏/独立应用/应用接力/手机相机时自动检测是否已安装，未安装时在主面板 InfoBar 与投屏/相机窗口提示并提供一键跳转 `ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq` 安装；均在解码线程完成旋转/裁切/镜像/缩放到 `canvas` + `paint_image`（每帧 `drop_image` 回收）。
-  - **音频播放**：`MirrorController::start_with_audio` 接入 `mirror/audio.rs`（Media Foundation AAC-LC → PCM / S16LE PCM → Win32 `waveOut`），仅控本机音量。默认本机音量 100%；旧版保存的默认静音在设置迁移时一次改为可听，显式选择的 0% 保留。设置页可输入 0–100 的任意整数百分比，已打开的投屏与独立应用窗口立即生效；投屏顶栏仍保留静音快捷按钮。
-  - **键鼠/导航/置顶/手势**：支持左键触控、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 文本输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。滚轮默认每格 120 行，设置页可输入 1–1000 的任意整数并实时生效；手机旋转时主投屏窗口按竖屏/横屏比例自动调整并居中，转回竖屏恢复原尺寸。
+  - **音频播放**：`MirrorController::start_with_audio` 接入 `mirror/audio.rs`（Media Foundation AAC-LC → PCM / S16LE PCM → Win32 `waveOut`），仅控本机音量。AAC 输入媒体类型从系统解码器的 ADTS 模板派生并替换采样率/声道，修复 `SetInputType` 返回 `MF_E_INVALIDMEDIATYPE` 导致所有 AAC 帧被丢弃的真正无声原因；解码器初始化加入回归测试。默认本机音量 100%；旧版保存的默认静音在设置迁移时一次改为可听，显式选择的 0% 保留。设置页可输入 0–100 的任意整数百分比，已打开的投屏与独立应用窗口立即生效。
+  - **键鼠/导航/置顶/手势**：支持左键触控、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 文本输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航以及窗口置顶（`HWND_TOPMOST`）。投屏窗口不渲染顶部工具栏，参照 macOS 客户端在底部 54px 托盘的圆角 dock 中等宽放置返回/主页/多任务、音量/静音、密度与置顶。滚轮默认每格 120 行，设置页可输入 1–1000 的任意整数并实时生效；解码帧携带的原生方向立即驱动竖屏/横屏窗口尺寸调整并居中，转回竖屏恢复原尺寸，不再等待可能迟到的 `SIZE_CHANGED` 控制通知。
   - **独立应用窗口与应用接力**：复用 `mc-core::mirror` 四档 16px 对齐虚拟分辨率（省电 2× / 均衡 3× / 高清 3.6× / 超紧凑 4×，`Ctrl+- / Ctrl+= / Ctrl+0` 切换）、拖边防抖 `ResizeApplication`、最近应用查询（`query_recent`）与手动包名输入。
   - **跨端文件拖拽**：向投屏/独立应用窗口拖入文件或文件夹触发 `ProtoDrag` + `synergy` 传流；手机拖出文件自动落盘至接收目录并支持在资源管理器定位。
   - **跨端 Windows Hello 解锁**：`src/trust.rs` 使用 Windows CNG 生成并持久化独立 RSA-2048 密钥（`%APPDATA%\mcl\trust_rsa.key`，导出 270B PKCS#1 公钥）并由 WinRT `UserConsentVerifier` 保护签名。
@@ -165,7 +165,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
   - **文件夹递归发送与精准定位**：共享 `mc_daemon::native_send::expand_send_paths` 递归展开文件夹并跳过隐藏文件/系统元数据（支持面板拖拽、快传小窗拖拽和「选择文件夹…」按钮）；收到文件记录完整路径，传输历史点击图标执行 `explorer.exe /select,<path>` 定位具体文件。
   - **剪贴板策略对齐 macOS**：接入共享 `mc-core::clipboard`（指数退避重试、手动「连接/断开」及 `IP:端口` 直连、打开投屏或手机相机窗口时自动暂停 Mesh、关闭后延迟恢复）。
   - **通知权限检测与点击直达**：通过 WinRT `ToastNotifier.Setting` 检测系统通知横幅开关并在设置页提示跳转 `ms-settings:notifications`；为手机通知 Toast 注册 `Activated` 回调，点击横幅直接打开对应应用的独立窗口。
-  - **可编辑文本框、周期更新与日志落盘**：实现支持键盘编辑、粘贴与 IME 的 `TextInput` 组件（用于设置页直接编辑并保存本机广播名称、手动地址直连、独立应用包名输入）；启动时每 7 天自动检查 GitHub Release；运行日志同步落盘至 `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（超 2 MiB 自动轮转），日志浮层与设置页均提供一键在资源管理器定位日志文件。
+  - **可编辑文本框、周期更新与日志落盘**：实现支持键盘编辑、粘贴与 IME 的 `TextInput` 组件（用于本机广播名称、手动地址直连、独立应用包名、滚轮速度、音量输入）。它向 GPUI 注册 `ElementInputHandler`，让真实 Windows `WM_CHAR`/IME 文本进入输入框，并一次性消费与 `WM_KEYDOWN` 重复的 `WM_CHAR` 回显；启动时每 7 天自动检查 GitHub Release；运行日志同步落盘至 `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（超 2 MiB 自动轮转），日志浮层与设置页均提供一键在资源管理器定位日志文件。
 - **README 截图**：`MiConnectLite --screenshot <dir>` 离屏渲染——面板停在虚拟屏幕外、`SW_SHOWNA`
   不激活、跳过单实例/托盘/接收服务，每页铺演示场景后 `PrintWindow` 抓图并自行退出
 - **通知同步跟随上游**：Windows 壳不另写一套逻辑——协议、分批订阅、残留对账退订、名单过滤与验证码
@@ -218,7 +218,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 | 触控板多指手势与三指接管 | 部分平台差异：支持 Precision Touchpad `Ctrl+滚轮` 双指捏合缩放与 `Alt+方向键` 返回/主页/多任务快捷键；Windows 无法无驱动全局拦截系统三指手势 |
 | 投屏底部导航键（主页/返回/多任务） | 已实现（待真机验收）：投屏窗口底栏提供返回 / 主页 / 多任务按钮 |
 | 投屏音频播放与本机音量 | 已实现（待真机验收）：Media Foundation AAC-LC / S16LE PCM → Win32 `waveOut` 播放，默认 100% 本机音量（旧默认静音迁移为可听），可自定义 0–100%，仅调本机音量 |
-| 投屏窗口置顶（Pin） | 已实现：投屏顶栏提供置顶按钮切换 `HWND_TOPMOST` |
+| 投屏窗口置顶（Pin） | 已实现：参照 macOS 的底部 dock 提供置顶按钮切换 `HWND_TOPMOST`，顶部工具栏已移除 |
 | 手机相机：实时预览、镜头切换/镜像/置顶、比例裁切与旋转 | 已实现（待真机验收）：独立 `CameraView` 窗口驱动 `native_camera::run_stream`，完整接入 `mc_core::camera` 裁切/旋转与镜像/镜头切换/置顶 |
 | OBS 虚拟相机直推 / 本地回环 HTTP MPEG-TS | 部分平台差异：已接入本地 `127.0.0.1` HTTP MPEG-TS 流开关与一键复制地址（供 OBS 媒体源拉流）；macOS CoreMediaIO 直推无 Windows 对等免签名系统接口 |
 | 在界面内编辑本机广播名称 | 已实现：设置页接入可编辑 `TextInput`（支持粘贴与 IME）及「保存」按钮，保存后自动重启服务生效 |

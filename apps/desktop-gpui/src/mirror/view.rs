@@ -40,9 +40,9 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
-/// Toolbar (34) plus Android navigation bar (36): the non-video height of a
-/// primary mirror window.
-const MIRROR_CHROME_H: f32 = 70.0;
+/// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
+/// inside the Windows mirror client area (the native title bar is outside it).
+const MIRROR_CHROME_H: f32 = 54.0;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Content size for a primary mirror window after the phone rotates.
@@ -1324,8 +1324,11 @@ fn tool_btn(
 ) -> gpui::AnyElement {
     let bg: u32 = if active { 0xFF0078D4 } else { 0xFF282828 };
     let hover: u32 = if active { 0xFF1A86D9 } else { 0xFF383838 };
+    let id = id.into();
+    let debug_id = id.clone();
     div()
-        .id(id.into())
+        .id(id)
+        .debug_selector(move || debug_id.into())
         .px(px(8.))
         .h(px(24.))
         .rounded(px(4.))
@@ -1336,6 +1339,42 @@ fn tool_btn(
         .justify_center()
         .cursor_pointer()
         .text_size(px(11.5))
+        .text_color(rgba(0xFFFFFFFF))
+        .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
+}
+
+/// One equal-width control inside the bottom dock, modelled after the macOS
+/// client's glass `.fillEqually` toolbar: a 32px pill in a 38px rounded tray.
+fn dock_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let (bg, hover) = if active {
+        (0xFF0078D4_u32, 0xFF1A86D9_u32)
+    } else {
+        (0x00000000_u32, 0x26FFFFFF_u32)
+    };
+    let id = id.into();
+    let debug_id = id.clone();
+    div()
+        .id(id)
+        .debug_selector(move || debug_id.into())
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(32.))
+        .rounded(px(16.))
+        .bg(rgba(bg))
+        .hover(move |s| s.bg(rgba(hover)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(rgba(0xFFFFFFFF))
         .on_click(on_click)
         .child(label.into())
@@ -1718,20 +1757,61 @@ impl Render for MirrorView {
                 .into_any_element()
         });
 
-        // Top compact toolbar (pin, audio volume, density / show main).
-        let mut toolbar_items: Vec<gpui::AnyElement> = Vec::new();
+        // macOS-style bottom dock. There is no top toolbar: Android navigation,
+        // local audio, density and pin controls all live in one glass tray
+        // anchored to the bottom edge. The primary screen keeps Back/Home/
+        // Recents; standalone app windows use the macOS app-window set (Back,
+        // density, audio, pin, optional show-main).
+        let mut dock_items: Vec<gpui::AnyElement> = Vec::new();
+        dock_items.push(dock_btn(
+            "mirror-nav-back",
+            "◁ 返回",
+            false,
+            cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Back)),
+        ));
+        if !self.config.is_app_window {
+            dock_items.push(dock_btn(
+                "mirror-nav-home",
+                "○ 主页",
+                false,
+                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Home)),
+            ));
+            dock_items.push(dock_btn(
+                "mirror-nav-menu",
+                "□ 多任务",
+                false,
+                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Menu)),
+            ));
+        }
+        if self.config.is_app_window {
+            let next_scale = match self.config.display_scale {
+                AppDisplayScale::Native => AppDisplayScale::Tablet,
+                AppDisplayScale::Tablet => AppDisplayScale::Compact,
+                AppDisplayScale::Compact => AppDisplayScale::HighRes,
+                AppDisplayScale::HighRes => AppDisplayScale::Native,
+            };
+            dock_items.push(dock_btn(
+                "mirror-density",
+                format!("密度 {}", scale_label(self.config.display_scale)),
+                true,
+                cx.listener(move |this, _, _, cx| this.apply_display_scale(next_scale, cx)),
+            ));
+        }
         let vol_label = if self.volume <= 0.01 {
-            "静音".to_owned()
+            "已静音".to_owned()
         } else {
-            format!("音量 {}%", (self.volume * 100.0).round() as u32)
+            format!(
+                "音量 {}%",
+                crate::settings::mirror_volume_percent(self.volume)
+            )
         };
-        toolbar_items.push(tool_btn(
+        dock_items.push(dock_btn(
             "mirror-vol-toggle",
             vol_label,
             self.volume > 0.01,
             cx.listener(|this, _, _, cx| this.cycle_volume(cx)),
         ));
-        toolbar_items.push(tool_btn(
+        dock_items.push(dock_btn(
             "mirror-mute-btn",
             if self.volume > 0.01 {
                 "静音"
@@ -1741,67 +1821,47 @@ impl Render for MirrorView {
             false,
             cx.listener(|this, _, _, cx| this.toggle_mute(cx)),
         ));
-        if self.config.is_app_window {
-            let next_scale = match self.config.display_scale {
-                AppDisplayScale::Native => AppDisplayScale::Tablet,
-                AppDisplayScale::Tablet => AppDisplayScale::Compact,
-                AppDisplayScale::Compact => AppDisplayScale::HighRes,
-                AppDisplayScale::HighRes => AppDisplayScale::Native,
-            };
-            toolbar_items.push(tool_btn(
-                "mirror-density",
-                format!("密度：{}", scale_label(self.config.display_scale)),
-                true,
-                cx.listener(move |this, _, _, cx| this.apply_display_scale(next_scale, cx)),
+        if self.config.is_app_window
+            && let Some(show_main) = self.config.on_show_main.clone()
+        {
+            dock_items.push(dock_btn(
+                "mirror-show-main",
+                "查看投屏",
+                false,
+                cx.listener(move |_this, _, _, _cx| show_main()),
             ));
-            if let Some(show_main) = self.config.on_show_main.clone() {
-                toolbar_items.push(tool_btn(
-                    "mirror-show-main",
-                    "查看投屏",
-                    false,
-                    cx.listener(move |_this, _, _, _cx| show_main()),
-                ));
-            }
         }
-        toolbar_items.push(tool_btn(
+        dock_items.push(dock_btn(
             "mirror-pin",
             if self.pinned { "已置顶" } else { "置顶" },
             self.pinned,
             cx.listener(|this, _, _, cx| this.toggle_pin(cx)),
         ));
 
-        // Bottom Android navigation bar: Back / Home / Recents.
-        let nav_bar = div()
-            .debug_selector(|| "mirror-nav-bar".into())
+        let dock_bar = div()
+            .debug_selector(|| "mirror-dock".into())
             .w_full()
-            .h(px(36.))
+            .h(px(MIRROR_CHROME_H))
             .flex_shrink_0()
-            .bg(rgba(0x181818FF))
-            .border_t_1()
-            .border_color(rgba(0x2A2A2AFF))
+            .px(px(10.))
             .flex()
-            .flex_row()
             .items_center()
-            .justify_around()
-            .px(px(16.))
-            .child(tool_btn(
-                "mirror-nav-back",
-                "◁ 返回",
-                false,
-                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Back)),
-            ))
-            .child(tool_btn(
-                "mirror-nav-home",
-                "○ 主页",
-                false,
-                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Home)),
-            ))
-            .child(tool_btn(
-                "mirror-nav-menu",
-                "□ 多任务",
-                false,
-                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Menu)),
-            ));
+            .child(
+                div()
+                    .debug_selector(|| "mirror-nav-bar".into())
+                    .w_full()
+                    .h(px(38.))
+                    .rounded(px(19.))
+                    .bg(rgba(0x242424F2))
+                    .border_1()
+                    .border_color(rgba(0x3A3A3AFF))
+                    .px(px(10.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(dock_items),
+            );
 
         let drag_out_bar: Option<gpui::AnyElement> = self.drag_out_file.as_ref().map(|item| {
             let path = item.saved_path.clone();
@@ -1975,29 +2035,12 @@ impl Render for MirrorView {
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, _cx| {
                 this.handle_key_up(event);
             }))
-            .child(
-                div()
-                    .debug_selector(|| "mirror-toolbar".into())
-                    .w_full()
-                    .h(px(34.))
-                    .flex_shrink_0()
-                    .px(px(8.))
-                    .bg(rgba(0x181818FF))
-                    .border_b_1()
-                    .border_color(rgba(0x2A2A2AFF))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.))
-                    .children(toolbar_items),
-            )
             .children(hevc_bar)
             .children(trust_bar)
             .children(notice_bar)
             .children(drag_out_bar)
             .child(screen_area)
-            .child(nav_bar)
+            .child(dock_bar)
     }
 }
 
@@ -2055,7 +2098,7 @@ mod tests {
             let (view, _) = cx.add_window_view(|_window, cx| MirrorView::new(for_view, cx));
             let handle = cx.update(|app| app.windows().into_iter().next().expect("window"));
             let cx = VisualTestContext::from_window(handle, &cx).into_mut();
-            // Window height includes 34px toolbar + 36px nav bar => 880px canvas.
+            // Window height includes the 54px bottom dock => 896px canvas.
             cx.simulate_resize(gpui::size(px(420.), px(950.)));
             cx.run_until_parked();
             let mut harness = Self {
@@ -2160,6 +2203,45 @@ mod tests {
             Some((420.0, 950.0)),
         );
         assert_eq!(restored, (420.0, 950.0));
+    }
+
+    #[test]
+    fn mirror_controls_live_in_one_bottom_dock_with_no_top_toolbar() {
+        let h = Harness::new();
+        assert!(
+            h.cx.debug_bounds("mirror-toolbar").is_none(),
+            "the old top toolbar must not be rendered"
+        );
+        let dock = h.cx.debug_bounds("mirror-dock").expect("bottom dock");
+        let tray = h.cx.debug_bounds("mirror-nav-bar").expect("bottom tray");
+        let canvas =
+            h.cx.read(|app| h.view.read(app).canvas_bounds())
+                .expect("canvas");
+        assert!((f32::from(dock.size.height) - 54.0).abs() < 0.6);
+        assert!((f32::from(tray.size.height) - 38.0).abs() < 0.6);
+        assert!(
+            (f32::from(dock.origin.y) - f32::from(canvas.origin.y + canvas.size.height)).abs()
+                < 0.6
+        );
+        assert!((f32::from(dock.origin.y + dock.size.height) - 950.0).abs() < 0.6);
+        for id in [
+            "mirror-nav-back",
+            "mirror-nav-home",
+            "mirror-nav-menu",
+            "mirror-vol-toggle",
+            "mirror-mute-btn",
+            "mirror-pin",
+        ] {
+            let button =
+                h.cx.debug_bounds(id)
+                    .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(
+                f32::from(button.origin.y) >= f32::from(dock.origin.y)
+                    && f32::from(button.origin.y + button.size.height)
+                        <= f32::from(dock.origin.y + dock.size.height),
+                "{id} {button:?} must be inside the bottom dock {dock:?}"
+            );
+        }
     }
 
     #[test]
@@ -2269,9 +2351,9 @@ mod tests {
                 .expect("canvas laid out");
         assert_eq!(
             (canvas.size.width, canvas.size.height),
-            (px(420.), px(880.))
+            (px(420.), px(896.))
         );
-        let centre = gpui::point(canvas.origin.x + px(210.), canvas.origin.y + px(440.));
+        let centre = canvas.center();
         h.cx.simulate_mouse_move(centre, None, Modifiers::none());
         h.cx.simulate_mouse_down(centre, MouseButton::Left, Modifiers::none());
         assert_eq!(
@@ -2456,7 +2538,7 @@ mod tests {
         h.cx.simulate_resize(gpui::size(px(300.), px(670.)));
         h.draw();
         h.draw();
-        assert_eq!(*sizes.lock().unwrap(), vec![gpui::size(300, 600)]);
+        assert_eq!(*sizes.lock().unwrap(), vec![gpui::size(300, 616)]);
     }
 
     #[test]

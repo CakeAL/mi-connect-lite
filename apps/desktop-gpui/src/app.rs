@@ -3,6 +3,7 @@
 //! UI pieces come from `crate::ui`; this module holds the state, the
 //! in-process service handle and the login flow wiring.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -490,6 +491,11 @@ pub struct RootView {
     demo: bool,
     /// Open mirror windows by peer DID, so a second 投屏 raises the window.
     mirror_windows: Vec<(String, gpui::WindowHandle<crate::mirror::view::MirrorView>)>,
+    /// Compact recent-apps picker windows opened by device-card「独立应用」.
+    app_picker_windows: Vec<(
+        String,
+        gpui::WindowHandle<crate::mirror::picker::AppPickerView>,
+    )>,
     /// Direct app-window launches waiting for the phone to stream and unlock.
     pending_app_windows: Vec<PendingAppWindow>,
     /// Wheel scroll amount shared with all open mirror windows.
@@ -720,6 +726,7 @@ impl RootView {
             log_epoch: 0,
             demo: false,
             mirror_windows: Vec::new(),
+            app_picker_windows: Vec::new(),
             pending_app_windows: Vec::new(),
             mirror_wheel_lines,
             mirror_default_volume,
@@ -1370,6 +1377,124 @@ impl RootView {
         available
     }
 
+    /// Closes any open recent-apps picker window.
+    fn close_app_pickers(&mut self, cx: &mut Context<Self>) {
+        let handles = std::mem::take(&mut self.app_picker_windows);
+        for (_, handle) in handles {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    /// Closes pickers just after the current effect cycle. A picker's own
+    /// click/key listener is still updating its entity while it calls back into
+    /// `start_app_window`, so closing the handle synchronously would re-enter
+    /// that entity update.
+    fn schedule_close_app_pickers(&mut self, cx: &mut Context<Self>) {
+        if self.app_picker_windows.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1))
+                .await;
+            let _ = this.update(cx, |this, cx| this.close_app_pickers(cx));
+        })
+        .detach();
+    }
+
+    /// Shows the compact recent-apps picker for「独立应用」without opening or
+    /// raising the phone-screen mirror window (macOS `RecentAppsView` parity).
+    /// Choosing an app later calls [`Self::start_app_window`], which uses a
+    /// private hidden primary session or the already-open mirror as host.
+    fn start_independent_app_picker(&mut self, peer: Peer, cx: &mut Context<Self>) {
+        if let Some((_, handle)) = self
+            .app_picker_windows
+            .iter()
+            .find(|(did, _)| did == &peer.did)
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        self.close_app_pickers(cx);
+        let Some(options) = self.build_mirror_options(&peer) else {
+            self.push_log(LogEntry::warn(format!(
+                "无法打开独立应用选择器：{} 地址无效",
+                peer.ip
+            )));
+            return;
+        };
+        let root = cx.weak_entity();
+        let callback_peer = peer.clone();
+        let on_open: crate::mirror::picker::OpenAppCallback =
+            Rc::new(move |package, label, app: &mut gpui::App| {
+                if let Some(root) = root.upgrade() {
+                    let peer = callback_peer.clone();
+                    root.update(app, |this, cx| {
+                        this.start_app_window(peer.clone(), package.clone(), label.clone(), cx);
+                    });
+                }
+            });
+        let title = format!("独立应用 · {}", peer.name);
+        let bounds = cx.primary_display().map_or_else(
+            || {
+                gpui::Bounds::new(
+                    gpui::point(px(240.), px(180.)),
+                    gpui::size(px(380.), px(430.)),
+                )
+            },
+            |display| {
+                let display = display.visible_bounds();
+                gpui::Bounds::new(
+                    gpui::point(
+                        display.origin.x + (display.size.width - px(380.)) / 2.,
+                        display.origin.y + (display.size.height - px(430.)) / 2.,
+                    ),
+                    gpui::size(px(380.), px(430.)),
+                )
+            },
+        );
+        let peer_name = peer.name.clone();
+        let did = peer.did.clone();
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(340.), px(390.))),
+                is_resizable: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_window, cx| {
+                cx.new(|cx| {
+                    crate::mirror::picker::AppPickerView::new(options, peer_name, on_open, cx)
+                })
+            },
+        );
+        cx.spawn(async move |this, cx| match opened.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.app_picker_windows
+                        .retain(|(_, handle)| handle.update(cx, |_, _, _| {}).is_ok());
+                    this.app_picker_windows.push((did.clone(), handle));
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.push_log(LogEntry::error(format!("无法打开独立应用选择器：{error}")));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Opens the mirror window for a phone, or raises it when already open.
     ///
     /// With `open_app_picker`, the window also opens the recent-apps drawer so
@@ -1492,6 +1617,8 @@ impl RootView {
         app_label: String,
         cx: &mut Context<Self>,
     ) {
+        // Choosing in (or otherwise launching after) the compact picker closes it.
+        self.schedule_close_app_pickers(cx);
         // If the phone is already mirrored, route the app/relay request
         // through that primary session. Besides avoiding a second phone
         // mirror connection, its view already owns the keyguard/Windows Hello
@@ -2798,7 +2925,7 @@ impl RootView {
                     let apps_peer = peer.clone();
                     let on_independent_apps = peer.same_account.then(|| {
                         Box::new(cx.listener(move |this, _, _window, cx| {
-                            this.start_mirror(apps_peer.clone(), true, cx);
+                            this.start_independent_app_picker(apps_peer.clone(), cx);
                         })) as ui::ClickHandler
                     });
                     let relay_peer = peer.clone();
@@ -5981,6 +6108,33 @@ mod headless {
     }
 
     #[test]
+    fn independent_app_card_opens_only_the_compact_picker_window() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
+            view.status = Status::Running(60562);
+        });
+        assert!(panel.find("mirror-28DD5FF0").is_some());
+        panel.click("independent-28DD5FF0");
+        panel.cx.run_until_parked();
+        let (mirror_windows, pending, pickers) = panel.read(|view| {
+            (
+                view.mirror_windows.len(),
+                view.pending_app_windows.len(),
+                view.app_picker_windows.len(),
+            )
+        });
+        assert_eq!(mirror_windows, 0, "the mirror window must not be opened");
+        assert_eq!(
+            pending, 0,
+            "no app launch happens before the user picks one"
+        );
+        assert_eq!(pickers, 1, "the compact recent-apps picker is showing");
+        panel.with(|view, cx| view.close_app_pickers(cx));
+        panel.cx.run_until_parked();
+    }
+
+    #[test]
     fn settings_cards_hold_switches_at_their_right_edge() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         // Short texts on purpose: a card that only *shrinks to* its content
@@ -6186,6 +6340,22 @@ mod headless {
         panel.click("save-mirror-wheel");
         panel.click("save-mirror-volume");
         assert_eq!(Settings::load().mirror_wheel_lines, 120);
+
+        // Real pointer + keyboard input, not just programmatic set_text: the
+        // numeric fields must focus on click and accept typed digits.
+        let wheel_input = panel.read(|view| view.mirror_wheel_input.clone());
+        let point = panel.bounds("settings-mirror-wheel-input").center();
+        panel.cx.simulate_mouse_move(point, None, Modifiers::none());
+        panel.cx.simulate_click(point, Modifiers::none());
+        panel.draw();
+        panel
+            .cx
+            .simulate_keystrokes("backspace backspace backspace 2 4 0");
+        assert_eq!(
+            panel.cx.read(|app| wheel_input.read(app).text().to_owned()),
+            "240",
+            "clicking the wheel input and typing must edit its text"
+        );
         assert_fixed_frame(&mut panel);
     }
 

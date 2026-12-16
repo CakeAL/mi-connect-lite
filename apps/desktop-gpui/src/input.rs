@@ -8,9 +8,9 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Context, EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString, Styled,
-    UTF16Selection, Window, div, px,
+    App, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Render, SharedString, Styled, UTF16Selection, Window, canvas, div, px,
 };
 
 use crate::ui::{self, argb};
@@ -33,6 +33,11 @@ pub struct TextInput {
     cursor: usize,
     /// Whether the entire value is selected (e.g. after Ctrl+A).
     selected_all: bool,
+    /// Printable character already inserted by the WM_KEYDOWN path. Windows also
+    /// posts WM_CHAR for the same key, which now reaches the registered
+    /// `ElementInputHandler`; consume that echo once so real keyboards type one
+    /// character, while pure WM_CHAR/IME input still inserts normally.
+    pending_echo: Option<String>,
     /// Marked IME composition range in UTF-8 byte offsets, if active.
     marked_range: Option<Range<usize>>,
     id: SharedString,
@@ -62,6 +67,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             cursor,
             selected_all: false,
+            pending_echo: None,
             marked_range: None,
             id: id.into(),
         }
@@ -81,6 +87,7 @@ impl TextInput {
         self.value = text.into();
         self.cursor = self.value.len();
         self.selected_all = false;
+        self.pending_echo = None;
         self.marked_range = None;
         cx.emit(TextInputEvent::Changed(self.value.clone()));
         cx.notify();
@@ -160,6 +167,9 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A previous WM_CHAR echo has either arrived or will never arrive once
+        // a new key-down starts a fresh sequence.
+        self.pending_echo = None;
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if ctrl {
@@ -236,6 +246,7 @@ impl TextInput {
                     && !ch.chars().all(char::is_control)
                 {
                     self.insert_text(ch, cx);
+                    self.pending_echo = Some(ch.clone());
                 }
             }
         }
@@ -322,6 +333,16 @@ impl EntityInputHandler for TextInput {
             .chars()
             .filter(|&c| c != '\r' && c != '\n')
             .collect();
+        // Windows TranslateMessage posts WM_CHAR for the same printable key
+        // that WM_KEYDOWN already inserted through `key_char`. Consume exactly
+        // that echo; pure WM_CHAR (including IME commits with no key_char) is
+        // still inserted normally.
+        if let Some(echo) = self.pending_echo.take()
+            && range_utf16.is_none()
+            && echo == clean
+        {
+            return;
+        }
         let replace_range = range_utf16
             .map(|r| self.utf16_range_to_utf8(r))
             .or(self.marked_range.clone())
@@ -346,6 +367,7 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_echo = None;
         let clean: String = new_text
             .chars()
             .filter(|&c| c != '\r' && c != '\n')
@@ -457,11 +479,14 @@ impl Render for TextInput {
 
         let id = self.id.clone();
         let debug_id = id.clone();
+        let entity = cx.entity();
+        let input_focus = self.focus_handle.clone();
         div()
             .id(id)
             .debug_selector(move || debug_id.into())
             .track_focus(&self.focus_handle)
             .key_context("TextInput")
+            .relative()
             .h(px(32.))
             .w_full()
             .px(px(10.))
@@ -486,6 +511,26 @@ impl Render for TextInput {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(content)
+            // Real Windows text arrives as WM_CHAR / IME composition, which the
+            // platform routes to the focused `InputHandler`, not as key-down
+            // events. Register the element bounds during paint so Chinese IME,
+            // dead keys and keyboard layouts without `key_char` can type too.
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &input_focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full(),
+            )
     }
 }
 
@@ -517,8 +562,36 @@ mod tests {
         });
         vcx.simulate_keystrokes("d");
         assert_eq!(vcx.read(|app| view.read(app).text().to_owned()), "abcd");
+        // Windows posts WM_CHAR after the same printable WM_KEYDOWN. The echo
+        // must not insert the character twice now that InputHandler is wired.
+        vcx.update(|window, app| {
+            view.update(app, |input, cx| {
+                input.handle_key_down(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            modifiers: Modifiers::none(),
+                            key: "e".to_owned(),
+                            key_char: Some("e".to_owned()),
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                input.replace_text_in_range(None, "e", window, cx);
+            });
+        });
+        assert_eq!(vcx.read(|app| view.read(app).text().to_owned()), "abcde");
+        // A pure WM_CHAR / IME commit (no key-down key_char) still inserts.
+        vcx.update(|window, app| {
+            view.update(app, |input, cx| {
+                input.replace_text_in_range(None, "你", window, cx);
+            });
+        });
+        assert_eq!(vcx.read(|app| view.read(app).text().to_owned()), "abcde你");
         vcx.simulate_keystrokes("backspace");
-        assert_eq!(vcx.read(|app| view.read(app).text().to_owned()), "abc");
+        assert_eq!(vcx.read(|app| view.read(app).text().to_owned()), "abcde");
         vcx.simulate_event(KeyDownEvent {
             keystroke: gpui::Keystroke {
                 modifiers: Modifiers::none(),
@@ -528,6 +601,6 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         });
-        assert_eq!(*submitted.lock().unwrap(), vec!["abc".to_owned()]);
+        assert_eq!(*submitted.lock().unwrap(), vec!["abcde".to_owned()]);
     }
 }

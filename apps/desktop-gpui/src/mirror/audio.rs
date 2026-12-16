@@ -23,9 +23,9 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaType, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_SUBTYPE, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Audio, MFSTARTUP_FULL, MFShutdown, MFStartup,
     MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
@@ -366,17 +366,30 @@ impl MfAacDecoder {
                 CoTaskMemFree(Some(activates.cast()));
             }
             let transform = created.ok_or_else(|| windows::core::Error::from(HRESULT(-1)))?;
-
-            let input: IMFMediaType = MFCreateMediaType()?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-            input.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 1)?; // ADTS framing
-            input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
-            input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels))?;
-            transform.SetInputType(0, &input, 0)?;
+            // Start from the decoder's own ADTS template. A hand-built type
+            // with only subtype + payload type + rate/channels is rejected by
+            // the Windows 11 inbox MFT with MF_E_INVALIDMEDIATYPE; its
+            // template also carries the required 32-bit decoded-sample depth
+            // and the 12-byte HEAACWAVEINFO user-data block. Only the stream's
+            // actual sample rate and channel count need substituting.
+            let input = Self::adts_input_type(&transform, sample_rate, channels)?;
+            if let Err(error) = transform.SetInputType(0, &input, 0) {
+                eprintln!(
+                    "<- mirror audio AAC SetInputType rejected: {} 0x{:08X}",
+                    error.message(),
+                    error.code().0 as u32
+                );
+                return Err(error);
+            }
 
             let (output_is_float, out_sr, out_ch) =
-                Self::negotiate_output(&transform, sample_rate, channels)?;
+                Self::negotiate_output(&transform, sample_rate, channels).inspect_err(|error| {
+                    eprintln!(
+                        "<- mirror audio AAC output negotiation failed: {} 0x{:08X}",
+                        error.message(),
+                        error.code().0 as u32
+                    );
+                })?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             let info = transform.GetOutputStreamInfo(0)?;
@@ -389,6 +402,31 @@ impl MfAacDecoder {
                 sample_rate: out_sr,
                 channels: out_ch,
             })
+        }
+    }
+
+    /// Finds the decoder's ADTS input template (AAC subtype, payload type 1)
+    /// and specializes it for the incoming sample rate and channel count.
+    unsafe fn adts_input_type(
+        transform: &IMFTransform,
+        sample_rate: u32,
+        channels: u8,
+    ) -> Result<IMFMediaType> {
+        unsafe {
+            let mut index = 0_u32;
+            loop {
+                let candidate = transform.GetInputAvailableType(0, index)?;
+                index += 1;
+                if candidate.GetGUID(&MF_MT_SUBTYPE)? == MFAudioFormat_AAC
+                    && candidate
+                        .GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE)
+                        .is_ok_and(|payload| payload == 1)
+                {
+                    candidate.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
+                    candidate.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels))?;
+                    return Ok(candidate);
+                }
+            }
         }
     }
 
@@ -544,5 +582,26 @@ mod tests {
         let s16 = float32_to_s16le(&f);
         assert_eq!(i16::from_le_bytes([s16[0], s16[1]]), 16384);
         assert_eq!(i16::from_le_bytes([s16[2], s16[3]]), -32767);
+    }
+
+    #[test]
+    fn system_aac_decoder_accepts_the_adts_template() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok();
+            let decoder = MfAacDecoder::new(48_000, 2)
+                .map(|_| ())
+                .map_err(|error| format!("{} 0x{:08X}", error.message(), error.code().0 as u32));
+            let wave = WaveOutDevice::open(48_000, 2)
+                .map(|_| ())
+                .map_err(|code| format!("waveOutOpen code {code}"));
+            eprintln!("MF={mf_ok} AAC decoder={decoder:?} waveOut={wave:?}");
+            assert!(mf_ok, "Media Foundation startup failed");
+            assert!(decoder.is_ok(), "system AAC decoder failed: {decoder:?}");
+            if mf_ok {
+                let _ = MFShutdown();
+            }
+            CoUninitialize();
+        }
     }
 }
