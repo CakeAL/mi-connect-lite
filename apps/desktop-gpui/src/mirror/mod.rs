@@ -1,13 +1,8 @@
-//! The mirror session: `mc_daemon::native_mirror` wired to the decoder
-//! and to the view.
-//!
-//! Three threads meet here. The control channel (`mcl-mirror`) and the WFD
-//! RTSP client call back with state and access units; the decoder thread turns
-//! access units into BGRA frames; the UI thread reads whatever is latest.
-//! Everything crosses through [`MirrorLink`] — a send closure and a few
-//! shared slots — so the view never touches the controller, and a headless
-//! test can drive the view with a recording closure instead of a phone.
+//! The mirror session: `mc_daemon::native_mirror` wired to the H.264/HEVC
+//! decoder, the Windows audio player, standalone app subscreens, and
+//! [`view::MirrorView`].
 
+pub mod audio;
 pub mod decoder;
 pub mod view;
 
@@ -17,9 +12,11 @@ use std::thread::JoinHandle;
 
 use gpui::{RenderImage, Size, size};
 use image::{Frame as ImageFrame, RgbaImage};
+use mc_core::mirror::AppViewport;
 use mc_daemon::native_mirror::{
     MirrorController, MirrorInputCommand, MirrorOptions, MirrorStateEvent,
 };
+use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
 
 /// A decoded picture ready for the sprite atlas, with its sequence number
@@ -35,9 +32,25 @@ pub struct Painted {
 /// The latest decoded picture as the sprite atlas wants it.
 pub type FrameSlot = Arc<Mutex<Option<Painted>>>;
 
-/// What the view needs from a session: a way to send input and the slots to
-/// read state and pictures from. Cheap to clone; the session outlives none of
-/// its clones' needs once dropped (see [`MirrorSession`]).
+/// Control request handled by the session's owner thread (input or opening a subscreen).
+enum SessionControl {
+    Input(MirrorInputCommand),
+    OpenSubscreen {
+        package: String,
+        viewport: AppViewport,
+        initial_volume: f32,
+        fit: Size<u32>,
+        reply: mpsc::Sender<Result<SubscreenSession, String>>,
+    },
+}
+
+/// Factory closure that opens a standalone app or relay subscreen on a primary mirror session.
+pub type SubscreenOpener = Arc<
+    dyn Fn(String, AppViewport, f32, Size<u32>) -> Result<SubscreenSession, String> + Send + Sync,
+>;
+
+/// What the view needs from a session: input forwarding, audio volume, subscreen
+/// creation (for main mirror sessions), and state/frame slots.
 #[derive(Clone)]
 pub struct MirrorLink {
     /// Queues an input command for the phone.
@@ -50,6 +63,10 @@ pub struct MirrorLink {
     pub video_size: Arc<Mutex<Size<u32>>>,
     /// Asks the decoder to keep frames within a box (on window resize).
     pub resize: Arc<dyn Fn(Size<u32>) + Send + Sync>,
+    /// Updates local audio playback volume (`0.0` muted .. `1.0`).
+    pub set_volume: Arc<dyn Fn(f32) + Send + Sync>,
+    /// Opens a standalone app window or app-relay subscreen on this primary mirror session.
+    pub open_subscreen: Option<SubscreenOpener>,
 }
 
 impl MirrorLink {
@@ -63,33 +80,42 @@ impl MirrorLink {
             frame: Arc::default(),
             video_size: Arc::new(Mutex::new(size(0, 0))),
             resize: Arc::new(|_size: Size<u32>| {}),
+            set_volume: Arc::new(|_vol: f32| {}),
+            open_subscreen: None,
         }
     }
 }
 
-/// A running mirror session plus its decoder.
-pub struct MirrorSession {
-    link: MirrorLink,
-    /// Owns the `MirrorController`; dropping it ends the session.
-    input_thread: Option<JoinHandle<()>>,
-    /// Tells the input thread to let go of the controller.
-    stop: Arc<std::sync::atomic::AtomicBool>,
+/// Shared decoder + audio + state pipeline used by both primary mirror and subscreens.
+struct MediaPipeline {
+    events: Arc<Mutex<Vec<MirrorStateEvent>>>,
+    frame: FrameSlot,
+    video_size: Arc<Mutex<Size<u32>>>,
     decoder: Arc<Mutex<Option<decoder::Decoder>>>,
+    audio: Arc<audio::AudioPlayer>,
 }
 
-impl MirrorSession {
-    /// Starts the session: the control channel now, the decoder once the
-    /// phone has configured the stream (its coded size is only known then).
-    /// Decoded frames are scaled to fit `fit`.
-    pub fn start(options: MirrorOptions, fit: Size<u32>) -> Self {
-        let events: Arc<Mutex<Vec<MirrorStateEvent>>> = Arc::default();
-        let frame: FrameSlot = Arc::default();
-        let video_size = Arc::new(Mutex::new(size(0, 0)));
-        let decoder: Arc<Mutex<Option<decoder::Decoder>>> = Arc::default();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+impl MediaPipeline {
+    fn new(initial_volume: f32) -> Self {
+        Self {
+            events: Arc::default(),
+            frame: Arc::default(),
+            video_size: Arc::new(Mutex::new(size(0, 0))),
+            decoder: Arc::default(),
+            audio: Arc::new(audio::AudioPlayer::spawn(initial_volume)),
+        }
+    }
 
+    fn make_callbacks(
+        &self,
+        fit: Size<u32>,
+    ) -> (
+        impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+        impl Fn(AudioAccessUnit) + Send + Sync + 'static,
+        impl Fn(MirrorStateEvent) + Send + Sync + 'static,
+    ) {
         let on_video = {
-            let decoder = Arc::clone(&decoder);
+            let decoder = Arc::clone(&self.decoder);
             move |au: VideoAccessUnit| {
                 if let Ok(guard) = decoder.lock()
                     && let Some(decoder) = guard.as_ref()
@@ -98,26 +124,34 @@ impl MirrorSession {
                 }
             }
         };
+        let on_audio = {
+            let audio = Arc::clone(&self.audio);
+            move |au: AudioAccessUnit| {
+                audio.feed(au);
+            }
+        };
         let on_state = {
-            let events = Arc::clone(&events);
-            let video_size = Arc::clone(&video_size);
-            let decoder = Arc::clone(&decoder);
-            let frame = Arc::clone(&frame);
+            let events = Arc::clone(&self.events);
+            let video_size = Arc::clone(&self.video_size);
+            let decoder = Arc::clone(&self.decoder);
+            let frame = Arc::clone(&self.frame);
             let fit = (fit.width, fit.height);
             move |event: MirrorStateEvent| {
                 if let MirrorStateEvent::Configured { width, height, .. } = &event
                     && let Ok(mut slot) = decoder.lock()
                     && slot.is_none()
                 {
+                    let err_events = Arc::clone(&events);
                     *slot = Some(decoder::Decoder::spawn(
                         *width,
                         *height,
                         fit,
                         make_frame_sink(Arc::clone(&frame)),
-                        Arc::new(|message: String| {
-                            // Surface decoder failures the only way this
-                            // thread can: as a stopped session.
+                        Arc::new(move |message: String| {
                             eprintln!("<- mirror decoder: {message}");
+                            if let Ok(mut queue) = err_events.lock() {
+                                queue.push(MirrorStateEvent::Stopped { reason: message });
+                            }
                         }),
                     ));
                 }
@@ -135,20 +169,56 @@ impl MirrorSession {
                 }
             }
         };
+        (on_video, on_audio, on_state)
+    }
 
+    fn resize_fn(&self) -> Arc<dyn Fn(Size<u32>) + Send + Sync> {
+        let decoder = Arc::clone(&self.decoder);
+        Arc::new(move |size: Size<u32>| {
+            if let Ok(guard) = decoder.lock()
+                && let Some(decoder) = guard.as_ref()
+            {
+                decoder.send(decoder::Command::FitWithin(size.width, size.height));
+            }
+        })
+    }
+
+    fn volume_fn(&self) -> Arc<dyn Fn(f32) + Send + Sync> {
+        let audio = Arc::clone(&self.audio);
+        Arc::new(move |vol: f32| audio.set_volume(vol))
+    }
+
+    fn stop_decoder_async(&self) {
+        if let Some(decoder) = self.decoder.lock().ok().and_then(|mut g| g.take()) {
+            std::thread::Builder::new()
+                .name("mcl-mirror-decoder-stop".to_owned())
+                .spawn(move || drop(decoder))
+                .ok();
+        }
+    }
+}
+
+/// A standalone application or app-relay subscreen session hosted on a primary mirror link.
+pub struct SubscreenSession {
+    link: MirrorLink,
+    input_thread: Option<JoinHandle<()>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    pipeline: MediaPipeline,
+}
+
+impl SubscreenSession {
+    fn from_controller(controller: MirrorController, pipeline: MediaPipeline) -> Self {
         let (input_tx, input_rx) = mpsc::channel::<MirrorInputCommand>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let input_thread = std::thread::Builder::new()
-            .name("mcl-mirror-input".to_owned())
+            .name("mcl-subscreen-input".to_owned())
             .spawn(move || {
-                // Owns the controller: the session lives as long as this
-                // thread does. send_input is a non-blocking queue put.
-                let controller = MirrorController::start(options, on_video, on_state);
                 loop {
                     if thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
                     }
-                    match input_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    match input_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(command) => {
                             let _ = controller.send_input(command);
                         }
@@ -156,8 +226,107 @@ impl MirrorSession {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                // Stopping joins the mirror worker (~0.4 s): off this thread's
-                // caller, which may be the UI closing the window.
+                std::thread::Builder::new()
+                    .name("mcl-subscreen-stop".to_owned())
+                    .spawn(move || drop(controller))
+                    .ok();
+            })
+            .ok();
+
+        let send: Arc<dyn Fn(MirrorInputCommand) + Send + Sync> = {
+            let tx = Mutex::new(input_tx);
+            Arc::new(move |command: MirrorInputCommand| {
+                if let Ok(guard) = tx.lock() {
+                    let _ = guard.send(command);
+                }
+            })
+        };
+        let link = MirrorLink {
+            send,
+            events: Arc::clone(&pipeline.events),
+            frame: Arc::clone(&pipeline.frame),
+            video_size: Arc::clone(&pipeline.video_size),
+            resize: pipeline.resize_fn(),
+            set_volume: pipeline.volume_fn(),
+            open_subscreen: None,
+        };
+        Self {
+            link,
+            input_thread,
+            stop,
+            pipeline,
+        }
+    }
+
+    /// Returns the view link for this subscreen.
+    #[must_use]
+    pub fn link(&self) -> MirrorLink {
+        self.link.clone()
+    }
+}
+
+impl Drop for SubscreenSession {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.input_thread.take() {
+            let _ = handle.join();
+        }
+        self.pipeline.stop_decoder_async();
+    }
+}
+
+/// A running primary mirror session plus its video decoder and audio player.
+pub struct MirrorSession {
+    link: MirrorLink,
+    /// Owns the `MirrorController`; dropping it ends the session.
+    input_thread: Option<JoinHandle<()>>,
+    /// Tells the input thread to let go of the controller.
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    pipeline: MediaPipeline,
+}
+
+impl MirrorSession {
+    /// Starts the session with H.264/HEVC decoding and local audio playback.
+    pub fn start(options: MirrorOptions, fit: Size<u32>, initial_volume: f32) -> Self {
+        let pipeline = MediaPipeline::new(initial_volume);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (on_video, on_audio, on_state) = pipeline.make_callbacks(fit);
+
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControl>();
+        let thread_stop = Arc::clone(&stop);
+        let input_thread = std::thread::Builder::new()
+            .name("mcl-mirror-input".to_owned())
+            .spawn(move || {
+                let controller =
+                    MirrorController::start_with_audio(options, on_video, on_audio, on_state);
+                loop {
+                    if thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match ctrl_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(SessionControl::Input(command)) => {
+                            let _ = controller.send_input(command);
+                        }
+                        Ok(SessionControl::OpenSubscreen {
+                            package,
+                            viewport,
+                            initial_volume,
+                            fit,
+                            reply,
+                        }) => {
+                            let sub_pipeline = MediaPipeline::new(initial_volume);
+                            let (sv, sa, ss) = sub_pipeline.make_callbacks(fit);
+                            let res = controller
+                                .open_window_with_viewport(package, viewport, sv, sa, ss)
+                                .map(|sub_ctrl| {
+                                    SubscreenSession::from_controller(sub_ctrl, sub_pipeline)
+                                });
+                            let _ = reply.send(res);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
                 std::thread::Builder::new()
                     .name("mcl-mirror-stop".to_owned())
                     .spawn(move || drop(controller))
@@ -165,35 +334,51 @@ impl MirrorSession {
             })
             .expect("spawn the mirror input thread");
 
+        let ctrl_tx_shared = Arc::new(Mutex::new(ctrl_tx));
         let send: Arc<dyn Fn(MirrorInputCommand) + Send + Sync> = {
-            let input_tx = Mutex::new(input_tx);
+            let tx = Arc::clone(&ctrl_tx_shared);
             Arc::new(move |command: MirrorInputCommand| {
-                if let Ok(tx) = input_tx.lock() {
-                    let _ = tx.send(command);
+                if let Ok(guard) = tx.lock() {
+                    let _ = guard.send(SessionControl::Input(command));
                 }
             })
         };
-        let resize: Arc<dyn Fn(Size<u32>) + Send + Sync> = {
-            let decoder = Arc::clone(&decoder);
-            Arc::new(move |size: Size<u32>| {
-                if let Ok(guard) = decoder.lock()
-                    && let Some(decoder) = guard.as_ref()
+        let open_subscreen: SubscreenOpener = {
+            let tx = Arc::clone(&ctrl_tx_shared);
+            Arc::new(move |package, viewport, vol, fit| {
+                let (reply_tx, reply_rx) = mpsc::channel();
                 {
-                    decoder.send(decoder::Command::FitWithin(size.width, size.height));
+                    let guard = tx.lock().map_err(|_| "主投屏控制通道锁定失败".to_owned())?;
+                    guard
+                        .send(SessionControl::OpenSubscreen {
+                            package,
+                            viewport,
+                            initial_volume: vol,
+                            fit,
+                            reply: reply_tx,
+                        })
+                        .map_err(|_| "主投屏已断开".to_owned())?;
                 }
+                reply_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|_| "等待独立应用会话响应超时".to_owned())?
             })
+        };
+
+        let link = MirrorLink {
+            send,
+            events: Arc::clone(&pipeline.events),
+            frame: Arc::clone(&pipeline.frame),
+            video_size: Arc::clone(&pipeline.video_size),
+            resize: pipeline.resize_fn(),
+            set_volume: pipeline.volume_fn(),
+            open_subscreen: Some(open_subscreen),
         };
         Self {
-            link: MirrorLink {
-                send,
-                events,
-                frame,
-                video_size,
-                resize,
-            },
+            link,
             input_thread: Some(input_thread),
             stop,
-            decoder,
+            pipeline,
         }
     }
 
@@ -206,28 +391,17 @@ impl MirrorSession {
 
 impl Drop for MirrorSession {
     fn drop(&mut self) {
-        // The input thread polls a flag rather than channel closure, because
-        // the view may keep a link (and so a sender) alive past this point.
-        // The thread then hands the controller to a helper for the ~0.4 s
-        // join, so this drop returns within one poll interval.
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(handle) = self.input_thread.take() {
             let _ = handle.join();
         }
-        if let Some(decoder) = self.decoder.lock().ok().and_then(|mut g| g.take()) {
-            std::thread::Builder::new()
-                .name("mcl-mirror-decoder-stop".to_owned())
-                .spawn(move || drop(decoder))
-                .ok();
-        }
+        self.pipeline.stop_decoder_async();
     }
 }
 
 /// Wraps decoded frames as atlas images into a frame slot.
 fn make_frame_sink(slot: FrameSlot) -> Arc<dyn Fn(decoder::Frame) + Send + Sync> {
     Arc::new(move |frame: decoder::Frame| {
-        // The atlas reads bytes as B, G, R, A; the decoder produced exactly
-        // that order, so the buffer goes in untouched.
         let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
             return;
         };

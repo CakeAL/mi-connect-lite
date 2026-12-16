@@ -1,17 +1,19 @@
-//! H.264 → BGRA frames through Media Foundation, on a worker thread.
+//! H.264 / HEVC → BGRA frames through Media Foundation, on a worker thread.
 //!
-//! The phone sends Annex-B H.264 access units (see
-//! `mc_mirror::ts_demux::VideoAccessUnit`). Windows ships a software decoder
-//! for exactly that (`CLSID_CMSH264DecoderMFT`), so no third-party codec is
-//! needed. This module keeps the Media Foundation plumbing in one place and
-//! the pixel math in pure, tested functions:
+//! The phone sends Annex-B H.264 or HEVC access units (see
+//! `mc_mirror::ts_demux::VideoAccessUnit`). Windows ships a software H.264
+//! decoder (`CLSID_CMSH264DecoderMFT`) and supports HEVC via installed
+//! Media Foundation decoders (`MFTEnumEx` for `MFVideoFormat_HEVC`, e.g.
+//! Microsoft's HEVC Video Extensions or GPU vendor MFTs). This module keeps
+//! the Media Foundation plumbing in one place and the pixel math in pure,
+//! tested functions:
 //!
 //! 1. [`nv12_to_bgra`] — the decoder's NV12 output to the BGRA byte order
-//!    gpui's sprite atlas expects (BT.709 limited range, which is what the
-//!    phone's encoder produces);
-//! 2. [`box_downscale_bgra`] — an integer box filter, so a 1080×2400 phone
-//!    frame becomes a ~540×1200 image before it ever touches the UI thread
-//!    (every painted image is a new atlas texture, so smaller is cheaper).
+//!    gpui's sprite atlas expects (BT.709 limited range);
+//! 2. [`transform_bgra`] — optional clockwise rotation, center-crop, and
+//!    horizontal mirror flip (used by the phone camera preview);
+//! 3. [`box_downscale_bgra`] — an integer box filter, so a 1080×2400 phone
+//!    frame becomes a ~540×1200 image before it ever touches the UI thread.
 //!
 //! Everything Media Foundation runs on one thread with its own COM
 //! apartment; the UI only ever sees the finished [`Frame`].
@@ -22,19 +24,23 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 
+use mc_core::camera::CameraCropRect;
 use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
-use windows::Win32::Media::MediaFoundation::IMFTransform;
 use windows::Win32::Media::MediaFoundation::{
-    CMSH264DecoderMFT, IMFMediaType, IMFSample, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_COMPRESSED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    CMSH264DecoderMFT, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_COMPRESSED,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::core::{HRESULT, Result};
 
@@ -74,12 +80,25 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// Optional post-decode pixel transform (rotation, crop, horizontal mirror).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameTransform {
+    /// Clockwise rotation in degrees (`0`, `90`, `180`, `270`).
+    pub rotation_degrees: u16,
+    /// Optional crop rectangle applied after rotation.
+    pub crop: Option<CameraCropRect>,
+    /// Whether to mirror horizontally (selfie camera preview).
+    pub mirror_horizontal: bool,
+}
+
 /// What the worker thread is asked to do.
 pub enum Command {
     /// Decode one access unit.
     Feed(VideoAccessUnit),
     /// Keep decoded frames within this box (recomputes the downscale factor).
     FitWithin(u32, u32),
+    /// Update post-decode rotation / crop / mirror transform.
+    SetTransform(FrameTransform),
     /// End of stream: drain and leave.
     Stop,
 }
@@ -149,37 +168,45 @@ fn run(
             return;
         }
         let mut fit = fit;
-        let mut decoder = None;
+        let mut transform = FrameTransform::default();
+        let mut decoder: Option<(VideoCodec, MfVideoDecoder)> = None;
         let mut seq = 0_u64;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
             match command {
                 Command::FitWithin(w, h) => fit = (w, h),
+                Command::SetTransform(next) => transform = next,
                 Command::Stop => break,
                 Command::Feed(au) => {
                     if failure.is_some() {
                         continue;
                     }
-                    if au.codec != VideoCodec::H264 {
-                        failure = Some(
-                            "手机发送的是 HEVC 视频，这台电脑没有可用的 HEVC 解码器（可在 Microsoft Store 安装「HEVC 视频扩展」）"
-                                .to_owned(),
-                        );
-                        break;
-                    }
-                    let decoder = match decoder.as_mut() {
-                        Some(decoder) => decoder,
-                        None => match MfH264::new(width, height) {
-                            Ok(created) => decoder.insert(created),
+                    let need_new = decoder.as_ref().is_none_or(|(codec, _)| *codec != au.codec);
+                    if need_new {
+                        decoder = None;
+                        match MfVideoDecoder::new(au.codec, width, height) {
+                            Ok(created) => {
+                                decoder = Some((au.codec, created));
+                            }
                             Err(error) => {
-                                failure =
-                                    Some(format!("无法创建 H.264 解码器：{}", describe(&error)));
+                                failure = Some(match au.codec {
+                                    VideoCodec::Hevc => format!(
+                                        "手机发送的是 HEVC 视频，这台电脑没有可用的 HEVC 解码器（可在 Microsoft Store 安装「HEVC 视频扩展」）：{}",
+                                        describe(&error)
+                                    ),
+                                    VideoCodec::H264 => {
+                                        format!("无法创建 H.264 解码器：{}", describe(&error))
+                                    }
+                                });
                                 break;
                             }
-                        },
+                        }
+                    }
+                    let Some((_, active)) = decoder.as_mut() else {
+                        continue;
                     };
                     let mut pictures = Vec::new();
-                    if let Err(error) = decoder.decode(&au, &mut pictures) {
+                    if let Err(error) = active.decode(&au, &mut pictures) {
                         // A corrupt unit is not fatal: the next keyframe recovers.
                         if error.code() != MF_E_INVALIDREQUEST {
                             eprintln!("<- mirror decode error: {}", describe(&error));
@@ -188,9 +215,10 @@ fn run(
                     }
                     for picture in pictures {
                         let bgra = nv12_to_bgra(&picture);
-                        let factor = downscale_factor(picture.width, picture.height, fit.0, fit.1);
-                        let (scaled, w, h) =
-                            box_downscale_bgra(&bgra, picture.width, picture.height, factor);
+                        let (transformed, tw, th) =
+                            transform_bgra(&bgra, picture.width, picture.height, transform);
+                        let factor = downscale_factor(tw, th, fit.0, fit.1);
+                        let (scaled, w, h) = box_downscale_bgra(&transformed, tw, th, factor);
                         seq += 1;
                         on_frame(Frame {
                             seq,
@@ -301,30 +329,174 @@ pub mod pixels {
         }
         (out, out_w as u32, out_h as u32)
     }
+
+    /// Applies clockwise rotation (`0/90/180/270`), optional crop rectangle, and
+    /// horizontal mirror flip to a top-down BGRA image.
+    #[must_use]
+    pub fn transform_bgra(
+        src: &[u8],
+        width: u32,
+        height: u32,
+        transform: super::FrameTransform,
+    ) -> (Vec<u8>, u32, u32) {
+        if transform.rotation_degrees.is_multiple_of(360)
+            && transform.crop.is_none()
+            && !transform.mirror_horizontal
+        {
+            return (src.to_vec(), width, height);
+        }
+        let rot = transform.rotation_degrees % 360;
+        let (rw, rh, rotated) = match rot {
+            90 => {
+                let (w, h) = (width as usize, height as usize);
+                let mut out = vec![0_u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let nx = h - 1 - y;
+                        let ny = x;
+                        let s = (y * w + x) * 4;
+                        let d = (ny * h + nx) * 4;
+                        out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                    }
+                }
+                (height, width, out)
+            }
+            180 => {
+                let (w, h) = (width as usize, height as usize);
+                let mut out = vec![0_u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let s = (y * w + x) * 4;
+                        let d = ((h - 1 - y) * w + (w - 1 - x)) * 4;
+                        out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                    }
+                }
+                (width, height, out)
+            }
+            270 => {
+                let (w, h) = (width as usize, height as usize);
+                let mut out = vec![0_u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let nx = y;
+                        let ny = w - 1 - x;
+                        let s = (y * w + x) * 4;
+                        let d = (ny * h + nx) * 4;
+                        out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                    }
+                }
+                (height, width, out)
+            }
+            _ => (width, height, src.to_vec()),
+        };
+
+        let (cw, ch, cropped) = if let Some(crop) = transform.crop {
+            let cx = crop.x.min(rw.saturating_sub(1)) as usize;
+            let cy = crop.y.min(rh.saturating_sub(1)) as usize;
+            let cw = crop.width.min(rw.saturating_sub(crop.x)).max(1) as usize;
+            let ch = crop.height.min(rh.saturating_sub(crop.y)).max(1) as usize;
+            let mut out = vec![0_u8; cw * ch * 4];
+            for row in 0..ch {
+                let src_start = ((cy + row) * rw as usize + cx) * 4;
+                let dst_start = row * cw * 4;
+                out[dst_start..dst_start + cw * 4]
+                    .copy_from_slice(&rotated[src_start..src_start + cw * 4]);
+            }
+            (cw as u32, ch as u32, out)
+        } else {
+            (rw, rh, rotated)
+        };
+
+        if !transform.mirror_horizontal {
+            return (cropped, cw, ch);
+        }
+        let (w, h) = (cw as usize, ch as usize);
+        let mut flipped = vec![0_u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let s = (y * w + x) * 4;
+                let d = (y * w + (w - 1 - x)) * 4;
+                flipped[d..d + 4].copy_from_slice(&cropped[s..s + 4]);
+            }
+        }
+        (flipped, cw, ch)
+    }
 }
 
-pub use pixels::{box_downscale_bgra, downscale_factor, nv12_to_bgra};
+pub use pixels::{box_downscale_bgra, downscale_factor, nv12_to_bgra, transform_bgra};
 
-/// The Media Foundation H.264 decoder MFT.
-struct MfH264 {
+/// The Media Foundation H.264 / HEVC video decoder MFT.
+struct MfVideoDecoder {
     transform: IMFTransform,
     /// Whether the MFT allocates its own output samples.
     provides_samples: bool,
 }
 
-impl MfH264 {
-    unsafe fn new(width: u32, height: u32) -> Result<Self> {
-        unsafe { Self::create(width, height) }
+impl MfVideoDecoder {
+    unsafe fn new(codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
+        unsafe { Self::create(codec, width, height) }
+    }
+
+    /// Instantiates an H.264 or HEVC decoder MFT.
+    unsafe fn instantiate_mft(codec: VideoCodec) -> Result<IMFTransform> {
+        unsafe {
+            match codec {
+                VideoCodec::H264 => {
+                    CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+                }
+                VideoCodec::Hevc => Self::instantiate_hevc_mft(),
+            }
+        }
+    }
+
+    /// Enumerates installed Media Foundation HEVC video decoders via `MFTEnumEx`.
+    unsafe fn instantiate_hevc_mft() -> Result<IMFTransform> {
+        unsafe {
+            let input = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_HEVC,
+            };
+            let flags = MFT_ENUM_FLAG_SYNCMFT
+                | MFT_ENUM_FLAG_ASYNCMFT
+                | MFT_ENUM_FLAG_LOCALMFT
+                | MFT_ENUM_FLAG_HARDWARE
+                | MFT_ENUM_FLAG_SORTANDFILTER;
+            let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0_u32;
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                Some(&input),
+                None,
+                &mut activates,
+                &mut count,
+            )?;
+            let mut last_err = windows::core::Error::from(HRESULT(0xC00D36B8_u32 as i32));
+            let mut created: Option<IMFTransform> = None;
+            if !activates.is_null() && count > 0 {
+                let slice = std::slice::from_raw_parts_mut(activates, count as usize);
+                for slot in slice {
+                    if let Some(activate) = slot.take()
+                        && created.is_none()
+                    {
+                        match activate.ActivateObject::<IMFTransform>() {
+                            Ok(mft) => created = Some(mft),
+                            Err(err) => last_err = err,
+                        }
+                    }
+                }
+                CoTaskMemFree(Some(activates.cast()));
+            }
+            created.ok_or(last_err)
+        }
     }
 
     /// The body of [`Self::new`], in one `unsafe` block.
-    unsafe fn create(width: u32, height: u32) -> Result<Self> {
+    unsafe fn create(codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
         unsafe {
-            let transform: IMFTransform =
-                CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
-            // The Microsoft decoder advertises the asynchronous model. Unlocking it
-            // is mandatory before any call, after which the synchronous
-            // ProcessInput / ProcessOutput pair works as usual.
+            let transform = Self::instantiate_mft(codec)?;
+            // Microsoft and vendor decoders may advertise the asynchronous model.
+            // Unlocking it is mandatory before any synchronous ProcessInput/ProcessOutput.
             if let Ok(attributes) = transform.GetAttributes()
                 && attributes
                     .GetUINT32(&MF_TRANSFORM_ASYNC)
@@ -332,9 +504,13 @@ impl MfH264 {
             {
                 attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             }
+            let subtype = match codec {
+                VideoCodec::H264 => MFVideoFormat_H264,
+                VideoCodec::Hevc => MFVideoFormat_HEVC,
+            };
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
             input.SetUINT64(
                 &MF_MT_FRAME_SIZE,
                 (u64::from(width) << 32) | u64::from(height),
@@ -559,6 +735,45 @@ mod tests {
         let (same, w, h) = box_downscale_bgra(&src, 2, 2, 1);
         assert_eq!((w, h), (2, 2));
         assert_eq!(same, src);
+    }
+
+    #[test]
+    fn transform_bgra_rotates_crops_and_mirrors_correctly() {
+        // 2x3 image with unique pixels P0..P5.
+        let src: Vec<u8> = (0_u8..6).flat_map(|i| [i, i + 10, i + 20, 255]).collect();
+        let (rot90, w, h) = transform_bgra(
+            &src,
+            2,
+            3,
+            FrameTransform {
+                rotation_degrees: 90,
+                crop: None,
+                mirror_horizontal: false,
+            },
+        );
+        assert_eq!((w, h), (3, 2));
+        // Top-left after 90° CW was bottom-left (row 2, col 0 => P4).
+        assert_eq!(&rot90[0..4], &[4, 14, 24, 255]);
+
+        let (mirrored, mw, mh) = transform_bgra(
+            &src,
+            2,
+            3,
+            FrameTransform {
+                rotation_degrees: 0,
+                crop: Some(CameraCropRect {
+                    x: 0,
+                    y: 1,
+                    width: 2,
+                    height: 2,
+                }),
+                mirror_horizontal: true,
+            },
+        );
+        assert_eq!((mw, mh), (2, 2));
+        // Row 1 originally [P2, P3]; horizontally mirrored -> [P3, P2].
+        assert_eq!(&mirrored[0..4], &[3, 13, 23, 255]);
+        assert_eq!(&mirrored[4..8], &[2, 12, 22, 255]);
     }
 
     /// End to end through Media Foundation with no phone: the system's own

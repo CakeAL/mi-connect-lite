@@ -19,14 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GA_PARENT,
     GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, IMAGE_ICON, IsWindowVisible,
-    LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW,
-    RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
+    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON,
+    IsWindowVisible, LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS, MSLLHOOKSTRUCT, PostMessageW,
+    PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
+    TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -51,16 +52,25 @@ const WM_SHELF_SHOW: u32 = WM_APP + 2;
 const WM_SHELF_HIDE: u32 = WM_APP + 3;
 /// Menu command: show the panel.
 const CMD_SHOW: usize = 1;
+/// Menu command: open the floating quick-send drop shelf.
+const CMD_SHELF: usize = 3;
 /// Menu command: quit the app.
 const CMD_QUIT: usize = 2;
 
 /// Window title of the compact drag-and-drop send shelf.
 pub const SHELF_TITLE: &str = "MiConnectLite 快传";
 
+/// Whether the global file-drag hook may pop the floating quick-send shelf.
+static DROP_SHELF_ENABLED: AtomicBool = AtomicBool::new(true);
 /// A file drag is in progress: the poll loop should show the send shelf.
 static SHELF_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The user released a drag that had shown the shelf.
 static SHELF_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables the automatic drag-to-send floating shelf.
+pub fn set_drop_shelf_enabled(enabled: bool) {
+    DROP_SHELF_ENABLED.store(enabled, Ordering::SeqCst);
+}
 
 /// State of the left-button gesture followed by the global mouse hook.
 #[derive(Default)]
@@ -146,7 +156,7 @@ unsafe fn is_file_drag_source(hwnd: HWND) -> bool {
 /// Global low-level mouse hook: detects the start and release of a left-button
 /// drag that began in Explorer or on the desktop. It never blocks input.
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
+    if code >= 0 && DROP_SHELF_ENABLED.load(Ordering::Relaxed) {
         let message = wparam.0 as u32;
         if matches!(message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) {
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
@@ -500,6 +510,82 @@ pub fn take_click_point() -> Option<(i32, i32)> {
 /// raise balloon notifications through it.
 static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// Action requested when the user clicks a synced phone notification toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastActivation {
+    /// Target phone short DID when known.
+    pub peer_did: String,
+    /// Target phone socket address (`ip:port`) when known.
+    pub peer_addr: String,
+    /// Source Android package name (e.g. `com.tencent.mm`).
+    pub package_name: String,
+    /// Human-readable app name (e.g. `微信`).
+    pub app_name: String,
+}
+
+static TOAST_ACTIVATIONS: OnceLock<std::sync::Mutex<Vec<ToastActivation>>> = OnceLock::new();
+
+fn toast_activations() -> &'static std::sync::Mutex<Vec<ToastActivation>> {
+    TOAST_ACTIVATIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Drains any pending phone-notification toast clicks.
+#[must_use]
+pub fn take_toast_activations() -> Vec<ToastActivation> {
+    toast_activations()
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+/// Windows toast notification permission state reported by `ToastNotifier::Setting`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationPermission {
+    /// Notifications are enabled and allowed to show banners.
+    Enabled,
+    /// Disabled specifically for MiConnectLite in Windows Settings.
+    DisabledForApp,
+    /// Disabled globally by the user (or Focus Assist / Do Not Disturb).
+    DisabledForUser,
+    /// Blocked by enterprise Group Policy.
+    DisabledByPolicy,
+    /// Could not query WinRT toast notifier (e.g. headless test or missing AUMID).
+    Unknown,
+}
+
+impl NotificationPermission {
+    /// Human-readable warning text when notifications cannot pop banners, or `None` when OK.
+    #[must_use]
+    pub const fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Enabled | Self::Unknown => None,
+            Self::DisabledForApp => Some("Windows 设置中已关闭 MiConnectLite 的通知横幅权限"),
+            Self::DisabledForUser => Some("系统全局通知已关闭，无法弹出通知横幅"),
+            Self::DisabledByPolicy => Some("系统组策略已禁用应用通知横幅"),
+        }
+    }
+}
+
+/// Queries Windows' `ToastNotifier.Setting` to detect disabled toast permissions.
+#[must_use]
+pub fn check_notification_permission() -> NotificationPermission {
+    use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+        crate::APP_USER_MODEL_ID,
+    )) else {
+        return NotificationPermission::Unknown;
+    };
+    match notifier.Setting() {
+        Ok(NotificationSetting::Enabled) => NotificationPermission::Enabled,
+        Ok(NotificationSetting::DisabledForApplication) => NotificationPermission::DisabledForApp,
+        Ok(NotificationSetting::DisabledForUser) => NotificationPermission::DisabledForUser,
+        Ok(NotificationSetting::DisabledByGroupPolicy) => NotificationPermission::DisabledByPolicy,
+        _ => NotificationPermission::Unknown,
+    }
+}
+
 /// Shows a Windows 11 toast notification for an arriving file.
 ///
 /// Uses the WinRT toast API rather than the legacy `NIF_INFO` balloon: the
@@ -507,9 +593,19 @@ static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsiz
 /// while a WinRT toast pops immediately. Requires an `AppUserModelID` on the
 /// process (set in `main`), otherwise Windows drops the toast.
 pub fn notify(title: &str, body: &str) {
+    notify_with_activation(title, body, None);
+}
+
+/// Shows a Windows 11 toast notification that opens a phone app window when clicked.
+pub fn notify_phone_app(title: &str, body: &str, activation: Option<ToastActivation>) {
+    notify_with_activation(title, body, activation);
+}
+
+fn notify_with_activation(title: &str, body: &str, activation: Option<ToastActivation>) {
     use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::core::HSTRING;
+    use windows::core::{HSTRING, IInspectable};
 
     let xml = format!(
         "<toast><visual><binding template=\"ToastGeneric\">\
@@ -523,6 +619,16 @@ pub fn notify(title: &str, body: &str) {
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(xml.as_str()))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
+        if let Some(target) = activation {
+            let handler =
+                TypedEventHandler::<ToastNotification, IInspectable>::new(move |_sender, _args| {
+                    if let Ok(mut queue) = toast_activations().lock() {
+                        queue.push(target.clone());
+                    }
+                    Ok(())
+                });
+            let _ = toast.Activated(&handler);
+        }
         let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
             crate::APP_USER_MODEL_ID,
         ))?;
@@ -776,6 +882,60 @@ pub fn pick_files(title: &str) -> Option<Vec<std::path::PathBuf>> {
     rfd::FileDialog::new().set_title(title).pick_files()
 }
 
+/// Opens the native multi-folder picker and returns the chosen directories.
+#[must_use]
+pub fn pick_folders(title: &str) -> Option<Vec<std::path::PathBuf>> {
+    rfd::FileDialog::new().set_title(title).pick_folders()
+}
+
+/// Opens Windows Explorer with `path` selected, falling back to opening `fallback_dir`
+/// if the exact file no longer exists on disk.
+pub fn reveal_in_explorer(path: &std::path::Path, fallback_dir: &std::path::Path) {
+    if path.exists() {
+        let arg = format!("/select,{}", path.display());
+        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    } else {
+        let _ = std::fs::create_dir_all(fallback_dir);
+        let _ = std::process::Command::new("explorer")
+            .arg(fallback_dir)
+            .spawn();
+    }
+}
+
+/// Toggles always-on-top (`HWND_TOPMOST` / `HWND_NOTOPMOST`) on one of this
+/// process's top-level windows matched by exact title.
+pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
+    let wide = to_wide(title);
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }) else {
+        return false;
+    };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != std::process::id() {
+        return false;
+    }
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
+}
+
 /// Right-click menu at the cursor.
 unsafe fn show_menu(tray_hwnd: HWND) {
     unsafe {
@@ -784,6 +944,7 @@ unsafe fn show_menu(tray_hwnd: HWND) {
             return;
         }
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHOW, w!("显示面板"));
+        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHELF, w!("打开快传小窗"));
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_QUIT, w!("退出"));
 
         let mut point = POINT::default();
@@ -795,6 +956,9 @@ unsafe fn show_menu(tray_hwnd: HWND) {
 
         match if chosen.as_bool() { chosen.0 } else { 0 } as usize {
             CMD_SHOW => show_panel(),
+            CMD_SHELF => {
+                SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
+            }
             CMD_QUIT => {
                 QUIT_REQUESTED.store(true, Ordering::SeqCst);
                 if let Some(hwnd) = find_panel_hwnd() {

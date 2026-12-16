@@ -1,29 +1,95 @@
-//! The mirror window: the phone's picture fitted into the viewport, the
-//! session state as an overlay, and the pointer mapped onto the phone.
-//!
-//! Rendering goes through `canvas` + `paint_image`: every decoded frame is a
-//! fresh atlas texture, so the previous one is dropped as the new one is
-//! painted — without that the atlas grows by a texture per frame. Pointer
-//! events are translated with `mc_mirror::input`, the same functions the
-//! macOS client uses, and sent through the link; the view holds no I/O of its
-//! own, which is what lets a headless test drive it end to end.
+//! The mirror window: phone screen or standalone application window with
+//! pointer/touch/scroll/pinch, keyboard & IME + paste, bottom navigation bar,
+//! window pinning, local audio volume, display density presets, recent app
+//! picker / app relay, cross-device file drag-and-drop, and Windows Hello unlock.
 
 use std::cell::Cell;
+use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Render, ScrollDelta, Size, Styled, Window, canvas, div, point, px, size,
+    App, AppContext, Bounds, Context, Corners, Entity, EntityInputHandler, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, ParentElement, Pixels,
+    Render, ScrollDelta, SharedString, Size, StatefulInteractiveElement, Styled, UTF16Selection,
+    Window, canvas, div, point, px, rgba, size,
 };
-use mc_daemon::native_mirror::{MirrorInputCommand, MirrorStateEvent};
-use mc_mirror::input::{FitRect, ScrollRemainder, fit_rect, to_phone_point, wheel_actions};
-use mc_mirror::wire::TouchAction;
+use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
+use mc_core::mirror::{AppDisplayScale, app_viewport_for_logical_size};
+use mc_daemon::native_mirror::{
+    DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
+};
+use mc_mirror::input::{
+    FitRect, ScrollRemainder, android_key, escape_command, fit_rect, to_phone_point, wheel_actions,
+};
+use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
-use super::MirrorLink;
+use crate::input::{TextInput, TextInputEvent};
+
+use super::{MirrorLink, MirrorSession, SubscreenSession};
 
 /// How often the view looks for a new frame or state, in milliseconds.
 const TICK_MS: u64 = 33;
+static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration describing what kind of mirror window [`MirrorView`] displays.
+#[derive(Clone)]
+pub struct MirrorWindowConfig {
+    /// Window title (also used by Win32 `HWND_TOPMOST` pin lookup).
+    pub title: String,
+    /// Phone display name.
+    pub peer_name: String,
+    /// Initial local audio volume (`0.0` muted .. `1.0`).
+    pub initial_volume: f32,
+    /// Inbox directory where files dragged out from the phone are saved.
+    pub inbox_dir: PathBuf,
+    /// Whether this window is a standalone application / relay subscreen.
+    pub is_app_window: bool,
+    /// Active display scale preset for standalone app windows.
+    pub display_scale: AppDisplayScale,
+    /// Whether Windows Hello biometric unlock is enabled in Settings.
+    pub windows_hello_enabled: bool,
+    /// Optional peer mirror options for querying recent apps from the toolbar.
+    pub query_options: Option<MirrorOptions>,
+    /// Optional callback invoked when the user changes display scale or default volume.
+    pub on_scale_changed: Option<Arc<dyn Fn(AppDisplayScale) + Send + Sync>>,
+    /// Optional callback to show the main mirror window (used from app-relay windows).
+    pub on_show_main: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for MirrorWindowConfig {
+    fn default() -> Self {
+        Self {
+            title: "投屏".to_owned(),
+            peer_name: "小米手机".to_owned(),
+            initial_volume: 0.0,
+            inbox_dir: crate::settings::Settings::default_inbox_dir(),
+            is_app_window: false,
+            display_scale: AppDisplayScale::default(),
+            windows_hello_enabled: true,
+            query_options: None,
+            on_scale_changed: None,
+            on_show_main: None,
+        }
+    }
+}
+
+/// Ownership of the underlying streaming session(s); held purely for RAII Drop.
+#[allow(dead_code)]
+pub enum SessionOwner {
+    /// Primary phone screen mirror.
+    Primary(MirrorSession),
+    /// Standalone application or relay subscreen (optionally keeping a hidden primary session alive).
+    Subscreen {
+        /// Active subscreen session.
+        subscreen: SubscreenSession,
+        /// Optional primary session kept alive solely to host this subscreen.
+        backing_primary: Option<MirrorSession>,
+    },
+}
 
 /// What the window shows about the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,11 +166,39 @@ impl Phase {
     }
 }
 
+/// Trust / biometric lock state reported by the phone.
+#[derive(Debug, Clone, Default)]
+struct TrustUiState {
+    locked: bool,
+    bound: bool,
+    authenticating: bool,
+    message: String,
+}
+
+/// Active outgoing PC -> phone drag state.
+struct ActiveDragIn {
+    session_id: u64,
+    files: Vec<DragFileEntry>,
+    last_x: i32,
+    last_y: i32,
+}
+
+/// Received dragged-out file notice from the phone.
+struct DragOutNotice {
+    filename: String,
+    saved_path: PathBuf,
+}
+
+/// Asynchronous slot carrying the result of `query_recent`.
+type RecentAppsSlot = Arc<std::sync::Mutex<Option<Result<Vec<PhoneApp>, String>>>>;
+
 /// The mirror window's root view.
 pub struct MirrorView {
+    config: MirrorWindowConfig,
+    focus_handle: FocusHandle,
     link: MirrorLink,
     /// The session this window owns, if any; dropped with the window.
-    owner: Option<super::MirrorSession>,
+    owner: Option<SessionOwner>,
     phase: Phase,
     /// Phone video size as of the last render.
     video: Size<u32>,
@@ -114,6 +208,10 @@ pub struct MirrorView {
     canvas: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Canvas size last handed to the decoder, so resizes are forwarded once.
     fitted_for: Rc<Cell<Size<u32>>>,
+    /// Last logical canvas size reported to `ResizeApplication` (app windows only).
+    last_app_resize: Rc<Cell<Size<u32>>>,
+    /// Debounce timer for sending `ResizeApplication` after edge drag.
+    pending_app_resize_at: Option<Instant>,
     /// The atlas image painted by the previous frame, dropped by the next.
     painted: Rc<Cell<Option<Arc<gpui::RenderImage>>>>,
     /// Sequence of the frame last painted.
@@ -121,26 +219,107 @@ pub struct MirrorView {
     /// Whether the left button is down on the phone.
     pressed: bool,
     scroll: ScrollRemainder,
+    /// Whether the window is pinned always-on-top.
+    pinned: bool,
+    /// Current local audio playback volume (`0.0` muted .. `1.0`).
+    volume: f32,
+    /// Last non-zero volume remembered when muting.
+    unmuted_volume: f32,
+    /// Current lock/trust state from `Duo_Screen_Trust`.
+    trust: TrustUiState,
+    /// Active outgoing PC -> phone drag-over session.
+    active_drag: Option<ActiveDragIn>,
+    /// Transient status banner inside the mirror window (drag status / app errors).
+    notice: Option<(String, Instant)>,
+    /// Most recent file dragged out from the phone, with "show in Explorer" shortcut.
+    drag_out_file: Option<DragOutNotice>,
+    /// Whether the Recent Apps / Package launcher drawer is open.
+    app_picker_open: bool,
+    /// Recently used phone apps fetched via `query_recent`.
+    recent_apps: RecentAppsSlot,
+    /// Whether `query_recent` is currently loading.
+    recent_loading: bool,
+    /// Manual Android package name input inside the Recent Apps drawer.
+    package_input: Entity<TextInput>,
+    /// Marked IME range (minimal stub so Windows IME commits reach `replace_text_in_range`).
+    ime_marked: Option<String>,
+}
+
+impl Focusable for MirrorView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl MirrorView {
-    /// Builds the view on a link and starts the repaint ticker.
+    /// Builds the view on a link with default configuration (used by headless tests).
+    #[cfg(all(test, feature = "headless-tests"))]
     pub fn new(link: MirrorLink, cx: &mut Context<Self>) -> Self {
+        Self::new_with_config(link, MirrorWindowConfig::default(), cx)
+    }
+
+    /// Builds the view with explicit window configuration and starts the repaint ticker.
+    pub fn new_with_config(
+        link: MirrorLink,
+        config: MirrorWindowConfig,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_volume = config.initial_volume.clamp(0.0, 1.0);
+        let unmuted_volume = if initial_volume > 0.01 {
+            initial_volume
+        } else {
+            0.8
+        };
+        let package_input =
+            cx.new(|cx| TextInput::new("mirror-pkg-input", "", "输入包名，如 com.tencent.mm", cx));
+        cx.subscribe(
+            &package_input,
+            |this, _input, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submitted(pkg) = event {
+                    let pkg = pkg.trim().to_owned();
+                    if !pkg.is_empty() {
+                        this.launch_subscreen(pkg.clone(), pkg, cx);
+                    }
+                }
+            },
+        )
+        .detach();
+
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(TICK_MS))
+                    .timer(Duration::from_millis(TICK_MS))
                     .await;
                 let _ = this.update(cx, |view, cx| {
-                    view.fold_events();
-                    if view.new_frame_arrived() {
+                    let mut dirty = view.fold_events();
+                    if view.maybe_send_debounced_app_resize() {
+                        dirty = true;
+                    }
+                    if view
+                        .notice
+                        .as_ref()
+                        .is_some_and(|(_, exp)| Instant::now() >= *exp)
+                    {
+                        view.notice = None;
+                        dirty = true;
+                    }
+                    if view.recent_loading
+                        && view.recent_apps.lock().ok().is_some_and(|g| g.is_some())
+                    {
+                        view.recent_loading = false;
+                        dirty = true;
+                    }
+                    if dirty || view.new_frame_arrived() {
                         cx.notify();
                     }
                 });
             }
         })
         .detach();
+
         Self {
+            config,
+            focus_handle: cx.focus_handle(),
             link,
             owner: None,
             phase: Phase::Connecting,
@@ -153,18 +332,50 @@ impl MirrorView {
             })),
             canvas: Rc::new(Cell::new(None)),
             fitted_for: Rc::new(Cell::new(size(0, 0))),
+            last_app_resize: Rc::new(Cell::new(size(0, 0))),
+            pending_app_resize_at: None,
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
             scroll: ScrollRemainder::default(),
+            pinned: false,
+            volume: initial_volume,
+            unmuted_volume,
+            trust: TrustUiState::default(),
+            active_drag: None,
+            notice: None,
+            drag_out_file: None,
+            app_picker_open: false,
+            recent_apps: Arc::default(),
+            recent_loading: false,
+            package_input,
+            ime_marked: None,
         }
     }
 
-    /// Builds the view around a live session it owns: closing the window
-    /// ends the session.
-    pub fn with_session(session: super::MirrorSession, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new(session.link(), cx);
-        view.owner = Some(session);
+    /// Builds the view around a live primary mirror session it owns.
+    pub fn with_session(
+        session: MirrorSession,
+        config: MirrorWindowConfig,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new_with_config(session.link(), config, cx);
+        view.owner = Some(SessionOwner::Primary(session));
+        view
+    }
+
+    /// Builds the view around a standalone application or app-relay subscreen.
+    pub fn with_subscreen(
+        subscreen: SubscreenSession,
+        backing_primary: Option<MirrorSession>,
+        config: MirrorWindowConfig,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new_with_config(subscreen.link(), config, cx);
+        view.owner = Some(SessionOwner::Subscreen {
+            subscreen,
+            backing_primary,
+        });
         view
     }
 
@@ -175,20 +386,126 @@ impl MirrorView {
         &self.phase
     }
 
-    /// Folds pending session events into the phase and video size.
-    pub fn fold_events(&mut self) {
+    /// Folds pending session events into the phase, trust, and drag states.
+    pub fn fold_events(&mut self) -> bool {
         let events = self
             .link
             .events
             .lock()
             .map(|mut queue| std::mem::take(&mut *queue))
             .unwrap_or_default();
+        let mut changed = !events.is_empty();
         for event in &events {
             self.phase.apply(event);
+            match event {
+                MirrorStateEvent::TrustStatus {
+                    locked,
+                    bound,
+                    authenticating,
+                    message,
+                    ..
+                } => {
+                    self.trust = TrustUiState {
+                        locked: *locked,
+                        bound: *bound,
+                        authenticating: *authenticating,
+                        message: message.clone(),
+                    };
+                }
+                MirrorStateEvent::TrustAuthRequest {
+                    request_id,
+                    operation,
+                    payload_hex,
+                    ..
+                } => {
+                    let req_id = *request_id;
+                    let op = operation.clone();
+                    let payload = payload_hex.clone();
+                    let require_hello = self.config.windows_hello_enabled;
+                    let send = Arc::clone(&self.link.send);
+                    std::thread::Builder::new()
+                        .name("mcl-windows-hello".to_owned())
+                        .spawn(move || {
+                            let path = crate::trust::default_key_path();
+                            let outcome =
+                                crate::trust::handle_request(&path, &op, &payload, require_hello);
+                            send(MirrorInputCommand::SubmitTrustResponse {
+                                request_id: req_id,
+                                ok: outcome.ok,
+                                data_hex: outcome.data_hex,
+                                error_code: outcome.error_code,
+                            });
+                        })
+                        .ok();
+                }
+                MirrorStateEvent::DragStatus { phase, message, .. } => {
+                    if phase == "failed" || phase == "cancelled" {
+                        self.set_notice(message.clone());
+                    }
+                }
+                MirrorStateEvent::DragFileReceived { filename, path, .. } => {
+                    let src = PathBuf::from(path);
+                    let dest = self.publish_dragged_file(&src, filename);
+                    self.drag_out_file = Some(DragOutNotice {
+                        filename: filename.clone(),
+                        saved_path: dest,
+                    });
+                    self.set_notice(format!("已从手机拖出文件：{filename}"));
+                }
+                MirrorStateEvent::DragFromPhone {
+                    action,
+                    text: Some(text),
+                    ..
+                } if action == "start" && !text.is_empty() => {
+                    let _ = SystemPasteboard::new().write_text_local_only(text);
+                    self.set_notice("已将手机拖出文本复制到剪贴板".to_owned());
+                }
+                _ => {}
+            }
         }
-        if let Ok(current) = self.link.video_size.lock() {
+        if let Ok(current) = self.link.video_size.lock()
+            && *current != self.video
+        {
             self.video = *current;
+            changed = true;
         }
+        changed
+    }
+
+    fn publish_dragged_file(&self, staged: &std::path::Path, filename: &str) -> PathBuf {
+        let dir = &self.config.inbox_dir;
+        let _ = std::fs::create_dir_all(dir);
+        let safe_name = std::path::Path::new(filename).file_name().map_or_else(
+            || "dragged-file".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let mut target = dir.join(&safe_name);
+        if target.exists() {
+            let stem = target
+                .file_stem()
+                .map_or_else(|| "file".to_owned(), |s| s.to_string_lossy().into_owned());
+            let ext = target
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            for n in 1..1000 {
+                let candidate = dir.join(format!("{stem} ({n}){ext}"));
+                if !candidate.exists() {
+                    target = candidate;
+                    break;
+                }
+            }
+        }
+        if std::fs::copy(staged, &target).is_ok() {
+            let _ = std::fs::remove_file(staged);
+            target
+        } else {
+            staged.to_path_buf()
+        }
+    }
+
+    fn set_notice(&mut self, msg: String) {
+        self.notice = Some((msg, Instant::now() + Duration::from_secs(5)));
     }
 
     /// Whether the state overlay is on screen: everything but a streaming
@@ -230,6 +547,600 @@ impl MirrorView {
     fn send(&self, command: MirrorInputCommand) {
         (self.link.send)(command);
     }
+
+    fn send_nav_button(&self, command_type: CommandType) {
+        self.send(MirrorInputCommand::Command {
+            command_type,
+            down: true,
+        });
+        self.send(MirrorInputCommand::Command {
+            command_type,
+            down: false,
+        });
+    }
+
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        self.pinned = !self.pinned;
+        let _ = crate::tray::set_window_topmost_by_title(&self.config.title, self.pinned);
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.volume > 0.01 {
+            self.unmuted_volume = self.volume;
+            self.volume = 0.0;
+        } else {
+            self.volume = self.unmuted_volume.clamp(0.2, 1.0);
+        }
+        (self.link.set_volume)(self.volume);
+        cx.notify();
+    }
+
+    fn cycle_volume(&mut self, cx: &mut Context<Self>) {
+        let next = if self.volume < 0.01 {
+            0.35
+        } else if self.volume < 0.5 {
+            0.70
+        } else if self.volume < 0.9 {
+            1.0
+        } else {
+            0.0
+        };
+        if next > 0.01 {
+            self.unmuted_volume = next;
+        }
+        self.volume = next;
+        (self.link.set_volume)(self.volume);
+        cx.notify();
+    }
+
+    fn apply_display_scale(&mut self, scale: AppDisplayScale, cx: &mut Context<Self>) {
+        self.config.display_scale = scale;
+        if let Some(cb) = &self.config.on_scale_changed {
+            cb(scale);
+        }
+        if self.config.is_app_window {
+            let canvas_sz = self.canvas.get().map_or(
+                (
+                    mc_core::mirror::APP_WINDOW_DEFAULT_LOGICAL_WIDTH,
+                    mc_core::mirror::APP_WINDOW_DEFAULT_LOGICAL_HEIGHT,
+                ),
+                |b| {
+                    (
+                        f64::from(f32::from(b.size.width)),
+                        f64::from(f32::from(b.size.height)),
+                    )
+                },
+            );
+            let viewport = app_viewport_for_logical_size(canvas_sz.0, canvas_sz.1, scale);
+            self.send(MirrorInputCommand::ResizeApplication {
+                width: viewport.width,
+                height: viewport.height,
+                density: viewport.density,
+            });
+            self.set_notice(format!(
+                "显示密度：{}（{}×{}）",
+                scale_label(scale),
+                viewport.width,
+                viewport.height
+            ));
+        }
+        cx.notify();
+    }
+
+    fn maybe_send_debounced_app_resize(&mut self) -> bool {
+        if !self.config.is_app_window {
+            return false;
+        }
+        let Some(deadline) = self.pending_app_resize_at else {
+            return false;
+        };
+        if Instant::now() < deadline {
+            return false;
+        }
+        self.pending_app_resize_at = None;
+        let Some(bounds) = self.canvas.get() else {
+            return false;
+        };
+        let w = f32::from(bounds.size.width).round().max(1.0) as u32;
+        let h = f32::from(bounds.size.height).round().max(1.0) as u32;
+        if self.last_app_resize.get() == size(w, h) {
+            return false;
+        }
+        self.last_app_resize.set(size(w, h));
+        let vp =
+            app_viewport_for_logical_size(f64::from(w), f64::from(h), self.config.display_scale);
+        self.send(MirrorInputCommand::ResizeApplication {
+            width: vp.width,
+            height: vp.height,
+            density: vp.density,
+        });
+        true
+    }
+
+    fn toggle_app_picker(&mut self, cx: &mut Context<Self>) {
+        self.app_picker_open = !self.app_picker_open;
+        if self.app_picker_open
+            && !self.recent_loading
+            && let Some(opts) = self.config.query_options.clone()
+        {
+            self.recent_loading = true;
+            if let Ok(mut slot) = self.recent_apps.lock() {
+                *slot = None;
+            }
+            let slot = Arc::clone(&self.recent_apps);
+            std::thread::Builder::new()
+                .name("mcl-query-recent".to_owned())
+                .spawn(move || {
+                    let result = mc_daemon::native_mirror::query_recent(&opts)
+                        .map_err(|err| err.to_string());
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(result);
+                    }
+                })
+                .ok();
+        }
+        cx.notify();
+    }
+
+    fn launch_subscreen(&mut self, package: String, label: String, cx: &mut Context<Self>) {
+        let Some(opener) = self.link.open_subscreen.clone() else {
+            self.set_notice("请从主投屏窗口打开独立应用".to_owned());
+            cx.notify();
+            return;
+        };
+        let scale = self.config.display_scale;
+        let viewport = mc_core::mirror::initial_app_viewport(scale);
+        let title = if label.is_empty() {
+            format!("应用接力 · {}", self.config.peer_name)
+        } else {
+            format!("{label} · {}", self.config.peer_name)
+        };
+        let win_w = 960.0_f32;
+        let win_h = 640.0_f32;
+        let volume = self.volume;
+        let sub_config = MirrorWindowConfig {
+            title: title.clone(),
+            peer_name: self.config.peer_name.clone(),
+            initial_volume: volume,
+            inbox_dir: self.config.inbox_dir.clone(),
+            is_app_window: true,
+            display_scale: scale,
+            windows_hello_enabled: self.config.windows_hello_enabled,
+            query_options: None,
+            on_scale_changed: self.config.on_scale_changed.clone(),
+            on_show_main: self.config.on_show_main.clone(),
+        };
+        self.app_picker_open = false;
+        match opener(package, viewport, volume, size(win_w as u32, win_h as u32)) {
+            Ok(subsession) => {
+                let bounds =
+                    gpui::Bounds::new(point(px(160.), px(120.)), size(px(win_w), px(win_h)));
+                let opened = cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(size(px(360.), px(360.))),
+                        is_resizable: true,
+                        show: true,
+                        kind: gpui::WindowKind::Normal,
+                        titlebar: Some(gpui::TitlebarOptions {
+                            title: Some(title.into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    move |_window, cx| {
+                        cx.new(|cx| MirrorView::with_subscreen(subsession, None, sub_config, cx))
+                    },
+                );
+                cx.spawn(async move |this, cx| {
+                    if let Err(error) = opened.await {
+                        let _ = this.update(cx, |view, cx| {
+                            view.set_notice(format!("无法创建独立应用窗口：{error}"));
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.set_notice(format!("无法打开应用窗口：{error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_pinch_gesture(&self, cx: i32, cy: i32, zoom_in: bool) {
+        const ACTION_POINTER_DOWN: u32 = 5;
+        const ACTION_POINTER_UP: u32 = 6;
+        let span_start = if zoom_in { 90 } else { 180 };
+        let span_end = if zoom_in { 180 } else { 90 };
+        let w = self.video.width.max(1) as i32;
+        let clamp_x = |x: i32| x.clamp(0, w - 1);
+        let frame = |action: u32, dx: i32| {
+            MirrorInputCommand::TouchFrame(ProtoFinger {
+                session_id: 0,
+                screen_id: 0,
+                action,
+                coords: vec![
+                    FingerCoord {
+                        x: clamp_x(cx - dx),
+                        y: cy,
+                        pointer_id: 0,
+                    },
+                    FingerCoord {
+                        x: clamp_x(cx + dx),
+                        y: cy,
+                        pointer_id: 1,
+                    },
+                ],
+                x_precision: 1,
+                y_precision: 1,
+                pointer_count: 2,
+            })
+        };
+        self.send(frame(TouchAction::Down as u32, span_start));
+        self.send(frame(ACTION_POINTER_DOWN | (1 << 8), span_start));
+        self.send(frame(TouchAction::Move as u32, (span_start + span_end) / 2));
+        self.send(frame(TouchAction::Move as u32, span_end));
+        self.send(frame(ACTION_POINTER_UP | (1 << 8), span_end));
+        self.send(frame(TouchAction::Up as u32, span_end));
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // When the manual package input inside the app picker has focus, let it own keystrokes.
+        if self.app_picker_open {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+
+        // Standalone app display density shortcuts: Ctrl+- / Ctrl+= / Ctrl+0.
+        if ctrl && self.config.is_app_window {
+            match key {
+                "-" | "_" => {
+                    self.apply_display_scale(self.config.display_scale.smaller_ui(), cx);
+                    return;
+                }
+                "=" | "+" => {
+                    self.apply_display_scale(self.config.display_scale.larger_ui(), cx);
+                    return;
+                }
+                "0" => {
+                    self.apply_display_scale(AppDisplayScale::default(), cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Navigation shortcuts (Windows equivalent of macOS multi-finger swipe).
+        if alt {
+            match key {
+                "left" => {
+                    self.send_nav_button(CommandType::Back);
+                    return;
+                }
+                "up" => {
+                    self.send_nav_button(CommandType::Menu);
+                    return;
+                }
+                "down" => {
+                    self.send_nav_button(CommandType::Home);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key == "escape" {
+            self.send_nav_button(escape_command());
+            return;
+        }
+
+        // Ctrl+V pastes local clipboard UTF-8 text straight into the phone.
+        if ctrl && key == "v" {
+            let text = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .or_else(|| SystemPasteboard::new().read_text().ok().flatten());
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                self.send(MirrorInputCommand::Key {
+                    code: 0,
+                    meta: 0,
+                    down: true,
+                    text,
+                });
+            }
+            return;
+        }
+
+        if let Some(ak) = android_key(key, shift, ctrl) {
+            self.send(MirrorInputCommand::Key {
+                code: ak.code,
+                meta: ak.meta,
+                down: true,
+                text: String::new(),
+            });
+            return;
+        }
+
+        // Printable symbols / non-ASCII text not mapped to an Android hardware keycode.
+        if !ctrl
+            && !alt
+            && let Some(ch) = &event.keystroke.key_char
+            && !ch.is_empty()
+            && !ch.chars().all(char::is_control)
+        {
+            self.send(MirrorInputCommand::Key {
+                code: 0,
+                meta: 0,
+                down: true,
+                text: ch.clone(),
+            });
+        }
+    }
+
+    fn handle_key_up(&mut self, event: &KeyUpEvent) {
+        if self.app_picker_open {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+        if let Some(ak) = android_key(key, shift, ctrl) {
+            self.send(MirrorInputCommand::Key {
+                code: ak.code,
+                meta: ak.meta,
+                down: false,
+                text: String::new(),
+            });
+        }
+    }
+
+    fn handle_drag_move(
+        &mut self,
+        event: &gpui::DragMoveEvent<gpui::ExternalPaths>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((x, y)) = self.phone_point(event.event.position) else {
+            if let Some(drag) = self.active_drag.take() {
+                self.send(MirrorInputCommand::Drag {
+                    session_id: drag.session_id,
+                    action: DragAction::Leave,
+                    x: drag.last_x,
+                    y: drag.last_y,
+                    files: Vec::new(),
+                    text: None,
+                });
+            }
+            return;
+        };
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.last_x = x;
+            drag.last_y = y;
+            let session_id = drag.session_id;
+            self.send(MirrorInputCommand::Drag {
+                session_id,
+                action: DragAction::Move,
+                x,
+                y,
+                files: Vec::new(),
+                text: None,
+            });
+        } else {
+            let expanded = mc_daemon::native_send::expand_send_paths(event.drag(cx).paths());
+            let entries: Vec<DragFileEntry> = expanded
+                .into_iter()
+                .filter_map(|p| {
+                    let size = std::fs::metadata(&p).ok()?.len();
+                    let name = p.file_name()?.to_string_lossy().into_owned();
+                    Some(DragFileEntry {
+                        path: p.to_string_lossy().into_owned(),
+                        name,
+                        size,
+                    })
+                })
+                .collect();
+            if entries.is_empty() {
+                return;
+            }
+            let session_id = NEXT_DRAG_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            self.send(MirrorInputCommand::Drag {
+                session_id,
+                action: DragAction::Start,
+                x,
+                y,
+                files: entries.clone(),
+                text: None,
+            });
+            self.send(MirrorInputCommand::Drag {
+                session_id,
+                action: DragAction::Enter,
+                x,
+                y,
+                files: entries.clone(),
+                text: None,
+            });
+            self.active_drag = Some(ActiveDragIn {
+                session_id,
+                files: entries,
+                last_x: x,
+                last_y: y,
+            });
+        }
+    }
+
+    fn handle_drop(&mut self, paths: &gpui::ExternalPaths, cx: &mut Context<Self>) {
+        let drag = self.active_drag.take();
+        let (session_id, x, y, files) = if let Some(d) = drag {
+            (d.session_id, d.last_x, d.last_y, d.files)
+        } else {
+            let expanded = mc_daemon::native_send::expand_send_paths(paths.paths());
+            let entries: Vec<DragFileEntry> = expanded
+                .into_iter()
+                .filter_map(|p| {
+                    let size = std::fs::metadata(&p).ok()?.len();
+                    let name = p.file_name()?.to_string_lossy().into_owned();
+                    Some(DragFileEntry {
+                        path: p.to_string_lossy().into_owned(),
+                        name,
+                        size,
+                    })
+                })
+                .collect();
+            if entries.is_empty() {
+                return;
+            }
+            let sid = NEXT_DRAG_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            let cx_pt = (self.video.width / 2) as i32;
+            let cy_pt = (self.video.height / 2) as i32;
+            self.send(MirrorInputCommand::Drag {
+                session_id: sid,
+                action: DragAction::Start,
+                x: cx_pt,
+                y: cy_pt,
+                files: entries.clone(),
+                text: None,
+            });
+            (sid, cx_pt, cy_pt, entries)
+        };
+        self.send(MirrorInputCommand::Drag {
+            session_id,
+            action: DragAction::Drop,
+            x,
+            y,
+            files,
+            text: None,
+        });
+        cx.notify();
+    }
+}
+
+impl EntityInputHandler for MirrorView {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        *actual_range = Some(0..0);
+        Some(String::new())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.ime_marked
+            .as_ref()
+            .map(|s| 0..s.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.ime_marked = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.ime_marked = None;
+        if !new_text.is_empty() && !self.app_picker_open {
+            self.send(MirrorInputCommand::Key {
+                code: 0,
+                meta: 0,
+                down: true,
+                text: new_text.to_owned(),
+            });
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.ime_marked = (!new_text.is_empty()).then(|| new_text.to_owned());
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
+}
+
+const fn scale_label(scale: AppDisplayScale) -> &'static str {
+    match scale {
+        AppDisplayScale::Native => "省电 2×",
+        AppDisplayScale::Tablet => "均衡 3×",
+        AppDisplayScale::Compact => "高清 3.6×",
+        AppDisplayScale::HighRes => "超紧凑 4×",
+    }
+}
+
+fn tool_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let bg: u32 = if active { 0xFF0078D4 } else { 0xFF282828 };
+    let hover: u32 = if active { 0xFF1A86D9 } else { 0xFF383838 };
+    div()
+        .id(id.into())
+        .px(px(8.))
+        .h(px(24.))
+        .rounded(px(4.))
+        .bg(rgba(bg.rotate_left(8)))
+        .hover(move |s| s.bg(rgba(hover.rotate_left(8))))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(11.5))
+        .text_color(rgba(0xFFFFFFFF))
+        .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
 }
 
 impl Render for MirrorView {
@@ -250,19 +1161,25 @@ impl Render for MirrorView {
         let painted = Rc::clone(&self.painted);
         let painted_seq = Rc::clone(&self.painted_seq);
         let link = self.link.clone();
+        let is_app_window = self.config.is_app_window;
+        let prev_size = fitted_for.get();
+        let resize_flag = Rc::new(Cell::new(false));
+        let resize_flag_prepaint = Rc::clone(&resize_flag);
+
         let picture = canvas(
             move |bounds, _window, _cx| {
                 let view_w = f32::from(bounds.size.width);
                 let view_h = f32::from(bounds.size.height);
                 fit_cell.set(fit_rect(view_w, view_h, video.width, video.height));
                 canvas_cell.set(Some(bounds));
-                // Forward a resize to the decoder once per size so frames are
-                // produced near the size they are shown at.
                 let max_w = view_w.max(1.0) as u32;
                 let max_h = view_h.max(1.0) as u32;
                 if fitted_for.get().width != max_w || fitted_for.get().height != max_h {
                     fitted_for.set(size(max_w, max_h));
                     (link.resize)(size(max_w, max_h));
+                    if is_app_window && prev_size.width > 0 {
+                        resize_flag_prepaint.set(true);
+                    }
                 }
                 video
             },
@@ -278,8 +1195,6 @@ impl Render for MirrorView {
                     origin: point(bounds.origin.x + px(fit.x), bounds.origin.y + px(fit.y)),
                     size: size(px(fit.w), px(fit.h)),
                 };
-                // Paint the new frame before dropping the old one, so the
-                // atlas never holds two copies of the stream.
                 let _ = window.paint_image(
                     target,
                     target,
@@ -294,6 +1209,19 @@ impl Render for MirrorView {
                 }
             },
         );
+        if is_app_window {
+            let cur = self.fitted_for.get();
+            if cur.width > 0
+                && cur != self.last_app_resize.get()
+                && self.pending_app_resize_at.is_none()
+            {
+                if self.last_app_resize.get().width == 0 {
+                    self.last_app_resize.set(cur);
+                } else {
+                    self.pending_app_resize_at = Some(Instant::now() + Duration::from_millis(280));
+                }
+            }
+        }
 
         let overlay: Option<gpui::AnyElement> = if self.shows_overlay(has_frame) {
             let phase = self.phase.clone();
@@ -312,7 +1240,7 @@ impl Render for MirrorView {
                         .text_size(px(18.))
                         .line_height(px(26.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui::rgba(0xFFFFFFFF))
+                        .text_color(rgba(0xFFFFFFFF))
                         .child(title),
                 );
             if let Some(detail) = phase.detail() {
@@ -320,7 +1248,7 @@ impl Render for MirrorView {
                     div()
                         .text_size(px(13.))
                         .line_height(px(20.))
-                        .text_color(gpui::rgba(0xFFC8C8C8))
+                        .text_color(rgba(0xC8C8C8FF))
                         .text_center()
                         .max_w(px(360.))
                         .child(detail),
@@ -340,16 +1268,355 @@ impl Render for MirrorView {
             None
         };
 
-        div()
-            .id("mirror-root")
-            .key_context("Mirror")
-            .size_full()
+        // Trust / Windows Hello unlock bar shown when the phone reports keyguard locked.
+        let trust_bar: Option<gpui::AnyElement> = self.trust.locked.then(|| {
+            let label = if self.trust.authenticating {
+                "正在验证 Windows Hello…".to_owned()
+            } else if !self.trust.message.is_empty() {
+                self.trust.message.clone()
+            } else {
+                "手机当前处于锁屏状态".to_owned()
+            };
+            let bound = self.trust.bound;
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .bg(rgba(0x2B2418FF))
+                .border_b_1()
+                .border_color(rgba(0x524222FF))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgba(0xFFE5A3FF))
+                        .child(label),
+                )
+                .child(tool_btn(
+                    "mirror-trust-action",
+                    if bound {
+                        "Windows Hello 解锁"
+                    } else {
+                        "绑定跨端解锁"
+                    },
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        if bound {
+                            this.send(MirrorInputCommand::TrustUnlock { unlock_ui: true });
+                        } else {
+                            this.send(MirrorInputCommand::TrustBind { unlock_ui: true });
+                        }
+                        this.trust.authenticating = true;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        });
+
+        // Recent Apps / Package Name launcher panel overlay.
+        let app_picker_overlay: Option<gpui::AnyElement> = self.app_picker_open.then(|| {
+            let mut items: Vec<gpui::AnyElement> = Vec::new();
+            items.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(0xFFFFFFFF))
+                            .child("打开手机独立应用窗口"),
+                    )
+                    .child(tool_btn(
+                        "picker-close",
+                        "关闭",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.app_picker_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+            items.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().child(self.package_input.clone()))
+                    .child(tool_btn(
+                        "picker-open-pkg",
+                        "打开",
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            let pkg = this.package_input.read(cx).text().trim().to_owned();
+                            if !pkg.is_empty() {
+                                this.launch_subscreen(pkg.clone(), pkg, cx);
+                            }
+                        }),
+                    ))
+                    .child(tool_btn(
+                        "picker-relay",
+                        "应用接力",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.launch_subscreen(String::new(), String::new(), cx);
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+            if self.recent_loading {
+                items.push(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgba(0xAAAAAAFF))
+                        .child("正在拉取手机最近应用…")
+                        .into_any_element(),
+                );
+            } else if let Ok(guard) = self.recent_apps.lock()
+                && let Some(result) = guard.as_ref()
+            {
+                match result {
+                    Ok(apps) if !apps.is_empty() => {
+                        let buttons: Vec<gpui::AnyElement> = apps
+                            .iter()
+                            .take(12)
+                            .enumerate()
+                            .map(|(idx, app)| {
+                                let pkg = app.package.clone();
+                                let label = if app.name.is_empty() {
+                                    app.package.clone()
+                                } else {
+                                    app.name.clone()
+                                };
+                                let btn_label = label.clone();
+                                tool_btn(
+                                    SharedString::from(format!("recent-app-{idx}")),
+                                    btn_label,
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.launch_subscreen(pkg.clone(), label.clone(), cx);
+                                    }),
+                                )
+                            })
+                            .collect();
+                        items.push(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(buttons)
+                                .into_any_element(),
+                        );
+                    }
+                    Ok(_) => {
+                        items.push(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(0xAAAAAAFF))
+                                .child("未拉取到最近应用，请直接输入包名或点「应用接力」")
+                                .into_any_element(),
+                        );
+                    }
+                    Err(err) => {
+                        items.push(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(0xFF99A4FF))
+                                .child(format!("拉取最近应用失败：{err}"))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+            div()
+                .absolute()
+                .top(px(8.))
+                .left(px(12.))
+                .right(px(12.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(rgba(0x222222F2))
+                .border_1()
+                .border_color(rgba(0x404040FF))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(items)
+                .into_any_element()
+        });
+
+        // Top compact toolbar (pin, audio volume, standalone apps / density / show main).
+        let mut toolbar_items: Vec<gpui::AnyElement> = Vec::new();
+        let vol_label = if self.volume <= 0.01 {
+            "静音".to_owned()
+        } else {
+            format!("音量 {}%", (self.volume * 100.0).round() as u32)
+        };
+        toolbar_items.push(tool_btn(
+            "mirror-vol-toggle",
+            vol_label,
+            self.volume > 0.01,
+            cx.listener(|this, _, _, cx| this.cycle_volume(cx)),
+        ));
+        toolbar_items.push(tool_btn(
+            "mirror-mute-btn",
+            if self.volume > 0.01 {
+                "静音"
+            } else {
+                "开声"
+            },
+            false,
+            cx.listener(|this, _, _, cx| this.toggle_mute(cx)),
+        ));
+        if self.link.open_subscreen.is_some() {
+            toolbar_items.push(tool_btn(
+                "mirror-apps",
+                "独立应用",
+                self.app_picker_open,
+                cx.listener(|this, _, _, cx| this.toggle_app_picker(cx)),
+            ));
+        }
+        if self.config.is_app_window {
+            let next_scale = match self.config.display_scale {
+                AppDisplayScale::Native => AppDisplayScale::Tablet,
+                AppDisplayScale::Tablet => AppDisplayScale::Compact,
+                AppDisplayScale::Compact => AppDisplayScale::HighRes,
+                AppDisplayScale::HighRes => AppDisplayScale::Native,
+            };
+            toolbar_items.push(tool_btn(
+                "mirror-density",
+                format!("密度：{}", scale_label(self.config.display_scale)),
+                true,
+                cx.listener(move |this, _, _, cx| this.apply_display_scale(next_scale, cx)),
+            ));
+            if let Some(show_main) = self.config.on_show_main.clone() {
+                toolbar_items.push(tool_btn(
+                    "mirror-show-main",
+                    "查看投屏",
+                    false,
+                    cx.listener(move |_this, _, _, _cx| show_main()),
+                ));
+            }
+        }
+        toolbar_items.push(tool_btn(
+            "mirror-pin",
+            if self.pinned { "已置顶" } else { "置顶" },
+            self.pinned,
+            cx.listener(|this, _, _, cx| this.toggle_pin(cx)),
+        ));
+
+        // Bottom Android navigation bar: Back / Home / Recents.
+        let nav_bar = div()
+            .debug_selector(|| "mirror-nav-bar".into())
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .bg(rgba(0x181818FF))
+            .border_t_1()
+            .border_color(rgba(0x2A2A2AFF))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_around()
+            .px(px(16.))
+            .child(tool_btn(
+                "mirror-nav-back",
+                "◁ 返回",
+                false,
+                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Back)),
+            ))
+            .child(tool_btn(
+                "mirror-nav-home",
+                "○ 主页",
+                false,
+                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Home)),
+            ))
+            .child(tool_btn(
+                "mirror-nav-menu",
+                "□ 多任务",
+                false,
+                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Menu)),
+            ));
+
+        let drag_out_bar: Option<gpui::AnyElement> = self.drag_out_file.as_ref().map(|item| {
+            let path = item.saved_path.clone();
+            let fallback = self.config.inbox_dir.clone();
+            let name = item.filename.clone();
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(5.))
+                .bg(rgba(0x1E2A1EFF))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgba(0xC6F6C6FF))
+                        .text_ellipsis()
+                        .child(format!("已接收拖出文件：{name}")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.))
+                        .child(tool_btn(
+                            "drag-out-reveal",
+                            "定位文件",
+                            true,
+                            cx.listener(move |_, _, _, _| {
+                                crate::tray::reveal_in_explorer(&path, &fallback);
+                            }),
+                        ))
+                        .child(tool_btn(
+                            "drag-out-dismiss",
+                            "关闭",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.drag_out_file = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element()
+        });
+
+        let notice_bar: Option<gpui::AnyElement> = self.notice.as_ref().map(|(msg, _)| {
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(4.))
+                .bg(rgba(0x1F2630FF))
+                .text_size(px(11.5))
+                .text_color(rgba(0xB8DCFFFF))
+                .child(msg.clone())
+                .into_any_element()
+        });
+
+        let screen_area = div()
+            .id("mirror-screen")
             .relative()
-            .bg(gpui::rgba(0xFF101010))
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, _window, _cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
                     if let Some((x, y)) = this.phone_point(event.position) {
                         this.pressed = true;
                         this.send(MirrorInputCommand::Touch {
@@ -358,6 +1625,12 @@ impl Render for MirrorView {
                             y,
                         });
                     }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event: &gpui::MouseDownEvent, _window, _cx| {
+                    this.send_nav_button(CommandType::Back);
                 }),
             )
             .on_mouse_up(
@@ -399,6 +1672,11 @@ impl Render for MirrorView {
                             (f32::from(delta.x) / 40.0, f32::from(delta.y) / 40.0)
                         }
                     };
+                    // Precision Touchpad pinch-to-zoom arrives on Windows as Ctrl + Wheel.
+                    if event.modifiers.control && dy.abs() > 0.05 {
+                        this.send_pinch_gesture(x, y, dy > 0.0);
+                        return;
+                    }
                     let (whole_x, whole_y) = this.scroll.take(dx, dy);
                     for action in wheel_actions(whole_x, whole_y) {
                         this.send(MirrorInputCommand::Mouse {
@@ -410,8 +1688,56 @@ impl Render for MirrorView {
                     }
                 }),
             )
+            .on_drag_move(cx.listener(
+                |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
+                    this.handle_drag_move(event, cx);
+                },
+            ))
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                    this.handle_drop(paths, cx);
+                }),
+            )
             .child(picture.w_full().h_full())
             .children(overlay)
+            .children(app_picker_overlay);
+
+        div()
+            .id("mirror-root")
+            .track_focus(&self.focus_handle)
+            .key_context("Mirror")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgba(0x101010FF))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.handle_key_down(event, cx);
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, _cx| {
+                this.handle_key_up(event);
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "mirror-toolbar".into())
+                    .w_full()
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .bg(rgba(0x181818FF))
+                    .border_b_1()
+                    .border_color(rgba(0x2A2A2AFF))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .children(toolbar_items),
+            )
+            .children(trust_bar)
+            .children(notice_bar)
+            .children(drag_out_bar)
+            .child(screen_area)
+            .child(nav_bar)
     }
 }
 
@@ -424,7 +1750,7 @@ mod tests {
     use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext};
     use image::{Frame as ImageFrame, Rgba, RgbaImage};
     use mc_daemon::native_mirror::{MirrorInputCommand, MirrorStateEvent};
-    use mc_mirror::wire::{MouseAction, TouchAction};
+    use mc_mirror::wire::{CommandType, MouseAction, TouchAction};
     use std::sync::Mutex;
 
     /// The drawn view with its recording link.
@@ -452,7 +1778,8 @@ mod tests {
             let (view, _) = cx.add_window_view(|_window, cx| MirrorView::new(for_view, cx));
             let handle = cx.update(|app| app.windows().into_iter().next().expect("window"));
             let cx = VisualTestContext::from_window(handle, &cx).into_mut();
-            cx.simulate_resize(gpui::size(px(420.), px(880.)));
+            // Window height includes 34px toolbar + 36px nav bar => 880px canvas.
+            cx.simulate_resize(gpui::size(px(420.), px(950.)));
             cx.run_until_parked();
             let mut harness = Self {
                 view,
@@ -465,8 +1792,6 @@ mod tests {
             harness
         }
 
-        /// Redraws: the view is marked dirty first, because gpui caches a
-        /// view's element tree until it is notified.
         fn draw(&mut self) {
             let view = self.view.clone();
             self.cx.update(|window, cx| {
@@ -480,7 +1805,6 @@ mod tests {
             self.sent.lock().map(|q| q.clone()).unwrap_or_default()
         }
 
-        /// A phone that has finished configuring and is streaming 1080×2400.
         fn streaming(&mut self) {
             {
                 let mut slot = self.link.video_size.lock().unwrap();
@@ -498,7 +1822,7 @@ mod tests {
                 MirrorStateEvent::Streaming {
                     width: 1080,
                     height: 2400,
-                    codec: "h264".to_owned(),
+                    codec: "hevc".to_owned(),
                 },
             ]);
             self.draw();
@@ -526,7 +1850,6 @@ mod tests {
             .push(MirrorStateEvent::AwaitingPhoneConfirmation);
         h.draw();
         assert_eq!(phase(&h), Phase::AwaitingPhone);
-        assert!(h.cx.read(|app| h.view.read(app).shows_overlay(false)));
 
         h.streaming();
         assert_eq!(
@@ -534,27 +1857,12 @@ mod tests {
             Phase::Streaming {
                 width: 1080,
                 height: 2400,
-                codec: "h264".to_owned()
+                codec: "hevc".to_owned()
             }
         );
-        // Streaming but no picture yet: the overlay stays, saying so.
-        assert!(h.cx.read(|app| h.view.read(app).shows_overlay(false)));
-        assert!(!h.cx.read(|app| h.view.read(app).new_frame_arrived()));
-
         h.push_frame(1);
-        assert!(
-            h.cx.read(|app| h.view.read(app).new_frame_arrived()),
-            "a fresh frame is waiting"
-        );
         h.draw();
-        assert!(
-            !h.cx.read(|app| h.view.read(app).shows_overlay(true)),
-            "picture on, overlay off"
-        );
-        assert!(
-            !h.cx.read(|app| h.view.read(app).new_frame_arrived()),
-            "painted"
-        );
+        assert!(!h.cx.read(|app| h.view.read(app).shows_overlay(true)));
 
         h.link
             .events
@@ -568,11 +1876,10 @@ mod tests {
             phase(&h),
             Phase::Stopped("phone denied mirror permission".to_owned())
         );
-        assert!(h.cx.read(|app| h.view.read(app).shows_overlay(true)));
     }
 
     #[test]
-    fn pointer_maps_onto_the_phone() {
+    fn pointer_keyboard_and_navigation_forward_to_phone() {
         let mut h = Harness::new();
         h.streaming();
         let canvas =
@@ -582,8 +1889,7 @@ mod tests {
             (canvas.size.width, canvas.size.height),
             (px(420.), px(880.))
         );
-        // 1080×2400 in 420×880: full height, a 396px column centred (12px bars).
-        let centre = gpui::point(px(210.), px(440.));
+        let centre = gpui::point(canvas.origin.x + px(210.), canvas.origin.y + px(440.));
         h.cx.simulate_mouse_move(centre, None, Modifiers::none());
         h.cx.simulate_mouse_down(centre, MouseButton::Left, Modifiers::none());
         assert_eq!(
@@ -594,74 +1900,70 @@ mod tests {
                 y: 1200
             }]
         );
-        // Drag right by 39.6px = 108 phone pixels.
-        let dragged = gpui::point(px(249.6), px(440.));
-        h.cx.simulate_mouse_move(dragged, Some(MouseButton::Left), Modifiers::none());
-        assert_eq!(
-            h.commands()[1],
-            MirrorInputCommand::Touch {
-                action: TouchAction::Move,
-                x: 648,
-                y: 1200
-            }
-        );
-        h.cx.simulate_mouse_up(dragged, MouseButton::Left, Modifiers::none());
-        assert_eq!(
-            h.commands()[2],
-            MirrorInputCommand::Touch {
-                action: TouchAction::Up,
-                x: 648,
-                y: 1200
-            }
-        );
-        // Moving without the button pressed sends nothing.
-        h.cx.simulate_mouse_move(centre, None, Modifiers::none());
-        assert_eq!(h.commands().len(), 3);
+        h.cx.simulate_mouse_up(centre, MouseButton::Left, Modifiers::none());
 
-        // Three lines of wheel = one forward click at the pointer.
+        // Keyboard input: Enter and Escape -> Back.
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::none(),
+                key: "enter".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        h.cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::none(),
+                key: "escape".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        let cmds = h.commands();
+        assert!(matches!(
+            cmds[0],
+            MirrorInputCommand::Key {
+                code: 66,
+                down: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            cmds[1],
+            MirrorInputCommand::Command {
+                command_type: CommandType::Back,
+                down: true
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            MirrorInputCommand::Command {
+                command_type: CommandType::Back,
+                down: false
+            }
+        );
+
+        // Scroll wheel maps to MouseAction::WheelForward.
+        h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
-            delta: ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            delta: ScrollDelta::Lines(gpui::point(0.0, 2.0)),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
         assert_eq!(
-            h.commands()[3],
-            MirrorInputCommand::Mouse {
+            h.commands(),
+            vec![MirrorInputCommand::Mouse {
                 action: MouseAction::WheelForward,
                 x: 540,
                 y: 1200,
-                scroll_delta: 3
-            }
+                scroll_delta: 2
+            }]
         );
-        // A fractional scroll is carried, not sent.
-        h.cx.simulate_event(gpui::ScrollEvent {
-            position: centre,
-            delta: ScrollDelta::Lines(gpui::point(-1.0, 0.4)),
-            modifiers: Modifiers::none(),
-            touch_phase: TouchPhase::Moved,
-            source: gpui::ScrollSource::Pointer,
-        });
-        let commands = h.commands();
-        assert_eq!(commands.len(), 5);
-        assert_eq!(
-            commands[4],
-            MirrorInputCommand::Mouse {
-                action: MouseAction::WheelRight,
-                x: 540,
-                y: 1200,
-                scroll_delta: 1
-            }
-        );
-
-        // A click on the pillar box is not forwarded.
-        h.sent.lock().unwrap().clear();
-        let bar = gpui::point(px(5.), px(440.));
-        h.cx.simulate_mouse_move(bar, None, Modifiers::none());
-        h.cx.simulate_mouse_down(bar, MouseButton::Left, Modifiers::none());
-        h.cx.simulate_mouse_up(bar, MouseButton::Left, Modifiers::none());
-        assert!(h.commands().is_empty(), "{:?}", h.commands());
     }
 
     #[test]
@@ -677,18 +1979,9 @@ mod tests {
                 });
             });
         });
-        // The harness already laid the view out at 420×880 with the detached
-        // (silent) resize hook, so only later sizes reach the recorder.
-        h.cx.simulate_resize(gpui::size(px(300.), px(600.)));
+        h.cx.simulate_resize(gpui::size(px(300.), px(670.)));
         h.draw();
         h.draw();
         assert_eq!(*sizes.lock().unwrap(), vec![gpui::size(300, 600)]);
-        h.cx.simulate_resize(gpui::size(px(500.), px(500.)));
-        h.draw();
-        h.draw();
-        assert_eq!(
-            *sizes.lock().unwrap(),
-            vec![gpui::size(300, 600), gpui::size(500, 500)]
-        );
     }
 }

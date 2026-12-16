@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use mc_core::peers::{DiscoveredPeer, PeerSnapshot, plan_probes, sort_peers};
 use mc_daemon::NativeEvent;
 use mc_daemon::native_send;
 use mc_daemon::receive_probe::{self, OfferMode, ReceiveOptions, ServiceCommand};
@@ -33,6 +35,8 @@ pub enum ServiceEvent {
     Stopped,
     /// A file was published to the inbox.
     FileReceived {
+        /// Published full file path on disk.
+        path: PathBuf,
         /// Published file name.
         name: String,
         /// Size in bytes.
@@ -50,10 +54,27 @@ pub enum ServiceEvent {
         /// Peer short device id.
         did: String,
     },
-    /// A fresh round of mDNS discovery finished.
+    /// Same-account `00150323` MessageCenter mesh synchronization completed.
+    MeshSynced {
+        /// Peer short device id.
+        did: String,
+    },
+    /// Clipboard negotiation or its service channel failed.
+    ClipboardFailed {
+        /// Human-readable error description.
+        error: String,
+    },
+    /// A fresh round of mDNS + BLE + unicast cache discovery finished.
     PeersDiscovered {
         /// Nearby devices, same-account peers first.
         peers: Vec<Discovered>,
+    },
+    /// Result of probing a user-supplied `IP:port` address directly.
+    ManualPeerProbed {
+        /// Discovered peer on success.
+        peer: Option<Discovered>,
+        /// Error message on failure.
+        error: Option<String>,
     },
     /// A send to a phone finished.
     SendFinished {
@@ -68,6 +89,12 @@ pub enum ServiceEvent {
     SendFailed(String),
     /// A synced phone forwarded a lock-screen notification (`notifi_trans`).
     PhoneNotification {
+        /// Peer short device id.
+        peer_did: String,
+        /// Phone socket address (`ip:port`) when known.
+        peer_addr: String,
+        /// Source Android package name (e.g. `com.tencent.mm`).
+        package_name: String,
         /// Human-readable app label (e.g. `微信`).
         app_name: String,
         /// Phone model name when known.
@@ -78,6 +105,17 @@ pub enum ServiceEvent {
         content: String,
         /// Verification code extracted from the text, when present.
         verify_code: Option<String>,
+    },
+    /// Remote phone requested `MiTrustService` biometric bind or unlock signing.
+    TrustAuthRequest {
+        /// Correlation ID for `ServiceCommand::SubmitTrustResponse`.
+        request_id: u64,
+        /// `"bind"` or `"auth"`.
+        operation: String,
+        /// Requesting phone short device ID.
+        peer_did: String,
+        /// Empty for `"bind"`; lowercase hex prefix to sign for `"auth"`.
+        payload_hex: String,
     },
     /// The notification subscription state changed.
     NotificationSync {
@@ -136,6 +174,12 @@ pub struct Service {
     identity: (Option<DidShort>, String),
     /// Display name to report to the phone on a send.
     name: String,
+    /// Whether Xiaomi account certificates are enabled.
+    use_account: bool,
+    /// Shared peer snapshot across discovery rounds (handles 30-min TTL & DID dedup).
+    peer_snapshot: Arc<Mutex<PeerSnapshot>>,
+    /// Monotonic epoch for `PeerSnapshot` timestamps.
+    started_at: Instant,
     /// Set while a discovery round or a send is running, so the UI can
     /// refuse to stack a second one on top.
     busy: Arc<AtomicBool>,
@@ -155,6 +199,9 @@ impl Service {
             running: false,
             identity: (None, String::new()),
             name: String::new(),
+            use_account: true,
+            peer_snapshot: Arc::new(Mutex::new(PeerSnapshot::default())),
+            started_at: Instant::now(),
             busy: Arc::new(AtomicBool::new(false)),
             commands: None,
         }
@@ -196,16 +243,22 @@ impl Service {
         clipboard: bool,
         port: u16,
         notification_sync: bool,
+        use_account: bool,
     ) -> Result<(), String> {
         if self.running {
             return Ok(());
         }
+        self.use_account = use_account;
         // Same-account advertising needs the Xiaomi-signed bundle; fall back
-        // to the fixed stranger-device id when it is absent.
-        let bundle = mc_identity::cloud_cert::IdentityCertBundle::load(
-            &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
-        )
-        .ok();
+        // to the fixed stranger-device id when it is absent or disabled.
+        let bundle = if use_account {
+            mc_identity::cloud_cert::IdentityCertBundle::load(
+                &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
+            )
+            .ok()
+        } else {
+            None
+        };
         let identity = match &bundle {
             Some(b) => DidShort::parse(&b.did_short).map_err(|error| error.to_string())?,
             None => DidShort::parse(DEVICE_ID).map_err(|error| error.to_string())?,
@@ -308,6 +361,39 @@ impl Service {
         self.send_command(ServiceCommand::ConnectMesh(peer))
     }
 
+    /// Asks the running receiver to close any proactive `00150323` mesh connection.
+    pub fn disconnect_mesh(&self) -> bool {
+        self.send_command(ServiceCommand::DisconnectMesh)
+    }
+
+    /// Updates local biometric unlock capability inside the running receiver.
+    pub fn update_trust_capability(
+        &self,
+        rsa_pub_pkcs1_hex: Option<String>,
+        available: bool,
+    ) -> bool {
+        self.send_command(ServiceCommand::UpdateTrustCapability {
+            rsa_pub_pkcs1_hex,
+            touch_id_available: available,
+        })
+    }
+
+    /// Delivers the host's response to a `TrustAuthRequest` event.
+    pub fn submit_trust_response(
+        &self,
+        request_id: u64,
+        ok: bool,
+        data_hex: String,
+        error_code: i32,
+    ) -> bool {
+        self.send_command(ServiceCommand::SubmitTrustResponse {
+            request_id,
+            ok,
+            data_hex,
+            error_code,
+        })
+    }
+
     /// Posts one command to the receiver loop.
     fn send_command(&self, command: ServiceCommand) -> bool {
         self.commands
@@ -320,6 +406,9 @@ impl Service {
     /// `receive_probe` prints it but does not surface it through events, so
     /// the shell reads it back from the bundle the same way `start` does.
     fn account_hash(&self) -> String {
+        if !self.use_account {
+            return "0000".to_owned();
+        }
         mc_identity::cloud_cert::IdentityCertBundle::load(
             &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
         )
@@ -327,8 +416,8 @@ impl Service {
         .unwrap_or_else(|_| "0000".to_owned())
     }
 
-    /// Runs one round of mDNS discovery and reports the result through the
-    /// event queue (`PeersDiscovered`).
+    /// Runs one round of mDNS + BLE passive scan + cached-peer unicast probe
+    /// and reports the merged result through the event queue (`PeersDiscovered`).
     ///
     /// Discovery needs the device id, so it is a no-op while the receiver is
     /// stopped. Refuses to start when another round is already running.
@@ -341,24 +430,62 @@ impl Service {
         }
         let events = Arc::clone(&self.events);
         let busy = Arc::clone(&self.busy);
+        let snapshot = Arc::clone(&self.peer_snapshot);
+        let started_at = self.started_at;
         let account = self.account_hash();
+        let device_name = self.name.clone();
         let spawned = thread::Builder::new()
             .name("mcl-discover".to_owned())
             .spawn(move || {
                 let non_zero =
                     (!account.is_empty() && account != "0000").then_some(account.as_str());
-                let result = native_send::discover_peers(
-                    identity,
-                    non_zero,
-                    std::time::Duration::from_secs(3),
-                );
-                let peers = result.unwrap_or_else(|error| {
-                    if let Ok(mut queue) = events.lock() {
-                        queue.push(ServiceEvent::Log(format!("发现设备失败：{error}")));
-                    }
-                    Vec::new()
-                });
-                let discovered: Vec<Discovered> = peers
+                // Run passive BLE scan in parallel with the 3-second mDNS browse.
+                let ble_handle = thread::Builder::new()
+                    .name("mcl-ble-scan".to_owned())
+                    .spawn(|| crate::ble::scan_fc66(Duration::from_millis(2500)))
+                    .ok();
+                let mdns_peers =
+                    native_send::discover_peers(identity, non_zero, Duration::from_secs(3))
+                        .unwrap_or_else(|error| {
+                            if let Ok(mut queue) = events.lock() {
+                                queue.push(ServiceEvent::Log(format!("mDNS 发现失败：{error}")));
+                            }
+                            Vec::new()
+                        });
+                let ble_hints = ble_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+
+                let cache_path = native_send::default_peer_cache_path();
+                let cached = native_send::load_cached_peers(&cache_path);
+                let local_did = identity.to_text();
+                let plan = plan_probes(&mdns_peers, ble_hints, &cached, Some(&local_did), non_zero);
+
+                let mut fresh: Vec<DiscoveredPeer> = mdns_peers;
+                if !plan.targets.is_empty() {
+                    let (probed, _failures) = native_send::probe_peers_batch(
+                        identity,
+                        &device_name,
+                        &plan.targets,
+                        non_zero,
+                        Duration::from_millis(1800),
+                    );
+                    fresh.extend(probed);
+                }
+
+                if !fresh.is_empty() {
+                    let _ = native_send::save_cached_peers(&cache_path, &fresh);
+                }
+
+                let merged = if let Ok(mut guard) = snapshot.lock() {
+                    guard.refresh(fresh, started_at.elapsed().as_secs_f64(), None);
+                    guard.peers.clone()
+                } else {
+                    sort_peers(&mut fresh);
+                    fresh
+                };
+
+                let discovered: Vec<Discovered> = merged
                     .into_iter()
                     .map(|peer| Discovered {
                         did: peer.did,
@@ -380,6 +507,79 @@ impl Service {
         true
     }
 
+    /// Probes a single manually entered `ip:port` address via Lyra Hello and
+    /// merges a responding peer into `peers.json` and the live snapshot.
+    pub fn probe_manual(&self, raw_addr: String) -> bool {
+        let Some(identity) = self.identity.0 else {
+            return false;
+        };
+        let events = Arc::clone(&self.events);
+        let snapshot = Arc::clone(&self.peer_snapshot);
+        let started_at = self.started_at;
+        let account = self.account_hash();
+        let device_name = self.name.clone();
+        thread::Builder::new()
+            .name("mcl-probe-manual".to_owned())
+            .spawn(move || {
+                let parsed = raw_addr.trim().parse::<std::net::SocketAddr>();
+                let Ok(addr) = parsed else {
+                    if let Ok(mut queue) = events.lock() {
+                        queue.push(ServiceEvent::ManualPeerProbed {
+                            peer: None,
+                            error: Some(format!(
+                                "地址格式无效（应为 IP:端口，例如 192.168.1.2:35863）：{raw_addr}"
+                            )),
+                        });
+                    }
+                    return;
+                };
+                let non_zero =
+                    (!account.is_empty() && account != "0000").then_some(account.as_str());
+                match native_send::probe_peer_hello(
+                    identity,
+                    &device_name,
+                    addr,
+                    non_zero,
+                    Duration::from_secs(3),
+                ) {
+                    Ok(peer) => {
+                        let _ = native_send::save_cached_peers(
+                            &native_send::default_peer_cache_path(),
+                            std::slice::from_ref(&peer),
+                        );
+                        if let Ok(mut guard) = snapshot.lock() {
+                            guard.refresh(
+                                vec![peer.clone()],
+                                started_at.elapsed().as_secs_f64(),
+                                None,
+                            );
+                        }
+                        if let Ok(mut queue) = events.lock() {
+                            queue.push(ServiceEvent::ManualPeerProbed {
+                                peer: Some(Discovered {
+                                    did: peer.did,
+                                    name: peer.name,
+                                    ip: peer.ip,
+                                    port: peer.port,
+                                    same_account: peer.same_account,
+                                }),
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        if let Ok(mut queue) = events.lock() {
+                            queue.push(ServiceEvent::ManualPeerProbed {
+                                peer: None,
+                                error: Some(format!("无法连接 {addr}：{error}")),
+                            });
+                        }
+                    }
+                }
+            })
+            .is_ok()
+    }
+
     /// Sends files to a discovered phone.
     ///
     /// The transfer runs on its own thread and reports `SendFinished` or
@@ -396,10 +596,14 @@ impl Service {
         }
         let events = Arc::clone(&self.events);
         let busy = Arc::clone(&self.busy);
-        let bundle = mc_identity::cloud_cert::IdentityCertBundle::load(
-            &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
-        )
-        .ok();
+        let bundle = if self.use_account {
+            mc_identity::cloud_cert::IdentityCertBundle::load(
+                &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
+            )
+            .ok()
+        } else {
+            None
+        };
         let name = self.name.clone();
         let peer_name = peer.name.clone();
         let Ok(addr) = format!("{}:{}", peer.ip, peer.port).parse() else {
@@ -493,9 +697,15 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         NativeEvent::PeerDisconnected { peer_did } => {
             ServiceEvent::PeerDisconnected { did: peer_did }
         }
+        NativeEvent::MeshSynced { peer_did } => ServiceEvent::MeshSynced { did: peer_did },
+        NativeEvent::ClipboardFailed { error } => ServiceEvent::ClipboardFailed { error },
         NativeEvent::FileReceived {
-            filename, bytes, ..
+            path,
+            filename,
+            bytes,
+            ..
         } => ServiceEvent::FileReceived {
+            path: PathBuf::from(path),
             name: filename,
             bytes,
         },
@@ -522,18 +732,35 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             preview,
         },
         NativeEvent::PhoneNotificationReceived {
+            peer_did,
+            peer_addr,
             device_name,
+            package_name,
             app_name,
             title,
             content,
             verify_code,
             ..
         } => ServiceEvent::PhoneNotification {
+            peer_did,
+            peer_addr,
+            package_name,
             app_name,
             device_name,
             title,
             content,
             verify_code,
+        },
+        NativeEvent::TrustAuthRequest {
+            request_id,
+            operation,
+            peer_did,
+            payload_hex,
+        } => ServiceEvent::TrustAuthRequest {
+            request_id,
+            operation,
+            peer_did,
+            payload_hex,
         },
         NativeEvent::NotificationSyncStateChanged {
             state,
@@ -548,7 +775,6 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         NativeEvent::EventsDropped { count } => {
             ServiceEvent::Log(format!("事件队列积压，已丢弃 {count} 条旧事件"))
         }
-        other => ServiceEvent::Log(format!("{other:?}")),
     }
 }
 

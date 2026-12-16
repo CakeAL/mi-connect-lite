@@ -8,12 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AppContext, Context, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Window, div, ease_out_quint, px,
+    Animation, AnimationExt, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, Styled, Window, div, ease_out_quint, px,
 };
 
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
+use mc_core::clipboard::{
+    AccountPrerequisites, AutoConnectConditions, ClipboardRetryEvent, ClipboardRetryState,
+    ConnectionAttempt, ConnectionDemand, ServiceLinkState, should_auto_connect,
+};
+use mc_core::mirror::AppDisplayScale;
 
+use crate::input::{TextInput, TextInputEvent};
 use crate::login::{self, LoginEvent, QrMatrix};
 use crate::service::{Service, ServiceEvent};
 use crate::settings::Settings;
@@ -97,6 +103,8 @@ struct Transfer {
     size: String,
     /// Peer the files went to, for outbound rows.
     peer: Option<String>,
+    /// Full path on disk for inbound files, used to select the exact file in Explorer.
+    path: Option<std::path::PathBuf>,
 }
 
 /// Direction of one row in the clipboard sync log.
@@ -305,11 +313,14 @@ impl LogEntry {
     }
 }
 
+/// Interval between automatic GitHub release checks (7 days, matching macOS).
+const AUTO_UPDATE_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Result of the background folder picker, consumed by the poll loop.
 static PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
 /// Whether a fresh picker result is waiting for the main loop.
 static PICK_DONE: AtomicBool = AtomicBool::new(false);
-/// Result of the background file picker (empty when cancelled).
+/// Result of the background file/folder picker (empty when cancelled).
 static FILES_RESULT: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
 /// Whether a fresh file-picker result is waiting for the main loop.
 static FILES_DONE: AtomicBool = AtomicBool::new(false);
@@ -429,6 +440,28 @@ pub struct RootView {
     demo: bool,
     /// Open mirror windows by peer DID, so a second 投屏 raises the window.
     mirror_windows: Vec<(String, gpui::WindowHandle<crate::mirror::view::MirrorView>)>,
+    /// Open phone camera windows by peer DID.
+    camera_windows: Vec<(String, gpui::WindowHandle<crate::camera::view::CameraView>)>,
+    /// Whether any mirror or camera window was open on the previous poll tick.
+    had_media_window: bool,
+    /// Shared clipboard retry / backoff state machine (`mc-core::clipboard`).
+    clipboard_retry: ClipboardRetryState,
+    /// Monotonic clock epoch used by [`clipboard_retry`].
+    clock_origin: Instant,
+    /// Whether a clipboard mesh connect attempt is currently in flight.
+    clipboard_connecting: bool,
+    /// Whether the user manually disconnected the clipboard mesh.
+    clipboard_user_disconnected: bool,
+    /// Whether the `00150323` mesh is currently synced with a same-account phone.
+    mesh_synced: bool,
+    /// Last checked Windows toast notification permission state.
+    notif_permission: crate::tray::NotificationPermission,
+    /// Editable device name input in Settings.
+    device_name_input: Entity<TextInput>,
+    /// Manual `IP:port` input shared by the Share & Clipboard pages.
+    manual_addr_input: Entity<TextInput>,
+    /// Whether a manual address probe should also connect the clipboard mesh on success.
+    manual_probe_connect_mesh: bool,
     /// An in-flight scrollbar thumb drag: which page, where the pointer went
     /// down and the offset at that moment.
     scroll_drag: Option<ScrollDrag>,
@@ -469,6 +502,22 @@ impl RootView {
         if autostart {
             view.start_service();
         }
+        crate::tray::set_drop_shelf_enabled(view.settings.drop_shelf_enabled);
+        if SERVICE_ENABLED.load(Ordering::SeqCst) {
+            view.notif_permission = crate::tray::check_notification_permission();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let due = view
+                .settings
+                .last_update_check_unix
+                .is_none_or(|last| now_secs.saturating_sub(last) >= AUTO_UPDATE_INTERVAL_SECS);
+            if due {
+                view.settings.last_update_check_unix = Some(now_secs);
+                view.settings.save();
+                view.check_for_update(cx);
+            }
+        }
         cx.observe_window_activation(window, |this, window, _cx| {
             if window.is_window_active() {
                 this.panel_was_active = true;
@@ -503,6 +552,36 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let device_name_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-device-name-input",
+                settings.device_name.clone(),
+                "输入本机广播名称",
+                cx,
+            )
+        });
+        cx.subscribe(&device_name_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(name) = event {
+                this.apply_device_name(name.clone(), cx);
+            }
+        })
+        .detach();
+        let manual_addr_input = cx.new(|cx| {
+            TextInput::new(
+                "manual-peer-addr-input",
+                "",
+                "IP:端口，例如 192.168.1.2:35863",
+                cx,
+            )
+        });
+        cx.subscribe(&manual_addr_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(addr) = event {
+                let connect_mesh = this.tab == Tab::Clipboard;
+                this.probe_manual_addr(addr.clone(), connect_mesh, cx);
+            }
+        })
+        .detach();
+
         let view = Self {
             appearance,
             close_hovered: false,
@@ -542,6 +621,17 @@ impl RootView {
             log_epoch: 0,
             demo: false,
             mirror_windows: Vec::new(),
+            camera_windows: Vec::new(),
+            had_media_window: false,
+            clipboard_retry: ClipboardRetryState::default(),
+            clock_origin: Instant::now(),
+            clipboard_connecting: false,
+            clipboard_user_disconnected: false,
+            mesh_synced: false,
+            notif_permission: crate::tray::NotificationPermission::Unknown,
+            device_name_input,
+            manual_addr_input,
+            manual_probe_connect_mesh: false,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll_drag: None,
             scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -649,7 +739,12 @@ impl RootView {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let _ = this.update(cx, |view, cx| {
                     let mut changed = view.poll();
+                    changed |= view.reconcile_media_windows(cx);
                     changed |= view.tick_scrollbars(cx);
+                    for activation in crate::tray::take_toast_activations() {
+                        view.open_app_from_notification(activation, cx);
+                        changed = true;
+                    }
                     if let Some(tab) = crate::screenshot::take_tab_request() {
                         view.stage_screenshot(tab, cx);
                         changed = true;
@@ -809,40 +904,310 @@ impl RootView {
         .detach();
     }
 
+    /// Appends a log line both to the in-memory flyout and to the rotating log file.
+    fn push_log(&mut self, entry: LogEntry) {
+        let tag = match entry.level {
+            ui::LogLevel::Info => "INFO",
+            ui::LogLevel::Success => "OK",
+            ui::LogLevel::Warn => "WARN",
+            ui::LogLevel::Error => "ERROR",
+        };
+        crate::logger::write_line(tag, &entry.message);
+        self.log.push(entry);
+    }
+
+    /// Monotonic seconds elapsed since this view was created (clock for `mc-core::clipboard`).
+    fn now_secs(&self) -> f64 {
+        self.clock_origin.elapsed().as_secs_f64()
+    }
+
+    /// Sorts `self.peers` keeping the pinned device first, then same-account peers.
+    fn sort_peers_with_pin(&mut self) {
+        let pinned = self.settings.pinned_did.as_deref();
+        self.peers.sort_by(|a, b| {
+            let a_pin = pinned.is_some_and(|p| p.eq_ignore_ascii_case(&a.did));
+            let b_pin = pinned.is_some_and(|p| p.eq_ignore_ascii_case(&b.did));
+            b_pin
+                .cmp(&a_pin)
+                .then_with(|| b.same_account.cmp(&a.same_account))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.did.cmp(&b.did))
+        });
+    }
+
+    /// Toggles the pinned preferred device and persists to `settings.json`.
+    fn toggle_pin_peer(&mut self, did: String, cx: &mut Context<Self>) {
+        if self
+            .settings
+            .pinned_did
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&did))
+        {
+            self.settings.pinned_did = None;
+            self.push_log(LogEntry::info(format!("已取消首选设备 {did}")));
+        } else {
+            self.settings.pinned_did = Some(did.clone());
+            self.push_log(LogEntry::info(format!("已固定首选设备 {did}")));
+        }
+        self.settings.save();
+        self.sort_peers_with_pin();
+        cx.notify();
+    }
+
+    /// Updates the advertised device name from the Settings input and restarts the service.
+    fn apply_device_name(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.banner = Some(Banner::error("本机广播名称不能为空"));
+            cx.notify();
+            return;
+        }
+        if trimmed == self.settings.device_name {
+            return;
+        }
+        self.settings.device_name = trimmed.to_owned();
+        self.settings.save();
+        self.push_log(LogEntry::success(format!(
+            "本机广播名称已更新为「{trimmed}」"
+        )));
+        self.banner = Some(Banner::transient(
+            "已保存名称",
+            format!("本机广播名称已改为「{trimmed}」，正在重启服务…"),
+        ));
+        self.restart_service();
+        cx.notify();
+    }
+
+    /// Probes a manually entered `IP:port` peer address and adds it to the device list.
+    fn probe_manual_addr(&mut self, raw: String, connect_mesh: bool, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.manual_probe_connect_mesh = connect_mesh;
+        if !self.service.is_running() {
+            self.banner = Some(Banner::error("请先启动接收服务后再手动连接地址"));
+            cx.notify();
+            return;
+        }
+        if self.service.probe_manual(trimmed.clone()) {
+            self.push_log(LogEntry::info(format!("正在探测地址 {trimmed}…")));
+        }
+        cx.notify();
+    }
+
+    /// Evaluates `mc_core::clipboard::should_auto_connect` and initiates mesh connection when due.
+    fn maybe_auto_connect_clipboard(&mut self) {
+        let demand = match (self.settings.clipboard, self.settings.notification_sync) {
+            (false, false) => ConnectionDemand::None,
+            (true, false) => ConnectionDemand::ClipboardOnly,
+            (false, true) => ConnectionDemand::NotificationOnly,
+            (true, true) => ConnectionDemand::Both,
+        };
+        let cert_enrolled = self.account_name.is_some()
+            && !self.account_hash.is_empty()
+            && self.account_hash != "0000";
+        let conditions = AutoConnectConditions {
+            connection_demand: demand,
+            service_running: self.service.is_running(),
+            mirror_open: !self.mirror_windows.is_empty() || !self.camera_windows.is_empty(),
+            attempt: ConnectionAttempt {
+                connecting: self.clipboard_connecting,
+                user_disconnected: self.clipboard_user_disconnected,
+            },
+            account: AccountPrerequisites {
+                use_account: self.settings.use_account,
+                cert_enrolled,
+            },
+            service_link: ServiceLinkState {
+                clipboard_active: self.mesh_synced,
+                mesh_synced: self.mesh_synced,
+            },
+        };
+        if !should_auto_connect(&self.clipboard_retry, &conditions, self.now_secs()) {
+            return;
+        }
+        let mesh_peer = self
+            .peers
+            .iter()
+            .find(|peer| peer.same_account)
+            .and_then(|peer| {
+                format!("{}:{}", peer.ip, peer.port)
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+            });
+        if let Some(addr) = mesh_peer
+            && self.service.connect_mesh(addr)
+        {
+            self.clipboard_connecting = true;
+            self.push_log(LogEntry::info(format!(
+                "正在建立同账号剪贴板连接（{addr}）…"
+            )));
+        }
+    }
+
+    /// Manually connects the `00150323` clipboard mesh to the preferred same-account peer
+    /// (or the address typed in the manual address box).
+    fn manual_connect_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.service.is_running() {
+            self.banner = Some(Banner::error("请先启动接收服务"));
+            cx.notify();
+            return;
+        }
+        self.clipboard_user_disconnected = false;
+        self.clipboard_retry
+            .apply(ClipboardRetryEvent::ManualConnect, self.now_secs());
+        let manual = self.manual_addr_input.read(cx).text().trim().to_owned();
+        if !manual.is_empty() {
+            if let Ok(addr) = manual.parse::<std::net::SocketAddr>() {
+                if self.service.connect_mesh(addr) {
+                    self.clipboard_connecting = true;
+                    self.push_log(LogEntry::info(format!("正在手动连接剪贴板 {addr}…")));
+                }
+                cx.notify();
+                return;
+            }
+            self.probe_manual_addr(manual, true, cx);
+            return;
+        }
+        let mesh_peer = self
+            .peers
+            .iter()
+            .find(|peer| peer.same_account)
+            .and_then(|peer| {
+                format!("{}:{}", peer.ip, peer.port)
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+            });
+        if let Some(addr) = mesh_peer {
+            if self.service.connect_mesh(addr) {
+                self.clipboard_connecting = true;
+                self.push_log(LogEntry::info(format!("正在连接同账号剪贴板 {addr}…")));
+            }
+        } else {
+            self.banner = Some(Banner::error(
+                "未发现同账号手机，请先刷新设备或填写手机 IP:端口",
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Manually disconnects the clipboard mesh and inhibits auto-reconnect until re-enabled.
+    fn manual_disconnect_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_user_disconnected = true;
+        self.clipboard_connecting = false;
+        self.mesh_synced = false;
+        let _ = self.service.disconnect_mesh();
+        self.push_log(LogEntry::info("已手动断开跨设备剪贴板连接"));
+        cx.notify();
+    }
+
+    /// Pauses clipboard mesh while a mirror or phone-camera session is open (macOS parity).
+    fn pause_mesh_for_media(&mut self) {
+        if self.mesh_synced || self.clipboard_connecting {
+            let _ = self.service.disconnect_mesh();
+            self.mesh_synced = false;
+            self.clipboard_connecting = false;
+            self.push_log(LogEntry::info(
+                "投屏/相机期间已暂停剪贴板共享连接，结束后自动恢复",
+            ));
+        }
+    }
+
+    /// Prunes closed mirror/camera windows and schedules clipboard resumption once all close.
+    fn reconcile_media_windows(&mut self, cx: &mut Context<Self>) -> bool {
+        self.mirror_windows
+            .retain(|(_, handle)| handle.update(cx, |_, _, _| {}).is_ok());
+        self.camera_windows
+            .retain(|(_, handle)| handle.update(cx, |_, _, _| {}).is_ok());
+        let any_open = !self.mirror_windows.is_empty() || !self.camera_windows.is_empty();
+        if self.had_media_window && !any_open {
+            self.had_media_window = false;
+            self.clipboard_retry
+                .apply(ClipboardRetryEvent::ResumeAfterMirror, self.now_secs());
+            self.push_log(LogEntry::info(
+                "投屏/相机窗口已关闭，即将恢复跨设备剪贴板连接",
+            ));
+            return true;
+        }
+        self.had_media_window = any_open;
+        if !any_open {
+            self.maybe_auto_connect_clipboard();
+        }
+        false
+    }
+
+    fn build_mirror_options(&self, peer: &Peer) -> Option<mc_daemon::native_mirror::MirrorOptions> {
+        let ip = peer.ip.parse::<std::net::IpAddr>().ok()?;
+        let (identity, identity_bundle) = self.service.mirror_identity();
+        let trust_pub = self
+            .settings
+            .windows_hello_unlock
+            .then(|| crate::trust::load_public_key_pkcs1(&crate::trust::default_key_path()))
+            .flatten();
+        let hello_avail =
+            self.settings.windows_hello_unlock && crate::trust::is_windows_hello_available();
+        Some(mc_daemon::native_mirror::MirrorOptions {
+            identity,
+            name: self.settings.device_name.clone(),
+            peer: std::net::SocketAddr::new(ip, peer.port),
+            identity_bundle,
+            width: 1080,
+            height: 2400,
+            duration: None,
+            trust_rsa_pub_pkcs1: trust_pub,
+            touch_id_available: hello_avail,
+        })
+    }
+
+    fn current_app_display_scale(&self) -> AppDisplayScale {
+        AppDisplayScale::parse(&self.settings.app_display_scale).unwrap_or_default()
+    }
+
     /// Opens the mirror window for a phone, or raises it when already open.
     ///
     /// The window owns the session: closing it tears the control channel down.
     fn start_mirror(&mut self, peer: Peer, cx: &mut Context<Self>) {
-        if let Some((_, handle)) = self.mirror_windows.iter().find(|(did, _)| *did == peer.did) {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        if let Some((_, handle)) = self.mirror_windows.iter().find(|(did, _)| *did == peer.did)
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
             return;
         }
-        let Ok(ip) = peer.ip.parse::<std::net::IpAddr>() else {
-            self.log
-                .push(LogEntry::warn(format!("无法投屏到 {}：地址无效", peer.ip)));
+        let Some(options) = self.build_mirror_options(&peer) else {
+            self.push_log(LogEntry::warn(format!("无法投屏到 {}：地址无效", peer.ip)));
             return;
         };
-        let (identity, identity_bundle) = self.service.mirror_identity();
+        self.pause_mesh_for_media();
+        let query_opts = options.clone();
         let session = crate::mirror::MirrorSession::start(
-            mc_daemon::native_mirror::MirrorOptions {
-                identity,
-                name: self.settings.device_name.clone(),
-                peer: std::net::SocketAddr::new(ip, peer.port),
-                identity_bundle,
-                width: 1080,
-                height: 2400,
-                duration: None,
-                trust_rsa_pub_pkcs1: None,
-                touch_id_available: false,
-            },
+            options,
             gpui::size(420, 880),
+            self.settings.mirror_default_volume,
         );
         let title = format!("投屏 · {}", peer.name);
+        let config = crate::mirror::view::MirrorWindowConfig {
+            title: title.clone(),
+            peer_name: peer.name.clone(),
+            initial_volume: self.settings.mirror_default_volume,
+            inbox_dir: self.settings.inbox_dir(),
+            is_app_window: false,
+            display_scale: self.current_app_display_scale(),
+            windows_hello_enabled: self.settings.windows_hello_unlock,
+            query_options: Some(query_opts),
+            on_scale_changed: Some(Arc::new(|scale: AppDisplayScale| {
+                let mut s = Settings::load();
+                s.app_display_scale = scale.as_str().to_owned();
+                s.save();
+            })),
+            on_show_main: None,
+        };
         let bounds = cx.primary_display().map_or_else(
             || {
                 gpui::Bounds::new(
                     gpui::point(px(200.), px(200.)),
-                    gpui::size(px(420.), px(880.)),
+                    gpui::size(px(420.), px(950.)),
                 )
             },
             |display| {
@@ -850,16 +1215,16 @@ impl RootView {
                 gpui::Bounds::new(
                     gpui::point(
                         display.origin.x + (display.size.width - px(420.)) / 2.,
-                        display.origin.y + (display.size.height - px(880.)) / 2.,
+                        display.origin.y + (display.size.height - px(950.)) / 2.,
                     ),
-                    gpui::size(px(420.), px(880.)),
+                    gpui::size(px(420.), px(950.)),
                 )
             },
         );
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                window_min_size: Some(gpui::size(px(280.), px(480.))),
+                window_min_size: Some(gpui::size(px(320.), px(540.))),
                 is_resizable: true,
                 show: true,
                 kind: gpui::WindowKind::Normal,
@@ -869,21 +1234,229 @@ impl RootView {
                 }),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|cx| crate::mirror::view::MirrorView::with_session(session, cx)),
+            |_window, cx| {
+                cx.new(|cx| crate::mirror::view::MirrorView::with_session(session, config, cx))
+            },
         );
         cx.spawn(async move |this, cx| match opened.await {
             Ok(handle) => {
                 let message = format!("正在连接 {} 投屏…", peer.name);
                 let _ = this.update(cx, |this, cx| {
                     this.mirror_windows.push((peer.did.clone(), handle));
-                    this.log.push(LogEntry::info(message));
+                    this.had_media_window = true;
+                    this.push_log(LogEntry::info(message));
                     cx.notify();
                 });
             }
             Err(error) => {
                 let message = format!("无法打开投屏窗口：{error}");
                 let _ = this.update(cx, |this, cx| {
-                    this.log.push(LogEntry::error(message));
+                    this.push_log(LogEntry::error(message));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Opens an app-relay (empty `package`) or standalone app window directly for `peer`.
+    fn start_app_window(
+        &mut self,
+        peer: Peer,
+        package: String,
+        app_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(options) = self.build_mirror_options(&peer) else {
+            self.push_log(LogEntry::warn(format!(
+                "无法打开应用窗口：{} 地址无效",
+                peer.ip
+            )));
+            return;
+        };
+        self.pause_mesh_for_media();
+        let scale = self.current_app_display_scale();
+        let viewport = mc_core::mirror::initial_app_viewport(scale);
+        let primary = crate::mirror::MirrorSession::start(options, gpui::size(420, 880), 0.0);
+        let opener = primary.link().open_subscreen.clone();
+        let Some(opener) = opener else {
+            return;
+        };
+        let volume = self.settings.mirror_default_volume;
+        match opener(package, viewport, volume, gpui::size(960, 640)) {
+            Ok(subscreen) => {
+                let title = if app_label.is_empty() {
+                    format!("应用接力 · {}", peer.name)
+                } else {
+                    format!("{app_label} · {}", peer.name)
+                };
+                let config = crate::mirror::view::MirrorWindowConfig {
+                    title: title.clone(),
+                    peer_name: peer.name.clone(),
+                    initial_volume: volume,
+                    inbox_dir: self.settings.inbox_dir(),
+                    is_app_window: true,
+                    display_scale: scale,
+                    windows_hello_enabled: self.settings.windows_hello_unlock,
+                    query_options: None,
+                    on_scale_changed: Some(Arc::new(|next_scale: AppDisplayScale| {
+                        let mut s = Settings::load();
+                        s.app_display_scale = next_scale.as_str().to_owned();
+                        s.save();
+                    })),
+                    on_show_main: None,
+                };
+                let bounds = gpui::Bounds::new(
+                    gpui::point(px(160.), px(120.)),
+                    gpui::size(px(960.), px(640.)),
+                );
+                let did = peer.did.clone();
+                let opened = cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(gpui::size(px(360.), px(360.))),
+                        is_resizable: true,
+                        show: true,
+                        kind: gpui::WindowKind::Normal,
+                        titlebar: Some(gpui::TitlebarOptions {
+                            title: Some(title.into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    |_window, cx| {
+                        cx.new(|cx| {
+                            crate::mirror::view::MirrorView::with_subscreen(
+                                subscreen,
+                                Some(primary),
+                                config,
+                                cx,
+                            )
+                        })
+                    },
+                );
+                cx.spawn(async move |this, cx| {
+                    if let Ok(handle) = opened.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.mirror_windows.push((format!("app:{did}"), handle));
+                            this.had_media_window = true;
+                            this.push_log(LogEntry::info(format!(
+                                "已打开独立应用窗口（{}）",
+                                peer.name
+                            )));
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.banner = Some(Banner::error(format!("无法启动独立应用窗口：{error}")));
+                self.push_log(LogEntry::error(format!("独立应用窗口失败：{error}")));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Handles clicking a synced Windows Toast phone notification by launching
+    /// the corresponding phone application in a standalone window.
+    fn open_app_from_notification(
+        &mut self,
+        activation: crate::tray::ToastActivation,
+        cx: &mut Context<Self>,
+    ) {
+        if activation.package_name.is_empty() {
+            return;
+        }
+        let target_peer = self
+            .peers
+            .iter()
+            .find(|p| {
+                !activation.peer_did.is_empty() && p.did.eq_ignore_ascii_case(&activation.peer_did)
+            })
+            .cloned()
+            .or_else(|| {
+                let addr = activation.peer_addr.parse::<std::net::SocketAddr>().ok()?;
+                Some(Peer {
+                    did: activation.peer_did.clone(),
+                    name: "小米手机".to_owned(),
+                    ip: addr.ip().to_string(),
+                    port: addr.port(),
+                    same_account: true,
+                })
+            })
+            .or_else(|| self.peers.iter().find(|p| p.same_account).cloned());
+        if let Some(peer) = target_peer {
+            self.start_app_window(peer, activation.package_name, activation.app_name, cx);
+        } else {
+            self.push_log(LogEntry::warn("点击通知打开应用失败：未找到目标同账号手机"));
+        }
+    }
+
+    /// Opens the live native phone camera preview window for a same-account peer.
+    fn start_camera(&mut self, peer: Peer, cx: &mut Context<Self>) {
+        if let Some((_, handle)) = self.camera_windows.iter().find(|(did, _)| *did == peer.did)
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let Ok(ip) = peer.ip.parse::<std::net::IpAddr>() else {
+            self.push_log(LogEntry::warn(format!(
+                "无法打开手机相机：{} 地址无效",
+                peer.ip
+            )));
+            return;
+        };
+        let (identity, Some(bundle)) = self.service.mirror_identity() else {
+            self.banner = Some(Banner::error("手机相机需要登录同一小米账号并签发设备证书"));
+            cx.notify();
+            return;
+        };
+        self.pause_mesh_for_media();
+        let title = format!("手机相机 · {}", peer.name);
+        let session = crate::camera::CameraSession::start(
+            identity,
+            self.settings.device_name.clone(),
+            std::net::SocketAddr::new(ip, peer.port),
+            bundle,
+            gpui::size(960, 540),
+        );
+        let bounds = gpui::Bounds::new(
+            gpui::point(px(180.), px(140.)),
+            gpui::size(px(960.), px(600.)),
+        );
+        let view_title = title.clone();
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(480.), px(360.))),
+                is_resizable: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_window, cx| {
+                cx.new(|cx| crate::camera::view::CameraView::with_session(view_title, session, cx))
+            },
+        );
+        cx.spawn(async move |this, cx| match opened.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.camera_windows.push((peer.did.clone(), handle));
+                    this.had_media_window = true;
+                    this.push_log(LogEntry::info(format!("正在连接 {} 手机相机…", peer.name)));
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.push_log(LogEntry::error(format!("无法打开手机相机窗口：{error}")));
                     cx.notify();
                 });
             }
@@ -894,8 +1467,7 @@ impl RootView {
     /// Starts the receiver with the current settings, logging the outcome.
     fn start_service(&mut self) {
         if !SERVICE_ENABLED.load(Ordering::SeqCst) {
-            self.log
-                .push(LogEntry::warn("接收服务已在测试中停用，未启动"));
+            self.push_log(LogEntry::warn("接收服务已在测试中停用，未启动"));
             return;
         }
         match self.service.start(
@@ -904,17 +1476,25 @@ impl RootView {
             self.settings.clipboard,
             self.settings.listen_port,
             self.settings.notification_sync,
+            self.settings.use_account,
         ) {
             Ok(()) => {
-                self.log.push(LogEntry::info("正在启动互传接收服务…"));
-                // The receiver starts in `waiting_mesh` when sync is on (its
-                // own words), but only reports on the next transition; say so
-                // now rather than showing the generic "turn on" hint.
+                self.push_log(LogEntry::info("正在启动互传接收服务…"));
+                self.clipboard_retry
+                    .apply(ClipboardRetryEvent::ServiceStarted, self.now_secs());
+                self.clipboard_connecting = false;
+                self.mesh_synced = false;
+                if self.settings.windows_hello_unlock {
+                    let pub_hex =
+                        crate::trust::load_public_key_hex(&crate::trust::default_key_path());
+                    let avail = crate::trust::is_windows_hello_available();
+                    let _ = self.service.update_trust_capability(pub_hex, avail);
+                }
                 if self.settings.notification_sync {
                     self.notification_sync.state = "waiting_mesh".to_owned();
                 }
             }
-            Err(error) => self.log.push(LogEntry::error(format!("启动失败：{error}"))),
+            Err(error) => self.push_log(LogEntry::error(format!("启动失败：{error}"))),
         }
     }
 
@@ -1003,12 +1583,14 @@ impl RootView {
                     self.peers.clear();
                     self.discovering = false;
                     self.next_mesh_discovery_at = None;
+                    self.clipboard_connecting = false;
+                    self.mesh_synced = false;
                     self.did.clear();
                     self.account_hash.clear();
                     self.notification_sync = NotificationSync::default();
-                    self.log.push(LogEntry::warn("服务已停止"));
+                    self.push_log(LogEntry::warn("服务已停止"));
                 }
-                ServiceEvent::FileReceived { name, bytes } => {
+                ServiceEvent::FileReceived { path, name, bytes } => {
                     let size = format_bytes(bytes);
                     self.transfers.insert(
                         0,
@@ -1017,11 +1599,11 @@ impl RootView {
                             name: name.clone(),
                             size: size.clone(),
                             peer: None,
+                            path: Some(path),
                         },
                     );
                     self.transfers.truncate(50);
-                    self.log
-                        .push(LogEntry::success(format!("已接收 {name}（{size}）")));
+                    self.push_log(LogEntry::success(format!("已接收 {name}（{size}）")));
                     self.banner = Some(Banner::transient(
                         "已接收文件",
                         format!("{name} · {size}，已保存到接收目录"),
@@ -1033,45 +1615,75 @@ impl RootView {
                 ServiceEvent::PeerConnected {
                     did, same_account, ..
                 } => {
-                    // Passive link events only annotate the log; the device
-                    // list itself comes from active mDNS discovery, which
-                    // knows the model name and the address to send to.
-                    self.log.push(LogEntry::info(format!(
+                    self.push_log(LogEntry::info(format!(
                         "设备已连接：{did}{}",
                         if same_account { "（同账号）" } else { "" }
                     )));
                 }
                 ServiceEvent::PeerDisconnected { did } => {
-                    self.log.push(LogEntry::info(format!("设备已断开：{did}")));
+                    self.mesh_synced = false;
+                    self.clipboard_connecting = false;
+                    self.clipboard_retry
+                        .apply(ClipboardRetryEvent::PeerDisconnected, self.now_secs());
+                    self.push_log(LogEntry::info(format!("设备已断开：{did}")));
+                }
+                ServiceEvent::MeshSynced { did } => {
+                    self.mesh_synced = true;
+                    self.clipboard_connecting = false;
+                    self.clipboard_retry
+                        .apply(ClipboardRetryEvent::ConnectSucceeded, self.now_secs());
+                    self.push_log(LogEntry::success(format!("同账号 Mesh 已同步：{did}")));
+                }
+                ServiceEvent::ClipboardFailed { error } => {
+                    self.clipboard_connecting = false;
+                    self.mesh_synced = false;
+                    self.clipboard_retry
+                        .apply(ClipboardRetryEvent::ConnectFailed, self.now_secs());
+                    self.push_log(LogEntry::warn(format!("剪贴板连接失败：{error}")));
                 }
                 ServiceEvent::PeersDiscovered { peers } => {
                     let count = peers.len();
                     self.peers = peers;
+                    self.sort_peers_with_pin();
                     self.discovering = false;
-                    self.log
-                        .push(LogEntry::info(format!("发现 {count} 台附近设备")));
-                    if self.settings.clipboard || self.settings.notification_sync {
-                        // Windows previously only answered phone-initiated
-                        // links; without opening the mesh ourselves the
-                        // clipboard bridge has no connected channel, so it never
-                        // records or sends a copy. Follow up on discovery with the
-                        // first same-account peer, like the macOS client.
-                        let mesh_peer =
-                            self.peers
-                                .iter()
-                                .find(|peer| peer.same_account)
-                                .and_then(|peer| {
-                                    format!("{}:{}", peer.ip, peer.port)
-                                        .parse::<std::net::SocketAddr>()
-                                        .ok()
-                                });
-                        if let Some(addr) = mesh_peer
-                            && self.service.connect_mesh(addr)
-                        {
-                            self.log.push(LogEntry::info("正在建立同账号剪贴板连接…"));
-                        }
-                    }
+                    self.push_log(LogEntry::info(format!("发现 {count} 台附近设备")));
+                    self.maybe_auto_connect_clipboard();
                     self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
+                }
+                ServiceEvent::ManualPeerProbed { peer, error } => {
+                    if let Some(peer) = peer {
+                        let addr = format!("{}:{}", peer.ip, peer.port);
+                        let label = peer.name.clone();
+                        if let Some(existing) = self
+                            .peers
+                            .iter_mut()
+                            .find(|p| p.did.eq_ignore_ascii_case(&peer.did))
+                        {
+                            *existing = peer.clone();
+                        } else {
+                            self.peers.push(peer.clone());
+                        }
+                        self.sort_peers_with_pin();
+                        self.banner = Some(Banner::transient(
+                            "已连接设备",
+                            format!("{label}（{addr}）"),
+                        ));
+                        self.push_log(LogEntry::success(format!(
+                            "手动探测成功：{label}（{addr}）"
+                        )));
+                        if self.manual_probe_connect_mesh
+                            && let Ok(sock) = addr.parse::<std::net::SocketAddr>()
+                        {
+                            self.clipboard_user_disconnected = false;
+                            if self.service.connect_mesh(sock) {
+                                self.clipboard_connecting = true;
+                            }
+                        }
+                    } else if let Some(err) = error {
+                        self.banner = Some(Banner::error(err.clone()));
+                        self.push_log(LogEntry::error(err));
+                    }
+                    self.manual_probe_connect_mesh = false;
                 }
                 ServiceEvent::SendFinished { files, bytes, peer } => {
                     let size = format_bytes(bytes);
@@ -1087,6 +1699,7 @@ impl RootView {
                             name: label.clone(),
                             size: size.clone(),
                             peer: Some(peer.clone()),
+                            path: None,
                         },
                     );
                     self.transfers.truncate(50);
@@ -1095,16 +1708,19 @@ impl RootView {
                         "已发送",
                         format!("{label} → {peer} · {size}"),
                     ));
-                    self.log.push(LogEntry::success(format!(
+                    self.push_log(LogEntry::success(format!(
                         "已发送 {label} 到 {peer}（{size}）"
                     )));
                 }
                 ServiceEvent::SendFailed(error) => {
                     self.pending_send_name.clear();
                     self.banner = Some(Banner::error(error.clone()));
-                    self.log.push(LogEntry::error(error));
+                    self.push_log(LogEntry::error(error));
                 }
                 ServiceEvent::PhoneNotification {
+                    peer_did,
+                    peer_addr,
+                    package_name,
                     app_name,
                     device_name,
                     title,
@@ -1117,8 +1733,6 @@ impl RootView {
                             .ok()
                             .map(|()| code)
                     });
-                    // The toast names the app first, like a phone does; the
-                    // body carries the title when there is one.
                     let toast_title = if device_name.is_empty() {
                         app_name.clone()
                     } else {
@@ -1130,9 +1744,6 @@ impl RootView {
                         format!("{title}\n{content}")
                     };
                     if let Some(code) = copied {
-                        // The verification code is copied locally only (it is
-                        // never echoed back), but it belongs in the clipboard
-                        // log the same way macOS lists it.
                         self.push_clipboard_log(
                             ClipboardDirection::Incoming,
                             "短信验证码已自动复制",
@@ -1144,8 +1755,15 @@ impl RootView {
                             format!("验证码 {code} 已复制到剪贴板"),
                         ));
                     }
-                    crate::tray::notify(&toast_title, &toast_body);
-                    self.log.push(LogEntry::info(format!(
+                    let activation =
+                        (!package_name.is_empty()).then(|| crate::tray::ToastActivation {
+                            peer_did,
+                            peer_addr,
+                            package_name,
+                            app_name: app_name.clone(),
+                        });
+                    crate::tray::notify_phone_app(&toast_title, &toast_body, activation);
+                    self.push_log(LogEntry::info(format!(
                         "手机通知：{app_name} {title}{}",
                         if copied.is_some() {
                             "（验证码已复制）"
@@ -1153,6 +1771,29 @@ impl RootView {
                             ""
                         }
                     )));
+                }
+                ServiceEvent::TrustAuthRequest {
+                    request_id,
+                    operation,
+                    peer_did,
+                    payload_hex,
+                } => {
+                    self.push_log(LogEntry::info(format!(
+                        "收到设备 {peer_did} 的跨端解锁请求（{operation}）"
+                    )));
+                    let require_hello = self.settings.windows_hello_unlock;
+                    let outcome = crate::trust::handle_request(
+                        &crate::trust::default_key_path(),
+                        &operation,
+                        &payload_hex,
+                        require_hello,
+                    );
+                    let _ = self.service.submit_trust_response(
+                        request_id,
+                        outcome.ok,
+                        outcome.data_hex,
+                        outcome.error_code,
+                    );
                 }
                 ServiceEvent::NotificationSync {
                     state,
@@ -1353,6 +1994,9 @@ impl RootView {
             "手机锁屏通知同步已{}",
             if enabled { "开启" } else { "关闭" }
         )));
+        if enabled && SERVICE_ENABLED.load(Ordering::SeqCst) {
+            self.notif_permission = crate::tray::check_notification_permission();
+        }
         if enabled && self.service.is_running() && !self.discovering && self.service.discover() {
             // Discovery may already have completed while sync was off; run
             // another round so the handler opens the same-account mesh.
@@ -1492,18 +2136,21 @@ impl RootView {
                     name: "IMG_20241215_083012.jpg".to_owned(),
                     size: "3.4 MB".to_owned(),
                     peer: None,
+                    path: None,
                 },
                 Transfer {
                     direction: Direction::Outbound,
                     name: "年度总结.pdf".to_owned(),
                     size: "1.2 MB".to_owned(),
                     peer: Some("Xiaomi 16".to_owned()),
+                    path: None,
                 },
                 Transfer {
                     direction: Direction::Inbound,
                     name: "会议纪要.docx".to_owned(),
                     size: "86 KB".to_owned(),
                     peer: None,
+                    path: None,
                 },
             ];
             self.clipboard_logs = vec![
@@ -1772,14 +2419,44 @@ impl RootView {
                     let on_mirror = cx.listener(move |this, _, _window, cx| {
                         this.start_mirror(mirror_peer.clone(), cx);
                     });
+                    let relay_peer = peer.clone();
+                    let on_app_relay = peer.same_account.then(|| {
+                        Box::new(cx.listener(move |this, _, _window, cx| {
+                            this.start_app_window(
+                                relay_peer.clone(),
+                                String::new(),
+                                String::new(),
+                                cx,
+                            );
+                        })) as ui::ClickHandler
+                    });
+                    let cam_peer = peer.clone();
+                    let on_camera = peer.same_account.then(|| {
+                        Box::new(cx.listener(move |this, _, _window, cx| {
+                            this.start_camera(cam_peer.clone(), cx);
+                        })) as ui::ClickHandler
+                    });
+                    let pin_did = peer.did.clone();
+                    let on_pin = cx.listener(move |this, _, _window, cx| {
+                        this.toggle_pin_peer(pin_did.clone(), cx);
+                    });
+                    let pinned = self
+                        .settings
+                        .pinned_did
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&peer.did));
                     ui::peer_card(
                         ui::PeerCardInfo {
                             did: &peer.did,
                             name: &peer.name,
                             addr: &format!("{}:{}", peer.ip, peer.port),
                             same_account: peer.same_account,
+                            pinned,
                             enabled: has_files && !busy,
+                            on_pin: Some(Box::new(on_pin) as ui::ClickHandler),
                             on_mirror: Some(Box::new(on_mirror) as ui::ClickHandler),
+                            on_app_relay,
+                            on_camera,
                         },
                         p,
                         (
@@ -1818,10 +2495,18 @@ impl RootView {
                         None => format!("已接收 · {}", t.size),
                     };
                     // Only a received file lives in the inbox, so only that
-                    // row gets the "show in Explorer" button.
+                    // row gets the "show in Explorer" button — selecting the
+                    // exact file when its path is known.
                     let reveal = inbound.then(|| {
-                        Box::new(cx.listener(|this, _, _window, _cx| this.open_inbox()))
-                            as ui::ClickHandler
+                        let target_path = t.path.clone();
+                        Box::new(cx.listener(move |this, _, _window, _cx| {
+                            let fallback = this.settings.inbox_dir();
+                            if let Some(path) = &target_path {
+                                crate::tray::reveal_in_explorer(path, &fallback);
+                            } else {
+                                this.open_inbox();
+                            }
+                        })) as ui::ClickHandler
                     });
                     // Keyed by position, not name: the same file can arrive twice.
                     ui::transfer_row(inbound, &t.name, &detail, &index.to_string(), reveal, p)
@@ -1846,20 +2531,51 @@ impl RootView {
             })
             .collect();
 
-        // The send box is the one place files come from (click it, or drop
-        // on it), so the header carries no 选择文件 button — that read as a
-        // duplicate of the box. Once files are staged the header offers 清除.
-        let clear_action: Option<gpui::AnyElement> = has_files.then(|| {
-            ui::hyperlink_button(
+        let pick_folders = cx.listener(|this, _, _window, _cx| {
+            this.pick_folders();
+        });
+        let probe_manual = cx.listener(|this, _, _window, cx| {
+            let addr = this.manual_addr_input.read(cx).text().to_owned();
+            this.probe_manual_addr(addr, false, cx);
+        });
+        let mut send_actions: Vec<gpui::AnyElement> = vec![ui::hyperlink_button(
+            SharedString::from("pick-folders"),
+            Some(ui::Icon::FolderOpen),
+            "选择文件夹…",
+            !busy,
+            p,
+            pick_folders,
+        )];
+        if has_files {
+            send_actions.push(ui::hyperlink_button(
                 SharedString::from("clear-picked"),
                 Some(ui::Icon::Dismiss),
                 "清除",
                 true,
                 p,
                 clear_picked,
+            ));
+        }
+
+        let manual_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(self.manual_addr_input.clone()),
             )
-        });
-        let clear_actions: Vec<gpui::AnyElement> = clear_action.into_iter().collect();
+            .child(ui::button(
+                "share-manual-probe",
+                "直连",
+                ui::ButtonVariant::Standard,
+                p,
+                probe_manual,
+            ))
+            .into_any_element();
 
         // Drag-over state for the box: gpui reports every pointer move of a
         // drag to this listener, inside the box or out, so containment is
@@ -1909,8 +2625,9 @@ impl RootView {
                     )],
                 ),
                 peer_list,
+                manual_row,
                 div().h(px(8.)).into_any_element(),
-                ui::section_header("发送文件", clear_actions),
+                ui::section_header("发送文件", send_actions),
                 ui::send_box(
                     &picked,
                     busy,
@@ -1968,6 +2685,23 @@ impl RootView {
         });
     }
 
+    /// Opens the native multi-folder picker and recursively expands chosen folders.
+    fn pick_folders(&mut self) {
+        if self.service.is_busy() || !SERVICE_ENABLED.load(Ordering::SeqCst) {
+            return;
+        }
+        NATIVE_DIALOG_ACTIVE.store(true, Ordering::SeqCst);
+        std::thread::spawn(|| {
+            let folders = crate::tray::pick_folders("选择要发送的文件夹").unwrap_or_default();
+            let expanded = mc_daemon::native_send::expand_send_paths(&folders);
+            if let Ok(mut slot) = FILES_RESULT.lock() {
+                *slot = Some(expanded);
+            }
+            NATIVE_DIALOG_ACTIVE.store(false, Ordering::SeqCst);
+            FILES_DONE.store(true, Ordering::SeqCst);
+        });
+    }
+
     /// Returns the hover flag for `key`, creating it on first use.
     ///
     /// `RefCell` so render methods, which only get `&self`, can register new
@@ -2019,18 +2753,12 @@ impl RootView {
         cx.notify();
     }
 
-    /// Files dropped on the send box: stage them, and send straight away when
-    /// exactly one device is known (the unambiguous case). With several
-    /// devices the user picks the target by clicking a card.
+    /// Files or folders dropped on the send box: recursively expand folders,
+    /// stage them, and send straight away when exactly one device is known.
     fn handle_drop(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        let files: Vec<std::path::PathBuf> = paths
-            .iter()
-            .filter(|path| path.is_file())
-            .cloned()
-            .collect();
+        let files = mc_daemon::native_send::expand_send_paths(paths);
         if files.is_empty() {
-            self.log
-                .push(LogEntry::warn("拖入的不是文件（暂不支持文件夹）"));
+            self.push_log(LogEntry::warn("拖入路径中未找到可发送的常规文件"));
             cx.notify();
             return;
         }
@@ -2040,7 +2768,7 @@ impl RootView {
             self.send_files_now(peer, files, cx);
         } else {
             self.picked = files;
-            self.log.push(LogEntry::info(format!(
+            self.push_log(LogEntry::info(format!(
                 "已拖入 {count} 个文件，点击附近设备发送"
             )));
             cx.notify();
@@ -2072,23 +2800,107 @@ impl RootView {
         cx.notify();
     }
 
-    /// Tab: 剪贴板 — the cross-device clipboard switch and the sync log.
+    /// Tab: 剪贴板 — the cross-device clipboard switch, manual connection controls, and sync log.
     fn render_clipboard(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let on_toggle = cx.listener(|this, _, _window, cx| {
             this.toggle_clipboard();
             cx.notify();
         });
+        let on_connect = cx.listener(|this, _, _window, cx| {
+            this.manual_connect_clipboard(cx);
+        });
+        let on_disconnect = cx.listener(|this, _, _window, cx| {
+            this.manual_disconnect_clipboard(cx);
+        });
+        let conn_status = if !self.mirror_windows.is_empty() || !self.camera_windows.is_empty() {
+            "投屏/相机期间已暂停，关闭窗口后自动恢复"
+        } else if self.mesh_synced {
+            "已连接同账号手机（00150323 Mesh）"
+        } else if self.clipboard_connecting {
+            "正在连接同账号手机…"
+        } else if self.clipboard_user_disconnected {
+            "已手动断开（点击「连接」恢复）"
+        } else {
+            "等待同账号手机自动连接（退避重试中）"
+        };
+        let conn_controls = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(ui::CAPTION.size))
+                            .line_height(px(ui::CAPTION.line))
+                            .text_color(argb(if self.mesh_synced {
+                                p.success
+                            } else {
+                                p.text_secondary
+                            }))
+                            .child(conn_status),
+                    )
+                    .child(if self.mesh_synced || self.clipboard_connecting {
+                        ui::button(
+                            "clip-disconnect",
+                            "断开",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            on_disconnect,
+                        )
+                    } else {
+                        ui::button(
+                            "clip-connect",
+                            "连接",
+                            ui::ButtonVariant::Accent,
+                            p,
+                            on_connect,
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.manual_addr_input.clone()),
+                    )
+                    .child(ui::button(
+                        "clip-manual-connect",
+                        "直连",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.manual_connect_clipboard(cx);
+                        }),
+                    )),
+            )
+            .into_any_element();
         let note = div()
             .text_size(px(ui::BODY.size))
             .line_height(px(ui::BODY.line))
             .text_color(argb(p.text_secondary))
             .child("密码管理器与标记为敏感的内容不会被同步；手机锁屏通知里的短信验证码只复制到本机，不会回传手机。")
             .into_any_element();
-        let divider = div()
-            .h(px(1.))
-            .w_full()
-            .bg(argb(p.divider))
-            .into_any_element();
+        let divider = || {
+            div()
+                .h(px(1.))
+                .w_full()
+                .bg(argb(p.divider))
+                .into_any_element()
+        };
         let logs: gpui::AnyElement = if self.clipboard_logs.is_empty() {
             ui::empty_state(
                 "empty-clipboard-logs",
@@ -2138,7 +2950,9 @@ impl RootView {
                             on_toggle,
                             cx,
                         ),
-                        divider,
+                        divider(),
+                        conn_controls,
+                        divider(),
                         note,
                     ],
                 ),
@@ -2351,8 +3165,27 @@ impl RootView {
                     p,
                     [
                         heading("本机广播名称"),
-                        caption("手机「小米互传」里显示的本机名称。", p.text_secondary),
-                        ui::text_field(&self.settings.device_name, p),
+                        caption(
+                            "用于局域网广播与投屏虚拟屏标题（修改后立即重启服务生效）。",
+                            p.text_secondary,
+                        ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).child(self.device_name_input.clone()))
+                            .child(ui::button(
+                                "save-device-name",
+                                "保存",
+                                ui::ButtonVariant::Standard,
+                                p,
+                                cx.listener(|this, _, _window, cx| {
+                                    let val = this.device_name_input.read(cx).text().to_owned();
+                                    this.apply_device_name(val, cx);
+                                }),
+                            ))
+                            .into_any_element(),
                     ],
                 ),
                 ui::card(
@@ -2467,6 +3300,243 @@ impl RootView {
                                 true,
                                 p,
                                 reload_config,
+                            ))
+                            .into_any_element(),
+                    ]
+                    .into_iter()
+                    .chain(self.notif_permission.warning().map(|warn| {
+                        div()
+                            .p(px(8.))
+                            .rounded(px(4.))
+                            .bg(argb(p.caution_bg))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(caption(warn, p.caution))
+                            .child(ui::hyperlink_button(
+                                SharedString::from("open-win-notif-settings"),
+                                None,
+                                "打开 Windows 通知设置",
+                                true,
+                                p,
+                                cx.listener(|_, _, _, _| {
+                                    Self::open_external("ms-settings:notifications");
+                                }),
+                            ))
+                            .into_any_element()
+                    }))
+                    .chain([
+                        divider(),
+                        self.switch_row(
+                            "drop-shelf",
+                            (
+                                "全局拖拽快传小窗",
+                                "从资源管理器拖起文件或文件夹时在托盘上方弹出快传接收框",
+                            ),
+                            self.settings.drop_shelf_enabled,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.drop_shelf_enabled =
+                                    !this.settings.drop_shelf_enabled;
+                                this.settings.save();
+                                crate::tray::set_drop_shelf_enabled(
+                                    this.settings.drop_shelf_enabled,
+                                );
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
+                        divider(),
+                        self.switch_row(
+                            "use-account",
+                            (
+                                "使用小米账号证书",
+                                "关闭后降级为无账号广播（手机端需手动确认接收文件）",
+                            ),
+                            self.settings.use_account,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.use_account = !this.settings.use_account;
+                                this.settings.save();
+                                this.restart_service();
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
+                    ])
+                    .collect::<Vec<_>>(),
+                ),
+                div().h(px(4.)).into_any_element(),
+                ui::section_header("投屏与安全", []),
+                ui::card(
+                    "card-mirror-prefs",
+                    p,
+                    [
+                        self.switch_row(
+                            "windows-hello-unlock",
+                            (
+                                "跨端 Windows Hello 解锁",
+                                "手机锁屏开启投屏时，使用本机 Windows Hello 与独立 RSA-2048 密钥远程解锁",
+                            ),
+                            self.settings.windows_hello_unlock,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.windows_hello_unlock =
+                                    !this.settings.windows_hello_unlock;
+                                this.settings.save();
+                                let pub_hex = this.settings.windows_hello_unlock.then(|| {
+                                    crate::trust::load_public_key_hex(
+                                        &crate::trust::default_key_path(),
+                                    )
+                                }).flatten();
+                                let avail = this.settings.windows_hello_unlock
+                                    && crate::trust::is_windows_hello_available();
+                                let _ = this.service.update_trust_capability(pub_hex, avail);
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(caption(
+                                if crate::trust::load_public_key_hex(
+                                    &crate::trust::default_key_path(),
+                                )
+                                .is_some()
+                                {
+                                    "本机已生成跨端解锁密钥"
+                                } else {
+                                    "尚未绑定，首次锁屏投屏时将自动生成"
+                                },
+                                p.text_secondary,
+                            ))
+                            .child(ui::hyperlink_button(
+                                SharedString::from("reset-trust-key"),
+                                None,
+                                "重置绑定",
+                                true,
+                                p,
+                                cx.listener(|this, _, _window, cx| {
+                                    crate::trust::reset_key(&crate::trust::default_key_path());
+                                    let _ = this.service.update_trust_capability(None, false);
+                                    this.push_log(LogEntry::info("已重置跨端解锁密钥绑定"));
+                                    cx.notify();
+                                }),
+                            ))
+                            .into_any_element(),
+                        divider(),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(heading("妙享桌面默认音量"))
+                                    .child(caption(
+                                        "仅控制本机播放音量，不改变手机媒体音量",
+                                        p.text_secondary,
+                                    )),
+                            )
+                            .child(ui::button(
+                                "mirror-default-vol",
+                                if self.settings.mirror_default_volume <= 0.01 {
+                                    "静音"
+                                } else if self.settings.mirror_default_volume < 0.5 {
+                                    "35%"
+                                } else if self.settings.mirror_default_volume < 0.9 {
+                                    "70%"
+                                } else {
+                                    "100%"
+                                },
+                                ui::ButtonVariant::Standard,
+                                p,
+                                cx.listener(|this, _, _window, cx| {
+                                    let v = this.settings.mirror_default_volume;
+                                    this.settings.mirror_default_volume = if v <= 0.01 {
+                                        0.35
+                                    } else if v < 0.5 {
+                                        0.70
+                                    } else if v < 0.9 {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    };
+                                    this.settings.save();
+                                    cx.notify();
+                                }),
+                            ))
+                            .into_any_element(),
+                        divider(),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(heading("独立应用显示密度"))
+                                    .child(caption(
+                                        "打开手机独立应用窗口时的默认虚拟分辨率档位",
+                                        p.text_secondary,
+                                    )),
+                            )
+                            .child(ui::button(
+                                "mirror-default-scale",
+                                match self.current_app_display_scale() {
+                                    AppDisplayScale::Native => "省电 2×",
+                                    AppDisplayScale::Tablet => "均衡 3×",
+                                    AppDisplayScale::Compact => "高清 3.6×",
+                                    AppDisplayScale::HighRes => "超紧凑 4×",
+                                },
+                                ui::ButtonVariant::Standard,
+                                p,
+                                cx.listener(|this, _, _window, cx| {
+                                    let next = match this.current_app_display_scale() {
+                                        AppDisplayScale::Native => AppDisplayScale::Tablet,
+                                        AppDisplayScale::Tablet => AppDisplayScale::Compact,
+                                        AppDisplayScale::Compact => AppDisplayScale::HighRes,
+                                        AppDisplayScale::HighRes => AppDisplayScale::Native,
+                                    };
+                                    this.settings.app_display_scale = next.as_str().to_owned();
+                                    this.settings.save();
+                                    cx.notify();
+                                }),
+                            ))
+                            .into_any_element(),
+                        divider(),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(caption(
+                                &crate::logger::log_path().to_string_lossy(),
+                                p.text_secondary,
+                            ))
+                            .child(ui::hyperlink_button(
+                                SharedString::from("settings-open-log"),
+                                Some(ui::Icon::DocumentText),
+                                "打开日志文件",
+                                true,
+                                p,
+                                cx.listener(|_, _, _, _| {
+                                    let path = crate::logger::ensure_exists();
+                                    let parent = path
+                                        .parent()
+                                        .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+                                    crate::tray::reveal_in_explorer(&path, &parent);
+                                }),
                             ))
                             .into_any_element(),
                     ],
@@ -2976,6 +4046,38 @@ impl RootView {
                     }
                 }),
             )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pb(px(4.))
+                    .border_b_1()
+                    .border_color(argb(p.divider))
+                    .child(
+                        div()
+                            .text_size(px(ui::CAPTION.size))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(argb(p.text_secondary))
+                            .child("运行日志"),
+                    )
+                    .child(ui::hyperlink_button(
+                        SharedString::from("log-flyout-open-file"),
+                        Some(ui::Icon::FolderOpen),
+                        "定位日志文件",
+                        true,
+                        p,
+                        cx.listener(|_, _, _, _| {
+                            let path = crate::logger::ensure_exists();
+                            let parent = path
+                                .parent()
+                                .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+                            crate::tray::reveal_in_explorer(&path, &parent);
+                        }),
+                    )),
+            )
             .children(rows)
             .with_animation(
                 ("log-tooltip", self.log_epoch),
@@ -3230,10 +4332,15 @@ mod headless {
                 let dir = std::env::temp_dir()
                     .join("mcl-headless-tests")
                     .join("Roaming");
+                let log_dir = std::env::temp_dir().join("mcl-headless-tests").join("Logs");
                 let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::create_dir_all(&log_dir);
                 // Every read of the environment in this process happens after
                 // this point, on threads spawned later, so no reader races.
-                unsafe { std::env::set_var("APPDATA", dir) }
+                unsafe {
+                    std::env::set_var("APPDATA", dir);
+                    std::env::set_var("MCL_LOG_DIR", log_dir);
+                }
             });
             let mut cx = gpui::TestAppContext::single();
             let (view, _) = cx.add_window_view(|window, cx| {
@@ -3737,7 +4844,7 @@ mod headless {
         let last = panel.read(|view| view.log.last().map(|entry| entry.message.clone()));
         assert!(
             last.as_deref()
-                .is_some_and(|m| m.contains("拖入的不是文件")),
+                .is_some_and(|m| m.contains("未找到可发送的常规文件")),
             "{last:?}"
         );
 
@@ -3760,6 +4867,7 @@ mod headless {
                     name: format!("clip-{n}.mp4"),
                     size: "1.0 MB".to_owned(),
                     peer: None,
+                    path: None,
                 })
                 .collect();
         });
@@ -4312,18 +5420,21 @@ mod headless {
                     name: "hqline.mp4".to_owned(),
                     size: "254.2 MB".to_owned(),
                     peer: None,
+                    path: None,
                 },
                 Transfer {
                     direction: Direction::Inbound,
                     name: "hqline.mp4".to_owned(),
                     size: "1.1 MB".to_owned(),
                     peer: None,
+                    path: None,
                 },
                 Transfer {
                     direction: Direction::Outbound,
                     name: "a.jpg".to_owned(),
                     size: "3.4 MB".to_owned(),
                     peer: Some("Xiaomi 16".to_owned()),
+                    path: None,
                 },
             ];
             view.status = Status::Running(60562);

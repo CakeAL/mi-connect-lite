@@ -1275,10 +1275,18 @@ pub struct PeerCardInfo<'a> {
     pub addr: &'a str,
     /// Whether the peer shares the signed-in Xiaomi account.
     pub same_account: bool,
+    /// Whether this device is pinned as the preferred target.
+    pub pinned: bool,
     /// Whether clicking would send (files staged, nothing in flight).
     pub enabled: bool,
+    /// Pins or unpins this phone as the preferred target.
+    pub on_pin: Option<ClickHandler>,
     /// Starts mirroring this phone in its own window, when offered.
     pub on_mirror: Option<ClickHandler>,
+    /// Starts app relay (moving the current phone foreground app into a standalone window).
+    pub on_app_relay: Option<ClickHandler>,
+    /// Starts the live native phone camera preview window.
+    pub on_camera: Option<ClickHandler>,
 }
 
 /// Win11 `Card` metrics (`Card.xaml`): the 4px `ControlCornerRadius` and the
@@ -1288,12 +1296,9 @@ pub const CARD_RADIUS: f32 = 4.0;
 /// One nearby-device card, clickable to send the picked files to it.
 ///
 /// A Win11 `Card` with Microsoft's phone icon, the advertised model name in
-/// `BodyStrong`, the address in `Caption`, and an `InfoBadge` for
-/// same-account peers. A `投屏` link on the right opens the phone's screen in
-/// its own window (its click stops propagation, so it never also sends). Once
-/// files are staged the card shows a `发送` affordance, highlights under the
-/// pointer and the whole card is the click target; with nothing staged it is
-/// inert — no pointer cursor, no hover tint.
+/// `BodyStrong`, the address in `Caption`, and `InfoBadge`s for same-account
+/// and pinned peers. Secondary actions (`投屏`, `接力`, `相机`, `首选`) sit
+/// on a compact action row whose clicks stop propagation so they never also send.
 pub fn peer_card(
     info: PeerCardInfo<'_>,
     p: &Palette,
@@ -1305,10 +1310,14 @@ pub fn peer_card(
         name,
         addr,
         same_account,
+        pinned,
         enabled,
+        on_pin,
         on_mirror,
+        on_app_relay,
+        on_camera,
     } = info;
-    let mut title = div().flex().flex_row().items_center().gap(px(8.)).child(
+    let mut title = div().flex().flex_row().items_center().gap(px(6.)).child(
         text(BODY_STRONG)
             .text_ellipsis()
             .text_color(argb(p.text))
@@ -1317,14 +1326,15 @@ pub fn peer_card(
     if same_account {
         title = title.child(info_badge("同账号", p.success_bg, p.success));
     }
-    let mut content = div()
+    if pinned {
+        title = title.child(info_badge("首选", p.attention_bg, p.accent_text));
+    }
+    let mut header = div()
         .w_full()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .px(px(12.))
-        .py(px(10.))
         .child(icon(Icon::Phone, 20.0, p.text, false))
         .child(
             div()
@@ -1354,7 +1364,7 @@ pub fn peer_card(
         .border_color(argb(p.card_stroke))
         .on_hover(hover.1);
     if let Some(on_mirror) = on_mirror {
-        content = content.child(ui_mirror_link(did, p, on_mirror));
+        header = header.child(ui_mirror_link(did, p, on_mirror));
     }
     if enabled {
         card = card.cursor_pointer().child(hover_fill(
@@ -1363,7 +1373,7 @@ pub fn peer_card(
             p.subtle_hover,
             CARD_RADIUS,
         ));
-        content = content.child(
+        header = header.child(
             div()
                 .flex()
                 .flex_row()
@@ -1372,6 +1382,66 @@ pub fn peer_card(
                 .flex_shrink_0()
                 .child(icon(Icon::ArrowUpload, 16.0, p.accent_text, false))
                 .child(text(BODY).text_color(argb(p.accent_text)).child("发送")),
+        );
+    }
+
+    let mut actions: Vec<gpui::AnyElement> = Vec::new();
+    if let Some(on_app_relay) = on_app_relay {
+        actions.push(hyperlink_button(
+            SharedString::from(format!("relay-{did}")),
+            None,
+            "接力",
+            true,
+            p,
+            on_app_relay,
+        ));
+    }
+    if let Some(on_camera) = on_camera {
+        actions.push(hyperlink_button(
+            SharedString::from(format!("camera-{did}")),
+            None,
+            "手机相机",
+            true,
+            p,
+            on_camera,
+        ));
+    }
+    if let Some(on_pin) = on_pin {
+        actions.push(hyperlink_button(
+            SharedString::from(format!("pin-{did}")),
+            None,
+            if pinned {
+                "取消首选"
+            } else {
+                "设为首选"
+            },
+            true,
+            p,
+            on_pin,
+        ));
+    }
+
+    let mut content = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .px(px(12.))
+        .py(px(10.))
+        .child(header);
+    if !actions.is_empty() {
+        content = content.child(
+            div()
+                .w_full()
+                .pt(px(4.))
+                .border_t_1()
+                .border_color(argb(p.divider))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .children(actions),
         );
     }
     card.on_click(on_click).child(content).into_any_element()

@@ -1,0 +1,603 @@
+//! Phone camera preview window: live video canvas + bottom control bar
+//! (lens switching, horizontal mirror, aspect crop/rotation, pin on top,
+//! and local loopback HTTP MPEG-TS stream for OBS Media Source).
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    Bounds, Context, Corners, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    Size, StatefulInteractiveElement, Styled, Window, canvas, div, point, px, rgba, size,
+};
+use mc_core::camera::{CameraOrientationMode, CameraPresentation};
+use mc_daemon::native_camera::{CameraSessionCommand, CameraStreamEvent};
+use mc_mirror::input::fit_rect;
+
+use crate::mirror::decoder::FrameTransform;
+
+use super::{CameraLink, CameraSession};
+
+const TICK_MS: u64 = 33;
+
+/// One lens advertised by the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LensEntry {
+    /// Numeric camera ID.
+    pub camera_id: u32,
+    /// `"front"` or `"back"`.
+    pub facing: String,
+}
+
+impl LensEntry {
+    fn label(&self) -> String {
+        match self.facing.as_str() {
+            "front" => format!("前置 #{}", self.camera_id),
+            "back" => format!("后置 #{}", self.camera_id),
+            other => format!("{other} #{}", self.camera_id),
+        }
+    }
+}
+
+/// Lifecycle phase of the camera preview window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CameraPhase {
+    /// Handshaking with the phone.
+    Connecting,
+    /// Actively receiving camera frames.
+    Streaming {
+        /// Active camera ID.
+        camera_id: u32,
+        /// Lens facing label.
+        facing: String,
+        /// Coded width.
+        width: u32,
+        /// Coded height.
+        height: u32,
+    },
+    /// Stream stopped or errored.
+    Stopped(String),
+}
+
+/// Root GPUI view for a live phone camera window.
+pub struct CameraView {
+    title: String,
+    link: CameraLink,
+    owner: Option<CameraSession>,
+    phase: CameraPhase,
+    lenses: Vec<LensEntry>,
+    active_lens_id: Option<u32>,
+    mirror_horizontal: bool,
+    pinned: bool,
+    presentation: CameraPresentation,
+    local_stream_url: Option<String>,
+    status_hint: Option<String>,
+    video: Size<u32>,
+    fitted_for: Rc<Cell<Size<u32>>>,
+    painted: Rc<Cell<Option<Arc<gpui::RenderImage>>>>,
+    painted_seq: Rc<Cell<u64>>,
+}
+
+impl CameraView {
+    /// Creates a camera view backed by `link`.
+    pub fn new(title: String, link: CameraLink, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(TICK_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let changed = view.fold_events();
+                    if changed || view.new_frame_arrived() {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        let default_presentation = mc_core::camera::CameraLayoutState::default().presentation();
+        Self {
+            title,
+            link,
+            owner: None,
+            phase: CameraPhase::Connecting,
+            lenses: Vec::new(),
+            active_lens_id: None,
+            mirror_horizontal: false,
+            pinned: false,
+            presentation: default_presentation,
+            local_stream_url: None,
+            status_hint: None,
+            video: size(1920, 1080),
+            fitted_for: Rc::new(Cell::new(size(0, 0))),
+            painted: Rc::new(Cell::new(None)),
+            painted_seq: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Creates a camera view that owns `session` until the window closes.
+    pub fn with_session(title: String, session: CameraSession, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(title, session.link(), cx);
+        view.owner = Some(session);
+        view
+    }
+
+    /// Current phase (for headless tests).
+    #[cfg(all(test, feature = "headless-tests"))]
+    #[must_use]
+    pub fn phase(&self) -> &CameraPhase {
+        &self.phase
+    }
+
+    fn fold_events(&mut self) -> bool {
+        let events = self
+            .link
+            .events
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        let mut changed = !events.is_empty();
+        for event in events {
+            match event {
+                CameraStreamEvent::Connecting => self.phase = CameraPhase::Connecting,
+                CameraStreamEvent::Streaming {
+                    camera_id,
+                    facing,
+                    width,
+                    height,
+                    lenses,
+                } => {
+                    self.active_lens_id = Some(camera_id);
+                    self.lenses = lenses
+                        .iter()
+                        .filter_map(|v| {
+                            Some(LensEntry {
+                                camera_id: u32::try_from(v.get("cameraId")?.as_u64()?).ok()?,
+                                facing: v.get("facing")?.as_str()?.to_owned(),
+                            })
+                        })
+                        .collect();
+                    self.phase = CameraPhase::Streaming {
+                        camera_id,
+                        facing,
+                        width,
+                        height,
+                    };
+                }
+                CameraStreamEvent::LocalStreamChanged { url } => {
+                    self.local_stream_url = url;
+                    self.status_hint = self
+                        .local_stream_url
+                        .as_ref()
+                        .map(|u| format!("OBS 媒体源地址：{u}"));
+                }
+                CameraStreamEvent::OrientationChanged { presentation, .. } => {
+                    self.presentation = presentation;
+                    self.push_transform();
+                }
+                CameraStreamEvent::Stopped { reason } => {
+                    self.phase = CameraPhase::Stopped(reason);
+                }
+                CameraStreamEvent::Error { message } => {
+                    self.phase = CameraPhase::Stopped(message);
+                }
+            }
+        }
+        if let Ok(sz) = self.link.video_size.lock()
+            && *sz != self.video
+        {
+            self.video = *sz;
+            changed = true;
+        }
+        changed
+    }
+
+    fn new_frame_arrived(&self) -> bool {
+        self.link
+            .frame
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| f.seq))
+            .is_some_and(|seq| seq != self.painted_seq.get())
+    }
+
+    fn push_transform(&self) {
+        (self.link.set_transform)(FrameTransform {
+            rotation_degrees: self.presentation.rotation_degrees,
+            crop: self.presentation.crop_rect,
+            mirror_horizontal: self.mirror_horizontal,
+        });
+    }
+
+    fn switch_next_lens(&mut self, cx: &mut Context<Self>) {
+        if self.lenses.len() < 2 {
+            return;
+        }
+        let next_idx = self
+            .active_lens_id
+            .and_then(|id| self.lenses.iter().position(|l| l.camera_id == id))
+            .map_or(0, |idx| (idx + 1) % self.lenses.len());
+        let next = self.lenses[next_idx].camera_id;
+        (self.link.send)(CameraSessionCommand::SwitchLens(next));
+        self.status_hint = Some(format!("正在切换到 {}…", self.lenses[next_idx].label()));
+        cx.notify();
+    }
+
+    fn cycle_orientation_mode(&mut self, cx: &mut Context<Self>) {
+        let next = match self.presentation.mode {
+            CameraOrientationMode::Auto => CameraOrientationMode::Portrait,
+            CameraOrientationMode::Portrait => CameraOrientationMode::Landscape,
+            CameraOrientationMode::Landscape => CameraOrientationMode::Auto,
+        };
+        self.presentation.mode = next;
+        (self.link.send)(CameraSessionCommand::SetOrientationMode(next));
+        cx.notify();
+    }
+
+    fn toggle_mirror(&mut self, cx: &mut Context<Self>) {
+        self.mirror_horizontal = !self.mirror_horizontal;
+        self.push_transform();
+        cx.notify();
+    }
+
+    fn rotate_clockwise(&mut self, cx: &mut Context<Self>) {
+        self.presentation.rotation_degrees = (self.presentation.rotation_degrees + 90) % 360;
+        self.push_transform();
+        (self.link.send)(CameraSessionCommand::RotateClockwise);
+        cx.notify();
+    }
+
+    fn reset_rotation(&mut self, cx: &mut Context<Self>) {
+        self.presentation.rotation_degrees = 0;
+        self.push_transform();
+        (self.link.send)(CameraSessionCommand::ResetRotation);
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        self.pinned = !self.pinned;
+        let _ = crate::tray::set_window_topmost_by_title(&self.title, self.pinned);
+        cx.notify();
+    }
+
+    fn toggle_local_stream(&mut self, cx: &mut Context<Self>) {
+        let enable = self.local_stream_url.is_none();
+        (self.link.send)(CameraSessionCommand::SetLocalStream(enable));
+        if !enable {
+            self.local_stream_url = None;
+            self.status_hint = Some("已关闭本地 MPEG-TS 流".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn copy_stream_url(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = &self.local_stream_url {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+            self.status_hint = Some(format!("已复制 OBS 媒体源地址：{url}"));
+            cx.notify();
+        }
+    }
+}
+
+fn bar_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let bg: u32 = if active { 0xFF0078D4 } else { 0xFF2D2D2D };
+    let hover: u32 = if active { 0xFF1A86D9 } else { 0xFF3A3A3A };
+    div()
+        .id(id)
+        .px(px(10.))
+        .h(px(28.))
+        .rounded(px(4.))
+        .bg(rgba(bg.rotate_left(8)))
+        .hover(move |s| s.bg(rgba(hover.rotate_left(8))))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(rgba(0xFFFFFFFF))
+        .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
+}
+
+impl Render for CameraView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fold_events();
+        let frame = self
+            .link
+            .frame
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+        let has_frame = frame.is_some();
+        let video = self.video;
+        let fitted_for = Rc::clone(&self.fitted_for);
+        let painted = Rc::clone(&self.painted);
+        let painted_seq = Rc::clone(&self.painted_seq);
+        let link = self.link.clone();
+
+        let picture = canvas(
+            move |bounds, _window, _cx| {
+                let vw = f32::from(bounds.size.width).max(1.0) as u32;
+                let vh = f32::from(bounds.size.height).max(1.0) as u32;
+                if fitted_for.get().width != vw || fitted_for.get().height != vh {
+                    fitted_for.set(size(vw, vh));
+                    (link.resize)(size(vw, vh));
+                }
+                video
+            },
+            move |bounds, video, window, _cx| {
+                if video.width == 0 || video.height == 0 {
+                    return;
+                }
+                let Some(frame) = frame else {
+                    return;
+                };
+                let fit = fit_rect(
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                    video.width,
+                    video.height,
+                );
+                let target = Bounds {
+                    origin: point(bounds.origin.x + px(fit.x), bounds.origin.y + px(fit.y)),
+                    size: size(px(fit.w), px(fit.h)),
+                };
+                let _ = window.paint_image(
+                    target,
+                    target,
+                    Corners::default(),
+                    Arc::clone(&frame.image),
+                    0,
+                    false,
+                );
+                painted_seq.set(frame.seq);
+                if let Some(prev) = painted.replace(Some(frame.image)) {
+                    let _ = window.drop_image(prev);
+                }
+            },
+        );
+
+        let overlay: Option<gpui::AnyElement> =
+            if !(matches!(self.phase, CameraPhase::Streaming { .. }) && has_frame) {
+                let (title, detail) = match &self.phase {
+                    CameraPhase::Connecting => (
+                        "正在连接手机相机…".to_owned(),
+                        Some("请在手机上允许跨设备相机调用（同账号设备）".to_owned()),
+                    ),
+                    CameraPhase::Streaming {
+                        width,
+                        height,
+                        facing,
+                        ..
+                    } => (
+                        "等待相机画面…".to_owned(),
+                        Some(format!("{facing} · {width} × {height}")),
+                    ),
+                    CameraPhase::Stopped(reason) => {
+                        ("手机相机已停止".to_owned(), Some(reason.clone()))
+                    }
+                };
+                Some(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(0xFFFFFFFF))
+                                .child(title),
+                        )
+                        .children(detail.map(|d| {
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgba(0xC8C8C8FF))
+                                .text_center()
+                                .max_w(px(400.))
+                                .child(d)
+                        }))
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+        let mode_label = match self.presentation.mode {
+            CameraOrientationMode::Auto => "比例：自动",
+            CameraOrientationMode::Portrait => "比例：竖屏 9:16",
+            CameraOrientationMode::Landscape => "比例：横屏 16:9",
+        };
+        let lens_label = self
+            .active_lens_id
+            .and_then(|id| self.lenses.iter().find(|l| l.camera_id == id))
+            .map_or_else(|| "切换镜头".to_owned(), |l| format!("镜头：{}", l.label()));
+        let rot_label = if self.presentation.rotation_degrees == 0 {
+            "旋转 90°".to_owned()
+        } else {
+            format!("旋转 {}°", self.presentation.rotation_degrees)
+        };
+
+        let mut controls = vec![
+            bar_button(
+                "cam-switch-lens",
+                lens_label,
+                false,
+                cx.listener(|this, _, _, cx| this.switch_next_lens(cx)),
+            ),
+            bar_button(
+                "cam-mirror",
+                if self.mirror_horizontal {
+                    "镜像：开"
+                } else {
+                    "镜像"
+                },
+                self.mirror_horizontal,
+                cx.listener(|this, _, _, cx| this.toggle_mirror(cx)),
+            ),
+            bar_button(
+                "cam-mode",
+                mode_label,
+                self.presentation.mode != CameraOrientationMode::Auto,
+                cx.listener(|this, _, _, cx| this.cycle_orientation_mode(cx)),
+            ),
+            bar_button(
+                "cam-rotate",
+                rot_label,
+                self.presentation.rotation_degrees != 0,
+                cx.listener(|this, _, _, cx| this.rotate_clockwise(cx)),
+            ),
+        ];
+        if self.presentation.rotation_degrees != 0 {
+            controls.push(bar_button(
+                "cam-reset-rot",
+                "重置旋转",
+                false,
+                cx.listener(|this, _, _, cx| this.reset_rotation(cx)),
+            ));
+        }
+        controls.push(bar_button(
+            "cam-pin",
+            if self.pinned { "已置顶" } else { "置顶" },
+            self.pinned,
+            cx.listener(|this, _, _, cx| this.toggle_pin(cx)),
+        ));
+        controls.push(bar_button(
+            "cam-local-stream",
+            if self.local_stream_url.is_some() {
+                "关闭本地流"
+            } else {
+                "OBS 本地流"
+            },
+            self.local_stream_url.is_some(),
+            cx.listener(|this, _, _, cx| this.toggle_local_stream(cx)),
+        ));
+        if self.local_stream_url.is_some() {
+            controls.push(bar_button(
+                "cam-copy-url",
+                "复制流地址",
+                true,
+                cx.listener(|this, _, _, cx| this.copy_stream_url(cx)),
+            ));
+        }
+
+        div()
+            .id("camera-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgba(0x101010FF))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(picture.w_full().h_full())
+                    .children(overlay),
+            )
+            .children(self.status_hint.as_ref().map(|hint| {
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(4.))
+                    .bg(rgba(0x1C1C1CFF))
+                    .text_size(px(12.))
+                    .text_color(rgba(0xA8D5FFFF))
+                    .child(hint.clone())
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .bg(rgba(0x181818FF))
+                    .border_t_1()
+                    .border_color(rgba(0x2E2E2EFF))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .children(controls),
+            )
+    }
+}
+
+#[cfg(all(test, feature = "headless-tests"))]
+mod tests {
+    use super::*;
+    use crate::app::headless_serial;
+    use gpui::{TestAppContext, VisualTestContext};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[test]
+    fn camera_view_tracks_lenses_local_stream_and_commands() {
+        let _serial = headless_serial();
+        let commands: Arc<Mutex<Vec<CameraSessionCommand>>> = Arc::default();
+        let mut link = CameraLink::detached();
+        let rec = Arc::clone(&commands);
+        link.send = Arc::new(move |cmd| {
+            rec.lock().unwrap().push(cmd);
+        });
+        let mut cx = TestAppContext::single();
+        let for_view = link.clone();
+        let (view, _) =
+            cx.add_window_view(|_, cx| CameraView::new("手机相机".to_owned(), for_view, cx));
+        let handle = cx.update(|app| app.windows().into_iter().next().expect("window"));
+        let mut vcx = VisualTestContext::from_window(handle, &cx);
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+
+        link.events.lock().unwrap().extend([
+            CameraStreamEvent::Streaming {
+                camera_id: 1,
+                facing: "front".to_owned(),
+                width: 1920,
+                height: 1080,
+                lenses: vec![
+                    json!({"cameraId": 1, "facing": "front"}),
+                    json!({"cameraId": 0, "facing": "back"}),
+                ],
+            },
+            CameraStreamEvent::LocalStreamChanged {
+                url: Some("http://127.0.0.1:45678/camera.ts".to_owned()),
+            },
+        ]);
+        vcx.update(|window, app| {
+            view.update(app, |_, cx| cx.notify());
+            let _ = window.draw(app);
+        });
+        assert!(matches!(
+            vcx.read(|app| view.read(app).phase().clone()),
+            CameraPhase::Streaming { camera_id: 1, .. }
+        ));
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.switch_next_lens(cx);
+                v.cycle_orientation_mode(cx);
+                v.rotate_clockwise(cx);
+            });
+        });
+        let sent = commands.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![
+                CameraSessionCommand::SwitchLens(0),
+                CameraSessionCommand::SetOrientationMode(CameraOrientationMode::Portrait),
+                CameraSessionCommand::RotateClockwise,
+            ]
+        );
+    }
+}

@@ -59,15 +59,10 @@ impl DropShelfView {
 
     fn on_drop_files(&mut self, paths: &gpui::ExternalPaths, cx: &mut Context<Self>) {
         self.drag_over = false;
-        let files: Vec<PathBuf> = paths
-            .paths()
-            .iter()
-            .filter(|path| path.is_file())
-            .cloned()
-            .collect();
+        let files: Vec<PathBuf> = mc_daemon::native_send::expand_send_paths(paths.paths());
         if files.is_empty() {
             self.phase = ShelfPhase::Failed {
-                message: "只能发送文件，暂不支持文件夹".to_owned(),
+                message: "未找到可发送的常规文件".to_owned(),
             };
             cx.notify();
             return;
@@ -155,7 +150,7 @@ impl Render for DropShelfView {
                     }),
                 ))
                 .child(text(
-                    "支持多个文件，松开后自动发送到附近设备",
+                    "支持多个文件或文件夹，松开后自动发送到附近设备",
                     12.0,
                     FontWeight::NORMAL,
                     argb(p.text_secondary),

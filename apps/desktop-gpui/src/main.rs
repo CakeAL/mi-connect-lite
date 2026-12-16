@@ -11,13 +11,18 @@
 
 mod app;
 mod autostart;
+mod ble;
+mod camera;
 mod drop_shelf;
+mod input;
+mod logger;
 mod login;
 mod mirror;
 mod screenshot;
 mod service;
 mod settings;
 mod tray;
+mod trust;
 mod ui;
 mod update;
 

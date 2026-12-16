@@ -32,6 +32,39 @@ pub struct Settings {
     /// (`notifi_trans`, same-account phones only). Off by default: the phone
     /// must approve the subscription on first use.
     pub notification_sync: bool,
+    /// Whether dragging files from Explorer pops the floating quick-send shelf.
+    #[serde(default = "default_true")]
+    pub drop_shelf_enabled: bool,
+    /// Preferred phone short DID pinned by the user, sorted first and used by
+    /// the quick-send shelf and clipboard auto-connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_did: Option<String>,
+    /// Whether the Xiaomi account certificate bundle is used (turning this off
+    /// switches back to anonymous `00 40 0e` discovery).
+    #[serde(default = "default_true")]
+    pub use_account: bool,
+    /// Preferred standalone app display scale (`native` / `tablet` / `compact` / `high_res`).
+    #[serde(default = "default_app_display_scale")]
+    pub app_display_scale: String,
+    /// Default local audio playback volume for mirror windows (`0.0` muted .. `1.0`).
+    #[serde(default)]
+    pub mirror_default_volume: f32,
+    /// Whether Windows Hello biometric unlock is advertised to the phone.
+    #[serde(default = "default_true")]
+    pub windows_hello_unlock: bool,
+    /// Unix timestamp (seconds) of the last automatic GitHub release check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check_unix: Option<u64>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_app_display_scale() -> String {
+    mc_core::mirror::AppDisplayScale::default()
+        .as_str()
+        .to_owned()
 }
 
 impl Default for Settings {
@@ -44,6 +77,13 @@ impl Default for Settings {
             inbox_dir: None,
             listen_port: default_listen_port(),
             notification_sync: false,
+            drop_shelf_enabled: true,
+            pinned_did: None,
+            use_account: true,
+            app_display_scale: default_app_display_scale(),
+            mirror_default_volume: 0.0,
+            windows_hello_unlock: true,
+            last_update_check_unix: None,
         }
     }
 }
