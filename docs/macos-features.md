@@ -1,6 +1,6 @@
 # macOS 客户端功能清单对照表（v0.2.0）
 
-本文档汇总 `MiConnectLite.app`（v0.2.0）在 macOS 端当前已实现的全部功能、交互入口、底层模块归属、系统权限要求与验证状态，便于用户查阅功能边界，也作为后续 Windows 客户端对齐的功能基线。
+本文档汇总 `MiConnectLite.app`（v0.2.0）在 macOS 端当前已实现的功能、交互入口、底层模块归属、系统权限要求与验证状态。Windows 客户端的功能、构建与平台差异见 [Windows 客户端](windows-port.md)。
 
 > **架构与运行前提**
 > - **纯原生轻量实现**：核心协议与跨平台业务规则由 Rust 实现（`mc-*` workspace + `mc-ffi` 静态库），macOS 端仅使用 SwiftUI / AppKit 负责界面、系统 API 与硬件解码，不依赖 Electron 或官方「小米互联服务.app」，手机端无需安装任何第三方伴侣 App。
@@ -79,7 +79,7 @@
 | 投屏音频播放与本机默认音量 | 「设置 → 妙享桌面 → 默认音量」；投屏窗口扬声器按钮 | `mc-mirror`、`mc-ffi` | `MirrorAudioPlayer`、`MirrorVolumePreference` | 无 | **真机实测 + 单测**：支持 AAC-LC / S16LE PCM 播放，默认静音，仅调节 Mac 端音量不改变手机媒体音量 |
 | 窗口置顶（Pin） | 投屏窗口标题栏图钉按钮 | — | `MirrorWindowController` | 无 | **已实现**：切换窗口浮置顶层 |
 
-> 手机端互传卡片的「我的 MacBook」名称与苹果电脑图标由 `device_type=14` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。完整规则、以及 Windows 构建已采用的 `device_type=21`（OtherPc → `ic_windows_pc`）见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+> 手机端互传卡片的「我的 MacBook」名称与苹果电脑图标由 `device_type=14` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。macOS 与 Windows 当前都上报 `14`（通知同步帧除外），完整规则见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ---
 
@@ -123,10 +123,10 @@
 
 ---
 
-## 九、当前已知限制与待适配项
+## 九、当前已知限制
 
 1. **锁屏通知细节**：锁屏/熄屏判断由 HyperOS 决定（熄屏未上锁也可能推送）；点击通知打开独立应用窗口暂不定位到具体聊天会话；每台手机同时支持一个独立应用窗口，投屏期间共享 Mesh 连接会暂停、结束后自动重连。
 2. **独立应用子屏兼容**：部分手机系统状态或第三方应用可能不响应子屏创建或自由缩放，取决于 HyperOS 与应用本身的分屏支持；在 Xiaomi 16 上实测 `RequestAppScreen`（`type=62`）仅提供内置横屏（`3048×2032`）与竖屏（`1352×2032`）两档，且手机忽略 `density` 字段，因此同方向缩放统一通过 `ProtoScreenAction::Resize`（`type=12`）按 16 像素对齐的虚拟分辨率档位调节（实测稳定输出至 `3840×2560` HEVC）。手机版 QQ/小红书/微信等应用是否开启双栏或多列平板布局仍取决于应用自身在手机 ROM 上的适配策略。
 3. **系统级虚拟相机扩展**：独立 macOS CoreMediaIO Camera Extension 需要 Apple 付费开发者签名（临时签名在开启 SIP 时无法加载），当前通过 OBS Virtual Camera 直推与本地回环 HTTP MPEG-TS 流实现免签名桥接。
-4. **多平台状态**：跨平台协议与核心规则按[跨平台职责表](cross-platform.md)逐步下沉至 Rust crate；Windows GPUI 客户端（`apps/desktop-gpui`）已完成与 macOS 核心能力的全面对齐：涵盖 mDNS + WinRT BLE 发现、历史设备缓存与并发单播回退、设备 Pin 与手动地址直连、多文件与文件夹递归发送、全局拖拽快传小窗、资源管理器精准定位、剪贴板退避重连/手动控制/投屏互斥、锁屏通知权限检测与点击直达应用、妙享桌面（Media Foundation H.264/HEVC MFT 及 HEVC 扩展自动检测/商店一键跳转、AAC/PCM 音频、键鼠/IME/粘贴/导航/置顶/捏合手势、独立应用窗口与四档密度、应用接力、跨端拖拽、Windows Hello 解锁）、手机相机实时预览与本地 HTTP MPEG-TS 流、界面内编辑广播名、周期更新检查及 2 MiB 轮转落盘日志。剩余平台差异（如 macOS CoreMediaIO OBS 直推、系统三指手势全局接管与浏览器来源拖拽）及真实 Xiaomi 手机现场验收状态见 [Windows 端口文档](windows-port.md)。
-5. **手机端机型名称与图标不可自定义**：同账号互传卡片的主标题由 HyperOS 按 `lyraDeviceType` 本地映射（本机 `14` → 「我的 MacBook」），图标同样由手机端选择内置资源；广播名称、账号昵称和设置项都不会改变它。Windows 构建已按 `device_type=21`（OtherPc）上报以使用 `ic_windows_pc` 图标，但 Windows 图标、投屏与拖拽兼容性尚待真机验证，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+4. **手机端机型名称与图标不可自定义**：同账号互传卡片的主标题由 HyperOS 按 `lyraDeviceType` 本地映射（本机 `14` → 「我的 MacBook」），图标同样由手机端选择内置资源；广播名称、账号昵称和设置项都不会改变它。Windows 当前同样上报 `14`，因此也显示苹果电脑图标，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+5. **平台差异**：跨平台共用规则按 [跨平台职责表](cross-platform.md) 放在 Rust。macOS 支持 OBS Virtual Camera 直推与全局三指手势；Windows 提供本地 HTTP MPEG-TS 供 OBS 拉流，并以 Precision Touchpad 手势和 `Alt+方向键` 交互。Windows 的 HEVC 投屏/手机相机依赖系统 HEVC 解码器，托盘快传小窗只响应资源管理器或桌面拖拽。详见 [Windows 客户端](windows-port.md)。

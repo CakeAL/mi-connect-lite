@@ -2,7 +2,7 @@
 
 > 非官方项目，与小米公司无隶属、合作、授权或背书关系。相关产品名称与商标归各自权利人所有。
 
-用 **Rust + SwiftUI** 实现的 HyperConnect / Lyra 跨平台互操作核心与 macOS 客户端。**无需 Electron、不依赖官方「小米互联服务.app」，手机端也不用安装第三方伴侣 App**，直接与 HyperOS 的「小米互传」「妙享桌面」、跨设备剪贴板和通知能力互通。
+用 **Rust** 实现 HyperConnect / Lyra 跨平台互操作核心，macOS 客户端采用 **Rust + SwiftUI**，Windows 客户端采用 **Rust + GPUI**。**无需 Electron、不依赖官方「小米互联服务.app」，手机端也不用安装第三方伴侣 App**，直接与 HyperOS 的「小米互传」「妙享桌面」、跨设备剪贴板和通知能力互通。
 
 ![MiConnectLite 界面展示](pic/展示.jpg)
 
@@ -11,17 +11,17 @@
 **互传与账号**
 - mDNS 自动发现与 BLE 辅助扫描；支持历史设备回退、手动地址和设备固定。
 - 小米账号扫码登录、云端设备证书与同账号免确认互认；也可关闭账号模式，改由手机确认接收。
-- 双向文件互传：手机 → Mac 自动接收；Mac → 手机主动发送，支持多文件、文件夹、自定义接收目录和传输历史。
-- 支持面板拖拽发送和***屏幕顶部全局拖拽发送框***。
+- 双向文件互传：手机 → 电脑自动接收；电脑 → 手机主动发送，支持多文件、文件夹、自定义接收目录和传输历史。
+- 支持面板拖拽发送；macOS 另有***屏幕顶部全局拖拽发送框***，Windows 在面板隐藏时通过托盘快传小窗拖拽发送。
 
 **剪贴板与通知**
 - 跨设备剪贴板实时双向同步（当前为短文本，≤ 3072 字节）：自动重连、敏感内容过滤、防回环与同步日志。
-- 手机锁屏通知同步，可***自定义订阅***应用名单；***短信验证码自动复制到 Mac 剪贴板***。
+- 手机锁屏通知同步，可***自定义订阅***应用名单；***短信验证码自动复制到电脑剪贴板***。
 - 点击通知可直接打开对应应用的独立窗口。
 
 **妙享桌面（投屏）**
 - 主屏投屏与***独立应用窗口***；支持最近应用列表、应用接力、窗口置顶和投屏音量调节。
-- 鼠标 / 滚轮、***触控板多指手势***、键盘操作和底部导航键。
+- 鼠标（***右键可以返回***） / 滚轮、***触控板多指手势***、键盘操作和底部导航键。
 - 独立应用窗口支持拖边缩放与***平板模式显示***。
 
 <details>
@@ -32,12 +32,12 @@
 </details>
 
 - ***跨端文件拖拽***：文件、图片可直接拖入主屏或独立窗口投放。
-- 支持 `MiTrustService` 跨端 Touch ID 解锁。
+- 跨端生物识别解锁：macOS 支持 `MiTrustService` 跨端触控 ID 解锁，Windows 支持 Windows Hello 解锁。
 
 **手机相机**
 - 前置 / 后置镜头实时预览、切换、镜像、旋转与 16:9 / 9:16 裁切。
-- ***OBS 虚拟摄像头直推***，或提供本地 HTTP MPEG-TS 流供 OBS 等软件拉取。
-- 
+- macOS 支持***直推 OBS Virtual Camera***，两端均提供本地 HTTP MPEG-TS 流供 OBS 等软件拉取。
+
 <details>
 <summary>手机相机推流obs</summary>
 
@@ -46,21 +46,23 @@
 </details>
 
 **系统集成**
-- 原生菜单栏应用、Dock 图标与窗口管理、登录时启动、更新检查、运行日志、本机广播名称与后台服务启停。
+- macOS：原生菜单栏应用、Dock 图标与窗口管理、登录时启动，macOS 26 及以上提供 Liquid Glass 外观。
+- Windows：Win32 托盘常驻、Rust + GPUI 的 Win11 Fluent 风格面板（浅 / 深主题、DPI 自适应）、登录时启动、WinRT Toast 与通知权限检测、托盘快传小窗、HEVC 解码器检测与 Microsoft Store 跳转。
+- 两端均支持 GitHub Release 更新检查、运行日志、本机广播名称与后台服务启停。
 - 提供纯 Rust 命令行 `mcl`，覆盖登录、证书、互传、剪贴板与投屏探测等能力。
 
-**低资源占用（macOS）**
-- 全原生 Rust + SwiftUI，不使用 Electron；空闲时后台单进程常驻。
-- App 体积与内存占用对比（Apple Silicon、本机实测）：
+**低资源占用**
+- 两端都是原生实现，不运行 Electron：macOS 客户端使用 Rust + SwiftUI，Windows 客户端使用 Rust + GPUI（无 WebView、无 XAML）。
 
-| 指标 | MiConnectLite.app | 小米互联服务.app（官方） |
+| 指标 | MiConnectLite（Windows 版） | MiConnectLite（macOS 版） | 小米互联服务.app（官方） |
 | --- | ---: | ---: |
-| App 体积 | **12.4 MB** | 617.2 MB |
-| 空闲常驻内存 | **约 22 MB** | 约 600 MB |
+| 应用体积 | 约 23 MB（x86_64 Release） | 12.4 MB（Apple Silicon） | 617.2 MB |
+| 常驻内存（未打开投屏） | 约 30 MB（进程工作集） | 约 22 MB |  约 600 MB |
 
-> 体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用，随窗口与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
+> macOS 版对比官方「小米互联服务.app」（Apple Silicon 本机实测）：体积 **12.4 MB** 对 617.2 MB，空闲常驻内存 **约 22 MB** 对约 600 MB。体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用。Windows 数据来自本机 x86_64 Release 构建；内存为未打开投屏时进程工作集（`WorkingSet64`），包含共享页面，会随连接、面板与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
 
-**Windows 11 托盘面板（Rust + GPUI）**
+<details>
+<summary>Windows 11 界面截图</summary>
 
 | 互传 | 设置 |
 | --- | --- |
@@ -68,46 +70,62 @@
 | **剪贴板** | **账号** |
 | <img src="pic/windows-clipboard.png" alt="Windows 面板：剪贴板页" width="280"> | <img src="pic/windows-account.png" alt="Windows 面板：账号页" width="280"> |
 
-> 同一套 Rust 协议栈驱动的 Windows 托盘面板（`apps/desktop-gpui`，GPUI 纯 Rust 壳，Win11 Fluent 风格，浅/深主题）：进程内驱动 mDNS + WinRT BLE 发现、历史设备缓存与并发单播回退、设备 Pin 与手动地址直连、文件与文件夹递归互传（含托盘快传小窗与资源管理器精确定位）、跨设备剪贴板（退避重试/手动控制/投屏互斥）、扫码登录与设备证书签发、手机锁屏通知同步（Windows 通知权限检测 + 点击直达应用 + 短信验证码自动复制）、妙享桌面（Media Foundation H.264/HEVC MFT 及缺失 HEVC 扩展自动检测与商店一键跳转、音频、键鼠/IME/粘贴/导航/置顶/捏合手势、独立应用窗口与四档密度、应用接力、跨端拖拽、Windows Hello 解锁）、手机相机实时预览与本地 HTTP MPEG-TS 流、界面内编辑广播名、周期更新检查与 2 MiB 轮转落盘日志；无 WebView、无 XAML，Win32 托盘常驻。详见 [docs/windows-port.md](docs/windows-port.md)。
+</details>
 
-## 平台
+## 下载
 
-| 平台 | 状态 |
-| --- | --- |
-| macOS 14+（Apple Silicon / Intel） | 完整客户端，主要功能已实现并有部分真机验证 |
-| Windows 11（`apps/desktop-gpui`，GPUI） | 🧪 核心功能已全面对齐 macOS（互传/文件夹/BLE与缓存发现/剪贴板重连互斥/锁屏通知点击直达/妙享桌面含 HEVC、音频、独立应用、接力、拖拽、Windows Hello/手机相机与本地流/可编辑名称与轮转日志），通过 Windows 本机单元测试、真实本地 socket 集成测试与 61 项壳测试；**尚未与真实 Xiaomi 手机做现场验收**（扫码登录仅验证网络链路）。完整对照、剩余平台差异与验收边界见 [Windows 端口文档](docs/windows-port.md) |
-| 命令行 `mcl` | 与 macOS 客户端共用 Rust 核心 |
+**[下载最新 Release](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
 
-完整功能、验证状态与限制见 [macOS 功能清单](docs/macos-features.md)。
+| 系统 | 架构 | Release 资产 |
+| --- | --- | --- |
+| macOS 14+ | Apple Silicon（arm64） | `MiConnectLite-<version>-macos-arm64.zip` |
+| macOS 14+ | Intel（x86_64） | `MiConnectLite-<version>-macos-x86_64.zip` |
+| Windows 11 | x86_64 | `MiConnectLite-<version>-windows-x86_64.zip` |
 
-## 构建
+macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。Release 同时提供 `SHA256SUMS.txt`，用于校验全部压缩包。
 
-需要 macOS 14+ 与最新稳定版 Rust。在 Apple Silicon 上发布构建使用 macOS 27 / Xcode 27，Intel 使用 macOS 26 / Xcode 26。
+## 平台与构建
+
+| 平台 | 客户端 | 要求 |
+| --- | --- | --- |
+| macOS 14+（Apple Silicon / Intel） | Rust + SwiftUI 原生菜单栏应用 | Liquid Glass 需 macOS 26+；Apple Silicon 发布构建使用 macOS 27 / Xcode 27，Intel 使用 macOS 26 / Xcode 26 |
+| Windows 11（x86_64） | Rust + GPUI 原生托盘应用，位于 `apps/desktop-gpui` | 最新 stable Rust（MSVC 工具链）、CMake，Release 构建另需 NASM |
+| 命令行 `mcl` | 与两个客户端共用 Rust 核心 | 最新 stable Rust，支持 `--locked` 构建 |
+
+**macOS**
 
 ```sh
 ./scripts/build-macos-app.sh
 open target/macos/MiConnectLite.app
 ```
 
-首次启动请允许「本地网络」与「蓝牙」权限；接管三指手势还需辅助功能 / 输入监控权限。构建参数、CLI 用法和排错说明见 [AGENTS.md](AGENTS.md)。
+首次启动请允许「本地网络」与「蓝牙」权限；接管三指手势还需辅助功能 / 输入监控权限。`--arch arm64|x86_64` 可指定架构，参数与交叉构建说明见 [AGENTS.md](AGENTS.md)。
 
-Windows 11 桌面壳由 GitHub Actions 的 `Release MiConnectLite` 工作流构建：`build-windows`
-job 产出 `MiConnectLite-<version>-windows-x86_64.zip` 与对应的 `.sha256`，打 `v*` tag 时
-和 macOS 产物一起发布。本地构建说明见 [apps/desktop-gpui/README.md](apps/desktop-gpui/README.md)。
+**Windows 11**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
+```
+
+产物为 `C:\mcl-target\release\MiConnectLite.exe`。调试构建、无头测试与排错见 [Windows 壳 README](apps/desktop-gpui/README.md)，首次运行可参考 [防火墙放行脚本](tools/windows/setup-firewall.ps1)。
+
+**GitHub Actions**：[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物；手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。工作流会校验发布版本与两个 `Cargo.toml` 一致，并运行 Rust 的 fmt / clippy / test、macOS Swift 测试与 Windows GPUI 无头测试。
 
 ## 文档
 
-- [macOS 功能清单](docs/macos-features.md) — 全部功能、验证状态与已知限制
-- [Windows 端口：协议移植与 GPUI 托盘面板](docs/windows-port.md) — Windows 端构建、当前进度与验收层级
-- [跨平台职责与迁移](docs/cross-platform.md)
+- [macOS 功能清单](docs/macos-features.md) — 功能、交互入口、底层模块与验证状态
+- [Windows 客户端](docs/windows-port.md) — 功能、平台差异与依赖
+- [Windows 壳 README](apps/desktop-gpui/README.md) — 架构、构建、测试与截图
+- [跨平台职责](docs/cross-platform.md)
 - [小米互传设备卡片：名称、图标与设备类型](docs/mishare-device-identity.md)
 - [开发者 / Agent 指南](AGENTS.md)
 
 ## 已知限制
 
-- 剪贴板同步目前只支持短文本；超长文本与图片的按需拉取尚未完善。
+- 剪贴板同步目前只支持短文本（≤ 3072 字节）；超长文本与图片的按需拉取尚未完善。
 - 使用 `MiConnectLite.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
-- Windows 客户端已完成与 macOS 主要功能的协议与界面壳对齐并通过 61 项本机单元/无头测试，但**尚未完成真实 Xiaomi 手机现场验收**；系统级平台差异（如 OBS 本地流替代 CoreMediaIO 直推、HEVC 投屏/相机需安装 Windows OEM HEVC 视频扩展并在启动时自动检测与一键跳转商店等）见 [Windows 端口文档](docs/windows-port.md) 第七、八节。
+- Windows 的 HEVC 投屏与手机相机依赖系统已安装的 Media Foundation HEVC 解码器（OEM HEVC 视频扩展或显卡 MFT）；缺少 HEVC 组件时，应用会在启动媒体功能时提示并可一键跳转 Microsoft Store。
+- Windows 的 OBS 桥接只提供本地 HTTP MPEG-TS 拉流，不像 macOS 支持 OBS Virtual Camera 直推；Windows 无法在无驱动的情况下全局接管系统三指手势，且从浏览器或第三方文件管理器拖起文件不会自动弹出托盘快传小窗。完整差异见 [Windows 客户端](docs/windows-port.md)。
 
 ## License
 

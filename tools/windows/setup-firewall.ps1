@@ -35,9 +35,11 @@ Get-NetConnectionProfile | ForEach-Object {
 # 2. 放行程序入站
 $exes = @(
     (Join-Path $repoRoot 'target\release\mcl.exe'),
-    (Join-Path $repoRoot 'apps\winui\bin\x64\Debug\net9.0-windows10.0.26100.0\mcl.exe'),
-    (Join-Path $repoRoot 'apps\winui\bin\x64\Debug\net9.0-windows10.0.26100.0\MiConnectLite.exe')
-)
+    'C:\mcl-target\release\MiConnectLite.exe',
+    'C:\mcl-target\debug\MiConnectLite.exe',
+    (Join-Path $repoRoot 'apps\desktop-gpui\target\release\MiConnectLite.exe'),
+    (Join-Path $repoRoot 'apps\desktop-gpui\target\debug\MiConnectLite.exe')
+) | Select-Object -Unique
 $i = 0
 foreach ($exe in $exes) {
     if (Test-Path $exe) {
@@ -48,7 +50,7 @@ foreach ($exe in $exes) {
         $i++
     }
 }
-if ($i -eq 0) { W "[警告] 未找到任何 mcl.exe，请先执行 cargo build --release -p mc-daemon" }
+if ($i -eq 0) { W "[警告] 未找到 MiConnectLite.exe 或 mcl.exe，请先完成 Windows 构建" }
 
 # 3. mDNS
 Remove-NetFirewallRule -DisplayName "MiConnectLite-mDNS" -ErrorAction SilentlyContinue
