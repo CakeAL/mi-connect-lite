@@ -33,6 +33,8 @@ pub enum ServiceEvent {
     },
     /// The receiver loop returned.
     Stopped,
+    /// The receiver loop returned an error before exiting.
+    WorkerError(String),
     /// A file was published to the inbox.
     FileReceived {
         /// Published full file path on disk.
@@ -168,8 +170,10 @@ pub struct Discovered {
 pub struct Service {
     stop: Option<Arc<AtomicBool>>,
     join: Option<JoinHandle<()>>,
-    events: Arc<Mutex<Vec<ServiceEvent>>>,
-    running: bool,
+    events: Arc<Mutex<Vec<QueuedEvent>>>,
+    /// Identifies the current receiver worker. Events queued by a worker that
+    /// has since been stopped/replaced are discarded by [`Service::drain`].
+    generation: u64,
     /// The device id and account hash the receiver last advertised with.
     identity: (Option<DidShort>, String),
     /// Display name to report to the phone on a send.
@@ -188,6 +192,21 @@ pub struct Service {
     commands: Option<Sender<ServiceCommand>>,
 }
 
+/// A receiver/background event together with the worker generation that
+/// produced it. `None` marks events from long-lived worker threads (discovery,
+/// manual probing and sending) that are not tied to one receiver generation.
+struct QueuedEvent {
+    generation: Option<u64>,
+    event: ServiceEvent,
+}
+
+/// Pushes one event into the shared queue without failing if the UI is gone.
+fn queue_event(events: &Mutex<Vec<QueuedEvent>>, generation: Option<u64>, event: ServiceEvent) {
+    if let Ok(mut queue) = events.lock() {
+        queue.push(QueuedEvent { generation, event });
+    }
+}
+
 impl Service {
     /// Builds a stopped service handle.
     #[must_use]
@@ -196,7 +215,7 @@ impl Service {
             stop: None,
             join: None,
             events: Arc::new(Mutex::new(Vec::new())),
-            running: false,
+            generation: 0,
             identity: (None, String::new()),
             name: String::new(),
             use_account: true,
@@ -210,7 +229,20 @@ impl Service {
     /// Whether the receiver is currently running.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.running
+        // Ask the worker thread itself instead of caching a boolean that can
+        // stay `true` after an error/panic exits the receiver loop. The UI
+        // otherwise keeps showing "online" and the Start button can no longer
+        // start a fresh worker.
+        self.join.as_ref().is_some_and(|join| !join.is_finished())
+    }
+
+    /// Reaps a worker that exited on its own so a later `start` can replace it.
+    fn reap_finished_worker(&mut self) {
+        if let Some(join) = self.join.take_if(|join| join.is_finished()) {
+            let _ = join.join();
+            self.stop = None;
+            self.commands = None;
+        }
     }
 
     /// Identity for an outbound session to a phone (mirroring): the enrolled
@@ -236,6 +268,9 @@ impl Service {
     }
 
     /// Starts the receiver on a worker thread.
+    ///
+    /// Returns `Ok(true)` when a new worker was spawned, `Ok(false)` when one
+    /// is already running, or an error when the identity or thread setup fails.
     pub fn start(
         &mut self,
         name: &str,
@@ -244,10 +279,16 @@ impl Service {
         port: u16,
         notification_sync: bool,
         use_account: bool,
-    ) -> Result<(), String> {
-        if self.running {
-            return Ok(());
+    ) -> Result<bool, String> {
+        self.reap_finished_worker();
+        if self.is_running() {
+            return Ok(false);
         }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+        let generation = self.generation;
         self.use_account = use_account;
         // Same-account advertising needs the Xiaomi-signed bundle; fall back
         // to the fixed stranger-device id when it is absent or disabled.
@@ -275,6 +316,23 @@ impl Service {
         let join = thread::Builder::new()
             .name("mcl-native-serve".to_owned())
             .spawn(move || {
+                // Runs on normal return and during unwinding, so an unexpected
+                // panic still tells the UI that the receiver stopped.
+                struct StoppedOnExit {
+                    events: Arc<Mutex<Vec<QueuedEvent>>>,
+                    generation: u64,
+                }
+
+                impl Drop for StoppedOnExit {
+                    fn drop(&mut self) {
+                        queue_event(&self.events, Some(self.generation), ServiceEvent::Stopped);
+                    }
+                }
+
+                let _stopped = StoppedOnExit {
+                    events: Arc::clone(&events),
+                    generation,
+                };
                 let options = ReceiveOptions {
                     template: None,
                     identity,
@@ -292,9 +350,7 @@ impl Service {
                 };
                 let sink = Arc::clone(&events);
                 let on_event = move |event: NativeEvent| {
-                    if let Ok(mut queue) = sink.lock() {
-                        queue.push(map_event(event));
-                    }
+                    queue_event(&sink, Some(generation), map_event(event));
                 };
                 let outcome = receive_probe::run_with_stop_and_commands(
                     &options,
@@ -302,13 +358,12 @@ impl Service {
                     Some(&command_rx),
                     Some(&on_event),
                 );
-                if let Err(error) = outcome
-                    && let Ok(mut queue) = events.lock()
-                {
-                    queue.push(ServiceEvent::Log(format!("服务异常：{error}")));
-                }
-                if let Ok(mut queue) = events.lock() {
-                    queue.push(ServiceEvent::Stopped);
+                if let Err(error) = outcome {
+                    queue_event(
+                        &events,
+                        Some(generation),
+                        ServiceEvent::WorkerError(format!("服务异常：{error}")),
+                    );
                 }
             })
             .map_err(|error| format!("无法启动服务线程：{error}"))?;
@@ -316,8 +371,7 @@ impl Service {
         self.stop = Some(stop);
         self.join = Some(join);
         self.commands = Some(command_tx);
-        self.running = true;
-        Ok(())
+        Ok(true)
     }
 
     /// Signals the receiver to stop and waits for the worker to leave.
@@ -338,8 +392,14 @@ impl Service {
             }
             // A stuck worker is left detached; process exit reclaims it.
         }
-        self.running = false;
         self.commands = None;
+        // Invalidate both queued and late-arriving events from the stopped
+        // worker. Without this an old `Stopped` can land after a restart and
+        // make a healthy new receiver look stopped forever.
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
+        }
     }
 
     /// Toggles lock-screen notification sync on the running receiver without
@@ -447,9 +507,11 @@ impl Service {
                 let mdns_peers =
                     native_send::discover_peers(identity, non_zero, Duration::from_secs(3))
                         .unwrap_or_else(|error| {
-                            if let Ok(mut queue) = events.lock() {
-                                queue.push(ServiceEvent::Log(format!("mDNS 发现失败：{error}")));
-                            }
+                            queue_event(
+                                &events,
+                                None,
+                                ServiceEvent::Log(format!("mDNS 发现失败：{error}")),
+                            );
                             Vec::new()
                         });
                 let ble_hints = ble_handle
@@ -495,9 +557,11 @@ impl Service {
                         same_account: peer.same_account,
                     })
                     .collect();
-                if let Ok(mut queue) = events.lock() {
-                    queue.push(ServiceEvent::PeersDiscovered { peers: discovered });
-                }
+                queue_event(
+                    &events,
+                    None,
+                    ServiceEvent::PeersDiscovered { peers: discovered },
+                );
                 busy.store(false, Ordering::SeqCst);
             });
         if spawned.is_err() {
@@ -523,14 +587,16 @@ impl Service {
             .spawn(move || {
                 let parsed = raw_addr.trim().parse::<std::net::SocketAddr>();
                 let Ok(addr) = parsed else {
-                    if let Ok(mut queue) = events.lock() {
-                        queue.push(ServiceEvent::ManualPeerProbed {
+                    queue_event(
+                        &events,
+                        None,
+                        ServiceEvent::ManualPeerProbed {
                             peer: None,
                             error: Some(format!(
                                 "地址格式无效（应为 IP:端口，例如 192.168.1.2:35863）：{raw_addr}"
                             )),
-                        });
-                    }
+                        },
+                    );
                     return;
                 };
                 let non_zero =
@@ -554,8 +620,10 @@ impl Service {
                                 None,
                             );
                         }
-                        if let Ok(mut queue) = events.lock() {
-                            queue.push(ServiceEvent::ManualPeerProbed {
+                        queue_event(
+                            &events,
+                            None,
+                            ServiceEvent::ManualPeerProbed {
                                 peer: Some(Discovered {
                                     did: peer.did,
                                     name: peer.name,
@@ -564,16 +632,18 @@ impl Service {
                                     same_account: peer.same_account,
                                 }),
                                 error: None,
-                            });
-                        }
+                            },
+                        );
                     }
                     Err(error) => {
-                        if let Ok(mut queue) = events.lock() {
-                            queue.push(ServiceEvent::ManualPeerProbed {
+                        queue_event(
+                            &events,
+                            None,
+                            ServiceEvent::ManualPeerProbed {
                                 peer: None,
                                 error: Some(format!("无法连接 {addr}：{error}")),
-                            });
-                        }
+                            },
+                        );
                     }
                 }
             })
@@ -622,17 +692,21 @@ impl Service {
                     identity_bundle: bundle,
                 };
                 let outcome = native_send::send_files(&options);
-                if let Ok(mut queue) = events.lock() {
-                    match outcome {
-                        Ok(report) => queue.push(ServiceEvent::SendFinished {
+                match outcome {
+                    Ok(report) => queue_event(
+                        &events,
+                        None,
+                        ServiceEvent::SendFinished {
                             files: report.files_sent,
                             bytes: report.total_bytes,
                             peer: peer_name,
-                        }),
-                        Err(error) => queue.push(ServiceEvent::SendFailed(format!(
-                            "发送到 {peer_name} 失败：{error}"
-                        ))),
-                    }
+                        },
+                    ),
+                    Err(error) => queue_event(
+                        &events,
+                        None,
+                        ServiceEvent::SendFailed(format!("发送到 {peer_name} 失败：{error}")),
+                    ),
                 }
                 busy.store(false, Ordering::SeqCst);
             });
@@ -652,18 +726,24 @@ impl Service {
     /// Takes every queued event.
     #[must_use]
     pub fn drain(&self) -> Vec<ServiceEvent> {
-        self.events
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
+        let Ok(mut queue) = self.events.lock() else {
+            return Vec::new();
+        };
+        queue.retain(|queued| {
+            queued
+                .generation
+                .is_none_or(|generation| generation == self.generation)
+        });
+        std::mem::take(&mut *queue)
+            .into_iter()
+            .map(|queued| queued.event)
+            .collect()
     }
 
     /// Queues an event as if the worker had reported it (headless tests only).
     #[cfg(all(test, feature = "headless-tests"))]
     pub(crate) fn push_event_for_test(&self, event: ServiceEvent) {
-        if let Ok(mut queue) = self.events.lock() {
-            queue.push(event);
-        }
+        queue_event(&self.events, None, event);
     }
 }
 
@@ -820,5 +900,74 @@ mod tests {
             }
             other => panic!("expected ClipboardSent, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn events_from_a_replaced_worker_are_discarded() {
+        let mut service = Service::new();
+        service.generation = 1;
+        queue_event(
+            &service.events,
+            Some(1),
+            ServiceEvent::Started {
+                port: 1,
+                did: "OLD".to_owned(),
+                account_hash: String::new(),
+            },
+        );
+
+        // A restart starts a new worker generation before the old worker's
+        // final Stopped/error events are drained. Those late events must not
+        // mark the new, healthy worker as stopped.
+        service.generation = 2;
+        queue_event(&service.events, Some(1), ServiceEvent::Stopped);
+        queue_event(
+            &service.events,
+            Some(1),
+            ServiceEvent::WorkerError("stale error".to_owned()),
+        );
+        queue_event(
+            &service.events,
+            Some(2),
+            ServiceEvent::Started {
+                port: 2,
+                did: "NEW".to_owned(),
+                account_hash: String::new(),
+            },
+        );
+        // Discovery/send workers are independent of the receiver generation.
+        queue_event(
+            &service.events,
+            None,
+            ServiceEvent::Log("discovered".to_owned()),
+        );
+
+        let events = service.drain();
+        assert_eq!(
+            events.len(),
+            2,
+            "only current-generation and global events remain"
+        );
+        assert!(matches!(
+            &events[0],
+            ServiceEvent::Started { port: 2, did, .. } if did == "NEW"
+        ));
+        assert!(matches!(&events[1], ServiceEvent::Log(line) if line == "discovered"));
+    }
+
+    #[test]
+    fn running_state_follows_the_worker_thread() {
+        let mut service = Service::new();
+        assert!(!service.is_running());
+        service.join = Some(thread::spawn(|| {}));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while service.is_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !service.is_running(),
+            "a finished worker must no longer count as online"
+        );
     }
 }

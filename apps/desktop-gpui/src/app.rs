@@ -1556,7 +1556,7 @@ impl RootView {
             self.settings.notification_sync,
             self.settings.use_account,
         ) {
-            Ok(()) => {
+            Ok(true) => {
                 self.push_log(LogEntry::info("正在启动互传接收服务…"));
                 self.clipboard_retry
                     .apply(ClipboardRetryEvent::ServiceStarted, self.now_secs());
@@ -1572,8 +1572,25 @@ impl RootView {
                     self.notification_sync.state = "waiting_mesh".to_owned();
                 }
             }
+            Ok(false) => {
+                // A live worker already owns the receiver; never claim to have
+                // started a second one.
+            }
             Err(error) => self.push_log(LogEntry::error(format!("启动失败：{error}"))),
         }
+    }
+
+    /// Clears receiver-derived UI state after its worker has exited.
+    fn reset_service_runtime(&mut self) {
+        self.status = Status::Stopped;
+        self.peers.clear();
+        self.discovering = false;
+        self.next_mesh_discovery_at = None;
+        self.clipboard_connecting = false;
+        self.mesh_synced = false;
+        self.did.clear();
+        self.account_hash.clear();
+        self.notification_sync = NotificationSync::default();
     }
 
     /// Folds pending worker events into the view; returns whether it changed.
@@ -1657,17 +1674,10 @@ impl RootView {
                         .push(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
                 }
                 ServiceEvent::Stopped => {
-                    self.status = Status::Stopped;
-                    self.peers.clear();
-                    self.discovering = false;
-                    self.next_mesh_discovery_at = None;
-                    self.clipboard_connecting = false;
-                    self.mesh_synced = false;
-                    self.did.clear();
-                    self.account_hash.clear();
-                    self.notification_sync = NotificationSync::default();
+                    self.reset_service_runtime();
                     self.push_log(LogEntry::warn("服务已停止"));
                 }
+                ServiceEvent::WorkerError(error) => self.push_log(LogEntry::error(error)),
                 ServiceEvent::FileReceived { path, name, bytes } => {
                     let size = format_bytes(bytes);
                     self.transfers.insert(
@@ -1966,6 +1976,14 @@ impl RootView {
                 }
             }
         }
+        if !self.demo && self.status != Status::Stopped && !self.service.is_running() {
+            // The worker can also disappear without its final event (for
+            // example if it panics before reporting). Never leave the header
+            // claiming a receiver is running when the thread is already gone.
+            self.reset_service_runtime();
+            self.push_log(LogEntry::warn("接收服务线程已退出"));
+            changed = true;
+        }
         if self.service.is_running()
             && (self.settings.clipboard || self.settings.notification_sync)
             && !self.discovering
@@ -2026,12 +2044,15 @@ impl RootView {
 
     /// Toggles the receiver.
     fn toggle_service(&mut self) {
-        if self.service.is_running() {
+        if self.status != Status::Stopped {
             self.service.stop();
             self.status = Status::Stopped;
             self.log.push(LogEntry::info("正在停止服务…"));
         } else {
-            self.start_service();
+            // The button is showing "启动", so it must always create a fresh
+            // worker. `restart_service` also tears down a leftover worker in
+            // case the UI and service state ever disagreed.
+            self.restart_service();
         }
     }
 
@@ -5550,16 +5571,50 @@ mod headless {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         panel.with(|view, _| view.status = Status::Running(60562));
         assert_fixed_frame(&mut panel);
-        // The service object was never started, so the button reads as "start":
-        // the click must reach the handler, and the test seam keeps it from
-        // binding a socket. Either way the frame must stay intact.
+        // The header follows its displayed state: while it says "停止" the
+        // first click stops. It then says "启动", so the next click must reach
+        // the start path (the test seam keeps it from binding a socket).
+        panel.click("header-action");
+        assert_eq!(panel.read(|view| view.status.clone()), Status::Stopped);
         panel.click("header-action");
         assert!(panel.read(|view| {
             view.log
                 .iter()
                 .any(|entry| entry.message.contains("测试中停用"))
         }));
-        panel.click("header-action");
+        assert_fixed_frame(&mut panel);
+    }
+
+    #[test]
+    fn poll_reconciles_a_running_header_after_its_worker_exits() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.status = Status::Running(60562);
+            view.did = "28DD5FF0".to_owned();
+            view.account_hash = "1651".to_owned();
+            view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
+            view.notification_sync = NotificationSync {
+                state: "active".to_owned(),
+                subscribed_count: 2,
+                message: String::new(),
+            };
+            // No worker thread was started in this test: it has exited.
+            assert!(view.poll());
+        });
+        let reconciled = panel.read(|view| {
+            (
+                view.status.clone(),
+                view.peers.is_empty(),
+                view.did.is_empty(),
+                view.account_hash.is_empty(),
+                view.notification_sync.state.clone(),
+                view.online(),
+            )
+        });
+        assert_eq!(reconciled.0, Status::Stopped);
+        assert!(reconciled.1 && reconciled.2 && reconciled.3);
+        assert!(reconciled.4.is_empty());
+        assert!(!reconciled.5, "a dead worker must no longer show as online");
         assert_fixed_frame(&mut panel);
     }
 
