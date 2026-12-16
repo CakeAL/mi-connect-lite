@@ -48,11 +48,12 @@ const WHEEL_RELEASE_STILL_TICKS: u32 = 8;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
-/// Initial standalone-app canvas follows macOS's 3:2 tablet shape. GPUI's
-/// window bounds are the client area on Windows (the native titlebar is
-/// outside), so add only the bottom dock to the 960×640 canvas.
-pub(crate) const APP_WINDOW_WIDTH: f32 = 960.0;
-pub(crate) const APP_WINDOW_CANVAS_HEIGHT: f32 = 640.0;
+/// Match macOS's standalone canvas exactly (1080×720, 3:2). This makes the
+/// 3.6× viewport the phone's known-good 3840×2560 preset; non-preset sizes such
+/// as 3456×2304 could be clamped by HyperOS and produce a mismatched picture.
+/// GPUI bounds are the Windows client area, so add only the bottom dock.
+pub(crate) const APP_WINDOW_WIDTH: f32 = 1080.0;
+pub(crate) const APP_WINDOW_CANVAS_HEIGHT: f32 = 720.0;
 pub(crate) const APP_WINDOW_HEIGHT: f32 = APP_WINDOW_CANVAS_HEIGHT + MIRROR_CHROME_H;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -982,6 +983,15 @@ impl MirrorView {
         self.last_app_resize.set(size(w, h));
         self.pending_app_resize_at = None;
         self.initial_app_viewport_synced = true;
+        if !cfg!(test) {
+            crate::logger::write_line(
+                "INFO",
+                &format!(
+                    "独立应用初始画布 {w}×{h}（3:2），应用视口 {}×{} @ {} DPI",
+                    viewport.width, viewport.height, viewport.density
+                ),
+            );
+        }
         self.send(MirrorInputCommand::ResizeApplication {
             width: viewport.width,
             height: viewport.height,
@@ -2716,7 +2726,7 @@ mod tests {
                 .expect("app canvas laid out");
         assert_eq!(
             (canvas.size.width.as_f32(), canvas.size.height.as_f32()),
-            (960.0, 640.0)
+            (1080.0, 720.0)
         );
         assert!(
             !h.commands()
@@ -2738,7 +2748,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let expected = app_viewport_for_logical_size(960.0, 640.0, AppDisplayScale::Compact);
+        let expected = app_viewport_for_logical_size(1080.0, 720.0, AppDisplayScale::Compact);
         assert_eq!(
             resizes,
             vec![(expected.width, expected.height, expected.density)],
@@ -2746,7 +2756,7 @@ mod tests {
         );
         assert_eq!(
             (expected.width, expected.height, expected.density),
-            (3456, 2304, 180)
+            (3840, 2560, 180)
         );
         assert!(
             h.cx.read(|app| h.view.read(app).initial_app_viewport_synced),

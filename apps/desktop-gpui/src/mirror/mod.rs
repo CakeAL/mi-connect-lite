@@ -577,6 +577,22 @@ fn make_frame_sink(
             }
             visible = Some(*current);
         }
+        if frame.seq == 1
+            && let Some(visible) = visible
+        {
+            crate::logger::write_line(
+                "INFO",
+                &format!(
+                    "投屏首帧：解码输出 {}×{}，源 {}×{}，可见目标 {}×{}",
+                    frame.width,
+                    frame.height,
+                    frame.source_width,
+                    frame.source_height,
+                    visible.width,
+                    visible.height
+                ),
+            );
+        }
         // Some vendor MFTs report the macroblock-aligned frame size as the
         // visible output type (and their GPU textures have no MFT aperture
         // metadata usable above). The control-channel size is the authoritative
