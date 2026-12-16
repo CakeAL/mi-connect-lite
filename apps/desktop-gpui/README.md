@@ -109,7 +109,7 @@ C:\mcl-target\release\MiConnectLite.exe --screenshot pic
 - **链路**：复用 macOS 端同一套协议——`mc_daemon::native_mirror::MirrorController`（Lyra 控制通道 + WFD RTSP）与 `mc_daemon::native_camera::run_stream`；打开投屏或手机相机窗口期间自动暂停共享剪贴板 Mesh，窗口全部关闭后按 `mc-core::clipboard` 延迟恢复。
 - **视频解码**：H.264 使用 Windows 系统自带 `CLSID_CMSH264DecoderMFT`；HEVC 通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「来自设备制造商的 HEVC 视频扩展」或显卡 MFT），启动投屏/独立应用/应用接力/手机相机时自动检测是否已安装，未安装时在主面板与投屏/相机窗口提醒并提供一键跳转 `ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq` 安装。NV12 → 纯 Rust BT.709 转 BGRA 与整数框滤波下采样融合为单遍（不分配全分辨率 BGRA 中间帧），旋转/裁切/镜像与缩放全部在解码线程完成；`[profile.dev] opt-level = 2` 让普通 `cargo build` 的调试构建也保持同样的实时性能。
 - **音频播放**：`mirror/audio.rs` 通过 Media Foundation 解码 AAC-LC（或直通 S16LE PCM）并经 Win32 `waveOut` 播放；默认静音，仅调节本机音量。
-- **渲染**：`canvas` + `window.paint_image`，每帧新纹理、旧帧 `drop_image` 回收；16ms 定时器发现新帧才 `notify`。
+- **渲染**：`canvas` + `window.paint_image`，每帧新纹理、旧帧 `drop_image` 回收；4ms 定时器发现新帧才 `notify`。
 - **交互与输入**：左键触控/拖动、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。
 - **独立应用、接力、拖拽与解锁**：支持拉取手机最近应用（`query_recent`）、手输包名、四档 16px 对齐显示密度（`Ctrl+- / Ctrl+= / Ctrl+0`）、应用接力、文件/文件夹拖入投屏与手机拖出文件定位，以及 Windows Hello + CNG RSA-2048 跨端解锁。
 - **手机相机与本地流**：`CameraView` 支持镜头切换、镜像翻转、自动/9:16 竖屏裁切/16:9 横屏、旋转 90°/重置、置顶，以及开启本地 `127.0.0.1` HTTP MPEG-TS 流供 OBS 媒体源拉流。

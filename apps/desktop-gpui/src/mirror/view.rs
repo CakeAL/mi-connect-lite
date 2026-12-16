@@ -24,6 +24,7 @@ use mc_daemon::native_mirror::{
 };
 use mc_mirror::input::{
     FitRect, ScrollRemainder, android_key, escape_command, fit_rect, to_phone_point, wheel_actions,
+    wheel_clicks_from_lines,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -33,9 +34,12 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 
 /// How often the view polls for a new frame or state, in milliseconds.
 ///
-/// ~60 Hz so a 30–60 fps phone stream is picked up promptly instead of being
-/// capped to 30 Hz (33 ms) and adding up to a frame of avoidable latency.
-const TICK_MS: u64 = 16;
+/// A frame can only be painted after a tick has noticed it. With live 30–60 fps
+/// mirror streams and a render pass that itself takes several milliseconds, a
+/// 16 ms poll landed near 30–35 Hz painted frames; 4 ms leaves headroom for a
+/// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
+/// when there is nothing new (it only locks the frame slot / event queue).
+const TICK_MS: u64 = 4;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration describing what kind of mirror window [`MirrorView`] displays.
@@ -294,6 +298,7 @@ impl MirrorView {
         .detach();
 
         cx.spawn(async move |this, cx| {
+            let mut last_report = Instant::now();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(TICK_MS))
@@ -321,6 +326,12 @@ impl MirrorView {
                         cx.notify();
                     }
                 });
+                if last_report.elapsed() >= Duration::from_secs(2) {
+                    last_report = Instant::now();
+                    if let Some(line) = super::diag::take_summary() {
+                        crate::logger::write_line("INFO", &line);
+                    }
+                }
             }
         })
         .detach();
@@ -1214,6 +1225,7 @@ impl Render for MirrorView {
                     false,
                 );
                 painted_seq.set(frame.seq);
+                super::diag::record_paint(frame.seq);
                 if let Some(previous) = painted.replace(Some(frame.image)) {
                     let _ = window.drop_image(previous);
                 }
@@ -1740,7 +1752,7 @@ impl Render for MirrorView {
                         return;
                     };
                     let (dx, dy) = match event.delta {
-                        ScrollDelta::Lines(delta) => (delta.x, delta.y),
+                        ScrollDelta::Lines(delta) => wheel_clicks_from_lines(delta.x, delta.y),
                         ScrollDelta::Pixels(delta) => {
                             (f32::from(delta.x) / 40.0, f32::from(delta.y) / 40.0)
                         }
@@ -2020,7 +2032,8 @@ mod tests {
             }
         );
 
-        // Scroll wheel maps to MouseAction::WheelForward.
+        // Scroll wheel maps to MouseAction::WheelForward, amplified by the
+        // line-to-click gain so remote scrolling keeps up with desktop lists.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2035,7 +2048,26 @@ mod tests {
                 action: MouseAction::WheelForward,
                 x: 540,
                 y: 1200,
-                scroll_delta: 2
+                scroll_delta: 6
+            }]
+        );
+
+        // A default three-line Windows detent scrolls nine clicks, not three.
+        h.sent.lock().unwrap().clear();
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(
+            h.commands(),
+            vec![MirrorInputCommand::Mouse {
+                action: MouseAction::WheelForward,
+                x: 540,
+                y: 1200,
+                scroll_delta: 9
             }]
         );
     }

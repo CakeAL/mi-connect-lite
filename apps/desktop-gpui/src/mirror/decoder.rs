@@ -24,18 +24,30 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use mc_core::camera::CameraCropRect;
 use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::{
-    CMSH264DecoderMFT, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_COMPRESSED,
+    CMSH264DecoderMFT, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
+    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_COMPRESSED,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
@@ -43,7 +55,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::core::{HRESULT, Result};
+use windows::core::{HRESULT, Interface, Result};
 
 /// `MF_E_NOT_ACCEPTING`: the decoder wants its output drained first.
 const MF_E_NOT_ACCEPTING: HRESULT = HRESULT(0xC00D36B5_u32 as i32);
@@ -92,10 +104,35 @@ pub struct FrameTransform {
     pub mirror_horizontal: bool,
 }
 
+/// YCbCr colour matrix signalled by the stream (SPS VUI `matrix_coeffs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColorMatrix {
+    /// BT.709 / sRGB primaries (VUI code 1).
+    #[default]
+    Bt709,
+    /// BT.601 / BT.470BG (VUI codes 5 and 6) — what the Xiaomi 16 mirror
+    /// stream's SPS actually advertises.
+    Bt601,
+    /// BT.2020 non-constant luminance (VUI codes 9 and 10).
+    Bt2020,
+}
+
+/// Colour description parsed from the stream's SPS VUI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorInfo {
+    /// YCbCr→RGB matrix.
+    pub matrix: ColorMatrix,
+    /// Whether luma/chroma use the full 0–255 range instead of 16–235/240.
+    pub full_range: bool,
+}
+
 /// What the worker thread is asked to do.
 pub enum Command {
     /// Decode one access unit.
     Feed(VideoAccessUnit),
+    /// Decode one access unit that was received at the given instant (used to
+    /// measure how long it waited in the decoder queue).
+    FeedAt(VideoAccessUnit, Instant),
     /// Keep decoded frames within this box (recomputes the downscale factor).
     FitWithin(u32, u32),
     /// Update post-decode rotation / crop / mirror transform.
@@ -243,62 +280,86 @@ fn run(
         let mut fit = fit;
         let mut transform = FrameTransform::default();
         let mut decoder: Option<(VideoCodec, MfVideoDecoder)> = None;
+        let mut color_info: Option<ColorInfo> = None;
         let mut seq = 0_u64;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
-            match command {
-                Command::FitWithin(w, h) => fit = (w, h),
-                Command::SetTransform(next) => transform = next,
+            let (au, enqueued) = match command {
+                Command::FitWithin(w, h) => {
+                    fit = (w, h);
+                    continue;
+                }
+                Command::SetTransform(next) => {
+                    transform = next;
+                    continue;
+                }
                 Command::Stop => break,
-                Command::Feed(au) => {
-                    if failure.is_some() {
-                        continue;
+                Command::Feed(au) => (au, None),
+                Command::FeedAt(au, at) => (au, Some(at)),
+            };
+            if let Some(at) = enqueued {
+                super::diag::record_queue_wait(at.elapsed());
+            }
+            if failure.is_some() {
+                continue;
+            }
+            let need_new = decoder.as_ref().is_none_or(|(codec, _)| *codec != au.codec);
+            if need_new {
+                decoder = None;
+                color_info = None;
+                match MfVideoDecoder::new(au.codec, width, height) {
+                    Ok(created) => {
+                        decoder = Some((au.codec, created));
                     }
-                    let need_new = decoder.as_ref().is_none_or(|(codec, _)| *codec != au.codec);
-                    if need_new {
-                        decoder = None;
-                        match MfVideoDecoder::new(au.codec, width, height) {
-                            Ok(created) => {
-                                decoder = Some((au.codec, created));
+                    Err(error) => {
+                        failure = Some(match au.codec {
+                            VideoCodec::Hevc => format!(
+                                "手机发送的是 HEVC 视频，但本机未安装 Windows HEVC 视频扩展（OEM），请点击下方按钮前往 Microsoft Store 安装：{}",
+                                describe(&error)
+                            ),
+                            VideoCodec::H264 => {
+                                format!("无法创建 H.264 解码器：{}", describe(&error))
                             }
-                            Err(error) => {
-                                failure = Some(match au.codec {
-                                    VideoCodec::Hevc => format!(
-                                        "手机发送的是 HEVC 视频，但本机未安装 Windows HEVC 视频扩展（OEM），请点击下方按钮前往 Microsoft Store 安装：{}",
-                                        describe(&error)
-                                    ),
-                                    VideoCodec::H264 => {
-                                        format!("无法创建 H.264 解码器：{}", describe(&error))
-                                    }
-                                });
-                                break;
-                            }
-                        }
-                    }
-                    let Some((_, active)) = decoder.as_mut() else {
-                        continue;
-                    };
-                    let mut pictures = Vec::new();
-                    if let Err(error) = active.decode(&au, &mut pictures) {
-                        // A corrupt unit is not fatal: the next keyframe recovers.
-                        if error.code() != MF_E_INVALIDREQUEST {
-                            eprintln!("<- mirror decode error: {}", describe(&error));
-                        }
-                        continue;
-                    }
-                    for picture in pictures {
-                        // Hot path: decode → (fused) scale → BGRA happens here,
-                        // synchronously, before the next access unit is read.
-                        let (scaled, w, h) = convert_picture(&picture, fit, transform);
-                        seq += 1;
-                        on_frame(Frame {
-                            seq,
-                            width: w,
-                            height: h,
-                            bgra: scaled,
                         });
+                        break;
                     }
                 }
+            }
+            // The SPS repeats in band; wait until one carrying the VUI has
+            // been seen after a codec (re)start. Defaults keep the old
+            // BT.709 limited conversion if nothing was signalled.
+            if color_info.is_none() {
+                color_info = ColorInfo::from_annex_b(&au.annex_b);
+            }
+            let color = color_info.unwrap_or_default();
+            let Some((_, active)) = decoder.as_mut() else {
+                continue;
+            };
+            let mut pictures = Vec::new();
+            let decode_started = Instant::now();
+            let decoded = active.decode(&au, &mut pictures);
+            super::diag::record_decode(decode_started.elapsed());
+            if let Err(error) = decoded {
+                // A corrupt unit is not fatal: the next keyframe recovers.
+                if error.code() != MF_E_INVALIDREQUEST {
+                    eprintln!("<- mirror decode error: {}", describe(&error));
+                }
+                continue;
+            }
+            for picture in pictures {
+                // Hot path: decode → (fused) scale → BGRA happens here,
+                // synchronously, before the next access unit is read.
+                let convert_started = Instant::now();
+                let (scaled, w, h) = convert_picture_with_color(&picture, fit, transform, color);
+                super::diag::record_convert(convert_started.elapsed());
+                super::diag::record_decoded();
+                seq += 1;
+                on_frame(Frame {
+                    seq,
+                    width: w,
+                    height: h,
+                    bgra: scaled,
+                });
             }
         }
         drop(decoder);
@@ -315,51 +376,451 @@ fn describe(error: &windows::core::Error) -> String {
     format!("{} (0x{:08X})", error.message(), error.code().0 as u32)
 }
 
+impl ColorInfo {
+    /// Parses the HEVC SPS VUI (`matrix_coeffs` and `video_full_range_flag`)
+    /// from an Annex-B access unit. `None` when this access unit carries no
+    /// SPS or that SPS has no video signal description.
+    fn from_annex_b(annex_b: &[u8]) -> Option<Self> {
+        for nal in split_annex_b_nals(annex_b) {
+            if nal.len() > 2 && ((nal[0] >> 1) & 0x3F) == 33 {
+                return hevc_sps_color_info(&nal[2..]);
+            }
+        }
+        None
+    }
+}
+
+/// Splits Annex-B data into NAL units (start code removed, trailing zeros trimmed).
+fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut i = 0_usize;
+    while i + 3 <= data.len() {
+        let body_start = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            i + 3
+        } else if i + 4 <= data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            i + 4
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut j = body_start;
+        let mut end = data.len();
+        while j + 3 <= data.len() {
+            if data[j] == 0 && data[j + 1] == 0 && data[j + 2] == 1 {
+                end = j;
+                break;
+            }
+            if j + 4 <= data.len()
+                && data[j] == 0
+                && data[j + 1] == 0
+                && data[j + 2] == 0
+                && data[j + 3] == 1
+            {
+                end = j;
+                break;
+            }
+            j += 1;
+        }
+        let mut e = end;
+        while e > body_start && data[e - 1] == 0 {
+            e -= 1;
+        }
+        if e > body_start {
+            nals.push(&data[body_start..e]);
+        }
+        if end == data.len() {
+            break;
+        }
+        i = end;
+    }
+    nals
+}
+
+/// Removes emulation-prevention bytes (`00 00 03`) from a NAL payload.
+fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ebsp.len());
+    let mut zeros = 0_u8;
+    for &byte in ebsp {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        out.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit: 0 }
+    }
+
+    fn u(&mut self, bits: u32) -> Option<u32> {
+        if self.bit + bits as usize > self.data.len() * 8 {
+            return None;
+        }
+        let mut value = 0_u32;
+        for _ in 0..bits {
+            let byte = self.data[self.bit >> 3];
+            value = (value << 1) | u32::from((byte >> (7 - (self.bit & 7))) & 1);
+            self.bit += 1;
+        }
+        Some(value)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        Some(self.u(1)? == 1)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0_u32;
+        while self.u(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let rest = if zeros == 0 { 0 } else { self.u(zeros)? };
+        (1_u32 << zeros).checked_sub(1)?.checked_add(rest)
+    }
+}
+
+/// Skips the profile part of an HEVC `profile_tier_level` structure.
+fn skip_hevc_profile(br: &mut BitReader<'_>) -> Option<()> {
+    br.u(2)?; // general_profile_space
+    br.u(1)?; // general_tier_flag
+    br.u(5)?; // general_profile_idc
+    br.u(32)?; // compatibility flags
+    br.u(4)?; // progressive / interlaced / non-packed / frame-only
+    br.u(44)?; // constraint flags (incl. the inbld/reserved bit)
+    Some(())
+}
+
+fn skip_hevc_profile_tier_level(
+    br: &mut BitReader<'_>,
+    profile_present: bool,
+    max_sub_layers_minus1: u32,
+) -> Option<()> {
+    if profile_present {
+        skip_hevc_profile(br)?;
+        br.u(8)?; // general_level_idc
+    }
+    let mut profile_flags = 0_u32;
+    let mut level_flags = 0_u32;
+    for i in 0..max_sub_layers_minus1 {
+        if br.flag()? {
+            profile_flags |= 1 << i;
+        }
+        if br.flag()? {
+            level_flags |= 1 << i;
+        }
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            br.u(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if profile_flags & (1 << i) != 0 {
+            skip_hevc_profile(br)?;
+        }
+        if level_flags & (1 << i) != 0 {
+            br.u(8)?;
+        }
+    }
+    Some(())
+}
+
+/// Parses an HEVC SPS (after its 2-byte NAL header) far enough to read the VUI
+/// colour description. Returns `None` when the SPS uses features this small
+/// parser does not skip (scaling-list data) or ends before reaching the VUI.
+#[allow(clippy::too_many_lines)]
+fn hevc_sps_color_info(nal_payload: &[u8]) -> Option<ColorInfo> {
+    let rbsp = rbsp_from_ebsp(nal_payload);
+    let mut br = BitReader::new(&rbsp);
+    br.u(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = br.u(3)?;
+    br.u(1)?; // sps_temporal_id_nesting_flag
+    skip_hevc_profile_tier_level(&mut br, true, max_sub_layers_minus1)?;
+    br.ue()?; // sps_seq_parameter_set_id
+    let chroma_format_idc = br.ue()?;
+    if chroma_format_idc == 3 {
+        br.u(1)?;
+    }
+    br.ue()?; // pic_width_in_luma_samples
+    br.ue()?; // pic_height_in_luma_samples
+    if br.flag()? {
+        for _ in 0..4 {
+            br.ue()?;
+        }
+    }
+    br.ue()?; // bit_depth_luma_minus8
+    br.ue()?; // bit_depth_chroma_minus8
+    let log2_max_poc = br.ue()? + 4;
+    let ordering_present = br.flag()?;
+    let first_layer = if ordering_present {
+        0
+    } else {
+        max_sub_layers_minus1
+    };
+    for _ in first_layer..=max_sub_layers_minus1 {
+        br.ue()?;
+        br.ue()?;
+        br.ue()?;
+    }
+    for _ in 0..6 {
+        br.ue()?; // coding-block / transform-block sizes and hierarchy depths
+    }
+    if br.flag()? && br.flag()? {
+        // scaling_list_enabled_flag && sps_scaling_list_data_present_flag
+        return None;
+    }
+    br.u(1)?; // amp_enabled_flag
+    br.u(1)?; // sample_adaptive_offset_enabled_flag
+    if br.flag()? {
+        br.u(4)?;
+        br.u(4)?;
+        br.ue()?;
+        br.ue()?;
+        br.u(1)?;
+    }
+    let num_st_rps = br.ue()?;
+    let mut delta_pocs: Vec<u32> = Vec::new();
+    for idx in 0..num_st_rps {
+        let inter_pred = idx != 0 && br.flag()?;
+        if inter_pred {
+            br.u(1)?; // delta_rps_sign
+            br.ue()?; // abs_delta_rps_minus1
+            let ref_count = delta_pocs.last().copied().unwrap_or(0);
+            let mut count = 0_u32;
+            for _ in 0..=ref_count {
+                let used = br.flag()?;
+                if !used {
+                    br.u(1)?;
+                }
+                count += 1;
+            }
+            delta_pocs.push(count);
+        } else {
+            let negative = br.ue()?;
+            let positive = br.ue()?;
+            for _ in 0..negative {
+                br.ue()?;
+                br.u(1)?;
+            }
+            for _ in 0..positive {
+                br.ue()?;
+                br.u(1)?;
+            }
+            delta_pocs.push(negative + positive);
+        }
+    }
+    if br.flag()? {
+        let count = br.ue()?;
+        for _ in 0..count {
+            br.u(log2_max_poc)?;
+            br.u(1)?;
+        }
+    }
+    br.u(1)?; // sps_temporal_mvp_enabled_flag
+    br.u(1)?; // strong_intra_smoothing_enabled_flag
+    if !br.flag()? {
+        return None; // vui_parameters_present_flag
+    }
+    if br.flag()? {
+        let aspect_ratio_idc = br.u(8)?;
+        if aspect_ratio_idc == 255 {
+            br.u(16)?;
+            br.u(16)?;
+        }
+    }
+    if br.flag()? {
+        br.u(1)?; // overscan_appropriate_flag
+    }
+    if !br.flag()? {
+        return None; // video_signal_type_present_flag
+    }
+    br.u(3)?; // video_format
+    let full_range = br.flag()?;
+    let matrix = if br.flag()? {
+        br.u(8)?; // colour_primaries
+        br.u(8)?; // transfer_characteristics
+        match br.u(8)? {
+            1 => ColorMatrix::Bt709,
+            5 | 6 => ColorMatrix::Bt601,
+            9 | 10 => ColorMatrix::Bt2020,
+            _ => ColorMatrix::default(),
+        }
+    } else {
+        ColorMatrix::default()
+    };
+    Some(ColorInfo { matrix, full_range })
+}
+
 /// The pure pixel half of the pipeline, exposed for tests.
 pub mod pixels {
     use super::Nv12Frame;
 
-    /// Largest power-of-two-free integer factor that keeps the frame within
-    /// `max_w × max_h`; `1` when it already fits.
+    /// Largest power-of-two integer factor whose result still covers at least
+    /// three quarters of the requested `max_w × max_h` box; `1` when it already
+    /// fits. The remaining ~1–1.5× upscale is cheap bilinear sampling in the
+    /// GPU renderer, while each halving of the output cuts the CPU conversion
+    /// and upload work by roughly four. (A strict "must cover 100% of the
+    /// canvas" rule flipped a 610 px wide mirror window to full 1216 px
+    /// conversion just above the 608 px half-size boundary.)
     #[must_use]
     pub fn downscale_factor(width: u32, height: u32, max_w: u32, max_h: u32) -> u32 {
         let mut factor = 1_u32;
-        while width / (factor * 2) >= max_w.max(1) && height / (factor * 2) >= max_h.max(1) {
+        let target_w = (max_w.max(1) * 3).div_ceil(4);
+        let target_h = (max_h.max(1) * 3).div_ceil(4);
+        while width / (factor * 2) >= target_w && height / (factor * 2) >= target_h {
             factor *= 2;
         }
         factor
     }
 
     /// BT.709 limited-range NV12 → BGRA (top-down), `4 * width * height` bytes.
+    ///
+    /// This default is for callers without stream metadata; the decoder
+    /// worker uses [`Self::nv12_to_bgra_with`] with the colour description
+    /// parsed from the SPS VUI.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn nv12_to_bgra(frame: &Nv12Frame) -> Vec<u8> {
+        nv12_to_bgra_with(frame, super::ColorInfo::default())
+    }
+
+    /// NV12 → BGRA using the stream's colour matrix and range.
+    #[must_use]
+    fn nv12_to_bgra_with(frame: &Nv12Frame, color: super::ColorInfo) -> Vec<u8> {
+        let m = yuv_matrix(color);
         let w = frame.width as usize;
         let h = frame.height as usize;
         let mut out = vec![0_u8; w * h * 4];
         for row in 0..h {
-            let y_row = row * frame.stride_y;
-            let uv_row = (row / 2) * frame.stride_uv;
-            let o_row = row * w * 4;
-            for col in 0..w {
-                let y = i32::from(frame.y[y_row + col]);
-                let uv = uv_row + (col & !1);
-                let u = i32::from(frame.uv[uv]) - 128;
-                let v = i32::from(frame.uv[uv + 1]) - 128;
-                let o = o_row + col * 4;
-                out[o..o + 4].copy_from_slice(&yuv_to_bgra(y, u, v));
+            let y_row = &frame.y[row * frame.stride_y..row * frame.stride_y + w];
+            let uv_row = &frame.uv[(row / 2) * frame.stride_uv..(row / 2) * frame.stride_uv + w];
+            let out_row = &mut out[row * w * 4..(row + 1) * w * 4];
+            let mut col = 0_usize;
+            // Two neighbouring luma pixels share one (U, V) pair: compute its
+            // three colour contributions once instead of per pixel.
+            while col + 1 < w {
+                let u = i32::from(uv_row[col]) - 128;
+                let v = i32::from(uv_row[col + 1]) - 128;
+                let cr = m.r_v * v + 512;
+                let cg = m.g_u * u + m.g_v * v + 512;
+                let cb = m.b_u * u + 512;
+                for dx in 0..2 {
+                    let yy = (i32::from(y_row[col + dx]) - m.y_offset) * m.y_scale;
+                    let o = (col + dx) * 4;
+                    out_row[o] = clamp_u8((yy + cb) >> 10);
+                    out_row[o + 1] = clamp_u8((yy + cg) >> 10);
+                    out_row[o + 2] = clamp_u8((yy + cr) >> 10);
+                    out_row[o + 3] = 255;
+                }
+                col += 2;
+            }
+            if col < w {
+                // Degenerate odd-width frame: reuse the last complete UV pair.
+                let base = (col & !1).min(w - 2);
+                let u = i32::from(uv_row[base]) - 128;
+                let v = i32::from(uv_row[base + 1]) - 128;
+                let yy = (i32::from(y_row[col]) - m.y_offset) * m.y_scale;
+                let o = col * 4;
+                out_row[o] = clamp_u8((yy + m.b_u * u + 512) >> 10);
+                out_row[o + 1] = clamp_u8((yy + m.g_u * u + m.g_v * v + 512) >> 10);
+                out_row[o + 2] = clamp_u8((yy + m.r_v * v + 512) >> 10);
+                out_row[o + 3] = 255;
             }
         }
         out
     }
 
-    /// BT.709 limited-range YUV (U/V already biased by −128) → BGRA for one pixel.
+    /// Fixed-point coefficients for a limited/full-range YCbCr→RGB matrix.
+    #[derive(Clone, Copy)]
+    struct YuvMatrix {
+        y_offset: i32,
+        y_scale: i32,
+        r_v: i32,
+        g_u: i32,
+        g_v: i32,
+        b_u: i32,
+    }
+
+    /// `scale × 1024` coefficients with RGB in 0..255. Limited range uses
+    /// `Y' = (Y−16)/219` and `C = (C−128)/224`; full range uses `/255`.
+    fn yuv_matrix(color: super::ColorInfo) -> YuvMatrix {
+        use super::ColorMatrix::{Bt601, Bt709, Bt2020};
+        match (color.matrix, color.full_range) {
+            (Bt709, false) => YuvMatrix {
+                y_offset: 16,
+                y_scale: 1192,
+                r_v: 1836,
+                g_u: -218,
+                g_v: -546,
+                b_u: 2163,
+            },
+            (Bt709, true) => YuvMatrix {
+                y_offset: 0,
+                y_scale: 1024,
+                r_v: 1613,
+                g_u: -192,
+                g_v: -479,
+                b_u: 1900,
+            },
+            (Bt601, false) => YuvMatrix {
+                y_offset: 16,
+                y_scale: 1192,
+                r_v: 1634,
+                g_u: -401,
+                g_v: -832,
+                b_u: 2066,
+            },
+            (Bt601, true) => YuvMatrix {
+                y_offset: 0,
+                y_scale: 1024,
+                r_v: 1436,
+                g_u: -352,
+                g_v: -731,
+                b_u: 1815,
+            },
+            (Bt2020, false) => YuvMatrix {
+                y_offset: 16,
+                y_scale: 1192,
+                r_v: 1719,
+                g_u: -192,
+                g_v: -666,
+                b_u: 2193,
+            },
+            (Bt2020, true) => YuvMatrix {
+                y_offset: 0,
+                y_scale: 1024,
+                r_v: 1510,
+                g_u: -168,
+                g_v: -585,
+                b_u: 1927,
+            },
+        }
+    }
+
+    /// YCbCr (U/V already biased by −128) → BGRA for one pixel.
     #[inline]
-    fn yuv_to_bgra(y: i32, u: i32, v: i32) -> [u8; 4] {
-        // Y scaled to full range, then the BT.709 matrix (13-bit fixed point).
-        let yy = (y - 16) * 1192; // 1.164 * 1024 ≈ 1192
-        let r = (yy + 1836 * v + 512) >> 10; // 1.793
-        let g = (yy - 547 * u - 213 * v + 512) >> 10; // 0.213 / 0.533
-        let b = (yy + 2165 * u + 512) >> 10; // 2.112
+    fn yuv_to_bgra(y: i32, u: i32, v: i32, m: YuvMatrix) -> [u8; 4] {
+        let yy = (y - m.y_offset) * m.y_scale;
+        let r = (yy + m.r_v * v + 512) >> 10;
+        let g = (yy + m.g_u * u + m.g_v * v + 512) >> 10;
+        let b = (yy + m.b_u * u + 512) >> 10;
         [clamp_u8(b), clamp_u8(g), clamp_u8(r), 255]
     }
 
@@ -379,10 +840,22 @@ pub mod pixels {
     ///
     /// `factor` is a power of two ≥ 1 (what [`downscale_factor`] produces);
     /// anything else takes the faithful two-step fallback.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn nv12_to_bgra_scaled(frame: &Nv12Frame, factor: u32) -> (Vec<u8>, u32, u32) {
+        nv12_to_bgra_scaled_with(frame, factor, super::ColorInfo::default())
+    }
+
+    /// [`Self::nv12_to_bgra_scaled`] using the stream's colour description.
+    #[must_use]
+    fn nv12_to_bgra_scaled_with(
+        frame: &Nv12Frame,
+        factor: u32,
+        color: super::ColorInfo,
+    ) -> (Vec<u8>, u32, u32) {
+        let m = yuv_matrix(color);
         if factor <= 1 {
-            return (nv12_to_bgra(frame), frame.width, frame.height);
+            return (nv12_to_bgra_with(frame, color), frame.width, frame.height);
         }
         let f = factor as usize;
         let w = frame.width as usize;
@@ -395,15 +868,23 @@ pub mod pixels {
             || frame.y.len() < frame.stride_y * h
             || frame.uv.len() < frame.stride_uv * (h / 2)
         {
-            let bgra = nv12_to_bgra(frame);
+            let bgra = nv12_to_bgra_with(frame, color);
             return box_downscale_bgra(&bgra, frame.width, frame.height, factor);
         }
         let out_w = w / f;
         let out_h = h / f;
         let mut out = vec![0u8; out_w * out_h * 4];
-        let y_count = (f * f) as u32;
         let cf = f / 2;
-        let c_count = (cf * cf) as u32;
+        // f is a power of two, so both block counts are powers of four. Shifts
+        // replace the divisions that dominated the scalar loop before.
+        let y_shift = 2 * f.trailing_zeros();
+        let c_shift = y_shift.saturating_sub(2);
+        let y_round = 1_u32 << (y_shift - 1);
+        let c_round = if c_shift == 0 {
+            0
+        } else {
+            1_u32 << (c_shift - 1)
+        };
         for oy in 0..out_h {
             let y0 = oy * f;
             let o_row = oy * out_w * 4;
@@ -417,7 +898,7 @@ pub mod pixels {
                         sum_y += u32::from(value);
                     }
                 }
-                let y = ((sum_y + y_count / 2) / y_count) as i32;
+                let y = ((sum_y + y_round) >> y_shift) as i32;
                 let c0x = ox * cf;
                 let mut sum_u = 0_u32;
                 let mut sum_v = 0_u32;
@@ -428,10 +909,10 @@ pub mod pixels {
                         sum_v += u32::from(pair[1]);
                     }
                 }
-                let u = ((sum_u + c_count / 2) / c_count) as i32 - 128;
-                let v = ((sum_v + c_count / 2) / c_count) as i32 - 128;
+                let u = ((sum_u + c_round) >> c_shift) as i32 - 128;
+                let v = ((sum_v + c_round) >> c_shift) as i32 - 128;
                 let o = o_row + ox * 4;
-                out[o..o + 4].copy_from_slice(&yuv_to_bgra(y, u, v));
+                out[o..o + 4].copy_from_slice(&yuv_to_bgra(y, u, v, m));
             }
         }
         (out, out_w as u32, out_h as u32)
@@ -470,20 +951,32 @@ pub mod pixels {
     /// full-resolution BGRA intermediate). Camera transforms downscale first
     /// and apply the same rotation/crop/mirror to the smaller image; when no
     /// downscale is needed they use the straightforward full-size path.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn convert_picture(
         frame: &Nv12Frame,
         fit: (u32, u32),
         transform: super::FrameTransform,
     ) -> (Vec<u8>, u32, u32) {
+        convert_picture_with_color(frame, fit, transform, super::ColorInfo::default())
+    }
+
+    /// [`Self::convert_picture`] using the stream's colour description.
+    #[must_use]
+    pub fn convert_picture_with_color(
+        frame: &Nv12Frame,
+        fit: (u32, u32),
+        transform: super::FrameTransform,
+        color: super::ColorInfo,
+    ) -> (Vec<u8>, u32, u32) {
         if is_identity(transform) {
             let factor = downscale_factor(frame.width, frame.height, fit.0, fit.1);
-            return nv12_to_bgra_scaled(frame, factor);
+            return nv12_to_bgra_scaled_with(frame, factor, color);
         }
         let (tw, th) = transformed_dimensions(frame.width, frame.height, transform);
         let factor = downscale_factor(tw, th, fit.0, fit.1);
         if factor > 1 {
-            let (small, sw, sh) = nv12_to_bgra_scaled(frame, factor);
+            let (small, sw, sh) = nv12_to_bgra_scaled_with(frame, factor, color);
             let scaled = super::FrameTransform {
                 rotation_degrees: transform.rotation_degrees,
                 crop: transform.crop.map(|crop| super::CameraCropRect {
@@ -496,7 +989,7 @@ pub mod pixels {
             };
             return transform_bgra(&small, sw, sh, scaled);
         }
-        let bgra = nv12_to_bgra(frame);
+        let bgra = nv12_to_bgra_with(frame, color);
         let (transformed, tw, th) = transform_bgra(&bgra, frame.width, frame.height, transform);
         let factor = downscale_factor(tw, th, fit.0, fit.1);
         box_downscale_bgra(&transformed, tw, th, factor)
@@ -632,13 +1125,203 @@ pub mod pixels {
     }
 }
 
-pub use pixels::convert_picture;
+pub use pixels::convert_picture_with_color;
+
+/// D3D11 device, device manager and CPU-readable staging surface for the
+/// decoder MFT's DXVA path.
+///
+/// Both the phone's OEM HEVC extension (`HEVCVideoExtension`) and the inbox
+/// H.264 decoder report `MF_SA_D3D11_AWARE`. Without
+/// `MFT_MESSAGE_SET_D3D_MANAGER` they silently decode into system memory on the
+/// CPU (which is why Task Manager shows an idle GPU). Once the manager is
+/// attached the MFT decodes into `IMFDXGIBuffer`-backed D3D11 textures; we copy
+/// the finished NV12 surface to a staging texture and read that back for the
+/// fused RGBA conversion.
+struct GpuDecode {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    manager: IMFDXGIDeviceManager,
+    staging: Option<StagingSurface>,
+}
+
+/// A CPU-readable copy of the decoder's GPU NV12 output.
+struct StagingSurface {
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+impl GpuDecode {
+    /// Creates a hardware D3D11 device with video support and wraps it in the
+    /// device manager the Media Foundation MFT expects.
+    unsafe fn new() -> Result<Self> {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device = device
+                .ok_or_else(|| windows::core::Error::from(HRESULT(0x8000_4005_u32 as i32)))?;
+            let context = context
+                .ok_or_else(|| windows::core::Error::from(HRESULT(0x8000_4005_u32 as i32)))?;
+            if let Ok(multithread) = device.cast::<ID3D10Multithread>() {
+                let _ = multithread.SetMultithreadProtected(true);
+            }
+            let mut token = 0_u32;
+            let mut manager: Option<IMFDXGIDeviceManager> = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager
+                .ok_or_else(|| windows::core::Error::from(HRESULT(0x8000_4005_u32 as i32)))?;
+            manager.ResetDevice(&device, token)?;
+            Ok(Self {
+                device,
+                context,
+                manager,
+                staging: None,
+            })
+        }
+    }
+
+    /// Makes sure a staging texture matching the decoder output exists.
+    unsafe fn ensure_staging(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<()> {
+        unsafe {
+            if self.staging.as_ref().is_some_and(|surface| {
+                surface.width == width && surface.height == height && surface.format == format
+            }) {
+                return Ok(());
+            }
+            // Release the old surface before allocating a differently sized one.
+            self.staging = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture
+                .ok_or_else(|| windows::core::Error::from(HRESULT(0x8000_4005_u32 as i32)))?;
+            self.staging = Some(StagingSurface {
+                texture,
+                width,
+                height,
+                format,
+            });
+            Ok(())
+        }
+    }
+
+    /// Copies one `IMFDXGIBuffer`-backed picture into an [`Nv12Frame`].
+    ///
+    /// Returns `Ok(None)` when the sample is not DXGI-backed; the caller then
+    /// tries the ordinary system-memory path.
+    unsafe fn read_sample(&mut self, sample: &IMFSample) -> Result<Option<Nv12Frame>> {
+        unsafe {
+            let Ok(buffer) = sample.GetBufferByIndex(0) else {
+                return Ok(None);
+            };
+            let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() else {
+                return Ok(None);
+            };
+            let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+            if raw.is_null() {
+                return Ok(None);
+            }
+            let texture = ID3D11Texture2D::from_raw(raw);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_NV12
+                || desc.Width < 2
+                || desc.Height < 2
+                || desc.Width % 2 != 0
+                || desc.Height % 2 != 0
+            {
+                // This pipeline has always spoken NV12 only (also true of the
+                // system-memory path); report loudly rather than draw garbage.
+                return Err(windows::core::Error::from(HRESULT(0xC00D36B8_u32 as i32)));
+            }
+            let width = desc.Width;
+            let height = desc.Height;
+            let subresource = dxgi.GetSubresourceIndex().unwrap_or(0);
+            self.ensure_staging(width, height, desc.Format)?;
+            let staging = &self.staging.as_ref().expect("staging just created").texture;
+            self.context
+                .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, subresource, None);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let row_pitch = mapped.RowPitch as usize;
+            let source = mapped.pData as *const u8;
+            let w = width as usize;
+            let h = height as usize;
+            let mut y = vec![0_u8; w * h];
+            let mut uv = vec![0_u8; w * (h / 2)];
+            if !source.is_null() && row_pitch >= w {
+                for row in 0..h {
+                    std::ptr::copy_nonoverlapping(
+                        source.add(row * row_pitch),
+                        y.as_mut_ptr().add(row * w),
+                        w,
+                    );
+                }
+                // D3D11 places the interleaved UV plane right after the Y
+                // plane at `RowPitch * height`.
+                let uv_base = source.add(row_pitch * h);
+                for row in 0..h / 2 {
+                    std::ptr::copy_nonoverlapping(
+                        uv_base.add(row * row_pitch),
+                        uv.as_mut_ptr().add(row * w),
+                        w,
+                    );
+                }
+            }
+            self.context.Unmap(staging, 0);
+            Ok(Some(Nv12Frame {
+                width,
+                height,
+                y,
+                uv,
+                stride_y: w,
+                stride_uv: w,
+            }))
+        }
+    }
+}
 
 /// The Media Foundation H.264 / HEVC video decoder MFT.
 struct MfVideoDecoder {
     transform: IMFTransform,
     /// Whether the MFT allocates its own output samples.
     provides_samples: bool,
+    /// D3D11 device manager + staging surface when the DXVA path is active.
+    gpu: Option<GpuDecode>,
 }
 
 impl MfVideoDecoder {
@@ -700,8 +1383,42 @@ impl MfVideoDecoder {
         }
     }
 
-    /// The body of [`Self::new`], in one `unsafe` block.
+    /// The body of [`Self::new`]: try the D3D11/DXVA decode path first (both
+    /// the OEM HEVC extension and the inbox H.264 MFT advertise
+    /// `MF_SA_D3D11_AWARE`), then fall back to the system-memory decoder.
     unsafe fn create(codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            match GpuDecode::new() {
+                Ok(gpu) => match Self::create_inner(codec, width, height, Some(&gpu)) {
+                    Ok((mut decoder, true)) => {
+                        decoder.gpu = Some(gpu);
+                        return Ok(decoder);
+                    }
+                    Ok((decoder, false)) => return Ok(decoder),
+                    Err(error) => eprintln!(
+                        "<- mirror decoder: D3D11 DXVA path failed ({}); using software MFT",
+                        describe(&error)
+                    ),
+                },
+                Err(error) => eprintln!(
+                    "<- mirror decoder: D3D11 device unavailable ({}); using software MFT",
+                    describe(&error)
+                ),
+            }
+            let (decoder, _) = Self::create_inner(codec, width, height, None)?;
+            Ok(decoder)
+        }
+    }
+
+    /// Creates and configures one decoder MFT. `gpu` is attached via
+    /// `MFT_MESSAGE_SET_D3D_MANAGER` before any media type is set; the bool
+    /// tells whether the MFT accepted it.
+    unsafe fn create_inner(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        gpu: Option<&GpuDecode>,
+    ) -> Result<(Self, bool)> {
         unsafe {
             let transform = Self::instantiate_mft(codec)?;
             // Microsoft and vendor decoders may advertise the asynchronous model.
@@ -712,6 +1429,21 @@ impl MfVideoDecoder {
                     .is_ok_and(|value| value != 0)
             {
                 attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            }
+            let mut gpu_attached = false;
+            if let Some(gpu) = gpu {
+                let d3d11_aware = transform
+                    .GetAttributes()
+                    .ok()
+                    .and_then(|attributes| attributes.GetUINT32(&MF_SA_D3D11_AWARE).ok())
+                    .is_some_and(|value| value != 0);
+                if d3d11_aware {
+                    transform.ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        gpu.manager.as_raw() as usize,
+                    )?;
+                    gpu_attached = true;
+                }
             }
             let subtype = match codec {
                 VideoCodec::H264 => MFVideoFormat_H264,
@@ -732,10 +1464,14 @@ impl MfVideoDecoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             let info = transform.GetOutputStreamInfo(0)?;
             let provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-            Ok(Self {
-                transform,
-                provides_samples,
-            })
+            Ok((
+                Self {
+                    transform,
+                    provides_samples,
+                    gpu: None,
+                },
+                gpu_attached,
+            ))
         }
     }
 
@@ -755,7 +1491,7 @@ impl MfVideoDecoder {
     }
 
     /// Decodes one access unit; appends every completed picture to `out`.
-    unsafe fn decode(&self, au: &VideoAccessUnit, out: &mut Vec<Nv12Frame>) -> Result<()> {
+    unsafe fn decode(&mut self, au: &VideoAccessUnit, out: &mut Vec<Nv12Frame>) -> Result<()> {
         unsafe {
             let sample = MFCreateSample()?;
             let buffer = MFCreateMemoryBuffer(au.annex_b.len().max(1) as u32)?;
@@ -786,7 +1522,7 @@ impl MfVideoDecoder {
     }
 
     /// Collects finished pictures until the decoder wants more input.
-    unsafe fn drain(&self, out: &mut Vec<Nv12Frame>) -> Result<()> {
+    unsafe fn drain(&mut self, out: &mut Vec<Nv12Frame>) -> Result<()> {
         unsafe {
             loop {
                 let sample = if self.provides_samples {
@@ -811,7 +1547,7 @@ impl MfVideoDecoder {
                 match result {
                     Ok(()) => {
                         if let Some(sample) = sample
-                            && let Some(frame) = self.picture(&sample)?
+                            && let Some(frame) = self.read_picture(&sample)?
                         {
                             out.push(frame);
                         }
@@ -823,6 +1559,19 @@ impl MfVideoDecoder {
                     Err(error) => return Err(error),
                 }
             }
+        }
+    }
+
+    /// Reads one output sample, preferring the GPU-backed DXGI surface when
+    /// the D3D11 manager is attached, and falling back to system memory.
+    unsafe fn read_picture(&mut self, sample: &IMFSample) -> Result<Option<Nv12Frame>> {
+        unsafe {
+            if let Some(gpu) = self.gpu.as_mut()
+                && let Some(frame) = gpu.read_sample(sample)?
+            {
+                return Ok(Some(frame));
+            }
+            self.picture(sample)
         }
     }
 
@@ -882,7 +1631,8 @@ impl MfVideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::pixels::{
-        box_downscale_bgra, downscale_factor, nv12_to_bgra, nv12_to_bgra_scaled, transform_bgra,
+        box_downscale_bgra, convert_picture, downscale_factor, nv12_to_bgra, nv12_to_bgra_scaled,
+        transform_bgra,
     };
     use super::*;
 
@@ -916,6 +1666,49 @@ mod tests {
             red[2] > 200 && red[0] < 80 && red[1] < 100,
             "{:?}",
             &red[..4]
+        );
+    }
+
+    #[test]
+    fn bt709_uses_the_correct_chroma_coefficient_for_green() {
+        // Pure red, BT.709 limited (Y=81, U=90, V=240) must have almost no
+        // green. The old swapped G coefficients produced G≈73 here.
+        let red = nv12(4, 2, 81, 90, 240);
+        let out = nv12_to_bgra(&red);
+        assert!(out[2] > 200, "red {out:?}");
+        assert!(out[1] < 40, "green should be near zero, got {}", out[1]);
+        // The same triplet interpreted as BT.601 is a brighter, purer red;
+        // the two matrices must not silently share coefficients.
+        let (bt601, _, _) = convert_picture_with_color(
+            &red,
+            (4000, 4000),
+            FrameTransform::default(),
+            ColorInfo {
+                matrix: ColorMatrix::Bt601,
+                full_range: false,
+            },
+        );
+        assert!(bt601[2] > 240 && bt601[1] < 20, "bt601 red {bt601:?}");
+        assert_ne!(out, bt601);
+    }
+
+    #[test]
+    #[ignore = "manual SPS VUI probe; needs MCL_HEVC_CAPTURE"]
+    fn parses_hevc_vui_colour_from_capture() {
+        let Ok(path) = std::env::var("MCL_HEVC_CAPTURE") else {
+            eprintln!("MCL_HEVC_CAPTURE not set; skipped");
+            return;
+        };
+        let data = std::fs::read(&path).expect("read captured HEVC");
+        let aus = annex_b_access_units(&data);
+        let info = ColorInfo::from_annex_b(&aus[0]).expect("SPS VUI colour description");
+        println!("captured stream colour: {info:?}");
+        assert_eq!(
+            info,
+            ColorInfo {
+                matrix: ColorMatrix::Bt601,
+                full_range: false,
+            }
         );
     }
 

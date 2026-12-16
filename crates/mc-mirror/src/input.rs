@@ -176,6 +176,26 @@ pub struct WheelAction {
     pub delta: i32,
 }
 
+/// How strongly line-based wheel events are amplified for the phone.
+///
+/// Windows reports one mouse-wheel detent as the configured number of lines
+/// (three by default). Forwarding those lines unchanged to Android made a
+/// detent move only a few rows, noticeably less than a native desktop list.
+/// Multiply line deltas before accumulating them so one detent produces a
+/// comfortable amount of travel on the remote screen. Pixel-based deltas
+/// are already measured in host pixels and must not go through this gain.
+pub const WINDOWS_WHEEL_LINE_GAIN: f32 = 3.0;
+
+/// Converts line-based host scroll deltas into phone wheel units.
+///
+/// Positive values keep the host's sign convention: `dy > 0` scrolls
+/// up/forward and `dx > 0` scrolls left. The fractional part is preserved so
+/// [`ScrollRemainder`] can carry it between smooth-scrolling events.
+#[must_use]
+pub fn wheel_clicks_from_lines(dx: f32, dy: f32) -> (f32, f32) {
+    (dx * WINDOWS_WHEEL_LINE_GAIN, dy * WINDOWS_WHEEL_LINE_GAIN)
+}
+
 /// Turns whole wheel clicks per axis into actions, in send order.
 ///
 /// Sign convention (`gpui` on Windows and `AppKit` agree): positive `dy` scrolls
@@ -384,6 +404,22 @@ mod tests {
             ]
         );
         assert_eq!(wheel_actions(0, 0), Vec::new());
+    }
+
+    #[test]
+    fn windows_wheel_lines_are_amplified_and_keep_fractions() {
+        // A default Windows detent is three lines; one detent should not crawl.
+        assert_eq!(wheel_clicks_from_lines(0.0, 3.0), (0.0, 9.0));
+        assert_eq!(wheel_clicks_from_lines(0.0, -3.0), (0.0, -9.0));
+
+        // Horizontal wheel and fine-grained line deltas get the same gain.
+        assert_eq!(wheel_clicks_from_lines(1.0, 0.0), (3.0, 0.0));
+        let mut rem = ScrollRemainder::default();
+        let (dx, dy) = wheel_clicks_from_lines(0.0, 0.2);
+        assert!(dy > 0.5 && dy < 0.7, "fractional line delta: {dy}");
+        assert_eq!(rem.take(dx, dy), (0, 0));
+        let (_, dy) = wheel_clicks_from_lines(0.0, 0.2);
+        assert_eq!(rem.take(0.0, dy), (0, 1));
     }
 
     #[test]

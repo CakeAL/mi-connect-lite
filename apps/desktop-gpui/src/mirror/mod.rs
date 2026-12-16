@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod decoder;
+pub(crate) mod diag;
 pub mod view;
 
 use std::sync::mpsc;
@@ -117,10 +118,11 @@ impl MediaPipeline {
         let on_video = {
             let decoder = Arc::clone(&self.decoder);
             move |au: VideoAccessUnit| {
+                diag::record_au(au.annex_b.len());
                 if let Ok(guard) = decoder.lock()
                     && let Some(decoder) = guard.as_ref()
                 {
-                    decoder.send(decoder::Command::Feed(au));
+                    decoder.send(decoder::Command::FeedAt(au, std::time::Instant::now()));
                 }
             }
         };
@@ -409,6 +411,7 @@ fn make_frame_sink(slot: FrameSlot) -> Arc<dyn Fn(decoder::Frame) + Send + Sync>
             seq: frame.seq,
             image: Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])),
         };
+        diag::record_frame_ready(frame.seq);
         if let Ok(mut current) = slot.lock() {
             current.replace(painted);
         }

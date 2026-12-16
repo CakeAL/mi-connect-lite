@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 use crate::audio::AudioAccessUnit;
 use crate::ts_demux::{MediaAccessUnit, TsDemuxer, VideoAccessUnit, parse_rtp_packet};
 
+/// Idle iteration budget. Windows blocks in the RTSP TCP read for this slice
+/// before draining RTP, so keep it short there; the Unix path polls both
+/// sockets and a longer slice is harmless.
+#[cfg(windows)]
+const READ_SLICE: Duration = Duration::from_millis(3);
+#[cfg(not(windows))]
 const READ_SLICE: Duration = Duration::from_millis(20);
 const USER_AGENT: &str = "stagefright/1.1 (Linux;Android 4.1)";
 
@@ -244,16 +250,17 @@ pub fn run_wfd_client_with_refresh(
     mut on_event: impl FnMut(WfdEvent),
 ) -> Result<(), WfdError> {
     let mut tcp = TcpStream::connect_timeout(&config.server, config.connect_timeout)?;
+    // Windows has no poll() in this loop: it blocks in the TCP read for
+    // READ_SLICE and then drains a non-blocking UDP socket. The old 20 ms TCP
+    // slice plus another 5 ms blocking UDP timeout added that much latency to
+    // every idle iteration.
     tcp.set_read_timeout(Some(READ_SLICE))?;
     tcp.set_nodelay(true)?;
 
     let udp_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
-    #[cfg(unix)]
     udp_sock.set_nonblocking(true)?;
     // Absorb keyframe bursts while the previous frame is handed to the decoder.
     let _ = socket2::SockRef::from(&udp_sock).set_recv_buffer_size(1024 * 1024);
-    #[cfg(not(unix))]
-    udp_sock.set_read_timeout(Some(Duration::from_millis(5)))?;
     let udp_port = udp_sock.local_addr()?.port();
 
     let mut active_transport = if config.prefer_tcp_interleaved {

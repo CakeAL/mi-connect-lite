@@ -586,6 +586,55 @@ pub fn check_notification_permission() -> NotificationPermission {
     }
 }
 
+/// Registers this unpackaged app's AUMID under the current user.
+///
+/// Windows silently drops WinRT toasts from an unpackaged desktop app that has
+/// only called `SetCurrentProcessExplicitAppUserModelID` but never registered
+/// the AUMID (`HKCU\Software\Classes\AppUserModelId\<id>`); the toast call can
+/// even return success. The registration also gives the app its name/icon
+/// under Settings → Notifications.
+pub fn register_app_identity() {
+    use windows::Win32::Foundation::WIN32_ERROR;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    unsafe {
+        let subkey = HSTRING::from(format!(
+            "Software\\Classes\\AppUserModelId\\{}",
+            crate::APP_USER_MODEL_ID
+        ));
+        let mut key = HKEY::default();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        );
+        if status != WIN32_ERROR(0) {
+            return;
+        }
+        let write = |name: PCWSTR, value: &str| {
+            let mut data: Vec<u8> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            data.extend_from_slice(&[0, 0]);
+            let _ = RegSetValueExW(key, name, None, REG_SZ, Some(&data));
+        };
+        write(w!("DisplayName"), "MiConnectLite");
+        if let Ok(exe) = std::env::current_exe() {
+            write(w!("IconUri"), &exe.to_string_lossy());
+        }
+        write(w!("IconBackgroundColor"), "FF0078D4");
+        let _ = RegCloseKey(key);
+    }
+}
+
 /// Shows a Windows 11 toast notification for an arriving file.
 ///
 /// Uses the WinRT toast API rather than the legacy `NIF_INFO` balloon: the

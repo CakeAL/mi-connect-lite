@@ -165,6 +165,10 @@ fn main() {
             APP_USER_MODEL_ID,
         ));
     }
+    // An unpackaged Win32 app must also publish its AUMID in the registry or
+    // Windows silently discards WinRT toasts (Settings → Notifications shows
+    // no entry either). Creating the per-user key needs no elevation.
+    tray::register_app_identity();
 
     gpui_platform::application()
         .with_assets(Icons)
