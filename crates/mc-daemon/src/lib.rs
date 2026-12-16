@@ -197,7 +197,12 @@ impl HelloRole {
                 device_id: identity.to_text(),
                 marker: 1,
                 account_hash: account_hash.to_owned(),
-                device_type: u64::from(mc_proto::platform::lyra_device_type()),
+                // AccountPair compares this plaintext Hello field with the
+                // Xiaomi-signed Cert3 CN (always issued as MacBook/14). Sending
+                // OtherPc/21 here makes the phone abort ClientFinished with
+                // alert 202; keep Hello at 14 and advertise OtherPc in the
+                // advert/SyncFrame paths that select the Windows icon.
+                device_type: u64::from(mc_proto::discovery::TYPE_COMPUTER),
                 name,
                 app_version: VERSION.to_owned(),
                 // Field 15 identifies the hardware family to the peer. Left at the
@@ -326,13 +331,14 @@ mod tests {
         assert_eq!(hello.device.name, "MiConnectLite-Windows");
         assert_eq!(
             hello.device.device_type,
-            u64::from(mc_proto::platform::lyra_device_type())
+            u64::from(mc_proto::discovery::TYPE_COMPUTER),
+            "Hello must match the Cert3 CN device type so AccountPair is accepted"
         );
         let parsed = Hello::parse(&hello.to_bytes()).expect("round trip");
         assert_eq!(parsed.device.name, "MiConnectLite-Windows");
         assert_eq!(parsed.device.device_type, hello.device.device_type);
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
+            assert_eq!(hello.device.device_type, 14);
             assert_eq!(hello.device.hardware, "Windows");
             assert_eq!(hello.device.sdk_version, "windows");
             let raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
@@ -357,11 +363,11 @@ mod tests {
         let parsed = ComputerAdvert::parse(&raw).expect("advert");
         assert_eq!(
             hello.device.device_type,
-            u64::from(mc_proto::platform::lyra_device_type())
+            u64::from(mc_proto::discovery::TYPE_COMPUTER)
         );
         assert_eq!(parsed.device_type, mc_proto::platform::lyra_device_type());
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
+            assert_eq!(hello.device.device_type, 14);
             assert_eq!(parsed.device_type, 21);
             let expected = crate::platform::effective_device_name("");
             assert_ne!(expected, "");

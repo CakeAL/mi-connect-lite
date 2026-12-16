@@ -120,15 +120,21 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **本机身份**：Windows 构建上报给手机的身份按平台取值——Hello hardware `Windows`、sdk
   `windows`；同账号可信设备信息（手机「同账号设备/互传」列表的数据源）型号 `Windows PC`、
   系统 `Windows`、名称 = 壳里的「本机广播名称」（空则 `COMPUTERNAME` → `MiConnectLite`）；
-  **`lyraDeviceType` = 21（OtherPc）**：mDNS `ComputerAdvert`、Hello field 5 与
-  `SyncFrame` / `ReplySyncFrame` 的 `TrustedDeviceInfo` field 2 统一由
+  **`lyraDeviceType` = 21（OtherPc）**：mDNS `ComputerAdvert` 与
+  `SyncFrame` / `ReplySyncFrame` 的 `TrustedDeviceInfo` field 2 由
   `mc_proto::platform::lyra_device_type()` 取值，手机按 `isOtherPc()` 选内置
   `ic_windows_pc` 图标；Windows 还会在首个 `SyncFrame` / `ReplySyncFrame` 前发
   `DEVICE_OFFLINE` 清掉旧版本缓存的类型 14。开启手机锁屏通知同步时 `SyncFrame` 仍上报
   `TYPE_PAD`（2）以保留局域网通知路由。云证书 CN 的设备类型仍为 14。
+  **Hello field 5 保持 14**：2026-12-16 真机实测 Hello 上报 21 会被 Xiaomi 16 在
+  `AccountPairHandshake ClientFinished` 以 `alert status 202` 拒绝；改为 14（与 Cert3 CN
+  一致）后同账号握手恢复，并继续进入文件 offer。`HelloRole::build` 固定为该值。
   CLI `--name` / FFI 缺省名同样不再用 `MacBook (mcl)`。macOS 的协议取值保持不变。
   见 `mc_proto::platform` 与 `mc_daemon::platform`。
-  **尚未在真机验证：21 类型下的 Windows 图标、投屏与拖拽兼容性仍待 Xiaomi 手机现场确认。**
+  **验证记录（2026-12-16）**：Hello=21 复现 202；临时全量 14 时一次 `native-send` 完整
+  成功（含手机接受与写入）；最终保留广播/SyncFrame=21、Hello=14 时 `AccountPairHandshake`
+  认证通过并到达文件 offer。21 类型下的 Windows 图标、投屏与拖拽兼容性仍待 Xiaomi 手机
+  现场确认。
 - **✕ 关闭**：标题栏关闭按钮走 Win32 非客户区命中（`WindowControlArea::Close` → `WM_CLOSE`），
   gpui 的 `on_window_should_close` 回调里窗口仍在更新栈上，重入 `WindowHandle::update` 会
   报 "window not found"（导致点 ✕ 无反应）；现在回调里用 `App::defer` 延到本次更新结束再

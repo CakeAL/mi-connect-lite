@@ -42,7 +42,7 @@
 
 手机「小米互传」同账号卡片上的「我的 MacBook」不是广播名称：HyperOS 的 `MiShareDeviceView` 用 `global_my` 模板加 `getDeviceModelName()` 本地生成；本机当前 `device_type=14` 被判定为 `isMacBook()`，图标为 `ic_device_mac`。这部分文案与图标不属于可由客户端自由填写的协议字段；「设置 → 本机广播名称」只改广播名/本机展示名称，不会改变该卡片。
 
-Windows 构建已通过 `mc_proto::platform::lyra_device_type()` 上报 `device_type=21`（`isOtherPc()`）：mDNS 广播、Hello、`SyncFrame` / `ReplySyncFrame` 统一为 21，并在 Windows 首个 `SyncFrame` / `ReplySyncFrame` 前发送 `ChangeNotifyFrame(DEVICE_OFFLINE)` 清掉 `lyra-net-repo` 的旧 `device_type` 缓存；手机端应使用内置 `ic_windows_pc` 图标，文案为默认的非苹果 PC 文案「我的 笔记本」。开启手机锁屏通知同步时 `SyncFrame` 仍上报 `TYPE_PAD`（2）以保留局域网通知路由，云证书 CN 设备类型仍为 14。该类型**尚未真机验证** `DeviceManager` 是否放行投屏与 `com.xiaomi.mirror:synergy`（历史上 `device_type=2` 被以 `peer_device_type_unsupported refuse_code=3` 拒绝）。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+Windows 构建通过 `mc_proto::platform::lyra_device_type()` 上报 `device_type=21`（`isOtherPc()`）用于 mDNS 广播与 `SyncFrame` / `ReplySyncFrame`，并在 Windows 首个 `SyncFrame` / `ReplySyncFrame` 前发送 `ChangeNotifyFrame(DEVICE_OFFLINE)` 清掉 `lyra-net-repo` 的旧 `device_type` 缓存；手机端应使用内置 `ic_windows_pc` 图标，文案为默认的非苹果 PC 文案「我的 笔记本」。**Hello field 5 例外，保持 14（与云证书 CN 一致）**：2026-12-16 真机实测 Hello 报 21 会让 Xiaomi 16 在 `AccountPairHandshake ClientFinished` 以 `alert status 202` 拒绝，Hello=14 后握手通过并进入文件 offer。开启手机锁屏通知同步时 `SyncFrame` 仍上报 `TYPE_PAD`（2）以保留局域网通知路由，云证书 CN 设备类型仍为 14。该类型**尚未真机验证** `DeviceManager` 是否放行投屏与 `com.xiaomi.mirror:synergy`（历史上 `device_type=2` 被以 `peer_device_type_unsupported refuse_code=3` 拒绝）。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ## 迁移与验收
 
@@ -51,7 +51,7 @@ Windows 构建已通过 `mc_proto::platform::lyra_device_type()` 上报 `device_
 3. 迁移登录、剪贴板、文件任务和服务管理，覆盖手动断开、重连及取消。2026-12-16 已把剪贴板自动连接条件、失败退避、投屏互斥后的恢复时序迁入 `mc-core::clipboard`，Swift 只上报状态与时钟，不再保存退避秒数；剪贴板系统读写和手动断开状态仍待迁移。
 4. 迁移投屏、独立窗口、接力与音视频策略，分别验证状态机和真机音画。其中独立应用窗口的平板默认比例（3:2）、四档 16 像素对齐虚拟分辨率阶梯（省电标准 2× 2400px / 均衡平板 3× 3040px / 高清平板 3.6× 3840px（默认）/ 超紧凑 4× 4096px）已下沉至 `mc-core::mirror` 并通过 `mc_mirror_app_viewport_json`、`mc_mirror_open_window_with_config`、`mc_mirror_resize_window_with_density` 暴露，同方向调整统一走 `ProtoScreenAction::Resize`（`type=12`），Swift 侧仅负责偏好持久化与界面交互，不再保留重复视口计算。跨端文件拖拽的协议、状态机与协同发流也已在 Rust（`mc-mirror::wire`、`mc-proto::channel`、`mc-daemon`），平台侧只保留拖放交互、`NSFilePromiseProvider` 与窗口提示。
 5. 完善相机取流与平台输出。单独记录镜头发现、关联、收到视频帧和会议软件选用结果。
-6. 接入 Windows 客户端，验收蓝牙、网络、剪贴板、身份认证和媒体设备。编译通过不能替代 Windows 真机测试。Windows 端已按 `device_type=21`（OtherPc，手机 `ic_windows_pc` 图标）上报广播、Hello 与同账号同步帧，并按 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md) 继续验证投屏、拖拽与旧类型缓存清理。
+6. 接入 Windows 客户端，验收蓝牙、网络、剪贴板、身份认证和媒体设备。编译通过不能替代 Windows 真机测试。Windows 端已按 `device_type=21`（OtherPc，手机 `ic_windows_pc` 图标）上报广播与同账号同步帧，Hello 保持 14 以匹配云证书 CN（否则同账号握手被 202 拒绝），并按 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md) 继续验证投屏、拖拽与旧类型缓存清理。
 
 每次迁移同时删除平台端对应算法，保留 Rust 单元测试和平台接口回归测试。跨平台规则变更时同步更新本表。
 

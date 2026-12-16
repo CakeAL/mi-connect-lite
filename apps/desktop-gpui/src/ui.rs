@@ -2007,7 +2007,7 @@ pub fn transfer_row(
 /// One row of the clipboard sync log: a tinted direction badge, the sync
 /// summary in `BodyStrong`, and up to three lines of the synced text in
 /// `Caption` — the same summary + content preview the macOS page shows.
-/// `row_key` must be unique per row: it keys the row's element state.
+/// `row_key` must be unique per row: it becomes the row's test selector suffix.
 pub fn clipboard_log_row(
     inbound: bool,
     summary: &str,
