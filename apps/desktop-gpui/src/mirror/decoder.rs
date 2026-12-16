@@ -294,17 +294,17 @@ impl Decoder {
         let join = std::thread::Builder::new()
             .name("mcl-mirror-decoder".to_owned())
             .spawn(move || {
-                run(
+                run(RunContext {
                     width,
                     height,
                     fit,
                     rx,
-                    worker_latest,
+                    latest_feed: worker_latest,
                     on_frame,
                     on_error,
                     overlay_hwnd,
                     video_size,
-                )
+                })
             })
             .expect("spawn the mirror decoder thread");
         Self {
@@ -404,9 +404,8 @@ unsafe fn probe_hevc_mft_available() -> bool {
     }
 }
 
-/// Thread body: owns the COM apartment and the Media Foundation lifetime.
-#[allow(clippy::too_many_arguments)]
-fn run(
+/// Inputs owned by the decoder worker thread.
+struct RunContext {
     width: u32,
     height: u32,
     fit: (u32, u32),
@@ -416,7 +415,21 @@ fn run(
     on_error: Arc<dyn Fn(String) + Send + Sync>,
     overlay_hwnd: Option<Arc<AtomicIsize>>,
     video_size: Arc<Mutex<Size<u32>>>,
-) {
+}
+
+/// Thread body: owns the COM apartment and the Media Foundation lifetime.
+fn run(context: RunContext) {
+    let RunContext {
+        width,
+        height,
+        mut fit,
+        rx,
+        latest_feed,
+        on_frame,
+        on_error,
+        overlay_hwnd,
+        video_size,
+    } = context;
     unsafe {
         // Every Media Foundation call needs an apartment on this thread.
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -426,7 +439,6 @@ fn run(
             CoUninitialize();
             return;
         }
-        let mut fit = fit;
         let mut transform = FrameTransform::default();
         let mut decoder: Option<(VideoCodec, MfVideoDecoder)> = None;
         let mut color_info: Option<ColorInfo> = None;
@@ -789,7 +801,6 @@ fn skip_hevc_profile_tier_level(
 /// Parses an HEVC SPS (after its 2-byte NAL header) far enough to read the VUI
 /// colour description. Returns `None` when the SPS uses features this small
 /// parser does not skip (scaling-list data) or ends before reaching the VUI.
-#[allow(clippy::too_many_lines)]
 fn hevc_sps_color_info(nal_payload: &[u8]) -> Option<ColorInfo> {
     let rbsp = rbsp_from_ebsp(nal_payload);
     let mut br = BitReader::new(&rbsp);
@@ -882,6 +893,11 @@ fn hevc_sps_color_info(nal_payload: &[u8]) -> Option<ColorInfo> {
     if !br.flag()? {
         return None; // vui_parameters_present_flag
     }
+    parse_hevc_vui_color(&mut br)
+}
+
+/// Parses the VUI colour description at `br`'s current position.
+fn parse_hevc_vui_color(br: &mut BitReader<'_>) -> Option<ColorInfo> {
     if br.flag()? {
         let aspect_ratio_idc = br.u(8)?;
         if aspect_ratio_idc == 255 {
@@ -1877,6 +1893,18 @@ struct ProcessorState {
     full_range: bool,
 }
 
+/// One input/output geometry and colour description for the VideoProcessor.
+#[derive(Clone, Copy)]
+struct ProcessorGeometry {
+    input_w: u32,
+    input_h: u32,
+    visible_w: u32,
+    visible_h: u32,
+    output_w: u32,
+    output_h: u32,
+    color: ColorInfo,
+}
+
 /// GPU presentation path: NV12 → BGRA (scale + colour matrix) straight into
 /// the overlay window's DXGI swapchain, on the decoder's D3D11 device.
 struct OverlayPresenter {
@@ -1938,17 +1966,17 @@ impl OverlayPresenter {
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
-    unsafe fn ensure_state(
-        &mut self,
-        input_w: u32,
-        input_h: u32,
-        visible_w: u32,
-        visible_h: u32,
-        output_w: u32,
-        output_h: u32,
-        color: ColorInfo,
-    ) -> Result<()> {
+    #[allow(clippy::field_reassign_with_default)]
+    unsafe fn ensure_state(&mut self, geometry: ProcessorGeometry) -> Result<()> {
+        let ProcessorGeometry {
+            input_w,
+            input_h,
+            visible_w,
+            visible_h,
+            output_w,
+            output_h,
+            color,
+        } = geometry;
         unsafe {
             if self.state.as_ref().is_some_and(|state| {
                 state.input_w == input_w
@@ -2059,15 +2087,15 @@ impl OverlayPresenter {
             }
             let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut texture_desc);
-            self.ensure_state(
-                texture_desc.Width,
-                texture_desc.Height,
+            self.ensure_state(ProcessorGeometry {
+                input_w: texture_desc.Width,
+                input_h: texture_desc.Height,
                 visible_w,
                 visible_h,
-                width,
-                height,
+                output_w: width,
+                output_h: height,
                 color,
-            )?;
+            })?;
             let Some(state) = self.state.as_ref() else {
                 return Ok(());
             };

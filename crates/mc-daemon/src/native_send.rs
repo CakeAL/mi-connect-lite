@@ -1080,7 +1080,6 @@ pub(crate) fn sync_camera_peer(
 
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
 /// initial `SyncFrame` so `MessageCenter` clipboard topics can flow immediately in both directions.
-#[allow(clippy::too_many_arguments)]
 fn open_mesh_initiator(
     identity: DidShort,
     name: &str,
@@ -1953,7 +1952,6 @@ pub(crate) fn negotiate_service_channel(
     Err("timed out waiting for secondary channel negotiation response".into())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_computer_device_info_on_primary(
     primary: &mut PrimaryClient,
     peer_hello: &Hello,
@@ -2904,7 +2902,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn native_send_files_same_account_over_real_sockets() {
         use mc_identity::account::uid_hash_hex;
         use mc_identity::cloud_cert::{build_ecdsa_p256_csr_der, cert3_subject_cn, der_to_pem};
