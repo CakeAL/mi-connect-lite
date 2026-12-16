@@ -300,7 +300,7 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
     case phoneNotification(peerDid: String, package: String, appName: String, title: String, content: String, verifyCode: String?)
     case notificationSyncState(state: String, count: Int, message: String)
     case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
-    case clipboardSent(sequence: UInt64, channel: String)
+    case clipboardSent(sequence: UInt64, channel: String, preview: String)
     case trustAuthRequest(requestId: UInt64, operation: String, peerDid: String, payloadHex: String)
     case eventsDropped(count: UInt64)
     case unknown(kind: String)
@@ -395,7 +395,8 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case "clipboard_sent":
             self = .clipboardSent(
                 sequence: try container.decode(UInt64.self, forKey: .sequence),
-                channel: try container.decode(String.self, forKey: .channel)
+                channel: try container.decode(String.self, forKey: .channel),
+                preview: try container.decodeIfPresent(String.self, forKey: .preview) ?? ""
             )
         case "trust_auth_request":
             self = .trustAuthRequest(

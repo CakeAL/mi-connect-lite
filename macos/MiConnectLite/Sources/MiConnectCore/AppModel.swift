@@ -1404,9 +1404,7 @@ public final class AppModel: ObservableObject {
                 at: 0
             )
             trimHistory()
-        case let .clipboardSent(sequence, channel):
-            let currentText = NSPasteboard.general.string(forType: .string) ?? ""
-            let preview = currentText.count > 80 ? String(currentText.prefix(80)) + "…" : currentText
+        case let .clipboardSent(sequence, channel, preview):
             clipboardLogs.insert(
                 ClipboardLogItem(
                     direction: .outgoing,

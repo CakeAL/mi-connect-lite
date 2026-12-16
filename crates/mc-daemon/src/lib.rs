@@ -111,6 +111,8 @@ pub enum NativeEvent {
         sequence: u64,
         /// Transport channel name (`"mesh"` or `"channel"`).
         channel: String,
+        /// Truncated UTF-8 preview of the clipboard text that was sent.
+        preview: String,
     },
     /// Remote phone requested `MiTrustService` biometric bind or Touch ID unlock signing.
     TrustAuthRequest {

@@ -326,6 +326,22 @@ pub struct ClipPacket {
 }
 
 impl ClipPacket {
+    /// Decodes the plain-text clipboard content carried by this packet.
+    ///
+    /// Long updates keep their text in `full_text`; inline short updates decode
+    /// it from the `BroadcastCodec` payload. Returns `None` when the packet only
+    /// announces a channel pull or cannot be decoded.
+    #[must_use]
+    pub fn plain_text(&self) -> Option<String> {
+        if let Some(text) = &self.full_text {
+            return Some(text.clone());
+        }
+        BroadcastMessage::decode(&self.base, &self.extend)
+            .ok()?
+            .preferred_text()
+            .ok()
+    }
+
     /// Encodes this clipboard packet as compact protobuf bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -481,6 +497,36 @@ mod tests {
         };
         let wire = pkt.encode();
         assert_eq!(ClipPacket::decode(&wire).unwrap(), pkt);
+    }
+
+    #[test]
+    fn clip_packet_exposes_plain_text_for_inline_and_full_text_updates() {
+        let msg = BroadcastMessage::from_text("inline preview");
+        let (base, extend) = msg.encode();
+        let inline = ClipPacket {
+            sequence: 1,
+            source_did: String::new(),
+            base,
+            extend,
+            full_text: None,
+        };
+        assert_eq!(inline.plain_text().as_deref(), Some("inline preview"));
+
+        let full = ClipPacket {
+            sequence: 2,
+            source_did: String::new(),
+            base: vec![0x01, MIME_TEXT_UNIVERSAL],
+            extend: Vec::new(),
+            full_text: Some("长文本".to_owned()),
+        };
+        assert_eq!(full.plain_text().as_deref(), Some("长文本"));
+
+        // A pull-only announcement without `full_text` has no local text to show.
+        let pull_only = ClipPacket {
+            full_text: None,
+            ..full
+        };
+        assert_eq!(pull_only.plain_text(), None);
     }
 
     #[test]

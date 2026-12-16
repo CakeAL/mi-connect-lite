@@ -99,6 +99,26 @@ struct Transfer {
     peer: Option<String>,
 }
 
+/// Direction of one row in the clipboard sync log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardDirection {
+    /// A phone sent this text to us.
+    Incoming,
+    /// We pushed this text to a connected phone.
+    Outgoing,
+}
+
+/// One row of the clipboard sync log: what moved and its text preview.
+#[derive(Debug, Clone)]
+struct ClipboardLog {
+    direction: ClipboardDirection,
+    summary: String,
+    detail: String,
+}
+
+/// How many clipboard sync rows are kept, newest first (same as macOS).
+const CLIPBOARD_LOG_LIMIT: usize = 50;
+
 /// A nearby phone the user can send to.
 type Peer = crate::service::Discovered;
 
@@ -345,6 +365,8 @@ pub struct RootView {
     tab: Tab,
     /// Transfers completed since the panel opened, newest first.
     transfers: Vec<Transfer>,
+    /// Clipboard updates sent or received in this session, newest first.
+    clipboard_logs: Vec<ClipboardLog>,
     /// Peers seen since the receiver started.
     peers: Vec<Peer>,
     /// DID the receiver is advertising, when running.
@@ -494,6 +516,7 @@ impl RootView {
             account_name: login::masked_account_name(),
             tab: Tab::Share,
             transfers: Vec::new(),
+            clipboard_logs: Vec::new(),
             peers: Vec::new(),
             did: String::new(),
             account_hash: String::new(),
@@ -1080,6 +1103,14 @@ impl RootView {
                         format!("{title}\n{content}")
                     };
                     if let Some(code) = copied {
+                        // The verification code is copied locally only (it is
+                        // never echoed back), but it belongs in the clipboard
+                        // log the same way macOS lists it.
+                        self.push_clipboard_log(
+                            ClipboardDirection::Incoming,
+                            "短信验证码已自动复制",
+                            code,
+                        );
                         toast_body.push_str(&format!("\n验证码 {code} 已复制到剪贴板"));
                         self.banner = Some(Banner::transient(
                             &app_name,
@@ -1114,6 +1145,37 @@ impl RootView {
                         subscribed_count,
                         message,
                     };
+                }
+                ServiceEvent::ClipboardReceived {
+                    source_did,
+                    preview,
+                    char_count,
+                } => {
+                    self.push_clipboard_log(
+                        ClipboardDirection::Incoming,
+                        format!("来自 {source_did}（{char_count} 字）"),
+                        preview,
+                    );
+                    self.log
+                        .push(LogEntry::info(format!("收到剪贴板（{char_count} 字符）")));
+                }
+                ServiceEvent::ClipboardSent {
+                    sequence,
+                    channel,
+                    preview,
+                } => {
+                    let detail = if preview.is_empty() {
+                        "已推送本地剪贴板更新".to_owned()
+                    } else {
+                        preview
+                    };
+                    self.push_clipboard_log(
+                        ClipboardDirection::Outgoing,
+                        format!("同步至手机（{channel} #{sequence}）"),
+                        detail,
+                    );
+                    self.log
+                        .push(LogEntry::info(format!("剪贴板已同步（{channel}）")));
                 }
                 ServiceEvent::Log(line) => self.log.push(LogEntry::info(line)),
             }
@@ -1162,6 +1224,24 @@ impl RootView {
             self.log.drain(0..drop);
         }
         changed
+    }
+
+    /// Prepends one clipboard sync row, keeping the newest 50 like macOS.
+    fn push_clipboard_log(
+        &mut self,
+        direction: ClipboardDirection,
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        self.clipboard_logs.insert(
+            0,
+            ClipboardLog {
+                direction,
+                summary: summary.into(),
+                detail: detail.into(),
+            },
+        );
+        self.clipboard_logs.truncate(CLIPBOARD_LOG_LIMIT);
     }
 
     /// Starts the QR login worker (ignored while one is already running).
@@ -1377,6 +1457,23 @@ impl RootView {
                     name: "会议纪要.docx".to_owned(),
                     size: "86 KB".to_owned(),
                     peer: None,
+                },
+            ];
+            self.clipboard_logs = vec![
+                ClipboardLog {
+                    direction: ClipboardDirection::Incoming,
+                    summary: "来自 28DD5FF0（18 字）".to_owned(),
+                    detail: "明天 10 点开会，会议室 A302".to_owned(),
+                },
+                ClipboardLog {
+                    direction: ClipboardDirection::Outgoing,
+                    summary: "同步至手机（mesh #7）".to_owned(),
+                    detail: "https://github.com/CakeAL/mi-connect-lite".to_owned(),
+                },
+                ClipboardLog {
+                    direction: ClipboardDirection::Incoming,
+                    summary: "来自 28DD5FF0（5 字）".to_owned(),
+                    detail: "周末愉快！".to_owned(),
                 },
             ];
             self.settings.inbox_dir = Some(r"C:\Users\you\Downloads".to_owned());
@@ -1928,7 +2025,7 @@ impl RootView {
         cx.notify();
     }
 
-    /// Tab: 剪贴板 — the cross-device clipboard switch and its explanation.
+    /// Tab: 剪贴板 — the cross-device clipboard switch and the sync log.
     fn render_clipboard(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let on_toggle = cx.listener(|this, _, _window, cx| {
             this.toggle_clipboard();
@@ -1945,6 +2042,36 @@ impl RootView {
             .w_full()
             .bg(argb(p.divider))
             .into_any_element();
+        let logs: gpui::AnyElement = if self.clipboard_logs.is_empty() {
+            ui::empty_state(
+                "empty-clipboard-logs",
+                ui::Icon::History,
+                "暂未收到或发出剪贴板更新",
+                "手机与本机同步的文本会显示在这里，最近保留 50 条",
+                p,
+            )
+        } else {
+            let rows: Vec<_> = self
+                .clipboard_logs
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    ui::clipboard_log_row(
+                        entry.direction == ClipboardDirection::Incoming,
+                        &entry.summary,
+                        &entry.detail,
+                        &index.to_string(),
+                        p,
+                    )
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(rows)
+                .into_any_element()
+        };
         self.scroll_page(
             "clipboard-scroll",
             vec![
@@ -1968,6 +2095,9 @@ impl RootView {
                         note,
                     ],
                 ),
+                div().h(px(8.)).into_any_element(),
+                ui::section_header("剪贴板同步日志", []),
+                logs,
             ],
             None,
             p,
@@ -3978,6 +4108,115 @@ mod headless {
                 && close(top(knob), top(track) + 4.0),
             "off knob {knob:?} in track {track:?}"
         );
+    }
+
+    #[test]
+    fn clipboard_page_lists_each_sync_with_its_content() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Clipboard);
+        assert!(panel.find("empty-clipboard-logs").is_some());
+        assert!(panel.find("clip-log-0").is_none());
+
+        panel.with(|view, _| {
+            view.service
+                .push_event_for_test(ServiceEvent::ClipboardReceived {
+                    source_did: "28DD5FF0".to_owned(),
+                    preview: "手机复制的文本".to_owned(),
+                    char_count: 7,
+                });
+            assert!(view.poll());
+        });
+        let logs = panel.read(|view| view.clipboard_logs.clone());
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].direction, ClipboardDirection::Incoming);
+        assert_eq!(logs[0].summary, "来自 28DD5FF0（7 字）");
+        assert_eq!(logs[0].detail, "手机复制的文本");
+        let first = panel.bounds("clip-log-0");
+        assert!(
+            close(width(first), CONTENT_W) && close(left(first), ui::PAGE_PAD),
+            "clipboard row {first:?}"
+        );
+
+        panel.with(|view, _| {
+            view.service
+                .push_event_for_test(ServiceEvent::ClipboardSent {
+                    sequence: 7,
+                    channel: "mesh".to_owned(),
+                    preview: "本机复制的文本".to_owned(),
+                });
+            view.poll();
+        });
+        let logs = panel.read(|view| view.clipboard_logs.clone());
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].direction, ClipboardDirection::Outgoing);
+        assert_eq!(logs[0].summary, "同步至手机（mesh #7）");
+        assert_eq!(logs[0].detail, "本机复制的文本");
+        assert_eq!(logs[1].detail, "手机复制的文本");
+        let newest = panel.bounds("clip-log-0");
+        let older = panel.bounds("clip-log-1");
+        assert!(
+            bottom(newest) <= top(older) + 0.6,
+            "newest row comes first: {newest:?} {older:?}"
+        );
+
+        // A send without a decodable preview still gets a row with a fallback.
+        panel.with(|view, _| {
+            view.service
+                .push_event_for_test(ServiceEvent::ClipboardSent {
+                    sequence: 8,
+                    channel: "channel".to_owned(),
+                    preview: String::new(),
+                });
+            view.poll();
+        });
+        let logs = panel.read(|view| view.clipboard_logs.clone());
+        assert_eq!(logs[0].summary, "同步至手机（channel #8）");
+        assert_eq!(logs[0].detail, "已推送本地剪贴板更新");
+        assert_fixed_frame(&mut panel);
+    }
+
+    #[test]
+    fn clipboard_log_keeps_fifty_rows_and_clamps_long_text() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.open_tab(Tab::Clipboard);
+        panel.with(|view, _| {
+            for n in 1..=55_u64 {
+                view.service
+                    .push_event_for_test(ServiceEvent::ClipboardReceived {
+                        source_did: "28DD5FF0".to_owned(),
+                        preview: format!("第 {n} 条同步内容"),
+                        char_count: n as usize,
+                    });
+            }
+            view.poll();
+        });
+        let logs = panel.read(|view| view.clipboard_logs.clone());
+        assert_eq!(logs.len(), CLIPBOARD_LOG_LIMIT);
+        assert_eq!(logs[0].summary, "来自 28DD5FF0（55 字）");
+        assert_eq!(logs[0].detail, "第 55 条同步内容");
+        assert_eq!(
+            logs[CLIPBOARD_LOG_LIMIT - 1].summary,
+            "来自 28DD5FF0（6 字）"
+        );
+        // Fifty rows overflow the fixed panel, so the page scrolls.
+        assert!(panel.find("scrollbar-clipboard-scroll").is_some());
+
+        // A long preview is clamped to three caption lines: 16px row padding,
+        // a 20px summary, a 2px gap and 3 x 16px lines = 86px.
+        panel.with(|view, _| {
+            view.clipboard_logs.clear();
+            view.push_clipboard_log(
+                ClipboardDirection::Incoming,
+                "来自 28DD5FF0（800 字）",
+                "长文本".repeat(160),
+            );
+        });
+        let row = panel.bounds("clip-log-0");
+        assert!(
+            height(row) > 54.0 && height(row) <= 86.6,
+            "long clipboard row should clamp to three lines: {row:?}"
+        );
+        assert_fixed_frame(&mut panel);
     }
 
     #[test]

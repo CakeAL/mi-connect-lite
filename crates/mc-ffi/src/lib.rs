@@ -2672,6 +2672,7 @@ mod tests {
         NativeEvent::ClipboardSent {
             sequence,
             channel: "test".to_owned(),
+            preview: format!("clipboard {sequence}"),
         }
     }
 

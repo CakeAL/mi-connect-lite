@@ -89,6 +89,24 @@ pub enum ServiceEvent {
         /// Optional detail / error message.
         message: String,
     },
+    /// A remote clipboard update was applied to the local pasteboard.
+    ClipboardReceived {
+        /// Source device short id.
+        source_did: String,
+        /// Truncated preview of the received text, for the sync log.
+        preview: String,
+        /// Total Unicode scalar count of the received text.
+        char_count: usize,
+    },
+    /// A local clipboard update was pushed to a connected peer.
+    ClipboardSent {
+        /// Local pasteboard sequence counter.
+        sequence: u64,
+        /// Transport channel name (`"mesh"` or `"channel"`).
+        channel: String,
+        /// Truncated preview of the text that was sent, for the sync log.
+        preview: String,
+    },
     /// Free-form log line.
     Log(String),
 }
@@ -429,6 +447,14 @@ impl Service {
             .map(|mut queue| std::mem::take(&mut *queue))
             .unwrap_or_default()
     }
+
+    /// Queues an event as if the worker had reported it (headless tests only).
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn push_event_for_test(&self, event: ServiceEvent) {
+        if let Ok(mut queue) = self.events.lock() {
+            queue.push(event);
+        }
+    }
 }
 
 impl Default for Service {
@@ -470,12 +496,25 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         NativeEvent::FileReceiveFailed { error, .. } => {
             ServiceEvent::Log(format!("接收失败：{error}"))
         }
-        NativeEvent::ClipboardReceived { char_count, .. } => {
-            ServiceEvent::Log(format!("收到剪贴板（{char_count} 字符）"))
-        }
-        NativeEvent::ClipboardSent { channel, .. } => {
-            ServiceEvent::Log(format!("剪贴板已同步（{channel}）"))
-        }
+        NativeEvent::ClipboardReceived {
+            source_did,
+            preview,
+            char_count,
+            ..
+        } => ServiceEvent::ClipboardReceived {
+            source_did,
+            preview,
+            char_count,
+        },
+        NativeEvent::ClipboardSent {
+            sequence,
+            channel,
+            preview,
+        } => ServiceEvent::ClipboardSent {
+            sequence,
+            channel,
+            preview,
+        },
         NativeEvent::PhoneNotificationReceived {
             device_name,
             app_name,
@@ -504,5 +543,50 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             ServiceEvent::Log(format!("事件队列积压，已丢弃 {count} 条旧事件"))
         }
         other => ServiceEvent::Log(format!("{other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_events_keep_the_text_preview() {
+        let received = map_event(NativeEvent::ClipboardReceived {
+            source_did: "28DD5FF0".to_owned(),
+            preview: "手机复制的文本".to_owned(),
+            char_count: 7,
+            text: "手机复制的文本".to_owned(),
+        });
+        match received {
+            ServiceEvent::ClipboardReceived {
+                source_did,
+                preview,
+                char_count,
+            } => {
+                assert_eq!(source_did, "28DD5FF0");
+                assert_eq!(preview, "手机复制的文本");
+                assert_eq!(char_count, 7);
+            }
+            other => panic!("expected ClipboardReceived, got {other:?}"),
+        }
+
+        let sent = map_event(NativeEvent::ClipboardSent {
+            sequence: 4,
+            channel: "mesh".to_owned(),
+            preview: "本机复制的文本".to_owned(),
+        });
+        match sent {
+            ServiceEvent::ClipboardSent {
+                sequence,
+                channel,
+                preview,
+            } => {
+                assert_eq!(sequence, 4);
+                assert_eq!(channel, "mesh");
+                assert_eq!(preview, "本机复制的文本");
+            }
+            other => panic!("expected ClipboardSent, got {other:?}"),
+        }
     }
 }

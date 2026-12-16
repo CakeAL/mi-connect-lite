@@ -2004,6 +2004,67 @@ pub fn transfer_row(
         .into_any_element()
 }
 
+/// One row of the clipboard sync log: a tinted direction badge, the sync
+/// summary in `BodyStrong`, and up to three lines of the synced text in
+/// `Caption` — the same summary + content preview the macOS page shows.
+/// `row_key` must be unique per row: it keys the row's element state.
+pub fn clipboard_log_row(
+    inbound: bool,
+    summary: &str,
+    detail: &str,
+    row_key: &str,
+    p: &Palette,
+) -> gpui::AnyElement {
+    let (circle_bg, glyph_fg, glyph) = if inbound {
+        (p.success_bg, p.success, Icon::ArrowDownload)
+    } else {
+        (p.attention_bg, p.attention, Icon::ArrowUpload)
+    };
+    let selector = format!("clip-log-{row_key}");
+    div()
+        .debug_selector(move || selector)
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(8.))
+        .child(
+            div()
+                .w(px(28.))
+                .h(px(28.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(argb(circle_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(glyph, 16.0, glyph_fg, false)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    text(BODY_STRONG)
+                        .text_ellipsis()
+                        .text_color(argb(p.text))
+                        .child(summary.to_owned()),
+                )
+                .child(
+                    text(CAPTION)
+                        .line_clamp(3)
+                        .text_color(argb(p.text_secondary))
+                        .child(detail.to_owned()),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Win11 `TextBox` metrics: 32px tall with a 4px corner radius.
 const FIELD_H: f32 = 32.0;
 const FIELD_RADIUS: f32 = 4.0;

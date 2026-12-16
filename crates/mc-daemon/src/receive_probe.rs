@@ -1942,7 +1942,7 @@ impl ChannelSocket {
                                 if let Some(cb) = on_event {
                                     cb(crate::NativeEvent::ClipboardReceived {
                                         source_did: packet.source_did.clone(),
-                                        preview: truncate_preview(&text, 120),
+                                        preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
                                         char_count: text.chars().count(),
                                         text: text.clone(),
                                     });
@@ -2567,6 +2567,7 @@ impl Link {
         pkt: &ClipPacket,
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) {
+        let preview = clipboard_packet_preview(pkt);
         if let Some(mesh) = &mut self.mesh
             && mesh.synced
             && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
@@ -2584,6 +2585,7 @@ impl Link {
                                 cb(crate::NativeEvent::ClipboardSent {
                                     sequence: pkt.sequence,
                                     channel: "mesh".to_owned(),
+                                    preview: preview.clone(),
                                 });
                             }
                         }
@@ -2608,6 +2610,7 @@ impl Link {
                             cb(crate::NativeEvent::ClipboardSent {
                                 sequence: pkt.sequence,
                                 channel: "channel".to_owned(),
+                                preview: preview.clone(),
                             });
                         }
                     }
@@ -3104,7 +3107,7 @@ impl Link {
                     if let Some(cb) = on_event {
                         cb(crate::NativeEvent::ClipboardReceived {
                             source_did: self.peer_did.clone(),
-                            preview: truncate_preview(&text, 120),
+                            preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
                             char_count: text.chars().count(),
                             text: text.clone(),
                         });
@@ -4151,6 +4154,17 @@ pub(crate) fn truncate_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Character budget of the clipboard text previews carried by
+/// [`crate::NativeEvent::ClipboardReceived`] and
+/// [`crate::NativeEvent::ClipboardSent`].
+pub(crate) const CLIPBOARD_PREVIEW_CHARS: usize = 120;
+
+/// Truncated text preview of the clipboard text being sent to a peer.
+pub(crate) fn clipboard_packet_preview(pkt: &ClipPacket) -> String {
+    pkt.plain_text()
+        .map_or_default(|text| truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS))
+}
+
 enum ProtectedFrame {
     Request(ConnectionRequest, ServiceKind),
     Accepted,
@@ -4394,6 +4408,34 @@ mod tests {
     use mc_proto::channel::PortResponse;
     use mc_proto::file_send::FileInfo;
     use mc_proto::hello::DeviceInfo;
+
+    #[test]
+    fn clipboard_packet_preview_truncates_the_sent_text() {
+        let long = "长".repeat(CLIPBOARD_PREVIEW_CHARS + 5);
+        let msg = BroadcastMessage::from_text(&long);
+        let (base, extend) = msg.encode();
+        let long_pkt = ClipPacket {
+            sequence: 1,
+            source_did: String::new(),
+            base,
+            extend,
+            full_text: Some(long),
+        };
+        let preview = clipboard_packet_preview(&long_pkt);
+        assert_eq!(preview.chars().count(), CLIPBOARD_PREVIEW_CHARS + 1);
+        assert!(preview.ends_with('…'), "{preview}");
+
+        let short = BroadcastMessage::from_text("短文本");
+        let (base, extend) = short.encode();
+        let short_pkt = ClipPacket {
+            sequence: 2,
+            source_did: String::new(),
+            base,
+            extend,
+            full_text: None,
+        };
+        assert_eq!(clipboard_packet_preview(&short_pkt), "短文本");
+    }
 
     #[test]
     fn answers_the_phone_initiated_hello_and_acks_its_sequence() {

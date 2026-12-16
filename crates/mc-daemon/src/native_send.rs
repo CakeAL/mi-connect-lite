@@ -760,6 +760,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                                 cb(crate::NativeEvent::ClipboardSent {
                                     sequence: pkt.sequence,
                                     channel: "mesh".to_owned(),
+                                    preview: crate::receive_probe::clipboard_packet_preview(&pkt),
                                 });
                             }
                             println!(
@@ -843,7 +844,10 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                 if let Some(cb) = on_event {
                     cb(crate::NativeEvent::ClipboardReceived {
                         source_did: packet.source_did.clone(),
-                        preview: crate::receive_probe::truncate_preview(&text, 120),
+                        preview: crate::receive_probe::truncate_preview(
+                            &text,
+                            crate::receive_probe::CLIPBOARD_PREVIEW_CHARS,
+                        ),
                         char_count: text.chars().count(),
                         text: text.clone(),
                     });
@@ -866,6 +870,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                         cb(crate::NativeEvent::ClipboardSent {
                             sequence: pkt.sequence,
                             channel: "mesh".to_owned(),
+                            preview: crate::receive_probe::clipboard_packet_preview(&pkt),
                         });
                     }
                     println!(
@@ -878,6 +883,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                     cb(crate::NativeEvent::ClipboardSent {
                         sequence: pkt.sequence,
                         channel: "channel".to_owned(),
+                        preview: crate::receive_probe::clipboard_packet_preview(&pkt),
                     });
                 }
                 println!("-> pushed local clipboard update (seq {})", pkt.sequence);
@@ -1112,7 +1118,10 @@ impl MeshSession {
                                 if let Some(cb) = on_event {
                                     cb(crate::NativeEvent::ClipboardReceived {
                                         source_did: self.peer_did.clone(),
-                                        preview: crate::receive_probe::truncate_preview(&text, 120),
+                                        preview: crate::receive_probe::truncate_preview(
+                                            &text,
+                                            crate::receive_probe::CLIPBOARD_PREVIEW_CHARS,
+                                        ),
                                         char_count: text.chars().count(),
                                         text: text.clone(),
                                     });
