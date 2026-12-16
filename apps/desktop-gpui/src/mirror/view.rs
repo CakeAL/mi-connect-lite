@@ -23,8 +23,8 @@ use mc_daemon::native_mirror::{
     DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
 };
 use mc_mirror::input::{
-    FitRect, ScrollRemainder, WHEEL_CHUNK_MAX, WheelQueue, android_key, escape_command, fit_rect,
-    to_phone_point, wheel_actions, wheel_clicks_from_lines,
+    FitRect, PhonePoint, ScrollRemainder, android_key, escape_command, fit_rect, to_phone_point,
+    wheel_clicks_from_lines, wheel_swipe_path,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
 
@@ -296,10 +296,6 @@ pub struct MirrorView {
     /// Whether the left button is down on the phone.
     pressed: bool,
     scroll: ScrollRemainder,
-    /// Whole remote wheel clicks waiting to be split into single-click events.
-    wheel_queue: WheelQueue,
-    /// Phone pixel under the latest wheel event (the drain target).
-    wheel_target: (i32, i32),
     /// Whether the window is pinned always-on-top.
     pinned: bool,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
@@ -445,8 +441,6 @@ impl MirrorView {
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
             scroll: ScrollRemainder::default(),
-            wheel_queue: WheelQueue::default(),
-            wheel_target: (0, 0),
             pinned: false,
             volume: initial_volume,
             last_settings_volume: initial_volume,
@@ -696,24 +690,29 @@ impl MirrorView {
         (self.link.send)(command);
     }
 
-    /// Emits every queued click immediately as single-click wheel events.
-    ///
-    /// A delayed ticker payout kept the total travel but felt extremely
-    /// sluggish (and could lag behind fast scrolling), so pacing is removed.
-    /// Splitting still avoids the oversized `scroll_delta` that WebView-based
-    /// pages ignore, while back-to-back small events keep the gesture instant.
-    fn flush_wheel(&mut self) {
-        let (x, y) = self.wheel_target;
-        while !self.wheel_queue.is_empty() {
-            let (dx, dy) = self.wheel_queue.take_chunk(WHEEL_CHUNK_MAX);
-            for action in wheel_actions(dx, dy) {
-                self.send(MirrorInputCommand::Mouse {
-                    action: action.action,
-                    x,
-                    y,
-                    scroll_delta: action.delta.unsigned_abs() as i32,
-                });
-            }
+    /// Plays a wheel delta as a normal one-finger swipe. Some Android WebView
+    /// pages ignore injected mouse-wheel events altogether (regardless of
+    /// magnitude), but every scroll container handles touch drags.
+    fn send_scroll_swipe(&self, points: &[PhonePoint]) {
+        let Some((&first, rest)) = points.split_first() else {
+            return;
+        };
+        self.send(MirrorInputCommand::Touch {
+            action: TouchAction::Down,
+            x: first.x,
+            y: first.y,
+        });
+        for (index, point) in rest.iter().enumerate() {
+            let action = if index + 1 == rest.len() {
+                TouchAction::Up
+            } else {
+                TouchAction::Move
+            };
+            self.send(MirrorInputCommand::Touch {
+                action,
+                x: point.x,
+                y: point.y,
+            });
         }
     }
 
@@ -2110,11 +2109,16 @@ impl Render for MirrorView {
                         return;
                     }
                     let (whole_x, whole_y) = this.scroll.take(dx, dy);
-                    if whole_x != 0 || whole_y != 0 {
-                        this.wheel_target = (x, y);
-                        this.wheel_queue.push(whole_x, whole_y);
-                        // Send all single-click events back-to-back right now.
-                        this.flush_wheel();
+                    if !this.pressed && (whole_x != 0 || whole_y != 0) {
+                        let points = wheel_swipe_path(
+                            x,
+                            y,
+                            whole_x,
+                            whole_y,
+                            this.video.width,
+                            this.video.height,
+                        );
+                        this.send_scroll_swipe(&points);
                     }
                 }),
             )
@@ -2183,7 +2187,7 @@ mod tests {
     use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext};
     use image::{Frame as ImageFrame, Rgba, RgbaImage};
     use mc_daemon::native_mirror::{MirrorInputCommand, MirrorStateEvent};
-    use mc_mirror::wire::{CommandType, MouseAction, TouchAction};
+    use mc_mirror::wire::{CommandType, TouchAction};
     use std::sync::Mutex;
 
     /// The drawn view with its recording link.
@@ -2271,15 +2275,6 @@ mod tests {
 
         fn commands(&self) -> Vec<MirrorInputCommand> {
             self.sent.lock().map(|q| q.clone()).unwrap_or_default()
-        }
-
-        /// All wheel chunks are emitted synchronously with the scroll event.
-        fn drain_wheel(&mut self) {
-            assert!(
-                self.cx
-                    .read(|app| self.view.read(app).wheel_queue.is_empty()),
-                "wheel queue did not drain"
-            );
         }
 
         fn launch(&mut self, package: &str, label: &str) {
@@ -2632,30 +2627,39 @@ mod tests {
             }
         );
 
-        // Scroll wheel maps to WheelForward. A standard three-line Windows
-        // detent produces 120 phone wheel clicks, split immediately into
-        // ordinary single-click events so WebView pages do not ignore an
-        // oversized scroll_delta and the gesture has no artificial delay.
-        let assert_forward_total = |commands: &[MirrorInputCommand], expected: i32| {
-            let mut total = 0_i32;
-            for command in commands {
-                let MirrorInputCommand::Mouse {
-                    action: MouseAction::WheelForward,
-                    x,
-                    y,
-                    scroll_delta,
-                } = command
-                else {
-                    panic!("unexpected wheel command: {command:?}");
-                };
-                assert_eq!((*x, *y), (540, 1200));
-                assert!(
-                    *scroll_delta == WHEEL_CHUNK_MAX,
-                    "each remote wheel event is one ordinary click: {scroll_delta}"
-                );
-                total += scroll_delta;
-            }
-            assert_eq!(total, expected);
+        // A wheel tick becomes a normal touch swipe, centred under the cursor.
+        // This goes through the same Android touch pipeline as mouse dragging,
+        // so WebView article pages cannot ignore it as they do injected wheel
+        // events. Positive lines move the finger downward.
+        let assert_swipe = |commands: &[MirrorInputCommand], from_y: i32, to_y: i32| {
+            let touches: Vec<_> = commands
+                .iter()
+                .map(|command| {
+                    let MirrorInputCommand::Touch { action, x, y } = command else {
+                        panic!("wheel must emit only touch gestures: {command:?}");
+                    };
+                    (*action, *x, *y)
+                })
+                .collect();
+            assert!(touches.len() >= 5, "gesture has intermediate move samples");
+            assert_eq!(touches.first().map(|t| t.0), Some(TouchAction::Down));
+            assert_eq!(touches.last().map(|t| t.0), Some(TouchAction::Up));
+            assert!(
+                touches[1..touches.len() - 1]
+                    .iter()
+                    .all(|touch| touch.0 == TouchAction::Move)
+            );
+            assert!(touches.iter().all(|touch| touch.1 == 540));
+            assert_eq!(touches.first().map(|t| t.2), Some(from_y));
+            assert_eq!(touches.last().map(|t| t.2), Some(to_y));
+            let rising = from_y < to_y;
+            assert!(touches.windows(2).all(|pair| {
+                if rising {
+                    pair[0].2 <= pair[1].2
+                } else {
+                    pair[0].2 >= pair[1].2
+                }
+            }));
         };
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
@@ -2665,9 +2669,7 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(h.commands().len(), 80, "all chunks are sent immediately");
-        h.drain_wheel();
-        assert_forward_total(&h.commands(), 80);
+        assert_swipe(&h.commands(), 1120, 1280);
 
         // Three lines are one standard Windows detent: the default is 120.
         h.sent.lock().unwrap().clear();
@@ -2678,8 +2680,7 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        h.drain_wheel();
-        assert_forward_total(&h.commands(), 120);
+        assert_swipe(&h.commands(), 1080, 1320);
 
         // A new Settings choice applies immediately to an already-open window.
         let view = h.view.clone();
@@ -2696,8 +2697,7 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        h.drain_wheel();
-        assert_forward_total(&h.commands(), 240);
+        assert_swipe(&h.commands(), 960, 1440);
     }
 
     #[test]

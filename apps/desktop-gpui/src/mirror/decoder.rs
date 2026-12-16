@@ -80,6 +80,36 @@ pub struct Nv12Frame {
     pub stride_uv: usize,
 }
 
+impl Nv12Frame {
+    /// Restricts the picture to its visible rectangle, dropping coded alignment
+    /// padding on the right and bottom while preserving the original row
+    /// strides. D3D11 video-processor output textures are often padded to
+    /// macroblock boundaries (for example 1088×2432 for a 1080×2400 stream);
+    /// painting those rows as picture content shows a stretched strip at the
+    /// bottom. Returns whether the frame was cropped.
+    fn crop_visible(&mut self, visible_w: u32, visible_h: u32) -> bool {
+        if visible_w == 0
+            || visible_h == 0
+            || visible_w > self.width
+            || visible_h > self.height
+            || !visible_w.is_multiple_of(2)
+            || !visible_h.is_multiple_of(2)
+            || self.stride_y < self.width as usize
+            || self.stride_uv < self.width as usize
+        {
+            return false;
+        }
+        if visible_w == self.width && visible_h == self.height {
+            return false;
+        }
+        self.y.truncate(self.stride_y * visible_h as usize);
+        self.uv.truncate(self.stride_uv * (visible_h as usize / 2));
+        self.width = visible_w;
+        self.height = visible_h;
+        true
+    }
+}
+
 /// A frame ready for the sprite atlas: BGRA bytes, top-down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -1574,9 +1604,22 @@ impl MfVideoDecoder {
     /// the D3D11 manager is attached, and falling back to system memory.
     unsafe fn read_picture(&mut self, sample: &IMFSample) -> Result<Option<Nv12Frame>> {
         unsafe {
+            // DXGI textures can include alignment padding beyond the visible
+            // stream rectangle. The MFT's negotiated output frame size is the
+            // authoritative visible size; crop the padded GPU readback before
+            // it reaches scaling and the renderer.
+            let visible = self
+                .transform
+                .GetOutputCurrentType(0)
+                .ok()
+                .and_then(|output| output.GetUINT64(&MF_MT_FRAME_SIZE).ok())
+                .map(|packed| ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32));
             if let Some(gpu) = self.gpu.as_mut()
-                && let Some(frame) = gpu.read_sample(sample)?
+                && let Some(mut frame) = gpu.read_sample(sample)?
             {
+                if let Some((visible_w, visible_h)) = visible {
+                    frame.crop_visible(visible_w, visible_h);
+                }
                 return Ok(Some(frame));
             }
             self.picture(sample)
@@ -1734,6 +1777,45 @@ mod tests {
         // height, so the frame stays at full size and the view scales it.
         assert_eq!(downscale_factor(1080, 2400, 2000, 1200), 1);
         assert_eq!(downscale_factor(1080, 2400, 2000, 1300), 1);
+    }
+
+    #[test]
+    fn padded_gpu_picture_is_cropped_to_the_visible_stream_size() {
+        // Simulates a 10×10 D3D11 decoder texture for an 8×8 visible stream.
+        // The last two rows and columns contain alignment garbage; they must
+        // never be painted as a stretched strip at the bottom of the video.
+        let mut frame = Nv12Frame {
+            width: 10,
+            height: 10,
+            y: (0..100)
+                .map(|index| if index / 10 < 8 { 16 } else { 235 })
+                .collect(),
+            uv: (0..50)
+                .map(|index| if index / 10 < 4 { 128 } else { 240 })
+                .collect(),
+            stride_y: 10,
+            stride_uv: 10,
+        };
+        assert!(frame.crop_visible(8, 8));
+        assert_eq!((frame.width, frame.height), (8, 8));
+        assert_eq!((frame.stride_y, frame.stride_uv), (10, 10));
+        assert_eq!(frame.y.len(), 80, "bottom padding rows are dropped");
+        assert_eq!(frame.uv.len(), 40, "UV bottom padding rows are dropped");
+        assert!(frame.y.iter().all(|&y| y == 16), "visible rows are kept");
+
+        // Already exact-size and odd/invalid requests are left untouched.
+        let mut exact = Nv12Frame {
+            width: 8,
+            height: 8,
+            y: vec![16; 64],
+            uv: vec![128; 32],
+            stride_y: 8,
+            stride_uv: 8,
+        };
+        assert!(!exact.crop_visible(8, 8));
+        assert!(!exact.crop_visible(7, 8));
+        assert!(!exact.crop_visible(10, 10));
+        assert_eq!((exact.width, exact.height), (8, 8));
     }
 
     #[test]

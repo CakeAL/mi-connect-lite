@@ -155,46 +155,76 @@ impl ScrollRemainder {
     }
 }
 
-/// Largest wheel magnitude sent in one remote mouse event.
+/// Phone pixels travelled by a synthetic finger per configured wheel click.
+pub const WHEEL_TOUCH_PIXELS_PER_CLICK: i32 = 2;
+
+/// Builds a touch-drag path that scrolls the same direction as a mouse wheel.
 ///
-/// Some Android views (notably `WebViews` inside article pages) ignore or clamp
-/// a single wheel event carrying a huge or multi-click delta, while native
-/// lists accept it. Each unit is therefore emitted as one ordinary single-click
-/// wheel event, back-to-back so the gesture stays immediate.
-pub const WHEEL_CHUNK_MAX: i32 = 1;
-
-/// Pending whole wheel clicks queued across animation ticks.
-///
-/// Keeping the queue in the shared crate makes the sign convention, chunk cap
-/// and saturation behavior testable without a window.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct WheelQueue {
-    x: i32,
-    y: i32,
-}
-
-impl WheelQueue {
-    /// Adds whole wheel clicks for later bounded ticks.
-    pub fn push(&mut self, dx: i32, dy: i32) {
-        self.x = self.x.saturating_add(dx);
-        self.y = self.y.saturating_add(dy);
+/// Raw Android wheel events are unreliable across `WebView` content: some
+/// pages ignore injected wheel ticks entirely while native lists accept them.
+/// A one-finger drag is handled by the normal touch pipeline everywhere, so a
+/// wheel click is converted to a bounded finger displacement. Positive wheel
+/// deltas scroll up/left, which means the finger moves down/right. The path
+/// starts below/left of the pointer for downward scrolling and ends symmetrically
+/// above/right, keeping the gesture centred under the cursor when space allows.
+/// Returns an empty path for zero input or an empty video rectangle.
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+pub fn wheel_swipe_path(
+    pointer_x: i32,
+    pointer_y: i32,
+    clicks_x: i32,
+    clicks_y: i32,
+    video_w: u32,
+    video_h: u32,
+) -> Vec<PhonePoint> {
+    if (clicks_x == 0 && clicks_y == 0) || video_w == 0 || video_h == 0 {
+        return Vec::new();
+    }
+    let max_x = video_w.saturating_sub(1).min(i32::MAX as u32) as i32;
+    let max_y = video_h.saturating_sub(1).min(i32::MAX as u32) as i32;
+    let px = i64::from(clicks_x.saturating_mul(WHEEL_TOUCH_PIXELS_PER_CLICK))
+        .clamp(-i64::from(max_x), i64::from(max_x)) as i32;
+    let py = i64::from(clicks_y.saturating_mul(WHEEL_TOUCH_PIXELS_PER_CLICK))
+        .clamp(-i64::from(max_y), i64::from(max_y)) as i32;
+    if px == 0 && py == 0 {
+        return Vec::new();
     }
 
-    /// Whether any clicks are still waiting to be sent.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.x == 0 && self.y == 0
+    let axis = |pointer: i32, delta: i32, max: i32| -> (i32, i32) {
+        let half = delta / 2;
+        // Allowed starts that keep both the start and end inside the screen.
+        let (lo, hi) = if delta >= 0 {
+            (0, max - delta)
+        } else {
+            (-delta, max)
+        };
+        let start = (pointer.saturating_sub(half)).clamp(lo, hi);
+        (start, start + delta)
+    };
+    let (start_x, end_x) = axis(pointer_x.clamp(0, max_x), px, max_x);
+    let (start_y, end_y) = axis(pointer_y.clamp(0, max_y), py, max_y);
+    let distance = px.abs().max(py.abs());
+    let steps = (distance / 24).clamp(4, 24);
+    let mut points = Vec::with_capacity(steps as usize + 1);
+    for step in 0..=steps {
+        let ix =
+            i64::from(start_x) + i64::from(end_x - start_x) * i64::from(step) / i64::from(steps);
+        let iy =
+            i64::from(start_y) + i64::from(end_y - start_y) * i64::from(step) / i64::from(steps);
+        let point = PhonePoint {
+            x: ix as i32,
+            y: iy as i32,
+        };
+        if points.last() != Some(&point) {
+            points.push(point);
+        }
     }
-
-    /// Removes up to `max_magnitude` clicks per axis for one remote event.
-    pub fn take_chunk(&mut self, max_magnitude: i32) -> (i32, i32) {
-        let limit = max_magnitude.max(1);
-        let dx = self.x.clamp(-limit, limit);
-        let dy = self.y.clamp(-limit, limit);
-        self.x -= dx;
-        self.y -= dy;
-        (dx, dy)
-    }
+    points
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -472,39 +502,37 @@ mod tests {
     }
 
     #[test]
-    fn wheel_queue_pays_large_amounts_out_in_small_events() {
-        let mut queue = WheelQueue::default();
-        assert!(queue.is_empty());
-        // One default 120-line detent arrives as whole clicks, then is emitted
-        // as ordinary single-click events until the full amount is preserved.
-        queue.push(0, -120);
-        let mut remaining = 0;
-        let mut events = 0;
-        while !queue.is_empty() {
-            let (dx, dy) = queue.take_chunk(WHEEL_CHUNK_MAX);
-            assert_eq!(dx, 0);
-            assert!((-WHEEL_CHUNK_MAX..=WHEEL_CHUNK_MAX).contains(&dy));
-            remaining += dy;
-            events += 1;
-        }
-        assert_eq!(remaining, -120);
-        assert_eq!(events, 120);
+    fn wheel_clicks_become_a_centred_touch_swipe() {
+        // Default 120 clicks → 240px finger travel. Wheel down (negative)
+        // swipes the finger upward, so content scrolls down.
+        let down = wheel_swipe_path(540, 1200, 0, -120, 1080, 2400);
+        assert_eq!(down.first(), Some(&PhonePoint { x: 540, y: 1320 }));
+        assert_eq!(down.last(), Some(&PhonePoint { x: 540, y: 1080 }));
+        assert!(down.windows(2).all(|pair| pair[0].y >= pair[1].y));
+        assert!(down.len() >= 5);
 
-        // Horizontal and vertical values drain independently and keep signs.
-        queue.push(7, -2);
-        assert_eq!(queue.take_chunk(1), (1, -1));
-        assert_eq!(queue.take_chunk(1), (1, -1));
-        assert_eq!(queue.take_chunk(1), (1, 0));
-        assert_eq!(queue.take_chunk(1), (1, 0));
-        assert_eq!(queue.take_chunk(1), (1, 0));
-        assert_eq!(queue.take_chunk(1), (1, 0));
-        assert_eq!(queue.take_chunk(1), (1, 0));
-        assert!(queue.is_empty());
+        // Positive wheel scrolls forward/up: finger travels downward.
+        let up = wheel_swipe_path(540, 1200, 0, 80, 1080, 2400);
+        assert_eq!(up.first(), Some(&PhonePoint { x: 540, y: 1120 }));
+        assert_eq!(up.last(), Some(&PhonePoint { x: 540, y: 1280 }));
 
-        // Saturated additions stay representable and never wrap direction.
-        queue.push(i32::MAX, i32::MIN);
-        assert_eq!(queue.take_chunk(3), (3, -3));
-        assert!(!queue.is_empty());
+        // Horizontal clicks keep their sign: scroll left moves finger right.
+        let sideways = wheel_swipe_path(540, 1200, 7, 0, 1080, 2400);
+        assert_eq!(sideways.first(), Some(&PhonePoint { x: 533, y: 1200 }));
+        assert_eq!(sideways.last(), Some(&PhonePoint { x: 547, y: 1200 }));
+
+        // Even an extreme setting stays inside the phone and spans at most one screen.
+        let huge = wheel_swipe_path(540, 1200, 0, 1200, 1080, 2400);
+        assert_eq!(huge.first(), Some(&PhonePoint { x: 540, y: 0 }));
+        assert_eq!(huge.last(), Some(&PhonePoint { x: 540, y: 2399 }));
+        assert_eq!(
+            wheel_swipe_path(540, 1200, 0, 0, 1080, 2400),
+            Vec::<PhonePoint>::new()
+        );
+        assert_eq!(
+            wheel_swipe_path(540, 1200, 1, 0, 0, 2400),
+            Vec::<PhonePoint>::new()
+        );
     }
 
     #[test]
