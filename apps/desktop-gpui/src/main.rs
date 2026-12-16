@@ -19,6 +19,7 @@ mod service;
 mod settings;
 mod tray;
 mod ui;
+mod update;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

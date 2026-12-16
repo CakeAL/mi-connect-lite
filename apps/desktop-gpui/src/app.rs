@@ -293,6 +293,25 @@ static PICK_DONE: AtomicBool = AtomicBool::new(false);
 static FILES_RESULT: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
 /// Whether a fresh file-picker result is waiting for the main loop.
 static FILES_DONE: AtomicBool = AtomicBool::new(false);
+/// Result of the background update check, consumed by the poll loop.
+static UPDATE_RESULT: Mutex<Option<Result<crate::update::ReleaseInfo, String>>> = Mutex::new(None);
+/// Whether a fresh update-check result is waiting for the main loop.
+static UPDATE_DONE: AtomicBool = AtomicBool::new(false);
+
+/// State of the GitHub release update check shown in the About card.
+#[derive(Debug, Clone)]
+enum UpdateState {
+    /// No check has been requested in this session.
+    Idle,
+    /// A background HTTP request is in flight.
+    Checking,
+    /// The latest release is not newer than this build.
+    UpToDate(String),
+    /// A newer release tag and its release page are available.
+    Available { version: String, url: String },
+    /// The check failed (network, HTTP or malformed response).
+    Failed(String),
+}
 
 /// Whether the view may really start the receiver. Headless layout tests
 /// clear it so that exercising the start/stop button never binds a socket.
@@ -361,6 +380,13 @@ pub struct RootView {
     /// auto-hide ignores deactivation until the panel has actually been active
     /// once, so showing it without foreground rights does not dismiss it.
     panel_was_active: bool,
+    /// Deadline for the delayed focus-loss close. The delay leaves time for a
+    /// file drag to start from Explorer: a drag keeps the open panel instead.
+    auto_close_at: Option<Instant>,
+    /// A file drag started while the panel was open; re-focus it when the drag ends.
+    kept_panel_for_drag: bool,
+    /// When to bring the kept-open panel back to the foreground after a drag.
+    reactivate_panel_at: Option<Instant>,
     /// While the close animation is playing; the window is hidden when it ends.
     closing: bool,
     /// Bumped every time a close starts, so the close animation restarts.
@@ -394,6 +420,8 @@ pub struct RootView {
     shelf_visible: bool,
     /// When to auto-hide the shelf (after drag release or a started send).
     shelf_hide_at: Option<Instant>,
+    /// Update-check result shown in Settings → About.
+    update_state: UpdateState,
 }
 
 impl RootView {
@@ -417,9 +445,10 @@ impl RootView {
         if autostart {
             view.start_service();
         }
-        cx.observe_window_activation(window, |this, window, cx| {
+        cx.observe_window_activation(window, |this, window, _cx| {
             if window.is_window_active() {
                 this.panel_was_active = true;
+                this.auto_close_at = None;
                 return;
             }
             if !this.panel_was_active {
@@ -427,9 +456,12 @@ impl RootView {
             }
             this.panel_was_active = false;
             // Clicking another window (or the desktop) dismisses the panel,
-            // matching a Win11 flyout. Never hide under our own file dialog.
+            // matching a Win11 flyout. Give a to-be-started file drag a short
+            // grace period first: dragging a file from Explorer deactivates
+            // the panel on mouse-down, and that drag should still be able to
+            // drop into the open panel. Never hide under our own file dialog.
             if this.revealed && !this.closing && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst) {
-                this.request_close(cx);
+                this.auto_close_at = Some(Instant::now() + Duration::from_millis(320));
             }
         })
         .detach();
@@ -476,6 +508,9 @@ impl RootView {
             notification_sync: NotificationSync::default(),
             revealed: false,
             panel_was_active: false,
+            auto_close_at: None,
+            kept_panel_for_drag: false,
+            reactivate_panel_at: None,
             closing: false,
             close_epoch: 0,
             log_epoch: 0,
@@ -489,6 +524,7 @@ impl RootView {
             shelf_window: None,
             shelf_visible: false,
             shelf_hide_at: None,
+            update_state: UpdateState::Idle,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -617,24 +653,62 @@ impl RootView {
                         }
                     }
                     if crate::tray::take_shelf_show_request() {
+                        if view.revealed && !view.closing && crate::tray::is_panel_window_visible()
+                        {
+                            // The main panel is open: keep it as the drop target
+                            // and cancel any pending focus-loss close instead of
+                            // covering it with the compact shelf.
+                            view.auto_close_at = None;
+                            view.kept_panel_for_drag = true;
+                            changed = true;
+                        } else {
+                            crate::tray::show_shelf_window();
+                            view.shelf_visible = true;
+                            view.shelf_hide_at = None;
+                            view.kept_panel_for_drag = false;
+                            if let Some(shelf) = view.shelf_window {
+                                let _ = shelf.update(cx, |shelf, _window, _cx| shelf.reset());
+                            }
+                            if view.peers.is_empty() && !view.discovering && view.service.discover()
+                            {
+                                view.discovering = true;
+                            }
+                            changed = true;
+                        }
+                    }
+                    if crate::tray::take_shelf_release_request() {
+                        if view.kept_panel_for_drag {
+                            // Let the OLE drop finish before restoring focus.
+                            view.reactivate_panel_at =
+                                Some(Instant::now() + Duration::from_millis(220));
+                        } else if view.shelf_visible {
+                            let _ = view
+                                .shelf_hide_at
+                                .get_or_insert_with(|| Instant::now() + Duration::from_millis(360));
+                        }
+                    }
+                    if view
+                        .reactivate_panel_at
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        view.reactivate_panel_at = None;
+                        view.kept_panel_for_drag = false;
                         if view.revealed && !view.closing {
+                            crate::tray::activate_panel_window();
+                        }
+                    }
+                    if view
+                        .auto_close_at
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        view.auto_close_at = None;
+                        if view.revealed
+                            && !view.closing
+                            && !view.panel_was_active
+                            && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst)
+                        {
                             view.request_close(cx);
                         }
-                        crate::tray::show_shelf_window();
-                        view.shelf_visible = true;
-                        view.shelf_hide_at = None;
-                        if let Some(shelf) = view.shelf_window {
-                            let _ = shelf.update(cx, |shelf, _window, _cx| shelf.reset());
-                        }
-                        if view.peers.is_empty() && !view.discovering && view.service.discover() {
-                            view.discovering = true;
-                        }
-                        changed = true;
-                    }
-                    if crate::tray::take_shelf_release_request() && view.shelf_visible {
-                        let _ = view
-                            .shelf_hide_at
-                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(360));
                     }
                     if view
                         .shelf_hide_at
@@ -664,6 +738,9 @@ impl RootView {
         self.revealed = true;
         self.closing = false;
         self.reveal_epoch = self.reveal_epoch.wrapping_add(1);
+        self.auto_close_at = None;
+        self.kept_panel_for_drag = false;
+        self.reactivate_panel_at = None;
     }
 
     /// Dismisses the panel with the close animation, then hides the window.
@@ -671,6 +748,9 @@ impl RootView {
     /// A close already in flight is left alone, and a reveal that lands while
     /// the animation plays wins: the pending hide then does nothing.
     pub fn request_close(&mut self, cx: &mut Context<Self>) {
+        self.auto_close_at = None;
+        self.reactivate_panel_at = None;
+        self.kept_panel_for_drag = false;
         if self.closing {
             return;
         }
@@ -850,6 +930,25 @@ impl RootView {
                     "已选择 {} 个文件，点击附近设备发送",
                     self.picked.len()
                 )));
+                changed = true;
+            }
+        }
+        if UPDATE_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let result = UPDATE_RESULT.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(result) = result {
+                self.update_state = match result {
+                    Ok(release) => {
+                        if crate::update::is_newer(&release.tag, env!("CARGO_PKG_VERSION")) {
+                            UpdateState::Available {
+                                version: release.tag,
+                                url: release.html_url,
+                            }
+                        } else {
+                            UpdateState::UpToDate(release.tag)
+                        }
+                    }
+                    Err(error) => UpdateState::Failed(error),
+                };
                 changed = true;
             }
         }
@@ -1159,6 +1258,28 @@ impl RootView {
         let dir = self.settings.inbox_dir();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+
+    /// Starts a GitHub release lookup without blocking the UI thread.
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Checking)
+            || !SERVICE_ENABLED.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        UPDATE_DONE.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = UPDATE_RESULT.lock() {
+            *slot = None;
+        }
+        std::thread::spawn(|| {
+            let result = crate::update::fetch_latest();
+            if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                *slot = Some(result);
+            }
+            UPDATE_DONE.store(true, Ordering::SeqCst);
+        });
+        cx.notify();
     }
 
     /// Opens a path or URL with its default handler, without a console window.
@@ -2005,6 +2126,19 @@ impl RootView {
         let open_repo = cx.listener(|_this, _, _window, _cx| {
             Self::open_external(REPO_URL);
         });
+        let check_update = cx.listener(|this, _, _window, cx| {
+            this.check_for_update(cx);
+            cx.notify();
+        });
+        let release_url = match &self.update_state {
+            UpdateState::Available { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+        let open_release = cx.listener(move |_this, _, _window, _cx| {
+            if let Some(url) = &release_url {
+                Self::open_external(url);
+            }
+        });
 
         let caption = |text: &str, colour| {
             div()
@@ -2162,41 +2296,93 @@ impl RootView {
                 ),
                 div().h(px(4.)).into_any_element(),
                 ui::section_header("关于", []),
-                ui::card(
-                    "card-about",
-                    p,
-                    [div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(ui::brand_logo("about-logo", 40.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(heading("MiConnectLite"))
-                                .child(caption(
-                                    &format!(
-                                        "版本 {} · 非官方的跨平台互操作客户端",
-                                        env!("CARGO_PKG_VERSION")
-                                    ),
-                                    p.text_secondary,
-                                )),
-                        )
-                        .child(ui::hyperlink_button(
-                            SharedString::from("about-repo"),
-                            None,
-                            "GitHub",
+                {
+                    let (update_text, update_colour) = match &self.update_state {
+                        UpdateState::Idle => {
+                            ("自动检查 GitHub 最新 Release".to_owned(), p.text_secondary)
+                        }
+                        UpdateState::Checking => ("正在检查更新…".to_owned(), p.text_secondary),
+                        UpdateState::UpToDate(tag) => {
+                            (format!("已是最新版本（{tag}）"), p.text_secondary)
+                        }
+                        UpdateState::Available { version, .. } => {
+                            (format!("发现新版本 {version}"), p.accent_text)
+                        }
+                        UpdateState::Failed(error) => {
+                            (format!("检查更新失败：{error}"), p.critical)
+                        }
+                    };
+                    let mut about: Vec<gpui::AnyElement> = vec![
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(ui::brand_logo("about-logo", 40.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(heading("MiConnectLite"))
+                                    .child(caption(
+                                        &format!(
+                                            "版本 {} · 非官方的跨平台互操作客户端",
+                                            env!("CARGO_PKG_VERSION")
+                                        ),
+                                        p.text_secondary,
+                                    )),
+                            )
+                            .child(ui::hyperlink_button(
+                                SharedString::from("about-repo"),
+                                None,
+                                "GitHub",
+                                true,
+                                p,
+                                open_repo,
+                            ))
+                            .into_any_element(),
+                    ];
+                    about.push(
+                        div()
+                            .h(px(1.))
+                            .w_full()
+                            .bg(argb(p.divider))
+                            .into_any_element(),
+                    );
+                    let mut actions =
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(ui::button(
+                                "check-updates",
+                                if matches!(self.update_state, UpdateState::Checking) {
+                                    "检查中…"
+                                } else {
+                                    "检查更新"
+                                },
+                                ui::ButtonVariant::Standard,
+                                p,
+                                check_update,
+                            ));
+                    if matches!(self.update_state, UpdateState::Available { .. }) {
+                        actions = actions.child(ui::hyperlink_button(
+                            SharedString::from("open-update"),
+                            Some(ui::Icon::ArrowDownload),
+                            "打开下载页",
                             true,
                             p,
-                            open_repo,
-                        ))
-                        .into_any_element()],
-                ),
+                            open_release,
+                        ));
+                    }
+                    about.push(actions.into_any_element());
+                    about.push(caption(&update_text, update_colour));
+                    ui::card("card-about", p, about)
+                },
             ],
             None,
             p,
@@ -3991,6 +4177,37 @@ mod headless {
         );
         panel.click("cancel-login");
         assert!(panel.read(|view| matches!(view.login, LoginView::Idle)));
+        assert_fixed_frame(&mut panel);
+    }
+
+    #[test]
+    fn update_card_shows_status_and_download_link() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.update_state = UpdateState::Available {
+                version: "v9.9.9".to_owned(),
+                url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9".to_owned(),
+            };
+        });
+        panel.open_tab(Tab::Settings);
+        panel.scroll(page_selector(Tab::Settings), -100.0);
+        let page = panel.bounds(page_selector(Tab::Settings));
+        let card = panel.bounds("card-about");
+        let check = panel.bounds("check-updates");
+        let link = panel.bounds("open-update");
+        assert!(top(check) >= top(card) && bottom(check) <= bottom(card));
+        assert!(top(link) >= top(card) && bottom(link) <= bottom(card));
+        assert!(
+            top(check) >= top(page) && bottom(link) <= bottom(page),
+            "update controls should scroll into the page: check={check:?} link={link:?} page={page:?}"
+        );
+
+        panel.with(|view, _| view.update_state = UpdateState::UpToDate("v0.2.0".to_owned()));
+        assert!(panel.find("check-updates").is_some());
+        assert!(
+            panel.find("open-update").is_none(),
+            "the download link is only shown when an update is available"
+        );
         assert_fixed_frame(&mut panel);
     }
 

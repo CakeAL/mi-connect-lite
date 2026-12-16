@@ -10,22 +10,23 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GA_PARENT, GetAncestor, GetClassNameW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HICON,
-    HWND_TOPMOST, IMAGE_ICON, IsWindowVisible, LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS,
-    MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
+    AppendMenuW, BringWindowToTop, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GA_PARENT,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, IMAGE_ICON, IsWindowVisible,
+    LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -236,8 +237,14 @@ pub fn is_shelf_window_visible() -> bool {
     own_shelf_hwnd().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
-/// Shows the send shelf at the top of the screen without taking focus away
-/// from the window the file is being dragged from.
+/// Whether the main panel is currently on screen.
+#[must_use]
+pub fn is_panel_window_visible() -> bool {
+    find_panel_hwnd().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+}
+
+/// Shows the send shelf above the tray icon without taking focus away from
+/// the window the file is being dragged from.
 pub fn show_shelf_window() {
     let Some(hwnd) = own_shelf_hwnd() else {
         return;
@@ -266,8 +273,34 @@ pub fn show_shelf_window() {
         let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
         let outer_width = width + frame_w;
         let outer_height = height + frame_h;
-        let x = (area.left + area.right - outer_width) / 2;
-        let y = area.top + (10.0 * scale).round() as i32;
+        // Anchor above the tray icon (the last tray click), bottom-right by
+        // default. This is the same placement rule as the main panel.
+        let margin = (8.0 * scale).round() as i32;
+        let popup_gap = (12.0 * scale).round() as i32;
+        let anchor_x = TRAY_ANCHOR_X.load(Ordering::SeqCst);
+        let anchor_y = TRAY_ANCHOR_Y.load(Ordering::SeqCst);
+        let (anchor_x, anchor_y) = if anchor_x == 0 && anchor_y == 0 {
+            (
+                area.right - outer_width / 2 - popup_gap,
+                area.bottom - popup_gap,
+            )
+        } else {
+            (anchor_x, anchor_y)
+        };
+        let mut x = anchor_x - outer_width / 2;
+        let mut y = anchor_y - outer_height - popup_gap;
+        if x < area.left + margin {
+            x = area.left + margin;
+        }
+        if x + outer_width > area.right - margin {
+            x = area.right - outer_width - margin;
+        }
+        if y < area.top + margin {
+            y = area.top + margin;
+        }
+        if y + outer_height > area.bottom - margin {
+            y = area.bottom - outer_height - margin;
+        }
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -451,6 +484,9 @@ pub fn animations_enabled() -> bool {
 /// Screen coordinates of the last tray click (the tray icon position).
 static CLICK_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static CLICK_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Last tray click position kept as the anchor for the send shelf.
+static TRAY_ANCHOR_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static TRAY_ANCHOR_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Consumes the last tray-click position (physical pixels).
 #[must_use]
@@ -545,6 +581,8 @@ fn toggle_panel() {
     }
     CLICK_X.store(point.x, Ordering::SeqCst);
     CLICK_Y.store(point.y, Ordering::SeqCst);
+    TRAY_ANCHOR_X.store(point.x, Ordering::SeqCst);
+    TRAY_ANCHOR_Y.store(point.y, Ordering::SeqCst);
     let Some(hwnd) = find_panel_hwnd() else {
         eprintln!("[tray] toggle: find_panel_hwnd = None");
         return;
@@ -566,6 +604,35 @@ pub fn hide_panel() {
     if let Some(hwnd) = find_panel_hwnd() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Restores foreground focus to the still-visible main panel after a file
+/// drag that started while it was open ends.
+pub fn activate_panel_window() {
+    if let Some(hwnd) = find_panel_hwnd() {
+        unsafe {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == hwnd {
+                return;
+            }
+            // SetForegroundWindow alone can be denied after a cross-process
+            // OLE drag: the foreground window belongs to Explorer. Fall back to
+            // attaching to its input queue briefly so focus can return.
+            let foreground = GetForegroundWindow();
+            let mut foreground_pid = 0_u32;
+            let foreground_thread = GetWindowThreadProcessId(foreground, Some(&mut foreground_pid));
+            let current_thread = GetCurrentThreadId();
+            let attached = foreground_thread != 0
+                && foreground_thread != current_thread
+                && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(current_thread, foreground_thread, false);
+            }
         }
     }
 }
