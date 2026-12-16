@@ -40,7 +40,50 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
+/// Toolbar (34) plus Android navigation bar (36): the non-video height of a
+/// primary mirror window.
+const MIRROR_CHROME_H: f32 = 70.0;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Content size for a primary mirror window after the phone rotates.
+///
+/// Mirrors the macOS client's `fittedContentSize`: prefer the current canvas
+/// height, preserve the phone aspect ratio, cap the width to 86% of the usable
+/// display, and keep at least the normal window minimum for very narrow
+/// phones. `restore` is the portrait content size captured before entering
+/// landscape, restored verbatim (clamped to the display) on the way back.
+fn fitted_mirror_content_size(
+    phone_w: u32,
+    phone_h: u32,
+    _current_w: f32,
+    current_h: f32,
+    visible_w: f32,
+    visible_h: f32,
+    restore: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let margin = 12.0;
+    let max_w = (visible_w - 2.0 * margin).max(320.0);
+    let max_h = (visible_h - 2.0 * margin).max(540.0);
+    if let Some((w, h)) = restore {
+        let scale = (max_w / w).min(max_h / h).min(1.0);
+        return ((w * scale).round(), (h * scale).round());
+    }
+    let phone_ratio = phone_w as f32 / phone_h.max(1) as f32;
+    let aspect = phone_ratio.clamp(0.25, 4.0);
+    let max_canvas_w = (visible_w * 0.86).max(320.0);
+    let max_canvas_h = (visible_h - 2.0 * margin - MIRROR_CHROME_H).max(300.0);
+    let mut canvas_h = (current_h - MIRROR_CHROME_H).clamp(300.0, max_canvas_h);
+    let mut canvas_w = canvas_h * aspect;
+    if canvas_w > max_canvas_w {
+        let scale = max_canvas_w / canvas_w;
+        canvas_w *= scale;
+        canvas_h *= scale;
+    }
+    (
+        canvas_w.max(320.0).round(),
+        (canvas_h + MIRROR_CHROME_H).max(540.0).round(),
+    )
+}
 
 /// Configuration describing what kind of mirror window [`MirrorView`] displays.
 #[derive(Clone)]
@@ -54,6 +97,9 @@ pub struct MirrorWindowConfig {
     /// Shared wheel scroll amount for mirror windows (phone wheel units per
     /// standard three-line Windows detent), updated live from Settings.
     pub wheel_scroll_lines: Arc<AtomicU32>,
+    /// Shared Settings volume (IEEE-754 bits of `0.0..=1.0`), applied live to
+    /// every open mirror window and standalone-app window.
+    pub default_volume: Arc<AtomicU32>,
     /// Inbox directory where files dragged out from the phone are saved.
     pub inbox_dir: PathBuf,
     /// Whether this window is a standalone application / relay subscreen.
@@ -77,9 +123,12 @@ impl Default for MirrorWindowConfig {
         Self {
             title: "投屏".to_owned(),
             peer_name: "小米手机".to_owned(),
-            initial_volume: 0.0,
+            initial_volume: crate::settings::DEFAULT_MIRROR_VOLUME,
             wheel_scroll_lines: Arc::new(AtomicU32::new(
                 crate::settings::DEFAULT_MIRROR_WHEEL_LINES,
+            )),
+            default_volume: Arc::new(AtomicU32::new(
+                crate::settings::DEFAULT_MIRROR_VOLUME.to_bits(),
             )),
             inbox_dir: crate::settings::Settings::default_inbox_dir(),
             is_app_window: false,
@@ -218,6 +267,11 @@ pub struct MirrorView {
     phase: Phase,
     /// Phone video size as of the last render.
     video: Size<u32>,
+    /// Whether the last observed phone shape was landscape (`None` before the
+    /// first configured video size). Orientation changes trigger a window fit.
+    last_auto_landscape: Option<bool>,
+    /// Primary-mirror content size captured before rotating to landscape.
+    portrait_content_size: Option<(f32, f32)>,
     /// Fitted picture rectangle inside the canvas, written by prepaint.
     fit: Rc<Cell<FitRect>>,
     /// Canvas bounds in window coordinates, written by prepaint.
@@ -239,6 +293,9 @@ pub struct MirrorView {
     pinned: bool,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
     volume: f32,
+    /// Settings volume observed on the previous ticker pass; a change there
+    /// (not a toolbar mute) is applied to this window.
+    last_settings_volume: f32,
     /// Last non-zero volume remembered when muting.
     unmuted_volume: f32,
     /// Current lock/trust state from `Duo_Screen_Trust`.
@@ -311,6 +368,13 @@ impl MirrorView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let mut dirty = view.fold_events();
+                    let settings_volume =
+                        f32::from_bits(view.config.default_volume.load(Ordering::Relaxed));
+                    if (settings_volume - view.last_settings_volume).abs() > 0.000_1 {
+                        view.last_settings_volume = settings_volume;
+                        view.apply_volume(settings_volume);
+                        dirty = true;
+                    }
                     if view.maybe_send_debounced_app_resize() {
                         dirty = true;
                     }
@@ -349,6 +413,8 @@ impl MirrorView {
             owner: None,
             phase: Phase::Connecting,
             video: size(0, 0),
+            last_auto_landscape: None,
+            portrait_content_size: None,
             fit: Rc::new(Cell::new(FitRect {
                 x: 0.0,
                 y: 0.0,
@@ -365,6 +431,7 @@ impl MirrorView {
             scroll: ScrollRemainder::default(),
             pinned: false,
             volume: initial_volume,
+            last_settings_volume: initial_volume,
             unmuted_volume,
             trust: TrustUiState::default(),
             active_drag: None,
@@ -377,6 +444,52 @@ impl MirrorView {
             ime_marked: None,
             hevc_warning_dismissed: false,
         }
+    }
+
+    /// Fits the primary mirror window to a portrait/landscape phone rotation.
+    ///
+    /// The decoded picture already uses the new aspect through `fit_rect`; the
+    /// missing piece was the window itself staying in its original tall shape,
+    /// leaving a tiny landscape strip between huge black bars.
+    fn maybe_fit_phone_orientation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.is_app_window || self.video.width == 0 || self.video.height == 0 {
+            return;
+        }
+        let landscape = self.video.width > self.video.height;
+        let first = self.last_auto_landscape.is_none();
+        let previous = self.last_auto_landscape.replace(landscape);
+        if first && !landscape {
+            // The opening window is already a tall portrait frame.
+            return;
+        }
+        if !first && previous == Some(landscape) {
+            return;
+        }
+        let size = window.viewport_size();
+        let restore = if landscape {
+            self.portrait_content_size = Some((f32::from(size.width), f32::from(size.height)));
+            None
+        } else {
+            self.portrait_content_size.take()
+        };
+        let phone = self.video;
+        window.defer(cx, move |window, cx| {
+            let Some(display) = window.display(cx) else {
+                return;
+            };
+            let visible = display.visible_bounds();
+            let current = window.viewport_size();
+            let (content_w, content_h) = fitted_mirror_content_size(
+                phone.width,
+                phone.height,
+                f32::from(current.width),
+                f32::from(current.height),
+                f32::from(visible.size.width),
+                f32::from(visible.size.height),
+                restore,
+            );
+            crate::tray::fit_own_window_content(window, content_w, content_h);
+        });
     }
 
     /// Builds the view around a live primary mirror session it owns.
@@ -592,14 +705,24 @@ impl MirrorView {
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        if self.volume > 0.01 {
+        let next = if self.volume > 0.01 {
             self.unmuted_volume = self.volume;
-            self.volume = 0.0;
+            0.0
         } else {
-            self.volume = self.unmuted_volume.clamp(0.2, 1.0);
-        }
-        (self.link.set_volume)(self.volume);
+            self.unmuted_volume.clamp(0.2, 1.0)
+        };
+        self.apply_volume(next);
         cx.notify();
+    }
+
+    /// Changes the local playback volume for this window and its audio worker.
+    fn apply_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.volume = volume;
+        if volume > 0.01 {
+            self.unmuted_volume = volume;
+        }
+        (self.link.set_volume)(volume);
     }
 
     fn cycle_volume(&mut self, cx: &mut Context<Self>) {
@@ -612,11 +735,7 @@ impl MirrorView {
         } else {
             0.0
         };
-        if next > 0.01 {
-            self.unmuted_volume = next;
-        }
-        self.volume = next;
-        (self.link.set_volume)(self.volume);
+        self.apply_volume(next);
         cx.notify();
     }
 
@@ -684,6 +803,14 @@ impl MirrorView {
         true
     }
 
+    /// Opens the recent-apps drawer if it is not showing yet. Called by the
+    /// device-card「独立应用」entry after raising or creating the mirror window.
+    pub fn open_app_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.app_picker_open {
+            self.toggle_app_picker(cx);
+        }
+    }
+
     fn toggle_app_picker(&mut self, cx: &mut Context<Self>) {
         self.app_picker_open = !self.app_picker_open;
         if self.app_picker_open
@@ -730,6 +857,7 @@ impl MirrorView {
             peer_name: self.config.peer_name.clone(),
             initial_volume: volume,
             wheel_scroll_lines: Arc::clone(&self.config.wheel_scroll_lines),
+            default_volume: Arc::clone(&self.config.default_volume),
             inbox_dir: self.config.inbox_dir.clone(),
             is_app_window: true,
             display_scale: scale,
@@ -1174,6 +1302,7 @@ fn tool_btn(
 impl Render for MirrorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         self.fold_events();
+        self.maybe_fit_phone_orientation(_window, cx);
         let frame = self
             .link
             .frame
@@ -1546,7 +1675,7 @@ impl Render for MirrorView {
                 .into_any_element()
         });
 
-        // Top compact toolbar (pin, audio volume, standalone apps / density / show main).
+        // Top compact toolbar (pin, audio volume, density / show main).
         let mut toolbar_items: Vec<gpui::AnyElement> = Vec::new();
         let vol_label = if self.volume <= 0.01 {
             "静音".to_owned()
@@ -1569,14 +1698,6 @@ impl Render for MirrorView {
             false,
             cx.listener(|this, _, _, cx| this.toggle_mute(cx)),
         ));
-        if self.link.open_subscreen.is_some() {
-            toolbar_items.push(tool_btn(
-                "mirror-apps",
-                "独立应用",
-                self.app_picker_open,
-                cx.listener(|this, _, _, cx| this.toggle_app_picker(cx)),
-            ));
-        }
         if self.config.is_app_window {
             let next_scale = match self.config.display_scale {
                 AppDisplayScale::Native => AppDisplayScale::Tablet,
@@ -1855,6 +1976,7 @@ mod tests {
         cx: &'static mut VisualTestContext,
         link: MirrorLink,
         sent: Arc<Mutex<Vec<MirrorInputCommand>>>,
+        volumes: Arc<Mutex<Vec<f32>>>,
         _serial: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -1867,6 +1989,13 @@ mod tests {
             link.send = Arc::new(move |command: MirrorInputCommand| {
                 if let Ok(mut queue) = recorder.lock() {
                     queue.push(command);
+                }
+            });
+            let volumes: Arc<Mutex<Vec<f32>>> = Arc::default();
+            let volume_recorder = Arc::clone(&volumes);
+            link.set_volume = Arc::new(move |volume: f32| {
+                if let Ok(mut queue) = volume_recorder.lock() {
+                    queue.push(volume);
                 }
             });
             let mut cx = TestAppContext::single();
@@ -1882,6 +2011,7 @@ mod tests {
                 cx,
                 link,
                 sent,
+                volumes,
                 _serial: serial,
             };
             harness.draw();
@@ -1930,6 +2060,89 @@ mod tests {
             )]));
             *self.link.frame.lock().unwrap() = Some(crate::mirror::Painted { seq, image });
         }
+    }
+
+    #[test]
+    fn landscape_rotation_grows_the_window_and_restores_the_portrait_size() {
+        let (w, h) = fitted_mirror_content_size(2400, 1080, 420.0, 950.0, 1920.0, 1040.0, None);
+        assert!(w > h, "landscape window should be wider than tall: {w}x{h}");
+        assert!(
+            w <= 1920.0 * 0.86 + 1.0,
+            "width stays inside the display cap: {w}"
+        );
+        assert!(h < 950.0, "landscape trades height for width: {h}");
+        assert!(
+            (w / (h - MIRROR_CHROME_H) - 2400.0 / 1080.0).abs() < 0.02,
+            "canvas keeps the phone aspect: {w}x{h}"
+        );
+
+        // Rotating back returns to the exact pre-landscape content size.
+        let restored = fitted_mirror_content_size(
+            1080,
+            2400,
+            1651.0,
+            813.0,
+            1920.0,
+            1040.0,
+            Some((420.0, 950.0)),
+        );
+        assert_eq!(restored, (420.0, 950.0));
+    }
+
+    #[test]
+    fn size_changed_events_toggle_auto_landscape_and_keep_the_portrait_size() {
+        let mut h = Harness::new();
+        h.streaming();
+        let view = h.view.clone();
+        let orientation = |h: &mut Harness| {
+            h.cx.read(|app| {
+                let view = view.read(app);
+                (view.last_auto_landscape, view.portrait_content_size)
+            })
+        };
+        assert_eq!(orientation(&mut h).0, Some(false));
+
+        *h.link.video_size.lock().unwrap() = size(2400, 1080);
+        h.link.events.lock().unwrap().extend([
+            MirrorStateEvent::Configured {
+                session_id: 1,
+                screen_id: 1,
+                width: 2400,
+                height: 1080,
+                mirror_port: 7236,
+                is_landscape: true,
+            },
+            MirrorStateEvent::Streaming {
+                width: 2400,
+                height: 1080,
+                codec: "hevc".to_owned(),
+            },
+        ]);
+        h.draw();
+        let (landscape, portrait) = orientation(&mut h);
+        assert_eq!(landscape, Some(true));
+        assert!(portrait.is_some(), "portrait size is saved before growing");
+
+        *h.link.video_size.lock().unwrap() = size(1080, 2400);
+        h.link.events.lock().unwrap().extend([
+            MirrorStateEvent::Configured {
+                session_id: 1,
+                screen_id: 1,
+                width: 1080,
+                height: 2400,
+                mirror_port: 7236,
+                is_landscape: false,
+            },
+            MirrorStateEvent::Streaming {
+                width: 1080,
+                height: 2400,
+                codec: "hevc".to_owned(),
+            },
+        ]);
+        h.draw();
+        let (portrait_again, restore) = orientation(&mut h);
+        assert_eq!(portrait_again, Some(false));
+        assert!(restore.is_none(), "the saved portrait size was consumed");
     }
 
     #[test]
@@ -2043,7 +2256,7 @@ mod tests {
         );
 
         // Scroll wheel maps to MouseAction::WheelForward. A standard three-line
-        // Windows detent produces the configured 30 phone wheel clicks.
+        // Windows detent produces the configured 120 phone wheel clicks.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2058,11 +2271,11 @@ mod tests {
                 action: MouseAction::WheelForward,
                 x: 540,
                 y: 1200,
-                scroll_delta: 20
+                scroll_delta: 80
             }]
         );
 
-        // Three lines are one standard Windows detent: the default is 30.
+        // Three lines are one standard Windows detent: the default is 120.
         h.sent.lock().unwrap().clear();
         h.cx.simulate_event(gpui::ScrollEvent {
             position: centre,
@@ -2077,7 +2290,7 @@ mod tests {
                 action: MouseAction::WheelForward,
                 x: 540,
                 y: 1200,
-                scroll_delta: 30
+                scroll_delta: 120
             }]
         );
 
@@ -2085,7 +2298,7 @@ mod tests {
         let view = h.view.clone();
         h.cx.update(|_, app| {
             view.update(app, |view, _| {
-                view.config.wheel_scroll_lines.store(60, Ordering::Relaxed);
+                view.config.wheel_scroll_lines.store(240, Ordering::Relaxed);
             });
         });
         h.sent.lock().unwrap().clear();
@@ -2102,9 +2315,56 @@ mod tests {
                 action: MouseAction::WheelForward,
                 x: 540,
                 y: 1200,
-                scroll_delta: 60
+                scroll_delta: 240
             }]
         );
+    }
+
+    #[test]
+    fn mirror_audio_defaults_audible_and_settings_volume_applies_live() {
+        let mut h = Harness::new();
+        let view = h.view.clone();
+        let volume = |h: &mut Harness| h.cx.read(|app| view.read(app).volume);
+        let applied = |h: &Harness| h.volumes.lock().map(|q| q.clone()).unwrap_or_default();
+
+        // A fresh window starts at full local volume instead of the old mute.
+        assert_eq!(volume(&mut h).to_bits(), 1.0_f32.to_bits());
+        assert!(applied(&h).is_empty());
+
+        // Typing a Settings percentage updates the already-open window's
+        // audio worker; no reopen is needed to hear the change.
+        h.cx.update(|_, app| {
+            view.update(app, |view, _| {
+                view.config
+                    .default_volume
+                    .store(0.55_f32.to_bits(), Ordering::Relaxed);
+            });
+        });
+        h.cx.executor()
+            .advance_clock(Duration::from_millis(TICK_MS + 1));
+        h.cx.run_until_parked();
+        h.draw();
+        assert_eq!(volume(&mut h).to_bits(), 0.55_f32.to_bits());
+        let volumes = applied(&h);
+        assert!(
+            volumes
+                .last()
+                .is_some_and(|value| value.to_bits() == 0.55_f32.to_bits()),
+            "audio worker volumes: {volumes:?}"
+        );
+
+        // An explicit 0% choice through Settings really mutes the live worker.
+        h.cx.update(|_, app| {
+            view.update(app, |view, _| {
+                view.config.default_volume.store(0, Ordering::Relaxed);
+            });
+        });
+        h.cx.executor()
+            .advance_clock(Duration::from_millis(TICK_MS + 1));
+        h.cx.run_until_parked();
+        h.draw();
+        assert!(volume(&mut h) <= 0.000_1);
+        assert!(applied(&h).last().is_some_and(|value| *value <= 0.000_1));
     }
 
     #[test]

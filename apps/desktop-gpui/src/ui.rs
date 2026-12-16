@@ -1283,6 +1283,9 @@ pub struct PeerCardInfo<'a> {
     pub on_pin: Option<ClickHandler>,
     /// Starts mirroring this phone in its own window, when offered.
     pub on_mirror: Option<ClickHandler>,
+    /// Opens mirroring with the recent-apps drawer so the user can pick a phone
+    /// app to launch in its own desktop window.
+    pub on_independent_apps: Option<ClickHandler>,
     /// Starts app relay (moving the current phone foreground app into a standalone window).
     pub on_app_relay: Option<ClickHandler>,
     /// Starts the live native phone camera preview window.
@@ -1314,6 +1317,7 @@ pub fn peer_card(
         enabled,
         on_pin,
         on_mirror,
+        on_independent_apps,
         on_app_relay,
         on_camera,
     } = info;
@@ -1386,6 +1390,16 @@ pub fn peer_card(
     }
 
     let mut actions: Vec<gpui::AnyElement> = Vec::new();
+    if let Some(on_independent_apps) = on_independent_apps {
+        actions.push(hyperlink_button(
+            SharedString::from(format!("independent-{did}")),
+            None,
+            "独立应用",
+            true,
+            p,
+            on_independent_apps,
+        ));
+    }
     if let Some(on_app_relay) = on_app_relay {
         actions.push(hyperlink_button(
             SharedString::from(format!("relay-{did}")),

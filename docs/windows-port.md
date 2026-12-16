@@ -152,10 +152,10 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 - **开场动画只有一层**：进程第一帧的页面淡入与窗口弹出动效同时起播会让内容看起来「慢半拍
   飞出来」；`tab_epoch == 0` 的首帧页面直接静态绘制，只有窗口本身淡入上滑，切页仍淡入
 - **投屏（妙享桌面）与手机相机**：
-  - 设备卡片提供「投屏」「接力」「手机相机」「设为首选」入口；主投屏与独立应用窗口共用 `MirrorView`，手机相机使用独立 `CameraView`。
+  - 设备卡片提供「投屏」「独立应用」「接力」「手机相机」「设为首选」入口；「独立应用」打开主投屏后自动展开最近应用/手输包名选择器。主投屏与独立应用窗口共用 `MirrorView`，手机相机使用独立 `CameraView`。
   - **视频解码**：H.264 走 Windows 系统自带 `CMSH264DecoderMFT`；HEVC 通过 `MFTEnumEx` 枚举已安装的 Media Foundation HEVC 解码器（如「来自设备制造商的 HEVC 视频扩展」或显卡 MFT），启动投屏/独立应用/应用接力/手机相机时自动检测是否已安装，未安装时在主面板 InfoBar 与投屏/相机窗口提示并提供一键跳转 `ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq` 安装；均在解码线程完成旋转/裁切/镜像/缩放到 `canvas` + `paint_image`（每帧 `drop_image` 回收）。
-  - **音频播放**：`MirrorController::start_with_audio` 接入 `mirror/audio.rs`（Media Foundation AAC-LC → PCM / S16LE PCM → Win32 `waveOut`），仅控本机音量（默认静音，可在设置页与投屏顶栏切换）。
-  - **键鼠/导航/置顶/手势**：支持左键触控、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 文本输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。
+  - **音频播放**：`MirrorController::start_with_audio` 接入 `mirror/audio.rs`（Media Foundation AAC-LC → PCM / S16LE PCM → Win32 `waveOut`），仅控本机音量。默认本机音量 100%；旧版保存的默认静音在设置迁移时一次改为可听，显式选择的 0% 保留。设置页可输入 0–100 的任意整数百分比，已打开的投屏与独立应用窗口立即生效；投屏顶栏仍保留静音快捷按钮。
+  - **键鼠/导航/置顶/手势**：支持左键触控、右键返回、滚轮、`Ctrl+滚轮` 双指捏合缩放、键盘与 IME 文本输入、`Ctrl+V` 粘贴、`Alt+方向键` 导航、底栏「返回/主页/多任务」以及窗口置顶（`HWND_TOPMOST`）。滚轮默认每格 120 行，设置页可输入 1–1000 的任意整数并实时生效；手机旋转时主投屏窗口按竖屏/横屏比例自动调整并居中，转回竖屏恢复原尺寸。
   - **独立应用窗口与应用接力**：复用 `mc-core::mirror` 四档 16px 对齐虚拟分辨率（省电 2× / 均衡 3× / 高清 3.6× / 超紧凑 4×，`Ctrl+- / Ctrl+= / Ctrl+0` 切换）、拖边防抖 `ResizeApplication`、最近应用查询（`query_recent`）与手动包名输入。
   - **跨端文件拖拽**：向投屏/独立应用窗口拖入文件或文件夹触发 `ProtoDrag` + `synergy` 传流；手机拖出文件自动落盘至接收目录并支持在资源管理器定位。
   - **跨端 Windows Hello 解锁**：`src/trust.rs` 使用 Windows CNG 生成并持久化独立 RSA-2048 密钥（`%APPDATA%\mcl\trust_rsa.key`，导出 270B PKCS#1 公钥）并由 WinRT `UserConsentVerifier` 保护签名。
@@ -217,7 +217,7 @@ Windows 上直接可编译。macOS 绑定集中在 4 个边缘模块，均已在
 | 投屏键盘输入（含粘贴） | 已实现（待真机验收）：接入 `mc_mirror::input::android_key`、IME 文本提交与 `Ctrl+V` 剪贴板粘贴 |
 | 触控板多指手势与三指接管 | 部分平台差异：支持 Precision Touchpad `Ctrl+滚轮` 双指捏合缩放与 `Alt+方向键` 返回/主页/多任务快捷键；Windows 无法无驱动全局拦截系统三指手势 |
 | 投屏底部导航键（主页/返回/多任务） | 已实现（待真机验收）：投屏窗口底栏提供返回 / 主页 / 多任务按钮 |
-| 投屏音频播放与本机音量 | 已实现（待真机验收）：Media Foundation AAC-LC / S16LE PCM → Win32 `waveOut` 播放，默认静音，仅调本机音量 |
+| 投屏音频播放与本机音量 | 已实现（待真机验收）：Media Foundation AAC-LC / S16LE PCM → Win32 `waveOut` 播放，默认 100% 本机音量（旧默认静音迁移为可听），可自定义 0–100%，仅调本机音量 |
 | 投屏窗口置顶（Pin） | 已实现：投屏顶栏提供置顶按钮切换 `HWND_TOPMOST` |
 | 手机相机：实时预览、镜头切换/镜像/置顶、比例裁切与旋转 | 已实现（待真机验收）：独立 `CameraView` 窗口驱动 `native_camera::run_stream`，完整接入 `mc_core::camera` 裁切/旋转与镜像/镜头切换/置顶 |
 | OBS 虚拟相机直推 / 本地回环 HTTP MPEG-TS | 部分平台差异：已接入本地 `127.0.0.1` HTTP MPEG-TS 流开关与一键复制地址（供 OBS 媒体源拉流）；macOS CoreMediaIO 直推无 Windows 对等免签名系统接口 |

@@ -3225,6 +3225,7 @@ dependencies = [
  "mc-mirror",
  "mc-proto",
  "qrcode",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

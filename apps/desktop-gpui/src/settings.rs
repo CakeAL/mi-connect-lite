@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Schema revision of this file. Files written before the audible-by-default
+    /// mirror change have no revision (0) and are migrated once by [`Self::load`].
+    #[serde(default)]
+    pub settings_revision: u32,
     /// Name advertised over mDNS and shown in Xiaomi Share.
     pub device_name: String,
     /// Whether the cross-device clipboard channel is served.
@@ -47,7 +51,7 @@ pub struct Settings {
     #[serde(default = "default_app_display_scale")]
     pub app_display_scale: String,
     /// Default local audio playback volume for mirror windows (`0.0` muted .. `1.0`).
-    #[serde(default)]
+    #[serde(default = "default_mirror_volume")]
     pub mirror_default_volume: f32,
     /// Phone wheel-scroll units produced by one standard Windows wheel detent
     /// in mirror windows. Larger values scroll faster; shown as「行/格」in
@@ -70,12 +74,29 @@ const fn default_mirror_wheel_lines() -> u32 {
     DEFAULT_MIRROR_WHEEL_LINES
 }
 
-/// Default (and minimum) scroll amount per mouse-wheel detent in mirror windows.
-pub const DEFAULT_MIRROR_WHEEL_LINES: u32 = 30;
-/// Largest scroll amount offered by the Settings presets.
-pub const MAX_MIRROR_WHEEL_LINES: u32 = 180;
-/// Preset scroll amounts offered in Settings, from slowest to fastest.
-pub const MIRROR_WHEEL_LINE_PRESETS: [u32; 6] = [30, 45, 60, 90, 120, 180];
+const fn default_mirror_volume() -> f32 {
+    DEFAULT_MIRROR_VOLUME
+}
+
+/// Current settings schema revision.
+pub const SETTINGS_REVISION: u32 = 1;
+/// Default scroll amount per mouse-wheel detent in mirror windows.
+pub const DEFAULT_MIRROR_WHEEL_LINES: u32 = 120;
+/// Smallest scroll amount the Settings input accepts.
+pub const MIN_MIRROR_WHEEL_LINES: u32 = 1;
+/// Largest scroll amount the Settings input accepts.
+pub const MAX_MIRROR_WHEEL_LINES: u32 = 1000;
+/// Default local mirror volume: audible at full volume instead of the old mute.
+pub const DEFAULT_MIRROR_VOLUME: f32 = 1.0;
+/// Upper bound for the percent value accepted by the mirror-volume input.
+pub const MAX_MIRROR_VOLUME: f32 = 1.0;
+
+/// Rounds a `0.0..=1.0` local mirror volume to the percentage shown in Settings.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn mirror_volume_percent(volume: f32) -> u32 {
+    (volume.clamp(0.0, MAX_MIRROR_VOLUME) * 100.0).round() as u32
+}
 
 fn default_app_display_scale() -> String {
     mc_core::mirror::AppDisplayScale::default()
@@ -86,6 +107,7 @@ fn default_app_display_scale() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            settings_revision: SETTINGS_REVISION,
             device_name: "MiConnectLite-Windows".to_owned(),
             clipboard: true,
             autostart_service: true,
@@ -97,7 +119,7 @@ impl Default for Settings {
             pinned_did: None,
             use_account: true,
             app_display_scale: default_app_display_scale(),
-            mirror_default_volume: 0.0,
+            mirror_default_volume: DEFAULT_MIRROR_VOLUME,
             mirror_wheel_lines: DEFAULT_MIRROR_WHEEL_LINES,
             windows_hello_unlock: true,
             last_update_check_unix: None,
@@ -116,10 +138,18 @@ impl Settings {
     /// Loads the settings, falling back to defaults on any error.
     #[must_use]
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
+        let mut settings: Self = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let needs_migration = settings.settings_revision < SETTINGS_REVISION;
+        settings.migrate();
+        if needs_migration {
+            // Persist the revision as well as the new volume so later explicit
+            // mute choices at 0% are not mistaken for the old silent default.
+            settings.save();
+        }
+        settings
     }
 
     /// Writes the settings back to disk, ignoring failures.
@@ -154,7 +184,30 @@ impl Settings {
     #[must_use]
     pub fn effective_mirror_wheel_lines(&self) -> u32 {
         self.mirror_wheel_lines
-            .clamp(DEFAULT_MIRROR_WHEEL_LINES, MAX_MIRROR_WHEEL_LINES)
+            .clamp(MIN_MIRROR_WHEEL_LINES, MAX_MIRROR_WHEEL_LINES)
+    }
+
+    /// Mirror volume clamped to `0.0..=1.0`.
+    #[must_use]
+    pub fn effective_mirror_volume(&self) -> f32 {
+        self.mirror_default_volume.clamp(0.0, 1.0)
+    }
+
+    /// One-time migration of files written by older versions.
+    ///
+    /// The old Windows shell persisted its default of `0.0` whenever any other
+    /// setting was saved, leaving every mirror window silent. Revision 0 files
+    /// therefore adopt the new audible default; once revision 1 is written, an
+    /// explicit choice of 0% is preserved across launches.
+    fn migrate(&mut self) {
+        if self.settings_revision < SETTINGS_REVISION {
+            if self.mirror_default_volume <= 0.000_1 {
+                self.mirror_default_volume = DEFAULT_MIRROR_VOLUME;
+            }
+            self.settings_revision = SETTINGS_REVISION;
+        }
+        self.mirror_default_volume = self.effective_mirror_volume();
+        self.mirror_wheel_lines = self.effective_mirror_wheel_lines();
     }
 }
 
@@ -172,20 +225,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mirror_wheel_defaults_to_thirty_and_clamps_hand_edited_values() {
+    fn mirror_preferences_default_to_120_lines_and_full_volume() {
         let mut settings = Settings::default();
-        assert_eq!(settings.mirror_wheel_lines, 30);
-        assert_eq!(settings.effective_mirror_wheel_lines(), 30);
+        assert_eq!(settings.mirror_wheel_lines, 120);
+        assert_eq!(settings.effective_mirror_wheel_lines(), 120);
+        assert_eq!(settings.mirror_default_volume, 1.0);
 
         settings.mirror_wheel_lines = 0;
-        assert_eq!(settings.effective_mirror_wheel_lines(), 30);
-        settings.mirror_wheel_lines = 999;
-        assert_eq!(settings.effective_mirror_wheel_lines(), 180);
+        assert_eq!(settings.effective_mirror_wheel_lines(), 1);
+        settings.mirror_wheel_lines = 9999;
+        assert_eq!(settings.effective_mirror_wheel_lines(), 1000);
+        settings.mirror_default_volume = 1.5;
+        assert_eq!(settings.effective_mirror_volume(), 1.0);
+        settings.mirror_default_volume = -0.5;
+        assert_eq!(settings.effective_mirror_volume(), 0.0);
     }
 
     #[test]
     fn old_settings_without_the_wheel_field_still_get_the_new_default() {
         let settings: Settings = serde_json::from_str("{}").expect("defaults fill every field");
         assert_eq!(settings.mirror_wheel_lines, DEFAULT_MIRROR_WHEEL_LINES);
+    }
+
+    #[test]
+    fn revision_zero_migrates_the_old_muted_default_to_audible() {
+        let mut old: Settings = serde_json::from_str(
+            r#"{"device_name":"old","mirror_default_volume":0.0,"mirror_wheel_lines":30}"#,
+        )
+        .expect("old settings");
+        assert_eq!(old.settings_revision, 0);
+        old.migrate();
+        assert_eq!(old.settings_revision, SETTINGS_REVISION);
+        assert_eq!(old.mirror_default_volume, 1.0);
+        // An explicit saved wheel value is a user choice, not a default to rewrite.
+        assert_eq!(old.mirror_wheel_lines, 30);
+    }
+
+    #[test]
+    fn explicit_mute_at_the_current_revision_is_preserved() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"settings_revision":1,"mirror_default_volume":0.0}"#)
+                .expect("current settings");
+        settings.migrate();
+        assert_eq!(settings.mirror_default_volume, 0.0);
+        assert_eq!(settings.settings_revision, SETTINGS_REVISION);
     }
 }

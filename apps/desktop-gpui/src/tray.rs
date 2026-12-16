@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON,
     IsWindowVisible, LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS, MSLLHOOKSTRUCT, PostMessageW,
     PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
     ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
     TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
@@ -320,6 +320,83 @@ pub fn show_shelf_window() {
             outer_height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+    }
+}
+
+/// Resizes one of this process's GPUI windows to `content_width × content_height`
+/// logical pixels while keeping it centred on its old position and clamped to
+/// the monitor's work area. Used when a mirrored phone rotates between portrait
+/// and landscape: the window must grow sideways, not become a small landscape
+/// letterbox inside a tall portrait frame.
+pub fn fit_own_window_content(
+    window: &mut gpui::Window,
+    content_width: f32,
+    content_height: f32,
+) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 {
+            f64::from(dpi) / 96.0
+        } else {
+            f64::from(window.scale_factor())
+        };
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        if GetWindowRect(hwnd, &mut outer).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+            return false;
+        }
+        let frame_w = ((outer.right - outer.left) - (client.right - client.left)).max(0);
+        let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
+        let target_w =
+            ((f64::from(content_width.max(1.0)) * scale).round() as i32).saturating_add(frame_w);
+        let target_h =
+            ((f64::from(content_height.max(1.0)) * scale).round() as i32).saturating_add(frame_h);
+
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+            ..Default::default()
+        };
+        let mut work = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut work as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        } else {
+            work = info.rcWork;
+        }
+
+        let old_cx = (outer.left + outer.right) / 2;
+        let old_cy = (outer.top + outer.bottom) / 2;
+        let max_x = (work.right - target_w).max(work.left);
+        let max_y = (work.bottom - target_h).max(work.top);
+        let x = (old_cx - target_w / 2).clamp(work.left, max_x);
+        let y = (old_cy - target_h / 2).clamp(work.top, max_y);
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            target_w,
+            target_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .is_ok()
     }
 }
 

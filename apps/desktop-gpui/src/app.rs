@@ -22,7 +22,10 @@ use mc_core::mirror::AppDisplayScale;
 use crate::input::{TextInput, TextInputEvent};
 use crate::login::{self, LoginEvent, QrMatrix};
 use crate::service::{Service, ServiceEvent};
-use crate::settings::{DEFAULT_MIRROR_WHEEL_LINES, MIRROR_WHEEL_LINE_PRESETS, Settings};
+use crate::settings::{
+    MAX_MIRROR_VOLUME, MAX_MIRROR_WHEEL_LINES, MIN_MIRROR_WHEEL_LINES, Settings,
+    mirror_volume_percent,
+};
 use crate::ui::{self, argb, opaque};
 
 /// GitHub repository shown in the About card.
@@ -47,16 +50,6 @@ const OPEN_SLIDE: f32 = 12.0;
 /// Dismissal is quicker and travels less.
 const CLOSE_ANIMATION: Duration = Duration::from_millis(130);
 const CLOSE_SLIDE: f32 = 8.0;
-/// Debug selectors for the wheel-speed preset buttons, in `MIRROR_WHEEL_LINE_PRESETS` order.
-const MIRROR_WHEEL_SPEED_IDS: [&str; 6] = [
-    "mirror-wheel-30",
-    "mirror-wheel-45",
-    "mirror-wheel-60",
-    "mirror-wheel-90",
-    "mirror-wheel-120",
-    "mirror-wheel-180",
-];
-
 /// Which tab of the main window is showing.
 ///
 /// Mirrors the macOS app's four sections so the two shells present the same
@@ -471,6 +464,8 @@ pub struct RootView {
     mirror_windows: Vec<(String, gpui::WindowHandle<crate::mirror::view::MirrorView>)>,
     /// Wheel scroll amount shared with all open mirror windows.
     mirror_wheel_lines: Arc<AtomicU32>,
+    /// Local mirror-volume preference shared with all open mirror windows.
+    mirror_default_volume: Arc<AtomicU32>,
     /// Open phone camera windows by peer DID.
     camera_windows: Vec<(String, gpui::WindowHandle<crate::camera::view::CameraView>)>,
     /// Whether any mirror or camera window was open on the previous poll tick.
@@ -489,6 +484,10 @@ pub struct RootView {
     notif_permission: crate::tray::NotificationPermission,
     /// Editable device name input in Settings.
     device_name_input: Entity<TextInput>,
+    /// Numeric wheel amount input in Settings (lines per standard wheel detent).
+    mirror_wheel_input: Entity<TextInput>,
+    /// Numeric local mirror volume input in Settings (percent, 0–100).
+    mirror_volume_input: Entity<TextInput>,
     /// Manual `IP:port` input shared by the Share & Clipboard pages.
     manual_addr_input: Entity<TextInput>,
     /// Whether a manual address probe should also connect the clipboard mesh on success.
@@ -613,7 +612,45 @@ impl RootView {
         })
         .detach();
 
-        let mirror_wheel_lines = Arc::new(AtomicU32::new(settings.effective_mirror_wheel_lines()));
+        let wheel_lines = settings.effective_mirror_wheel_lines();
+        let mirror_wheel_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-mirror-wheel-input",
+                wheel_lines.to_string(),
+                "输入 1–1000",
+                cx,
+            )
+        });
+        cx.subscribe(
+            &mirror_wheel_input,
+            |this, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submitted(raw) = event {
+                    this.apply_mirror_wheel_input(raw.clone(), cx);
+                }
+            },
+        )
+        .detach();
+        let volume = settings.effective_mirror_volume();
+        let mirror_volume_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-mirror-volume-input",
+                mirror_volume_percent(volume).to_string(),
+                "输入 0–100",
+                cx,
+            )
+        });
+        cx.subscribe(
+            &mirror_volume_input,
+            |this, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submitted(raw) = event {
+                    this.apply_mirror_volume_input(raw.clone(), cx);
+                }
+            },
+        )
+        .detach();
+
+        let mirror_wheel_lines = Arc::new(AtomicU32::new(wheel_lines));
+        let mirror_default_volume = Arc::new(AtomicU32::new(volume.to_bits()));
         let view = Self {
             appearance,
             close_hovered: false,
@@ -654,6 +691,7 @@ impl RootView {
             demo: false,
             mirror_windows: Vec::new(),
             mirror_wheel_lines,
+            mirror_default_volume,
             camera_windows: Vec::new(),
             had_media_window: false,
             clipboard_retry: ClipboardRetryState::default(),
@@ -663,6 +701,8 @@ impl RootView {
             mesh_synced: false,
             notif_permission: crate::tray::NotificationPermission::Unknown,
             device_name_input,
+            mirror_wheel_input,
+            mirror_volume_input,
             manual_addr_input,
             manual_probe_connect_mesh: false,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -1197,16 +1237,83 @@ impl RootView {
         AppDisplayScale::parse(&self.settings.app_display_scale).unwrap_or_default()
     }
 
-    /// Applies and persists a Settings wheel-speed choice, updating open
-    /// mirror windows through their shared atomic.
-    fn set_mirror_wheel_lines(&mut self, lines: u32) {
-        let lines = lines.clamp(
-            DEFAULT_MIRROR_WHEEL_LINES,
-            crate::settings::MAX_MIRROR_WHEEL_LINES,
-        );
+    /// Applies and persists a wheel-speed value, updating open mirror windows
+    /// through their shared atomic and normalising the Settings input text.
+    fn set_mirror_wheel_lines(&mut self, lines: u32, cx: &mut Context<Self>) {
+        let lines = lines.clamp(MIN_MIRROR_WHEEL_LINES, MAX_MIRROR_WHEEL_LINES);
         self.settings.mirror_wheel_lines = lines;
         self.mirror_wheel_lines.store(lines, Ordering::Relaxed);
         self.settings.save();
+        self.mirror_wheel_input.update(cx, |input, cx| {
+            input.set_text(lines.to_string(), cx);
+        });
+    }
+
+    /// Parses and applies the Settings wheel input; invalid text reverts.
+    fn apply_mirror_wheel_input(&mut self, raw: String, cx: &mut Context<Self>) {
+        match raw.trim().parse::<u32>() {
+            Ok(requested) => {
+                let lines = requested.clamp(MIN_MIRROR_WHEEL_LINES, MAX_MIRROR_WHEEL_LINES);
+                if lines != requested {
+                    self.push_log(LogEntry::warn(format!(
+                        "滚轮速度超出范围，已限制为 {lines} 行/格"
+                    )));
+                }
+                self.set_mirror_wheel_lines(lines, cx);
+            }
+            Err(_) => {
+                let current = self.settings.mirror_wheel_lines.to_string();
+                self.mirror_wheel_input.update(cx, |input, cx| {
+                    input.set_text(current, cx);
+                });
+                self.push_log(LogEntry::warn(format!(
+                    "滚轮速度需要输入 {MIN_MIRROR_WHEEL_LINES}–{MAX_MIRROR_WHEEL_LINES} 的整数"
+                )));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies and persists a 0–100 local mirror-volume percentage, updating
+    /// open mirror windows and subscreens live through their shared atomic.
+    fn set_mirror_volume_percent(&mut self, percent: u32, cx: &mut Context<Self>) {
+        let max_percent = mirror_volume_percent(MAX_MIRROR_VOLUME);
+        let percent = percent.min(max_percent);
+        let volume = f32::from(u16::try_from(percent).unwrap_or(u16::MAX)) / 100.0;
+        self.settings.mirror_default_volume = volume;
+        self.mirror_default_volume
+            .store(volume.to_bits(), Ordering::Relaxed);
+        self.settings.save();
+        self.mirror_volume_input.update(cx, |input, cx| {
+            input.set_text(percent.to_string(), cx);
+        });
+    }
+
+    /// Parses and applies the Settings volume input (`0`–`100`, optional `%`);
+    /// invalid text reverts and is reported in the log.
+    fn apply_mirror_volume_input(&mut self, raw: String, cx: &mut Context<Self>) {
+        let cleaned = raw.trim().trim_end_matches('%').trim();
+        let max_percent = mirror_volume_percent(MAX_MIRROR_VOLUME);
+        match cleaned.parse::<u32>() {
+            Ok(requested) => {
+                if requested > max_percent {
+                    self.push_log(LogEntry::warn(format!(
+                        "音量超出范围，已限制为 {max_percent}%"
+                    )));
+                }
+                self.set_mirror_volume_percent(requested, cx);
+            }
+            Err(_) => {
+                let current = mirror_volume_percent(self.settings.effective_mirror_volume());
+                self.mirror_volume_input.update(cx, |input, cx| {
+                    input.set_text(current.to_string(), cx);
+                });
+                self.push_log(LogEntry::warn(format!(
+                    "音量需要输入 0–{max_percent} 的整数百分比"
+                )));
+            }
+        }
+        cx.notify();
     }
 
     /// Checks whether the Windows OEM HEVC Video Extension is installed; if absent,
@@ -1230,11 +1337,18 @@ impl RootView {
 
     /// Opens the mirror window for a phone, or raises it when already open.
     ///
+    /// With `open_app_picker`, the window also opens the recent-apps drawer so
+    /// the device-card「独立应用」entry goes straight to choosing a phone app.
     /// The window owns the session: closing it tears the control channel down.
-    fn start_mirror(&mut self, peer: Peer, cx: &mut Context<Self>) {
+    fn start_mirror(&mut self, peer: Peer, open_app_picker: bool, cx: &mut Context<Self>) {
         if let Some((_, handle)) = self.mirror_windows.iter().find(|(did, _)| *did == peer.did)
             && handle
-                .update(cx, |_, window, _| window.activate_window())
+                .update(cx, |view, window, cx| {
+                    window.activate_window();
+                    if open_app_picker {
+                        view.open_app_picker(cx);
+                    }
+                })
                 .is_ok()
         {
             return;
@@ -1257,6 +1371,7 @@ impl RootView {
             peer_name: peer.name.clone(),
             initial_volume: self.settings.mirror_default_volume,
             wheel_scroll_lines: Arc::clone(&self.mirror_wheel_lines),
+            default_volume: Arc::clone(&self.mirror_default_volume),
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: false,
             display_scale: self.current_app_display_scale(),
@@ -1312,6 +1427,9 @@ impl RootView {
                     this.mirror_windows.push((peer.did.clone(), handle));
                     this.had_media_window = true;
                     this.push_log(LogEntry::info(message));
+                    if open_app_picker {
+                        let _ = handle.update(cx, |view, _window, cx| view.open_app_picker(cx));
+                    }
                     cx.notify();
                 });
             }
@@ -1363,6 +1481,7 @@ impl RootView {
                     peer_name: peer.name.clone(),
                     initial_volume: volume,
                     wheel_scroll_lines: Arc::clone(&self.mirror_wheel_lines),
+                    default_volume: Arc::clone(&self.mirror_default_volume),
                     inbox_dir: self.settings.inbox_dir(),
                     is_app_window: true,
                     display_scale: scale,
@@ -2517,7 +2636,13 @@ impl RootView {
                     });
                     let mirror_peer = peer.clone();
                     let on_mirror = cx.listener(move |this, _, _window, cx| {
-                        this.start_mirror(mirror_peer.clone(), cx);
+                        this.start_mirror(mirror_peer.clone(), false, cx);
+                    });
+                    let apps_peer = peer.clone();
+                    let on_independent_apps = peer.same_account.then(|| {
+                        Box::new(cx.listener(move |this, _, _window, cx| {
+                            this.start_mirror(apps_peer.clone(), true, cx);
+                        })) as ui::ClickHandler
                     });
                     let relay_peer = peer.clone();
                     let on_app_relay = peer.same_account.then(|| {
@@ -2555,6 +2680,7 @@ impl RootView {
                             enabled: has_files && !busy,
                             on_pin: Some(Box::new(on_pin) as ui::ClickHandler),
                             on_mirror: Some(Box::new(on_mirror) as ui::ClickHandler),
+                            on_independent_apps,
                             on_app_relay,
                             on_camera,
                         },
@@ -3255,28 +3381,6 @@ impl RootView {
                 .into_any_element()
         };
         let notif_on = self.settings.notification_sync;
-        let wheel_lines = self.mirror_wheel_lines.load(Ordering::Relaxed);
-        let mut wheel_buttons = Vec::new();
-        for (id, lines) in MIRROR_WHEEL_SPEED_IDS
-            .into_iter()
-            .zip(MIRROR_WHEEL_LINE_PRESETS)
-        {
-            let variant = if lines == wheel_lines {
-                ui::ButtonVariant::Accent
-            } else {
-                ui::ButtonVariant::Standard
-            };
-            wheel_buttons.push(ui::button(
-                id,
-                &lines.to_string(),
-                variant,
-                p,
-                cx.listener(move |this, _, _window, cx| {
-                    this.set_mirror_wheel_lines(lines);
-                    cx.notify();
-                }),
-            ));
-        }
 
         self.scroll_page(
             "settings-scroll",
@@ -3554,71 +3658,79 @@ impl RootView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(heading("妙享桌面滚轮速度"))
-                                    .child(caption(
-                                        "每个鼠标滚轮刻度在手机画面中滚动的行数，数值越大越快（默认 30）",
-                                        p.text_secondary,
-                                    )),
-                            )
+                            .gap(px(4.))
+                            .child(heading("妙享桌面滚轮速度"))
+                            .child(caption(
+                                &format!(
+                                    "每个鼠标滚轮刻度在手机画面中滚动的行数，可输入 {}–{}（默认 {}）",
+                                    MIN_MIRROR_WHEEL_LINES,
+                                    MAX_MIRROR_WHEEL_LINES,
+                                    crate::settings::DEFAULT_MIRROR_WHEEL_LINES
+                                ),
+                                p.text_secondary,
+                            ))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .children(wheel_buttons),
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.mirror_wheel_input.clone()),
+                                    )
+                                    .child(ui::button(
+                                        "save-mirror-wheel",
+                                        "保存",
+                                        ui::ButtonVariant::Standard,
+                                        p,
+                                        cx.listener(|this, _, _window, cx| {
+                                            let raw =
+                                                this.mirror_wheel_input.read(cx).text().to_owned();
+                                            this.apply_mirror_wheel_input(raw, cx);
+                                        }),
+                                    )),
                             )
                             .into_any_element(),
                         divider(),
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(heading("妙享桌面默认音量"))
+                            .child(caption(
+                                &format!(
+                                    "本机播放音量百分比，仅控制本机音量，不改变手机媒体音量（0–100，默认 {}）",
+                                    mirror_volume_percent(crate::settings::DEFAULT_MIRROR_VOLUME)
+                                ),
+                                p.text_secondary,
+                            ))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .child(heading("妙享桌面默认音量"))
-                                    .child(caption(
-                                        "仅控制本机播放音量，不改变手机媒体音量",
-                                        p.text_secondary,
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.mirror_volume_input.clone()),
+                                    )
+                                    .child(ui::button(
+                                        "save-mirror-volume",
+                                        "保存",
+                                        ui::ButtonVariant::Standard,
+                                        p,
+                                        cx.listener(|this, _, _window, cx| {
+                                            let raw =
+                                                this.mirror_volume_input.read(cx).text().to_owned();
+                                            this.apply_mirror_volume_input(raw, cx);
+                                        }),
                                     )),
                             )
-                            .child(ui::button(
-                                "mirror-default-vol",
-                                if self.settings.mirror_default_volume <= 0.01 {
-                                    "静音"
-                                } else if self.settings.mirror_default_volume < 0.5 {
-                                    "35%"
-                                } else if self.settings.mirror_default_volume < 0.9 {
-                                    "70%"
-                                } else {
-                                    "100%"
-                                },
-                                ui::ButtonVariant::Standard,
-                                p,
-                                cx.listener(|this, _, _window, cx| {
-                                    let v = this.settings.mirror_default_volume;
-                                    this.settings.mirror_default_volume = if v <= 0.01 {
-                                        0.35
-                                    } else if v < 0.5 {
-                                        0.70
-                                    } else if v < 0.9 {
-                                        1.0
-                                    } else {
-                                        0.0
-                                    };
-                                    this.settings.save();
-                                    cx.notify();
-                                }),
-                            ))
                             .into_any_element(),
                         divider(),
                         div()
@@ -5683,6 +5795,18 @@ mod headless {
                 "{link:?} in {card:?}"
             );
         }
+        // Same-account devices expose「独立应用」directly in the action row,
+        // before 接力, exactly where the other secondary actions live.
+        let independent = panel.bounds("independent-28DD5FF0");
+        let relay = panel.bounds("relay-28DD5FF0");
+        let first_card = panel.bounds("peer-28DD5FF0");
+        assert!(
+            left(independent) < left(relay)
+                && top(independent) >= top(first_card)
+                && bottom(independent) <= bottom(first_card)
+                && close(height(independent), 28.0),
+            "independent app link {independent:?} should sit before relay {relay:?} in {first_card:?}"
+        );
         for card in [first, second] {
             assert!(
                 close(width(card), CONTENT_W) && height(card) >= 56.0,
@@ -5771,45 +5895,140 @@ mod headless {
     }
 
     #[test]
-    fn mirror_wheel_speed_can_be_chosen_in_settings() {
+    fn mirror_wheel_and_volume_accept_custom_numbers_in_settings() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.open_tab(Tab::Settings);
         panel.scroll(page_selector(Tab::Settings), -100.0);
 
-        // The default is 30 lines per detent, matching the Settings label.
+        // The defaults are 120 lines per detent and 100% local volume.
         assert_eq!(
             panel.read(|view| view.mirror_wheel_lines.load(Ordering::Relaxed)),
-            DEFAULT_MIRROR_WHEEL_LINES
+            crate::settings::DEFAULT_MIRROR_WHEEL_LINES
         );
         assert_eq!(
             panel.read(|view| view.settings.mirror_wheel_lines),
-            DEFAULT_MIRROR_WHEEL_LINES
+            crate::settings::DEFAULT_MIRROR_WHEEL_LINES
+        );
+        assert_eq!(
+            panel.read(|view| view.settings.mirror_default_volume.to_bits()),
+            1.0_f32.to_bits()
         );
 
-        // Every preset is laid out inside the scrolled viewport and can be hit.
+        // Both inputs and Save buttons are inside the scrolled viewport.
         let page = panel.bounds(page_selector(Tab::Settings));
-        for id in MIRROR_WHEEL_SPEED_IDS {
+        for id in [
+            "settings-mirror-wheel-input",
+            "save-mirror-wheel",
+            "settings-mirror-volume-input",
+            "save-mirror-volume",
+        ] {
             let bounds = panel.bounds(id);
             assert!(
                 top(bounds) >= top(page) && bottom(bounds) <= bottom(page),
-                "wheel preset {id} is outside the page: {bounds:?} vs {page:?}"
+                "setting {id} is outside the page: {bounds:?} vs {page:?}"
             );
         }
 
-        // Choosing 90 updates the shared amount open mirror windows read from
-        // and persists it for the next launch.
-        panel.click("mirror-wheel-90");
-        assert_eq!(panel.read(|view| view.settings.mirror_wheel_lines), 90);
+        // Typing 240 applies to the shared amount open mirror windows read and
+        // persists it for the next launch.
+        panel.with(|view, cx| {
+            view.mirror_wheel_input.update(cx, |input, cx| {
+                input.set_text("240", cx);
+            });
+        });
+        panel.click("save-mirror-wheel");
+        assert_eq!(panel.read(|view| view.settings.mirror_wheel_lines), 240);
         assert_eq!(
             panel.read(|view| view.mirror_wheel_lines.load(Ordering::Relaxed)),
-            90
+            240
         );
-        assert_eq!(Settings::load().mirror_wheel_lines, 90);
+        assert_eq!(Settings::load().mirror_wheel_lines, 240);
 
-        // Restore the default so the isolated settings file does not leak
-        // into another test that happens to load it.
-        panel.click("mirror-wheel-30");
-        assert_eq!(Settings::load().mirror_wheel_lines, 30);
+        // Volumes are typed as a percentage and stored as 0.0..=1.0.
+        panel.with(|view, cx| {
+            view.mirror_volume_input.update(cx, |input, cx| {
+                input.set_text("55", cx);
+            });
+        });
+        panel.click("save-mirror-volume");
+        assert_eq!(
+            panel.read(|view| view.settings.mirror_default_volume.to_bits()),
+            0.55_f32.to_bits()
+        );
+        assert_eq!(
+            panel.read(|view| view.mirror_default_volume.load(Ordering::Relaxed)),
+            0.55_f32.to_bits()
+        );
+        let saved = Settings::load();
+        assert_eq!(saved.mirror_default_volume.to_bits(), 0.55_f32.to_bits());
+        assert_eq!(saved.settings_revision, crate::settings::SETTINGS_REVISION);
+
+        // Out-of-range numbers clamp to the documented bounds and are shown
+        // back in canonical form.
+        panel.with(|view, cx| {
+            view.mirror_wheel_input.update(cx, |input, cx| {
+                input.set_text("5000", cx);
+            });
+            view.mirror_volume_input.update(cx, |input, cx| {
+                input.set_text("250%", cx);
+            });
+        });
+        panel.click("save-mirror-wheel");
+        panel.click("save-mirror-volume");
+        assert_eq!(
+            panel.read(|view| view.settings.mirror_wheel_lines),
+            crate::settings::MAX_MIRROR_WHEEL_LINES
+        );
+        assert_eq!(
+            panel.read(|view| view.settings.mirror_default_volume.to_bits()),
+            1.0_f32.to_bits()
+        );
+        let wheel_text = panel.cx.read(|app| {
+            panel
+                .view
+                .read(app)
+                .mirror_wheel_input
+                .read(app)
+                .text()
+                .to_owned()
+        });
+        assert_eq!(wheel_text, "1000");
+
+        // Non-numeric text is rejected, reverts the field and leaves the
+        // active setting untouched.
+        panel.with(|view, cx| {
+            view.mirror_volume_input.update(cx, |input, cx| {
+                input.set_text("loud", cx);
+            });
+        });
+        panel.click("save-mirror-volume");
+        assert_eq!(
+            panel.read(|view| view.settings.mirror_default_volume.to_bits()),
+            1.0_f32.to_bits()
+        );
+        let volume_text = panel.cx.read(|app| {
+            panel
+                .view
+                .read(app)
+                .mirror_volume_input
+                .read(app)
+                .text()
+                .to_owned()
+        });
+        assert_eq!(volume_text, "100");
+
+        // Restore defaults so the isolated file does not leak into other tests.
+        panel.with(|view, cx| {
+            view.mirror_wheel_input.update(cx, |input, cx| {
+                input.set_text("120", cx);
+            });
+            view.mirror_volume_input.update(cx, |input, cx| {
+                input.set_text("100", cx);
+            });
+        });
+        panel.click("save-mirror-wheel");
+        panel.click("save-mirror-volume");
+        assert_eq!(Settings::load().mirror_wheel_lines, 120);
         assert_fixed_frame(&mut panel);
     }
 

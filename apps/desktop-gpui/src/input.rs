@@ -73,6 +73,19 @@ impl TextInput {
         &self.value
     }
 
+    /// Replaces the text and moves the caret to the end.
+    ///
+    /// Settings uses this to show the canonical numeric value after parsing
+    /// or to restore the last valid value when submitted text is invalid.
+    pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.value = text.into();
+        self.cursor = self.value.len();
+        self.selected_all = false;
+        self.marked_range = None;
+        cx.emit(TextInputEvent::Changed(self.value.clone()));
+        cx.notify();
+    }
+
     fn prev_boundary(&self, index: usize) -> usize {
         self.value[..index.min(self.value.len())]
             .char_indices()
@@ -443,8 +456,10 @@ impl Render for TextInput {
         };
 
         let id = self.id.clone();
+        let debug_id = id.clone();
         div()
             .id(id)
+            .debug_selector(move || debug_id.into())
             .track_focus(&self.focus_handle)
             .key_context("TextInput")
             .h(px(32.))
