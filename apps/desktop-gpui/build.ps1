@@ -89,4 +89,19 @@ cmd /c "cargo build --locked $profileArg 2>&1" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $dir = if ($Release) { "release" } else { "debug" }
+$projectArtifact = Join-Path $PSScriptRoot "target\$dir\MiConnectLite.exe"
+$installedDir = "C:\mcl-target\$dir"
+$installedExe = Join-Path $installedDir "MiConnectLite.exe"
+if ((Test-Path $projectArtifact) -and ((Resolve-Path $projectArtifact).Path -ne $installedExe)) {
+    $installedHash = if (Test-Path $installedExe) { (Get-FileHash $installedExe -Algorithm SHA256).Hash } else { "" }
+    $projectHash = (Get-FileHash $projectArtifact -Algorithm SHA256).Hash
+    if ($installedHash -ne $projectHash) {
+        New-Item -ItemType Directory -Force -Path $installedDir | Out-Null
+        Copy-Item $projectArtifact $installedExe -Force
+        $projectPdb = Join-Path $PSScriptRoot "target\$dir\MiConnectLite.pdb"
+        if (Test-Path $projectPdb) {
+            Copy-Item $projectPdb (Join-Path $installedDir "MiConnectLite.pdb") -Force
+        }
+    }
+}
 Write-Host ("Done: C:\mcl-target\{0}\MiConnectLite.exe" -f $dir)
