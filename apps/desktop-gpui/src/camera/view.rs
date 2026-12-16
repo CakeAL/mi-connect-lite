@@ -358,16 +358,19 @@ impl Render for CameraView {
                     origin: point(bounds.origin.x + px(fit.x), bounds.origin.y + px(fit.y)),
                     size: size(px(fit.w), px(fit.h)),
                 };
+                let Some(image) = frame.image else {
+                    return;
+                };
                 let _ = window.paint_image(
                     target,
                     target,
                     Corners::default(),
-                    Arc::clone(&frame.image),
+                    Arc::clone(&image),
                     0,
                     false,
                 );
                 painted_seq.set(frame.seq);
-                if let Some(prev) = painted.replace(Some(frame.image)) {
+                if let Some(prev) = painted.replace(Some(image)) {
                     let _ = window.drop_image(prev);
                 }
             },

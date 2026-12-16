@@ -5,9 +5,11 @@
 pub mod audio;
 pub mod decoder;
 pub(crate) mod diag;
+pub(crate) mod overlay;
 pub mod picker;
 pub mod view;
 
+use std::sync::atomic::AtomicIsize;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -27,8 +29,9 @@ use mc_mirror::ts_demux::VideoAccessUnit;
 pub struct Painted {
     /// Sequence number assigned by the decoder.
     pub seq: u64,
-    /// The picture.
-    pub image: Arc<RenderImage>,
+    /// The picture. `None` means the frame is presented by the D3D11 video
+    /// overlay window directly and GPUI must not draw an image for it.
+    pub image: Option<Arc<RenderImage>>,
 }
 
 /// The latest decoded picture as the sprite atlas wants it.
@@ -162,6 +165,10 @@ pub struct MirrorLink {
     pub set_volume: Arc<dyn Fn(f32) + Send + Sync>,
     /// Opens a standalone app window or app-relay subscreen on this primary mirror session.
     pub open_subscreen: Option<SubscreenOpener>,
+    /// HWND of the click-through video overlay window (0 until the view has
+    /// created it). The decoder creates its DXGI swapchain for this window and
+    /// presents decoded frames there directly, bypassing GPUI's image atlas.
+    pub overlay_hwnd: Arc<AtomicIsize>,
 }
 
 impl MirrorLink {
@@ -177,6 +184,7 @@ impl MirrorLink {
             resize: Arc::new(|_size: Size<u32>| {}),
             set_volume: Arc::new(|_vol: f32| {}),
             open_subscreen: None,
+            overlay_hwnd: Arc::new(AtomicIsize::new(0)),
         }
     }
 }
@@ -191,6 +199,7 @@ struct MediaPipeline {
     /// the first canvas paint's physical-pixel resize is not dropped.
     fit: Arc<Mutex<Size<u32>>>,
     audio: Arc<audio::AudioPlayer>,
+    overlay_hwnd: Arc<AtomicIsize>,
 }
 
 impl MediaPipeline {
@@ -202,6 +211,7 @@ impl MediaPipeline {
             decoder: Arc::default(),
             fit: Arc::new(Mutex::new(fit)),
             audio: Arc::new(audio::AudioPlayer::spawn(initial_volume)),
+            overlay_hwnd: Arc::new(AtomicIsize::new(0)),
         }
     }
 
@@ -235,6 +245,7 @@ impl MediaPipeline {
             let decoder = Arc::clone(&self.decoder);
             let frame = Arc::clone(&self.frame);
             let fit_box = Arc::clone(&self.fit);
+            let overlay_hwnd = Arc::clone(&self.overlay_hwnd);
             move |event: MirrorStateEvent| {
                 if let MirrorStateEvent::Configured { width, height, .. } = &event
                     && let Ok(mut slot) = decoder.lock()
@@ -245,7 +256,7 @@ impl MediaPipeline {
                         .map(|value| *value)
                         .unwrap_or(size(4096, 4096));
                     let err_events = Arc::clone(&events);
-                    *slot = Some(decoder::Decoder::spawn(
+                    *slot = Some(decoder::Decoder::spawn_external(
                         *width,
                         *height,
                         (fit.width, fit.height),
@@ -256,6 +267,8 @@ impl MediaPipeline {
                                 queue.push(MirrorStateEvent::Stopped { reason: message });
                             }
                         }),
+                        Arc::clone(&overlay_hwnd),
+                        Arc::clone(&video_size),
                     ));
                 }
                 if let Ok(mut slot) = video_size.lock() {
@@ -368,6 +381,7 @@ impl SubscreenSession {
             resize: pipeline.resize_fn(),
             set_volume: pipeline.volume_fn(),
             open_subscreen: None,
+            overlay_hwnd: Arc::clone(&pipeline.overlay_hwnd),
         };
         Self {
             link,
@@ -492,6 +506,7 @@ impl MirrorSession {
             resize: pipeline.resize_fn(),
             set_volume: pipeline.volume_fn(),
             open_subscreen: Some(open_subscreen),
+            overlay_hwnd: Arc::clone(&pipeline.overlay_hwnd),
         };
         Self {
             link,
@@ -604,6 +619,19 @@ fn make_frame_sink(
                 ),
             );
         }
+        // Zero-copy GPU presentation: the decoder already painted this frame
+        // into the D3D11 overlay swapchain; there are no CPU pixels to put in
+        // the sprite atlas. The view skips paint_image and shows the overlay.
+        if frame.external {
+            diag::record_frame_ready(frame.seq);
+            if let Ok(mut current) = slot.lock() {
+                current.replace(Painted {
+                    seq: frame.seq,
+                    image: None,
+                });
+            }
+            return;
+        }
         // Some vendor MFTs report the macroblock-aligned frame size as the
         // visible output type (and their GPU textures have no MFT aperture
         // metadata usable above). The control-channel size is the authoritative
@@ -629,7 +657,7 @@ fn make_frame_sink(
         };
         let painted = Painted {
             seq: frame.seq,
-            image: Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])),
+            image: Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)]))),
         };
         diag::record_frame_ready(frame.seq);
         if let Ok(mut current) = slot.lock() {

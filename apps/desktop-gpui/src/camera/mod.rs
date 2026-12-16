@@ -98,7 +98,7 @@ impl CameraSession {
                 };
                 let painted = Painted {
                     seq: decoded.seq,
-                    image: Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])),
+                    image: Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)]))),
                 };
                 if let Ok(mut current) = frame_slot.lock() {
                     current.replace(painted);

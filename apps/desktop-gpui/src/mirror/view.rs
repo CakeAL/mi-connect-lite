@@ -28,6 +28,7 @@ use mc_mirror::input::{
     wheel_swipe_path_with_density,
 };
 use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::input::{TextInput, TextInputEvent};
 
@@ -2004,6 +2005,7 @@ impl Render for MirrorView {
             .ok()
             .and_then(|guard| guard.as_ref().cloned());
         let has_frame = frame.is_some();
+        let frame_external = frame.as_ref().is_some_and(|frame| frame.image.is_none());
         let video = self.video;
         let fit_cell = Rc::clone(&self.fit);
         let paint_fit_cell = Rc::clone(&self.fit);
@@ -2052,6 +2054,53 @@ impl Render for MirrorView {
                         resize_flag_prepaint.set(true);
                     }
                 }
+                // Keep the click-through D3D11 overlay (owned by this window)
+                // over the video target rectangle. It is only visible while
+                // the decoder is presenting frames directly to its swapchain;
+                // CPU-atlas frames keep using paint_image below.
+                let fit = fit_cell.get();
+                let overlay_hwnd = link.overlay_hwnd.load(Ordering::Relaxed);
+                if fit.w > 0.0 && fit.h > 0.0 {
+                    let owner = HasWindowHandle::window_handle(window)
+                        .ok()
+                        .map(|handle| match handle.as_raw() {
+                            RawWindowHandle::Win32(win32) => win32.hwnd.get(),
+                            _ => 0,
+                        })
+                        .unwrap_or(0);
+                    if owner != 0 {
+                        let hwnd = if overlay_hwnd == 0 {
+                            match super::overlay::create_overlay_window(owner) {
+                                Some(hwnd) => {
+                                    link.overlay_hwnd.store(hwnd, Ordering::Relaxed);
+                                    hwnd
+                                }
+                                None => 0,
+                            }
+                        } else {
+                            overlay_hwnd
+                        };
+                        if hwnd != 0 {
+                            let scale = window.scale_factor();
+                            if let Some((client_x, client_y)) =
+                                super::overlay::client_origin_on_screen(owner)
+                            {
+                                let x = client_x
+                                    + (f32::from(bounds.origin.x + px(fit.x)) * scale).round()
+                                        as i32;
+                                let y = client_y
+                                    + (f32::from(bounds.origin.y + px(fit.y)) * scale).round()
+                                        as i32;
+                                let width = (fit.w * scale).round().max(1.0) as u32;
+                                let height = (fit.h * scale).round().max(1.0) as u32;
+                                super::overlay::place_overlay_window(hwnd, x, y, width, height);
+                                super::overlay::set_overlay_visible(hwnd, frame_external);
+                            }
+                        }
+                    }
+                } else if overlay_hwnd != 0 {
+                    super::overlay::set_overlay_visible(overlay_hwnd, false);
+                }
                 video
             },
             move |bounds, video, window, _cx| {
@@ -2066,17 +2115,21 @@ impl Render for MirrorView {
                     origin: point(bounds.origin.x + px(fit.x), bounds.origin.y + px(fit.y)),
                     size: size(px(fit.w), px(fit.h)),
                 };
-                let _ = window.paint_image(
-                    target,
-                    target,
-                    Corners::default(),
-                    Arc::clone(&frame.image),
-                    0,
-                    false,
-                );
                 painted_seq.set(frame.seq);
                 super::diag::record_paint(frame.seq);
-                if let Some(previous) = painted.replace(Some(frame.image)) {
+                if let Some(image) = frame.image {
+                    let _ = window.paint_image(
+                        target,
+                        target,
+                        Corners::default(),
+                        Arc::clone(&image),
+                        0,
+                        false,
+                    );
+                    if let Some(previous) = painted.replace(Some(image)) {
+                        let _ = window.drop_image(previous);
+                    }
+                } else if let Some(previous) = painted.take() {
                     let _ = window.drop_image(previous);
                 }
             },
@@ -2880,7 +2933,10 @@ mod tests {
             let image = Arc::new(gpui::RenderImage::new(vec![ImageFrame::new(
                 RgbaImage::from_pixel(4, 8, Rgba([10, 20, 30, 255])),
             )]));
-            *self.link.frame.lock().unwrap() = Some(crate::mirror::Painted { seq, image });
+            *self.link.frame.lock().unwrap() = Some(crate::mirror::Painted {
+                seq,
+                image: Some(image),
+            });
         }
     }
 

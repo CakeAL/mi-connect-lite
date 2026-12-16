@@ -21,24 +21,39 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use gpui::{Size, size};
 use mc_core::camera::CameraCropRect;
 use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory2, IDXGISwapChain1,
+};
 use windows::Win32::Media::MediaFoundation::{
     CMSH264DecoderMFT, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
     IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_COMPRESSED,
@@ -127,6 +142,25 @@ pub struct Frame {
     pub source_height: u32,
     /// `width * height * 4` bytes in B, G, R, A order.
     pub bgra: Vec<u8>,
+    /// True when the decoder presented this frame directly to the D3D11
+    /// overlay window's swapchain; `bgra` is empty and GPUI must not paint it.
+    pub external: bool,
+}
+
+/// A decoded picture whose NV12 texture is still on the GPU (zero-copy
+/// presentation candidate).
+struct GpuPicture {
+    texture: ID3D11Texture2D,
+    subresource: u32,
+    visible_w: u32,
+    visible_h: u32,
+}
+
+/// One picture produced by the decoder: either read back to CPU NV12 or still
+/// resident in a D3D11 texture.
+enum DecodedPicture {
+    Cpu(Nv12Frame),
+    Gpu(GpuPicture),
 }
 
 /// Optional post-decode pixel transform (rotation, crop, horizontal mirror).
@@ -201,12 +235,70 @@ impl Decoder {
         on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
+        Self::spawn_with_overlay(
+            width,
+            height,
+            fit,
+            on_frame,
+            on_error,
+            None,
+            Arc::new(Mutex::new(size(0, 0))),
+        )
+    }
+
+    /// Like [`Self::spawn`], but additionally enables direct GPU presentation
+    /// into the video overlay window whose HWND is stored in `overlay_hwnd`
+    /// (0 until the view has created it). When the D3D11 VideoProcessor path
+    /// is available the worker presents NV12 → BGRA straight to that window's
+    /// DXGI swapchain; [`Frame::external`] is then set and `bgra` stays empty.
+    /// Any failure falls back to the ordinary CPU frame path.
+    pub fn spawn_external(
+        width: u32,
+        height: u32,
+        fit: (u32, u32),
+        on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
+        overlay_hwnd: Arc<AtomicIsize>,
+        video_size: Arc<Mutex<Size<u32>>>,
+    ) -> Self {
+        Self::spawn_with_overlay(
+            width,
+            height,
+            fit,
+            on_frame,
+            on_error,
+            Some(overlay_hwnd),
+            video_size,
+        )
+    }
+
+    fn spawn_with_overlay(
+        width: u32,
+        height: u32,
+        fit: (u32, u32),
+        on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
+        overlay_hwnd: Option<Arc<AtomicIsize>>,
+        video_size: Arc<Mutex<Size<u32>>>,
+    ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let latest_feed = Arc::new(AtomicU64::new(0));
         let worker_latest = Arc::clone(&latest_feed);
         let join = std::thread::Builder::new()
             .name("mcl-mirror-decoder".to_owned())
-            .spawn(move || run(width, height, fit, rx, worker_latest, on_frame, on_error))
+            .spawn(move || {
+                run(
+                    width,
+                    height,
+                    fit,
+                    rx,
+                    worker_latest,
+                    on_frame,
+                    on_error,
+                    overlay_hwnd,
+                    video_size,
+                )
+            })
             .expect("spawn the mirror decoder thread");
         Self {
             tx,
@@ -306,6 +398,7 @@ unsafe fn probe_hevc_mft_available() -> bool {
 }
 
 /// Thread body: owns the COM apartment and the Media Foundation lifetime.
+#[allow(clippy::too_many_arguments)]
 fn run(
     width: u32,
     height: u32,
@@ -314,6 +407,8 @@ fn run(
     latest_feed: Arc<AtomicU64>,
     on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
+    overlay_hwnd: Option<Arc<AtomicIsize>>,
+    video_size: Arc<Mutex<Size<u32>>>,
 ) {
     unsafe {
         // Every Media Foundation call needs an apartment on this thread.
@@ -356,7 +451,7 @@ fn run(
             if need_new {
                 decoder = None;
                 color_info = None;
-                match MfVideoDecoder::new(au.codec, width, height) {
+                match MfVideoDecoder::new(au.codec, width, height, overlay_hwnd.is_some()) {
                     Ok(created) => {
                         decoder = Some((au.codec, created));
                     }
@@ -404,21 +499,104 @@ fn run(
                 if superseded {
                     continue;
                 }
-                // Hot path: decode → (fused) scale → BGRA happens here,
-                // synchronously, before the next access unit is read.
-                let convert_started = Instant::now();
-                let (scaled, w, h) = convert_picture_with_color(&picture, fit, transform, color);
-                super::diag::record_convert(convert_started.elapsed());
-                super::diag::record_decoded();
-                seq += 1;
-                on_frame(Frame {
-                    seq,
-                    width: w,
-                    height: h,
-                    source_width: picture.width,
-                    source_height: picture.height,
-                    bgra: scaled,
-                });
+                match picture {
+                    DecodedPicture::Cpu(picture) => {
+                        // Hot path: decode → (fused) scale → BGRA happens here,
+                        // synchronously, before the next access unit is read.
+                        let convert_started = Instant::now();
+                        let (scaled, w, h) =
+                            convert_picture_with_color(&picture, fit, transform, color);
+                        super::diag::record_convert(convert_started.elapsed());
+                        super::diag::record_decoded();
+                        seq += 1;
+                        on_frame(Frame {
+                            seq,
+                            width: w,
+                            height: h,
+                            source_width: picture.width,
+                            source_height: picture.height,
+                            bgra: scaled,
+                            external: false,
+                        });
+                    }
+                    DecodedPicture::Gpu(picture) => {
+                        let started = Instant::now();
+                        let hwnd = overlay_hwnd
+                            .as_ref()
+                            .map_or(0, |hwnd| hwnd.load(Ordering::Relaxed));
+                        // The view's fit box follows the phone's reported visible
+                        // extent (video_size). Crop the coded frame to that same
+                        // rectangle so the overlay aspect matches the CPU path's
+                        // scaled_visible_extent crop.
+                        let (crop_w, crop_h) = video_size
+                            .lock()
+                            .ok()
+                            .map(|visible| (visible.width, visible.height))
+                            .filter(|(w, h)| {
+                                *w > 0
+                                    && *h > 0
+                                    && *w <= picture.visible_w
+                                    && *h <= picture.visible_h
+                            })
+                            .unwrap_or((picture.visible_w, picture.visible_h));
+                        // Zero-copy: NV12 → BGRA (VideoProcessor) → swapchain.
+                        // No readback, no CPU conversion, no GPUI atlas upload.
+                        if pixels::is_identity(transform)
+                            && active.present_overlay(
+                                &picture.texture,
+                                picture.subresource,
+                                crop_w,
+                                crop_h,
+                                hwnd,
+                                color,
+                            )
+                        {
+                            super::diag::record_convert(started.elapsed());
+                            super::diag::record_decoded();
+                            seq += 1;
+                            on_frame(Frame {
+                                seq,
+                                width: crop_w,
+                                height: crop_h,
+                                source_width: crop_w,
+                                source_height: crop_h,
+                                bgra: Vec::new(),
+                                external: true,
+                            });
+                            continue;
+                        }
+                        // Fallback: the old readback + fused CPU conversion.
+                        let Some(gpu) = active.gpu.as_mut() else {
+                            continue;
+                        };
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        picture.texture.GetDesc(&mut desc);
+                        let Ok(mut nv12) = gpu.read_texture_cpu(
+                            &picture.texture,
+                            picture.subresource,
+                            desc.Width,
+                            desc.Height,
+                        ) else {
+                            continue;
+                        };
+                        nv12.crop_visible(picture.visible_w, picture.visible_h);
+                        let convert_started = Instant::now();
+                        let (scaled, w, h) =
+                            convert_picture_with_color(&nv12, fit, transform, color);
+                        super::diag::record_convert(convert_started.elapsed());
+                        super::diag::record_decoded();
+                        seq += 1;
+                        on_frame(Frame {
+                            seq,
+                            width: w,
+                            height: h,
+                            source_width: nv12.width,
+                            source_height: nv12.height,
+                            bgra: scaled,
+                            external: false,
+                        });
+                    }
+                }
             }
         }
         drop(decoder);
@@ -1120,7 +1298,7 @@ pub mod pixels {
     }
 
     /// Whether a transform is the identity (the common mirror path).
-    fn is_identity(transform: super::FrameTransform) -> bool {
+    pub(super) fn is_identity(transform: super::FrameTransform) -> bool {
         transform.rotation_degrees.is_multiple_of(360)
             && transform.crop.is_none()
             && !transform.mirror_horizontal
@@ -1357,6 +1535,11 @@ struct GpuDecode {
     context: ID3D11DeviceContext,
     manager: IMFDXGIDeviceManager,
     staging: Option<StagingSurface>,
+    /// Direct3D11 video interfaces for NV12 → BGRA scaling/conversion on the GPU.
+    video_device: Option<ID3D11VideoDevice>,
+    video_context: Option<ID3D11VideoContext>,
+    /// Swapchain-backed overlay presentation (zero-copy path).
+    overlay: Option<OverlayPresenter>,
 }
 
 /// A CPU-readable copy of the decoder's GPU NV12 output.
@@ -1398,11 +1581,16 @@ impl GpuDecode {
             let manager = manager
                 .ok_or_else(|| windows::core::Error::from(HRESULT(0x8000_4005_u32 as i32)))?;
             manager.ResetDevice(&device, token)?;
+            let video_device = device.cast::<ID3D11VideoDevice>().ok();
+            let video_context = context.cast::<ID3D11VideoContext>().ok();
             Ok(Self {
                 device,
                 context,
                 manager,
                 staging: None,
+                video_device,
+                video_context,
+                overlay: None,
             })
         }
     }
@@ -1485,10 +1673,27 @@ impl GpuDecode {
             let width = desc.Width;
             let height = desc.Height;
             let subresource = dxgi.GetSubresourceIndex().unwrap_or(0);
+            self.read_texture_cpu(&texture, subresource, width, height)
+                .map(Some)
+        }
+    }
+
+    /// Copies a decoded NV12 GPU texture to a staging texture and reads it
+    /// back into system memory.
+    unsafe fn read_texture_cpu(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Nv12Frame> {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
             self.ensure_staging(width, height, desc.Format)?;
             let staging = &self.staging.as_ref().expect("staging just created").texture;
             self.context
-                .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, subresource, None);
+                .CopySubresourceRegion(staging, 0, 0, 0, 0, texture, subresource, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -1518,14 +1723,366 @@ impl GpuDecode {
                 }
             }
             self.context.Unmap(staging, 0);
-            Ok(Some(Nv12Frame {
+            Ok(Nv12Frame {
                 width,
                 height,
                 y,
                 uv,
                 stride_y: w,
                 stride_uv: w,
+            })
+        }
+    }
+
+    /// Returns the decoded texture without any CPU readback (zero-copy path).
+    unsafe fn gpu_picture(
+        &self,
+        sample: &IMFSample,
+        visible: Option<(u32, u32)>,
+    ) -> Result<Option<GpuPicture>> {
+        unsafe {
+            let Ok(buffer) = sample.GetBufferByIndex(0) else {
+                return Ok(None);
+            };
+            let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() else {
+                return Ok(None);
+            };
+            let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+            if raw.is_null() {
+                return Ok(None);
+            }
+            let texture = ID3D11Texture2D::from_raw(raw);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_NV12
+                || desc.Width < 2
+                || desc.Height < 2
+                || desc.Width % 2 != 0
+                || desc.Height % 2 != 0
+            {
+                return Err(windows::core::Error::from(HRESULT(0xC00D36B8_u32 as i32)));
+            }
+            let (visible_w, visible_h) = visible
+                .filter(|(w, h)| *w > 0 && *h > 0 && *w <= desc.Width && *h <= desc.Height)
+                .unwrap_or((desc.Width, desc.Height));
+            Ok(Some(GpuPicture {
+                texture,
+                subresource: dxgi.GetSubresourceIndex().unwrap_or(0),
+                visible_w,
+                visible_h,
             }))
+        }
+    }
+
+    /// Converts one decoded NV12 texture to BGRA with the D3D11 VideoProcessor
+    /// and presents it straight into the overlay window's swapchain. Returns
+    /// `false` when the caller should fall back to the CPU frame path (no
+    /// overlay window yet, unsupported colour matrix, or any D3D failure).
+    unsafe fn present_overlay(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+        visible_w: u32,
+        visible_h: u32,
+        hwnd: isize,
+        color: ColorInfo,
+    ) -> bool {
+        unsafe {
+            if hwnd == 0 || !matches!(color.matrix, ColorMatrix::Bt601 | ColorMatrix::Bt709) {
+                return false;
+            }
+            let Some(video_device) = self.video_device.clone() else {
+                return false;
+            };
+            let Some(video_context) = self.video_context.clone() else {
+                return false;
+            };
+            if self
+                .overlay
+                .as_ref()
+                .is_some_and(|presenter| presenter.hwnd != hwnd)
+            {
+                self.overlay = None;
+            }
+            if self.overlay.is_none() {
+                match OverlayPresenter::new(&self.device, &video_device, &video_context, hwnd) {
+                    Ok(presenter) => self.overlay = Some(presenter),
+                    Err(error) => {
+                        eprintln!("<- overlay presenter: {}", describe(&error));
+                        return false;
+                    }
+                }
+            }
+            let Some(presenter) = self.overlay.as_mut() else {
+                return false;
+            };
+            match presenter.present(texture, subresource, visible_w, visible_h, color) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("<- overlay present: {}", describe(&error));
+                    self.overlay = None;
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// VideoProcessor state for one input/output size + colour matrix.
+struct ProcessorState {
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    input_w: u32,
+    input_h: u32,
+    visible_w: u32,
+    visible_h: u32,
+    output_w: u32,
+    output_h: u32,
+    matrix: ColorMatrix,
+    full_range: bool,
+}
+
+/// GPU presentation path: NV12 → BGRA (scale + colour matrix) straight into
+/// the overlay window's DXGI swapchain, on the decoder's D3D11 device.
+struct OverlayPresenter {
+    hwnd: isize,
+    swapchain: IDXGISwapChain1,
+    width: u32,
+    height: u32,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    state: Option<ProcessorState>,
+}
+
+impl OverlayPresenter {
+    unsafe fn new(
+        device: &ID3D11Device,
+        video_device: &ID3D11VideoDevice,
+        video_context: &ID3D11VideoContext,
+        hwnd: isize,
+    ) -> Result<Self> {
+        unsafe {
+            let Some((width, height)) = super::overlay::client_size(hwnd) else {
+                return Err(windows::core::Error::from(HRESULT(0x8007_0057_u32 as i32)));
+            };
+            let dxgi_device: IDXGIDevice = device.cast()?;
+            let adapter = dxgi_device.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+            };
+            let swapchain = factory.CreateSwapChainForHwnd(
+                device,
+                HWND(hwnd as *mut core::ffi::c_void),
+                &desc,
+                None,
+                None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>,
+            )?;
+            Ok(Self {
+                hwnd,
+                swapchain,
+                width,
+                height,
+                video_device: video_device.clone(),
+                video_context: video_context.clone(),
+                state: None,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
+    unsafe fn ensure_state(
+        &mut self,
+        input_w: u32,
+        input_h: u32,
+        visible_w: u32,
+        visible_h: u32,
+        output_w: u32,
+        output_h: u32,
+        color: ColorInfo,
+    ) -> Result<()> {
+        unsafe {
+            if self.state.as_ref().is_some_and(|state| {
+                state.input_w == input_w
+                    && state.input_h == input_h
+                    && state.visible_w == visible_w
+                    && state.visible_h == visible_h
+                    && state.output_w == output_w
+                    && state.output_h == output_h
+                    && state.matrix == color.matrix
+                    && state.full_range == color.full_range
+            }) {
+                return Ok(());
+            }
+            self.state = None;
+            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                InputWidth: input_w,
+                InputHeight: input_h,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                OutputWidth: output_w,
+                OutputHeight: output_h,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+            let enumerator = self.video_device.CreateVideoProcessorEnumerator(&content)?;
+            let processor = self.video_device.CreateVideoProcessor(&enumerator, 0)?;
+            self.video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            let source = RECT {
+                left: 0,
+                top: 0,
+                right: visible_w as i32,
+                bottom: visible_h as i32,
+            };
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                &processor,
+                0,
+                true,
+                Some(&source),
+            );
+            let dest = RECT {
+                left: 0,
+                top: 0,
+                right: output_w as i32,
+                bottom: output_h as i32,
+            };
+            self.video_context
+                .VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest));
+            let mut input_space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
+            // bits: Usage(1) | RGB_Range(1) | YCbCr_Matrix(1) | xvYCC(1) | Nominal_Range(2)
+            input_space._bitfield = (u32::from(color.matrix == ColorMatrix::Bt709) << 2)
+                | ((if color.full_range { 2 } else { 1 }) << 4);
+            self.video_context
+                .VideoProcessorSetStreamColorSpace(&processor, 0, &input_space);
+            let mut output_space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
+            output_space._bitfield = 2 << 4; // RGB, full range 0-255
+            self.video_context
+                .VideoProcessorSetOutputColorSpace(&processor, &output_space);
+            self.state = Some(ProcessorState {
+                enumerator,
+                processor,
+                input_w,
+                input_h,
+                visible_w,
+                visible_h,
+                output_w,
+                output_h,
+                matrix: color.matrix,
+                full_range: color.full_range,
+            });
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    unsafe fn present(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+        visible_w: u32,
+        visible_h: u32,
+        color: ColorInfo,
+    ) -> Result<()> {
+        unsafe {
+            let Some((width, height)) = super::overlay::client_size(self.hwnd) else {
+                return Err(windows::core::Error::from(HRESULT(0x8007_0057_u32 as i32)));
+            };
+            if width != self.width || height != self.height {
+                self.state = None;
+                self.swapchain.ResizeBuffers(
+                    0,
+                    width,
+                    height,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+                self.width = width;
+                self.height = height;
+            }
+            let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut texture_desc);
+            self.ensure_state(
+                texture_desc.Width,
+                texture_desc.Height,
+                visible_w,
+                visible_h,
+                width,
+                height,
+                color,
+            )?;
+            let Some(state) = self.state.as_ref() else {
+                return Ok(());
+            };
+            let mut input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC::default();
+            input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            input_desc.Anonymous.Texture2D = D3D11_TEX2D_VPIV {
+                MipSlice: 0,
+                ArraySlice: subresource,
+            };
+            let resource: ID3D11Resource = texture.cast()?;
+            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+            self.video_device.CreateVideoProcessorInputView(
+                &resource,
+                &state.enumerator,
+                &input_desc,
+                Some(&mut input_view),
+            )?;
+            let Some(input_view) = input_view else {
+                return Ok(());
+            };
+            let backbuffer: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
+            let mut output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC::default();
+            output_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            output_desc.Anonymous.Texture2D = D3D11_TEX2D_VPOV { MipSlice: 0 };
+            let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
+            self.video_device.CreateVideoProcessorOutputView(
+                &backbuffer,
+                &state.enumerator,
+                &output_desc,
+                Some(&mut output_view),
+            )?;
+            let Some(output_view) = output_view else {
+                return Ok(());
+            };
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM::default();
+            stream.Enable = true.into();
+            stream.OutputIndex = 0;
+            stream.InputFrameOrField = 0;
+            stream.pInputSurface = std::mem::ManuallyDrop::new(Some(input_view));
+            let blt = self.video_context.VideoProcessorBlt(
+                &state.processor,
+                &output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            let _ = std::mem::ManuallyDrop::take(&mut stream.pInputSurface);
+            blt?;
+            let _ = self.swapchain.Present(0, DXGI_PRESENT(0));
+            Ok(())
         }
     }
 }
@@ -1537,11 +2094,14 @@ struct MfVideoDecoder {
     provides_samples: bool,
     /// D3D11 device manager + staging surface when the DXVA path is active.
     gpu: Option<GpuDecode>,
+    /// When set, decoded GPU pictures are handed to the overlay presenter
+    /// instead of being read back to CPU memory.
+    zero_copy: bool,
 }
 
 impl MfVideoDecoder {
-    unsafe fn new(codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
-        unsafe { Self::create(codec, width, height) }
+    unsafe fn new(codec: VideoCodec, width: u32, height: u32, zero_copy: bool) -> Result<Self> {
+        unsafe { Self::create(codec, width, height, zero_copy) }
     }
 
     /// Instantiates an H.264 or HEVC decoder MFT.
@@ -1601,10 +2161,10 @@ impl MfVideoDecoder {
     /// The body of [`Self::new`]: try the D3D11/DXVA decode path first (both
     /// the OEM HEVC extension and the inbox H.264 MFT advertise
     /// `MF_SA_D3D11_AWARE`), then fall back to the system-memory decoder.
-    unsafe fn create(codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
+    unsafe fn create(codec: VideoCodec, width: u32, height: u32, zero_copy: bool) -> Result<Self> {
         unsafe {
             match GpuDecode::new() {
-                Ok(gpu) => match Self::create_inner(codec, width, height, Some(&gpu)) {
+                Ok(gpu) => match Self::create_inner(codec, width, height, Some(&gpu), zero_copy) {
                     Ok((mut decoder, true)) => {
                         decoder.gpu = Some(gpu);
                         return Ok(decoder);
@@ -1620,7 +2180,7 @@ impl MfVideoDecoder {
                     describe(&error)
                 ),
             }
-            let (decoder, _) = Self::create_inner(codec, width, height, None)?;
+            let (decoder, _) = Self::create_inner(codec, width, height, None, zero_copy)?;
             Ok(decoder)
         }
     }
@@ -1633,6 +2193,7 @@ impl MfVideoDecoder {
         width: u32,
         height: u32,
         gpu: Option<&GpuDecode>,
+        zero_copy: bool,
     ) -> Result<(Self, bool)> {
         unsafe {
             let transform = Self::instantiate_mft(codec)?;
@@ -1684,6 +2245,7 @@ impl MfVideoDecoder {
                     transform,
                     provides_samples,
                     gpu: None,
+                    zero_copy,
                 },
                 gpu_attached,
             ))
@@ -1705,8 +2267,27 @@ impl MfVideoDecoder {
         }
     }
 
+    /// Zero-copy hand-off: present the decoded GPU texture to the overlay
+    /// window via the D3D11 VideoProcessor. Returns false to use the CPU path.
+    unsafe fn present_overlay(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+        visible_w: u32,
+        visible_h: u32,
+        hwnd: isize,
+        color: ColorInfo,
+    ) -> bool {
+        unsafe {
+            let Some(gpu) = self.gpu.as_mut() else {
+                return false;
+            };
+            gpu.present_overlay(texture, subresource, visible_w, visible_h, hwnd, color)
+        }
+    }
+
     /// Decodes one access unit; appends every completed picture to `out`.
-    unsafe fn decode(&mut self, au: &VideoAccessUnit, out: &mut Vec<Nv12Frame>) -> Result<()> {
+    unsafe fn decode(&mut self, au: &VideoAccessUnit, out: &mut Vec<DecodedPicture>) -> Result<()> {
         unsafe {
             let sample = MFCreateSample()?;
             let buffer = MFCreateMemoryBuffer(au.annex_b.len().max(1) as u32)?;
@@ -1737,7 +2318,7 @@ impl MfVideoDecoder {
     }
 
     /// Collects finished pictures until the decoder wants more input.
-    unsafe fn drain(&mut self, out: &mut Vec<Nv12Frame>) -> Result<()> {
+    unsafe fn drain(&mut self, out: &mut Vec<DecodedPicture>) -> Result<()> {
         unsafe {
             loop {
                 let sample = if self.provides_samples {
@@ -1779,7 +2360,7 @@ impl MfVideoDecoder {
 
     /// Reads one output sample, preferring the GPU-backed DXGI surface when
     /// the D3D11 manager is attached, and falling back to system memory.
-    unsafe fn read_picture(&mut self, sample: &IMFSample) -> Result<Option<Nv12Frame>> {
+    unsafe fn read_picture(&mut self, sample: &IMFSample) -> Result<Option<DecodedPicture>> {
         unsafe {
             // DXGI textures can include alignment padding beyond the visible
             // stream rectangle. The MFT's negotiated output frame size is the
@@ -1791,15 +2372,21 @@ impl MfVideoDecoder {
                 .ok()
                 .and_then(|output| output.GetUINT64(&MF_MT_FRAME_SIZE).ok())
                 .map(|packed| ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32));
-            if let Some(gpu) = self.gpu.as_mut()
-                && let Some(mut frame) = gpu.read_sample(sample)?
-            {
-                if let Some((visible_w, visible_h)) = visible {
-                    frame.crop_visible(visible_w, visible_h);
+            if let Some(gpu) = self.gpu.as_mut() {
+                if self.zero_copy
+                    && let Some(picture) = gpu.gpu_picture(sample, visible)?
+                {
+                    return Ok(Some(DecodedPicture::Gpu(picture)));
                 }
-                return Ok(Some(frame));
+                if let Some(mut frame) = gpu.read_sample(sample)? {
+                    if let Some((visible_w, visible_h)) = visible {
+                        frame.crop_visible(visible_w, visible_h);
+                    }
+                    return Ok(Some(DecodedPicture::Cpu(frame)));
+                }
             }
             self.picture(sample)
+                .map(|frame| frame.map(DecodedPicture::Cpu))
         }
     }
 
