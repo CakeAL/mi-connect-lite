@@ -64,6 +64,16 @@ jobs:
           VERSION="${VERSION#V}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
+      - name: Verify version matches manifests
+        run: |
+          expected="${{ steps.meta.outputs.version }}"
+          workspace="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          app="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/desktop-gpui/Cargo.toml | head -n 1)"
+          echo "release=${expected}, workspace=${workspace}, desktop-gpui=${app}"
+          test -n "${expected}"
+          test "${workspace}" = "${expected}"
+          test "${app}" = "${expected}"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -149,6 +159,19 @@ jobs:
           }
           $version = $raw.TrimStart('v', 'V')
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify version matches manifests
+        shell: pwsh
+        run: |
+          $expected = "${{ steps.meta.outputs.version }}"
+          $workspaceLine = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+          $appLine = Select-String -Path apps/desktop-gpui/Cargo.toml -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+          $workspace = $workspaceLine.Matches.Groups[1].Value
+          $app = $appLine.Matches.Groups[1].Value
+          Write-Host "release=$expected, workspace=$workspace, desktop-gpui=$app"
+          if (-not $expected -or $workspace -ne $expected -or $app -ne $expected) {
+            throw "release version '$expected' does not match Cargo.toml ($workspace) and apps/desktop-gpui/Cargo.toml ($app)"
+          }
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -248,10 +271,11 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate and verify SHA256SUMS.txt
         run: |
           cd artifacts
-          cat *.sha256 | sort > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' | LC_ALL=C sort > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
           rm -f *.sha256
           ls -lh
 
