@@ -1020,7 +1020,11 @@ pub(crate) fn run_udp_loop_with_clipboard_and_events<P: Pasteboard>(
     )
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::unnecessary_wraps
+)]
 fn run_receiver<P: Pasteboard>(
     socket: &UdpSocket,
     mut responder: Option<&mut Responder>,
@@ -1291,10 +1295,18 @@ fn run_receiver<P: Pasteboard>(
 
         let (length, from) = match socket.recv_from(&mut buffer) {
             Ok(packet) => packet,
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Err(error) => {
+                // A single peer/network hiccup must never terminate a
+                // long-lived receiver. In particular Windows reports a queued
+                // ICMP port-unreachable as WSAECONNRESET (10054) on the next
+                // recv_from of a UDP socket after sending to a retired peer.
+                if !udp_recv_error_is_benign(&error) {
+                    eprintln!("<- UDP receive error (receiver keeps listening): {error}");
+                    // Avoid spinning on a persistent socket failure.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 continue;
             }
-            Err(error) => return Err(error.into()),
         };
         if length <= 1 && from.ip().is_loopback() {
             continue;
@@ -1334,11 +1346,19 @@ fn run_receiver<P: Pasteboard>(
                 account_hash,
                 options.identity_bundle.as_ref(),
             );
-            send(
-                socket,
-                from,
-                endpoint.send_datagrams(&response.to_bytes(), now)?,
-            )?;
+            let response_datagrams = match endpoint.send_datagrams(&response.to_bytes(), now) {
+                Ok(datagrams) => datagrams,
+                Err(error) => {
+                    eprintln!("<- failed to build hello response for {from}: {error}");
+                    continue;
+                }
+            };
+            if let Err(error) = send(socket, from, response_datagrams) {
+                // The phone retries its Hello; never let one unreachable peer
+                // stop the receiver for every other device.
+                eprintln!("<- failed to send hello response to {from}: {error}");
+                continue;
+            }
             if links.len() >= MAX_CONCURRENT_LINKS
                 && !links.contains_key(&from)
                 && let Some(oldest) = links
@@ -1385,13 +1405,41 @@ fn run_receiver<P: Pasteboard>(
                 trust_state: &trust_state,
                 on_event,
             };
+            let mut message_error = None;
             for message in messages {
-                summary.control += u32::from(session.handle_message(
+                match session.handle_message(
                     &message,
                     &ctx,
                     &mut notif_state,
                     clipboard.as_deref_mut(),
-                )?);
+                ) {
+                    Ok(handled) => summary.control += u32::from(handled),
+                    Err(error) => {
+                        message_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = message_error {
+                // A send/protocol error belongs to this peer link, not to the
+                // receiver. Drop the link (the UI can reconnect it) and keep
+                // serving every other device.
+                eprintln!("<- dropping link from {from} after message error: {error}");
+                let peer_did = session.peer_did.clone();
+                links.remove(&from);
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::PeerDisconnected { peer_did });
+                }
+                if notif_state.enabled
+                    && !links
+                        .values()
+                        .any(|s| s.mesh.as_ref().is_some_and(|m| m.synced))
+                {
+                    notif_state.state = NotificationSyncState::WaitingMesh;
+                    notif_state.next_subscribe_at = None;
+                    notif_state.emit_state("", on_event);
+                }
+                continue;
             }
             session.last_seen = Instant::now();
             let _ = session.flush(socket, started);
@@ -4357,6 +4405,26 @@ fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Resu
     Ok(())
 }
 
+/// Whether a failed `recv_from` is a normal UDP event rather than a reason to
+/// tear down the long-lived receiver.
+///
+/// On Windows an ICMP port-unreachable queued by a previous `send_to` is
+/// reported as `WSAECONNRESET` (`ConnectionReset`) on the next `recv_from` for
+/// the same unconnected UDP socket. That commonly happens when a phone leaves
+/// Wi-Fi or a cached peer address is no longer listening; the socket remains
+/// valid and must simply be polled again.
+fn udp_recv_error_is_benign(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionRefused
+    )
+}
+
 fn offered_service(frame: &Announcement) -> Option<ServiceKind> {
     if frame.category != 5 {
         return None;
@@ -4464,6 +4532,111 @@ mod tests {
             full_text: None,
         };
         assert_eq!(clipboard_packet_preview(&short_pkt), "短文本");
+    }
+
+    #[test]
+    fn transient_udp_receive_errors_are_retried() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionRefused,
+        ] {
+            assert!(
+                udp_recv_error_is_benign(&io::Error::from(kind)),
+                "{kind:?} must not terminate the receiver"
+            );
+        }
+        assert!(!udp_recv_error_is_benign(&io::Error::from(
+            ErrorKind::InvalidInput
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn receiver_keeps_serving_after_a_windows_udp_connection_reset() {
+        use std::net::Ipv4Addr;
+
+        fn arm_reset(socket: &UdpSocket) -> bool {
+            let Ok(closed) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) else {
+                return false;
+            };
+            let closed_addr = closed.local_addr().expect("bound closed probe socket");
+            drop(closed);
+            if socket.send_to(b"x", closed_addr).is_err() {
+                return false;
+            }
+            // Let the loopback ICMP Port Unreachable queue WSAECONNRESET.
+            std::thread::sleep(Duration::from_millis(100));
+            true
+        }
+
+        // Only assert the receiver behavior where this Windows environment
+        // actually delivers the reset; unusual network configurations may not.
+        let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        if !arm_reset(&probe) {
+            return;
+        }
+        let mut buf = [0_u8; 8];
+        if !matches!(
+            probe.recv_from(&mut buf),
+            Err(error) if error.kind() == ErrorKind::ConnectionReset
+        ) {
+            return;
+        }
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(arm_reset(&socket), "failed to queue WSAECONNRESET");
+
+        // A valid phone Hello queued behind the reset must still be greeted
+        // once the receiver survives and reads the next datagram.
+        let phone = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut phone_ep = Endpoint::new();
+        let hello = Hello {
+            role: 1,
+            body_field: 3,
+            device: DeviceInfo {
+                device_id: "12345678".to_owned(),
+                ..DeviceInfo::default()
+            },
+            ..Hello::default()
+        };
+        for datagram in phone_ep.send_datagrams(&hello.to_bytes(), 10).unwrap() {
+            phone
+                .send_to(&datagram, socket.local_addr().unwrap())
+                .unwrap();
+        }
+
+        let options = ReceiveOptions {
+            template: None,
+            identity: DidShort::parse("0F1E2D3C").unwrap(),
+            name: "reset-test",
+            phone: None,
+            port: 0,
+            duration: Some(Duration::from_millis(300)),
+            offer_mode: OfferMode::ReceiveFiles,
+            inbox_dir: std::env::temp_dir(),
+            auto_accept: true,
+            clipboard: false,
+            external_clipboard: false,
+            notification_sync: false,
+            identity_bundle: None,
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = run_udp_loop_with_clipboard_and_events::<NoopPasteboard>(
+            &socket, None, &options, None, &stop, None, None,
+        );
+        let summary = outcome
+            .unwrap_or_else(|error| panic!("WSAECONNRESET terminated the receiver: {error}"));
+        assert_eq!(
+            summary.greeted, 1,
+            "the Hello queued after WSAECONNRESET was not processed"
+        );
     }
 
     #[test]
