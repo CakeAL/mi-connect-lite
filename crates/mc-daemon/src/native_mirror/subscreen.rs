@@ -420,13 +420,12 @@ pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn st
     let start = Instant::now();
     let deadline = start + Duration::from_secs(6);
     let bundle = options.identity_bundle.as_ref().ok_or("需要同账号认证")?;
-    let (mut primary, mut channel, _, tx, _registration) = super::negotiate_service_channel(
+    let (mut primary, mut channel, _, tx) = super::negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
         SERVICE_RECENT_APPS,
         Some(bundle),
-        false,
         start,
         deadline,
     )?;

@@ -1241,14 +1241,24 @@ impl RootView {
         cx.notify();
     }
 
-    /// Keep the lightweight same-account Mesh alive during mirror/camera.
-    ///
-    /// It carries clipboard and notification topics over KCP and is useful
-    /// precisely while the user is watching the phone. Tearing it down on
-    /// every media open made notifications flip to “等待上线”, discarded the
-    /// active HyperOS subscription, and raced media openings against reconnect.
+    /// Pauses the same-account Mesh while a mirror or phone-camera session is
+    /// open, matching the macOS client. The phone's DevRepo can only hold one
+    /// immutable device type per DID at a time: keeping the notification Mesh
+    /// (`TYPE_PAD`) alive alongside the cast primary (`TYPE_COMPUTER`) makes
+    /// HyperOS reject synergy or tear down the mirror when the type changes.
+    /// Closing the last media window reconnects the Mesh and resubscribes
+    /// notifications automatically.
     fn pause_mesh_for_media(&mut self) {
-        // Deliberately retained as a no-op hook for call sites.
+        if self.mesh_synced || self.clipboard_connecting {
+            let _ = self.service.disconnect_mesh();
+            self.mesh_synced = false;
+            self.mesh_peer_did = None;
+            self.clipboard_connecting = false;
+            self.clipboard_connect_started = None;
+            self.push_log(LogEntry::info(
+                "投屏/相机期间已暂停同账号同步连接，结束后自动恢复",
+            ));
+        }
     }
 
     /// Prunes closed mirror/camera windows and schedules clipboard resumption once all close.
@@ -1264,6 +1274,11 @@ impl RootView {
             any_open || !self.pending_app_windows.is_empty() || self.app_windows_opening > 0;
         if self.had_media_window && !any_media {
             self.had_media_window = false;
+            self.clipboard_retry
+                .apply(ClipboardRetryEvent::ResumeAfterMirror, self.now_secs());
+            self.push_log(LogEntry::info(
+                "投屏/相机窗口已关闭，即将恢复同账号同步连接与通知订阅",
+            ));
             return true;
         }
         self.had_media_window = any_media;
@@ -1294,7 +1309,6 @@ impl RootView {
             duration: None,
             trust_rsa_pub_pkcs1: trust_pub,
             touch_id_available: hello_avail,
-            notification_sync: self.settings.notification_sync,
             inbox_dir: Some(self.settings.inbox_dir()),
             on_file_received: Some(Arc::new(move |path, name, bytes| {
                 reporting_service.report_received_file(path, name, bytes);
@@ -1930,7 +1944,6 @@ impl RootView {
             std::net::SocketAddr::new(ip, peer.port),
             bundle,
             gpui::size(960, 540),
-            self.settings.notification_sync,
         );
         let bounds = gpui::Bounds::new(
             gpui::point(px(180.), px(140.)),
@@ -6185,6 +6198,38 @@ mod headless {
             assert!(view.poll());
             assert!(!view.mesh_synced);
             assert!(view.mesh_peer_did.is_none());
+        });
+    }
+
+    #[test]
+    fn media_open_pauses_mesh_and_last_media_close_schedules_resume() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.mesh_synced = true;
+            view.clipboard_connecting = true;
+            view.mesh_peer_did = Some("9160C327".to_owned());
+            view.had_media_window = true;
+            view.pause_mesh_for_media();
+            assert!(!view.mesh_synced);
+            assert!(!view.clipboard_connecting);
+            assert!(view.mesh_peer_did.is_none());
+            assert!(
+                view.log
+                    .iter()
+                    .any(|entry| { entry.message.contains("暂停同账号同步连接") })
+            );
+        });
+        panel.with(|view, cx| {
+            // No mirror/camera/pending app windows remain: closing the last
+            // media window must schedule the same automatic Mesh resume that
+            // macOS performs after its mirror helper exits.
+            assert!(view.reconcile_media_windows(cx));
+            assert!(!view.had_media_window);
+            assert!(
+                view.log
+                    .iter()
+                    .any(|entry| entry.message.contains("恢复同账号同步连接与通知订阅"))
+            );
         });
     }
 

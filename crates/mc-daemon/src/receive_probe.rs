@@ -986,7 +986,6 @@ fn query_notification_apps(
         duration: None,
         trust_rsa_pub_pkcs1: None,
         touch_id_available: false,
-        notification_sync: false,
         inbox_dir: None,
         on_file_received: None,
     };
@@ -3973,16 +3972,6 @@ pub(crate) struct MirrorPrimaryBridge {
     /// drag-out files stay in `drag_staging_dir` until the mirror window
     /// publishes them with its drag-out feedback.
     file_inbox_dir: Option<PathBuf>,
-    /// Authenticated pre-cast mesh record for updating this primary's device
-    /// registration without opening another competing lyra link.
-    mesh_registration: Option<super::native_send::PrimaryMeshRegistration>,
-    /// The receiver currently uses the notification-sync identity on the main
-    /// mesh and on this primary's pre-cast.
-    notification_sync: bool,
-    /// A synergy upload temporarily re-registered this primary as a regular
-    /// computer so `HyperOS` accepts `com.xiaomi.mirror:synergy`; restore the
-    /// notification identity once the logical channel is established/fails.
-    restore_notification_identity: bool,
 }
 
 impl MirrorPrimaryBridge {
@@ -4030,9 +4019,6 @@ impl MirrorPrimaryBridge {
             drag_staging_dir,
             receive_file_offers: false,
             file_inbox_dir: None,
-            mesh_registration: None,
-            notification_sync: false,
-            restore_notification_identity: false,
         })
     }
 
@@ -4042,97 +4028,6 @@ impl MirrorPrimaryBridge {
         let _ = std::fs::create_dir_all(&inbox_dir);
         self.file_inbox_dir = Some(inbox_dir);
         self.receive_file_offers = true;
-    }
-
-    /// Retains the authenticated pre-cast registration so later synergy setup
-    /// can switch this same link's device type instead of creating a new link.
-    pub(crate) fn set_primary_mesh_registration(
-        &mut self,
-        registration: super::native_send::PrimaryMeshRegistration,
-        notification_sync: bool,
-    ) {
-        self.mesh_registration = Some(registration);
-        self.notification_sync = notification_sync;
-    }
-
-    fn send_mesh_identity_update(
-        &mut self,
-        bundle: &IdentityCertBundle,
-        notification_sync: bool,
-        offline_first: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(registration) = self.mesh_registration.as_ref() else {
-            return Ok(());
-        };
-        let key = std::sync::Arc::clone(&registration.key);
-        let peer_seq = registration.peer_seq;
-        let send_registration = |socket: &UdpSocket,
-                                 endpoint: &mut Endpoint,
-                                 remote: SocketAddr,
-                                 started: Instant,
-                                 local_name: &str,
-                                 bundle: &IdentityCertBundle,
-                                 notification_sync: bool,
-                                 offline_first: bool,
-                                 key: &RecordKey|
-         -> Result<(), Box<dyn std::error::Error>> {
-            let mut send_frame = |plain: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
-                let mut body = vec![peer_seq, 1];
-                body.extend_from_slice(&key.seal(plain)?);
-                let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-                send(
-                    socket,
-                    remote,
-                    endpoint.send_datagrams(&packet, super::link_tick(started))?,
-                )?;
-                Ok(())
-            };
-            if offline_first {
-                let offline =
-                    super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
-                send_frame(&offline)?;
-                std::thread::sleep(Duration::from_millis(35));
-            }
-            let sync = super::native_send::build_mesh_sync_frame_with_options(
-                local_name,
-                bundle,
-                notification_sync,
-            );
-            send_frame(&sync)?;
-            println!(
-                "-> mirror primary 00150323 updated device_type={} (notification_sync={notification_sync}, offline_first={offline_first})",
-                if notification_sync {
-                    2_u8
-                } else {
-                    mc_proto::platform::lyra_device_type()
-                }
-            );
-            Ok(())
-        };
-        send_registration(
-            &self.socket,
-            &mut self.session.endpoint,
-            self.session.remote,
-            self.started,
-            &self.local_name,
-            bundle,
-            notification_sync,
-            offline_first,
-            &key,
-        )
-    }
-
-    fn restore_notification_identity_if_idle(&mut self, bundle: Option<&IdentityCertBundle>) {
-        if !self.restore_notification_identity || self.session.outbound_synergy.is_some() {
-            return;
-        }
-        self.restore_notification_identity = false;
-        if self.notification_sync
-            && let Some(bundle) = bundle
-            && let Err(error) = self.send_mesh_identity_update(bundle, true, true)
-        {
-            eprintln!("-> mirror failed to restore notification-sync identity: {error}");
-        }
     }
 
     pub(crate) fn poll(
@@ -4233,7 +4128,6 @@ impl MirrorPrimaryBridge {
                 }
             }
         }
-        self.restore_notification_identity_if_idle(identity_bundle);
         Ok(())
     }
 
@@ -4245,20 +4139,6 @@ impl MirrorPrimaryBridge {
         event_tx: std::sync::mpsc::Sender<SynergyEvent>,
     ) -> Result<(), String> {
         let now = super::link_tick(self.started);
-        if self.notification_sync
-            && self.mesh_registration.is_some()
-            && let Some(bundle) = identity_bundle
-        {
-            // The notification-sync profile uses TYPE_PAD(2), but HyperOS
-            // rejects `com.xiaomi.mirror:synergy` logical connections while
-            // this DID is classified as a pad. Switch the same authenticated
-            // primary registration to the computer type just for establishing
-            // the synergy channel, then restore TYPE_PAD once it is accepted.
-            self.send_mesh_identity_update(bundle, false, true)
-                .map_err(|error| format!("切换协同传输设备类型失败: {error}"))?;
-            std::thread::sleep(Duration::from_millis(50));
-            self.restore_notification_identity = true;
-        }
         let uid_feature = identity_bundle
             .filter(|b| {
                 self.session
@@ -4857,187 +4737,6 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn outbound_synergy_switches_pad_registration_to_computer_then_restores() {
-        use mc_identity::account::uid_hash_hex;
-        use mc_identity::cloud_cert::{
-            IdentityCertBundle, build_ecdsa_p256_csr_der, cert3_subject_cn, der_to_pem,
-        };
-        use mc_proto::did::DidLong;
-        use std::cell::RefCell;
-        use std::sync::Arc;
-
-        fn test_bundle(user_id: &str, did_text: &str) -> IdentityCertBundle {
-            let key = DeviceKey::generate();
-            let did = DidLong::parse(did_text).unwrap();
-            let cn = cert3_subject_cn(&did, user_id, 14);
-            let der = build_ecdsa_p256_csr_der(&key, &cn).unwrap();
-            let cert_pem = der_to_pem(&der, "CERTIFICATE");
-            let mut private_key_hex = String::with_capacity(64);
-            for byte in key.scalar() {
-                let _ = write!(&mut private_key_hex, "{byte:02x}");
-            }
-            IdentityCertBundle {
-                user_id: user_id.to_owned(),
-                uid_hash_hex: uid_hash_hex(user_id),
-                did_long: did.to_text(),
-                did_short: did.short().to_text(),
-                uni_did: "synergy-identity-test-unidid".to_owned(),
-                device_type: 14,
-                private_key_hex,
-                cert2_pem: cert_pem.clone(),
-                cert3_pem: cert_pem,
-                enrolled_at_unix: 1_700_000_000,
-            }
-        }
-
-        let bundle = test_bundle("88001122", "53CA9587");
-        let raw_key = [0x5a_u8; 32];
-        let phone_key = RecordKey::new(&raw_key);
-        let mac_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        mac_sock.set_nonblocking(true).unwrap();
-        let mac_addr = mac_sock.local_addr().unwrap();
-        let phone_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        phone_sock
-            .set_read_timeout(Some(Duration::from_millis(40)))
-            .unwrap();
-        let phone_addr = phone_sock.local_addr().unwrap();
-        let staging =
-            std::env::temp_dir().join(format!("mcl-synergy-identity-{}", std::process::id()));
-
-        let bridge = RefCell::new(MirrorPrimaryBridge {
-            socket: mac_sock,
-            session: Link {
-                endpoint: Endpoint::new(),
-                remote: phone_addr,
-                peer_did: "12345678".to_owned(),
-                peer_account_hash: bundle.uid_hash_hex.clone(),
-                last_seen: Instant::now(),
-                keepalive_enabled: true,
-                last_ping: Instant::now(),
-                offer: OfferStage::Idle,
-                outbound_mesh: None,
-                outbound_synergy: None,
-                next_local_seq: 3,
-                channel_sockets: Vec::new(),
-                mesh: None,
-            },
-            trust_state: TrustRuntimeState::new("TESTMAC1".to_owned(), bundle.user_id.clone()),
-            started: Instant::now(),
-            local_name: bundle.did_short.clone(),
-            pending_messages: Vec::new(),
-            drag_staging_dir: staging.clone(),
-            receive_file_offers: false,
-            file_inbox_dir: None,
-            mesh_registration: None,
-            notification_sync: false,
-            restore_notification_identity: false,
-        });
-        bridge.borrow_mut().set_primary_mesh_registration(
-            crate::native_send::PrimaryMeshRegistration {
-                key: Arc::new(RecordKey::new(&raw_key)),
-                peer_seq: 1,
-            },
-            true,
-        );
-
-        let mut phone_ep = Endpoint::new();
-        let mut now = 10_u32;
-        let mut receive_frames = |count: usize| -> Vec<Message> {
-            let mut buf = [0_u8; 4096];
-            let mut out = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while out.len() < count && Instant::now() < deadline {
-                match phone_sock.recv_from(&mut buf) {
-                    Ok((len, _)) => {
-                        now += 25;
-                        out.extend(phone_ep.receive(&buf[..len], now).unwrap());
-                        send(
-                            &phone_sock,
-                            mac_addr,
-                            phone_ep.flush_datagrams(now).unwrap(),
-                        )
-                        .unwrap();
-                    }
-                    Err(error)
-                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                    {
-                        // Let the bridge consume the ACKs and flush pending KCP
-                        // data before looking for the remaining frame.
-                        let _ = bridge.borrow_mut().poll(Some(&bundle), &|_| {});
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            }
-            out
-        };
-
-        let (event_tx, _event_rx) = std::sync::mpsc::channel();
-        let result = bridge.borrow_mut().start_outbound_synergy(
-            7,
-            vec![std::path::PathBuf::from("C:/temp/drag.txt")],
-            Some(&bundle),
-            event_tx,
-        );
-        assert!(result.is_ok(), "synergy offer should start: {result:?}");
-        let frames = receive_frames(3);
-        assert!(
-            frames.len() >= 3,
-            "expected offline, SyncFrame and synergy offer, got {} frames",
-            frames.len()
-        );
-        let _ = bridge.borrow_mut().poll(Some(&bundle), &|_| {});
-
-        let plain = |message: &Message| {
-            let (envelope, _) = Envelope::parse(&message.bytes).unwrap();
-            crate::native_send::decode_kind41_payload(&phone_key, &envelope.body).unwrap()
-        };
-        let offline = plain(&frames[0]);
-        assert_eq!(offline[0], 0);
-        let outer = mc_proto::pb::decode(&offline[1..]).unwrap();
-        assert_eq!(mc_proto::pb::varint(&outer, 1), Some(3));
-
-        let computer_sync = plain(&frames[1]);
-        assert_eq!(computer_sync[0], 0);
-        let outer = mc_proto::pb::decode(&computer_sync[1..]).unwrap();
-        assert_eq!(mc_proto::pb::varint(&outer, 1), Some(1));
-        let inner = mc_proto::pb::decode(mc_proto::pb::bytes(&outer, 5).unwrap()).unwrap();
-        let dev = mc_proto::pb::decode(mc_proto::pb::bytes(&inner, 2).unwrap()).unwrap();
-        assert_eq!(
-            mc_proto::pb::varint(&dev, 2),
-            Some(u64::from(mc_proto::platform::lyra_device_type())),
-            "synergy establishment must see the regular computer type, not TYPE_PAD"
-        );
-        let offer = Announcement::parse(&frames[2].bytes).unwrap();
-        assert_eq!(offer.category, 5);
-        assert!(
-            offer
-                .services
-                .iter()
-                .any(|service| service.name == "com.xiaomi.mirror:synergy")
-        );
-
-        bridge.borrow_mut().cancel_drag_session(7);
-        let _ = bridge.borrow_mut().poll(Some(&bundle), &|_| {});
-        let restored = receive_frames(2);
-        assert!(restored.len() >= 2, "expected restore offline + SyncFrame");
-        let _ = bridge.borrow_mut().poll(Some(&bundle), &|_| {});
-        let offline = plain(&restored[0]);
-        let outer = mc_proto::pb::decode(&offline[1..]).unwrap();
-        assert_eq!(mc_proto::pb::varint(&outer, 1), Some(3));
-        let pad_sync = plain(&restored[1]);
-        let outer = mc_proto::pb::decode(&pad_sync[1..]).unwrap();
-        let inner = mc_proto::pb::decode(mc_proto::pb::bytes(&outer, 5).unwrap()).unwrap();
-        let dev = mc_proto::pb::decode(mc_proto::pb::bytes(&inner, 2).unwrap()).unwrap();
-        assert_eq!(
-            mc_proto::pb::varint(&dev, 2),
-            Some(u64::from(mc_proto::discovery::TYPE_PAD)),
-            "notification registration must be restored after the synergy setup ends"
-        );
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
     fn mirror_primary_accepts_phone_share_when_hyperos_reuses_its_mesh_registration() {
         use std::cell::RefCell;
 
@@ -5079,9 +4778,6 @@ mod tests {
             drag_staging_dir: staging.clone(),
             receive_file_offers: false,
             file_inbox_dir: None,
-            mesh_registration: None,
-            notification_sync: false,
-            restore_notification_identity: false,
         });
         // The cast pre-registration makes HyperOS choose this primary, so it
         // must be able to accept the file offer, not only confirm the link.

@@ -66,13 +66,6 @@ pub struct MirrorOptions {
     pub trust_rsa_pub_pkcs1: Option<Vec<u8>>,
     /// Whether macOS Touch ID is currently available on this host.
     pub touch_id_available: bool,
-    /// Whether the receiver currently advertises `HyperOS` notification sync.
-    ///
-    /// A cast session publishes a `00150323` device entry on its own primary
-    /// link. `HyperOS` routes lock-screen notifications only when that entry is
-    /// `TYPE_PAD` + `NotificationTrans`; writing the ordinary computer type
-    /// here silently unregisters notifications for the whole session.
-    pub notification_sync: bool,
     /// Directory where a phone share completed on the mirror primary is
     /// published. `None` keeps the legacy mirror probe behaviour without
     /// accepting normal share-file offers.
@@ -417,17 +410,15 @@ fn run_mirror_with_audio(
     let started = Instant::now();
     let deadline = started + HANDSHAKE_TIMEOUT;
 
-    let (primary, mut channel, peer_hello, mirror_tx, mesh_registration) =
-        negotiate_service_channel(
-            options.identity,
-            &options.name,
-            options.peer,
-            wire::SERVICE_MIRROR_CAST,
-            options.identity_bundle.as_ref(),
-            options.notification_sync,
-            started,
-            deadline,
-        )?;
+    let (primary, mut channel, peer_hello, mirror_tx) = negotiate_service_channel(
+        options.identity,
+        &options.name,
+        options.peer,
+        wire::SERVICE_MIRROR_CAST,
+        options.identity_bundle.as_ref(),
+        started,
+        deadline,
+    )?;
     let user_id = options
         .identity_bundle
         .as_ref()
@@ -441,9 +432,6 @@ fn run_mirror_with_audio(
         options.trust_rsa_pub_pkcs1.clone(),
         options.touch_id_available,
     )?;
-    if let Some(registration) = mesh_registration {
-        primary_bridge.set_primary_mesh_registration(registration, options.notification_sync);
-    }
     // Keep the mirror/cast primary able to finish a phone share when HyperOS
     // routes it onto this newer `00150323` registration instead of the
     // receiver socket. Files stay in the staging directory until the window

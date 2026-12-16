@@ -1042,7 +1042,6 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         duration: None,
         trust_rsa_pub_pkcs1,
         touch_id_available: req.touch_id_available,
-        notification_sync: false,
         inbox_dir: None,
         on_file_received: None,
     })
@@ -1857,7 +1856,6 @@ mod capi {
                     lens,
                     &stop_bg,
                     &cmd_rx,
-                    false,
                     video,
                     state,
                 );

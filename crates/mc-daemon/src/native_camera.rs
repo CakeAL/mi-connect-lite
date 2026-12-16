@@ -312,13 +312,12 @@ impl Camera {
         sync: Option<PrimaryClient>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let (primary, channel, hello, tx, _registration) = negotiate_service_channel(
+        let (primary, channel, hello, tx) = negotiate_service_channel(
             identity,
             name,
             peer,
             service,
             Some(bundle),
-            false,
             started,
             started + Duration::from_secs(8),
         )?;
@@ -968,7 +967,6 @@ pub fn run_stream<V, E>(
     initial_lens: Lens<'_>,
     stop: &Arc<AtomicBool>,
     commands: &mpsc::Receiver<CameraSessionCommand>,
-    notification_sync: bool,
     on_video: V,
     mut on_event: E,
 ) -> Result<()>
@@ -981,8 +979,7 @@ where
         .map_err(|_| "已有原生相机任务正在运行")?;
     on_event(CameraStreamEvent::Connecting);
 
-    let sync =
-        crate::native_send::sync_camera_peer(identity, name, peer, bundle, notification_sync)?;
+    let sync = crate::native_send::sync_camera_peer(identity, name, peer, bundle)?;
     let mut hw = Camera::connect(
         identity,
         name,
@@ -1263,7 +1260,7 @@ pub fn probe(
     };
     let sync = if lens.is_some() {
         Some(crate::native_send::sync_camera_peer(
-            identity, name, peer, bundle, false,
+            identity, name, peer, bundle,
         )?)
     } else {
         None

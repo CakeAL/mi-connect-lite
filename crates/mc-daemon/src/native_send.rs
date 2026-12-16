@@ -849,7 +849,6 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
             bundle,
             started,
             handshake_deadline,
-            false,
             true,
         ) {
             Ok((mut primary, mut mesh)) => {
@@ -918,13 +917,12 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         }
     }
 
-    let (mut primary, mut channel, _peer_hello, _tx, _registration) = negotiate_service_channel(
+    let (mut primary, mut channel, _peer_hello, _tx) = negotiate_service_channel(
         options.identity,
         &device_name,
         options.peer,
         SERVICE_CLIPBOARD,
         options.identity_bundle.as_ref(),
-        false,
         started,
         handshake_deadline,
     )?;
@@ -1040,7 +1038,6 @@ pub(crate) fn sync_camera_peer(
     name: &str,
     peer: SocketAddr,
     bundle: &IdentityCertBundle,
-    notification_sync: bool,
 ) -> Result<PrimaryClient, Box<dyn std::error::Error>> {
     let start = Instant::now();
     let (mut primary, mesh) = open_mesh_initiator(
@@ -1050,7 +1047,6 @@ pub(crate) fn sync_camera_peer(
         bundle,
         start,
         start + Duration::from_secs(8),
-        notification_sync,
         // Camera association is happier without a transient offline notice.
         false,
     )?;
@@ -1092,7 +1088,6 @@ fn open_mesh_initiator(
     bundle: &IdentityCertBundle,
     started: Instant,
     deadline: Instant,
-    notification_sync: bool,
     reset_device_type: bool,
 ) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
@@ -1147,7 +1142,7 @@ fn open_mesh_initiator(
                         crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &offline)?;
                     primary.send(&packet)?;
                 }
-                let sync = build_mesh_sync_frame_with_options(name, bundle, notification_sync);
+                let sync = build_mesh_sync_frame_with_options(name, bundle, false);
                 let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
                 primary.send(&packet)?;
                 println!(
@@ -1787,33 +1782,15 @@ fn authenticate_primary_link(
 }
 
 #[allow(clippy::too_many_lines)]
-/// The already-authenticated `00150323` mesh record established on a service
-/// primary link (for example the mirror pre-cast). It lets the session update
-/// the same device registration later without opening a second competing link.
-pub(crate) struct PrimaryMeshRegistration {
-    pub(crate) key: std::sync::Arc<RecordKey>,
-    pub(crate) peer_seq: u8,
-}
-
-type NegotiatedServiceChannel = (
-    PrimaryClient,
-    ChannelClient,
-    Hello,
-    u64,
-    Option<PrimaryMeshRegistration>,
-);
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn negotiate_service_channel(
     identity: DidShort,
     name: &str,
     peer: SocketAddr,
     service_name: &str,
     identity_bundle: Option<&IdentityCertBundle>,
-    notification_sync: bool,
     started: Instant,
     deadline: Instant,
-) -> Result<NegotiatedServiceChannel, Box<dyn std::error::Error>> {
+) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
     let hello =
@@ -1834,18 +1811,16 @@ pub(crate) fn negotiate_service_channel(
         })
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
 
-    // Before opening `com.xiaomi.mirror:cast`, publish a same-account `00150323`
-    // device entry on this primary link. Keep the notification-sync identity
-    // (TYPE_PAD + NotificationTrans) when it is active: writing the ordinary
-    // computer type here used to evict the live notification registration as
-    // soon as the user opened a mirror window.
+    // The caller pauses the notification Mesh before opening a mirror/camera
+    // (matching macOS), so this pre-cast is always the ordinary computer type
+    // (14). That is required for HyperOS to accept `com.xiaomi.mirror:synergy`
+    // when files are dropped into the mirror.
     let mut local_seq = 1_u64;
-    let mut mesh_registration = None;
     if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
         && let Some(bundle) = identity_bundle
         && let Some(feature) = uid_feature.as_deref()
     {
-        match sync_computer_device_info_on_primary(
+        if let Err(err) = sync_computer_device_info_on_primary(
             &mut primary,
             &peer_hello,
             name,
@@ -1853,12 +1828,8 @@ pub(crate) fn negotiate_service_channel(
             feature,
             local_seq,
             deadline,
-            notification_sync,
         ) {
-            Ok(registration) => mesh_registration = Some(registration),
-            Err(err) => {
-                eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
-            }
+            eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
         }
         local_seq = 2;
     }
@@ -1975,7 +1946,7 @@ pub(crate) fn negotiate_service_channel(
         for raw in channel.poll_raw()? {
             if let Some(mtu) = decode_negotiation_mtu(&raw) {
                 channel.set_mtu(mtu);
-                return Ok((primary, channel, peer_hello, tx, mesh_registration));
+                return Ok((primary, channel, peer_hello, tx));
             }
         }
     }
@@ -1991,8 +1962,7 @@ fn sync_computer_device_info_on_primary(
     uid_feature: &[u8],
     local_seq: u64,
     deadline: Instant,
-    notification_sync: bool,
-) -> Result<PrimaryMeshRegistration, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let tx = random_tx_id()?;
     primary.send(&announce::build_service_offer_with_seq(
         SERVICE_LYRA_MESH,
@@ -2051,22 +2021,16 @@ fn sync_computer_device_info_on_primary(
         peer_seq,
     ))?;
     let peer_seq_byte = u8::try_from(peer_seq).unwrap_or(1);
-    // Do not send DEVICE_OFFLINE here. The representative device entry may
-    // belong to the long-lived receiver mesh; taking it offline on every cast
-    // both interrupts notification routing and makes the phone abandon an
-    // in-flight share. Re-register with the same identity the receiver uses.
-    let sync = build_mesh_sync_frame_with_options(local_name, bundle, notification_sync);
+    // The notification Mesh is paused before this session starts, so the
+    // registration is already the computer identity and needs no offline flip.
+    let sync = build_mesh_sync_frame_with_options(local_name, bundle, false);
     let mut body = vec![peer_seq_byte, 1];
     body.extend_from_slice(&record_key.seal(&sync)?);
     let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
     primary.send(&packet)?;
     println!(
-        "-> mirror pre-cast 00150323 sent SyncFrame (device_type={}, notification_sync={notification_sync}, peer_seq={peer_seq_byte}, {} bytes)",
-        if notification_sync {
-            2_u8
-        } else {
-            mc_proto::platform::lyra_device_type()
-        },
+        "-> mirror pre-cast 00150323 sent SyncFrame (device_type={}, peer_seq={peer_seq_byte}, {} bytes)",
+        mc_proto::platform::lyra_device_type(),
         sync.len()
     );
     let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
@@ -2078,10 +2042,7 @@ fn sync_computer_device_info_on_primary(
         let plain = decode_kind41_payload(&record_key, &env.body).ok()?;
         (plain.first().copied() == Some(0)).then_some(())
     });
-    Ok(PrimaryMeshRegistration {
-        key: std::sync::Arc::new(record_key),
-        peer_seq: peer_seq_byte,
-    })
+    Ok(())
 }
 
 /// Streams files dropped onto a `LiveScreen` mirror window over a secondary UDP/KCP

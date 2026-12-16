@@ -69,7 +69,6 @@ impl CameraSession {
         peer: SocketAddr,
         bundle: IdentityCertBundle,
         fit: Size<u32>,
-        notification_sync: bool,
     ) -> Self {
         let events: Arc<Mutex<Vec<CameraStreamEvent>>> = Arc::default();
         let frame: FrameSlot = Arc::default();
@@ -149,7 +148,6 @@ impl CameraSession {
                     Lens::Auto,
                     &worker_stop,
                     &cmd_rx,
-                    notification_sync,
                     on_video,
                     on_event,
                 ) && let Ok(mut q) = worker_events.lock()
