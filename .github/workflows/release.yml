@@ -282,7 +282,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: MiConnectLite ${{ github.ref_name }}
+          body_path: docs/release-notes/${{ github.ref_name }}.md
           files: |
             artifacts/MiConnectLite-*-macos-arm64.zip
             artifacts/MiConnectLite-*-macos-x86_64.zip
