@@ -1,6 +1,6 @@
 //! Platform identity defaults reported to peers.
 //!
-//! The phone uses these strings to label the computer and pick an icon, so they
+//! The phone uses these values to label the computer and pick an icon, so they
 //! describe the platform this build actually runs on rather than the macOS host
 //! the protocol was first captured from. Every value is fixed at compile time
 //! from `cfg`, keeping this crate free of I/O.
@@ -10,6 +10,22 @@
 
 /// Neutral fallback name used when no caller-supplied device name is available.
 pub const FALLBACK_DEVICE_NAME: &str = "MiConnectLite";
+
+/// `lyraDeviceType` reported to peers in mDNS adverts, Hello, and `00150323`
+/// same-account `SyncFrame` / `ReplySyncFrame` device info.
+///
+/// The phone maps this value to its own built-in icon: macOS keeps `14`
+/// (`isMacBook()` → `ic_device_mac`), while Windows reports `21` (`isOtherPc()`
+/// → `ic_windows_pc`). This is only the over-the-wire identity; the cloud
+/// certificate `device_type` stays `14` and is not derived from this value.
+#[must_use]
+pub const fn lyra_device_type() -> u8 {
+    if cfg!(windows) {
+        crate::discovery::TYPE_OTHER_PC
+    } else {
+        crate::discovery::TYPE_COMPUTER
+    }
+}
 
 /// Hardware family reported in the Hello device block (field 15).
 #[must_use]
@@ -97,5 +113,24 @@ mod tests {
             assert_eq!(model_name(), "Linux PC");
         }
         assert_eq!(FALLBACK_DEVICE_NAME, "MiConnectLite");
+    }
+
+    #[test]
+    fn lyra_device_type_selects_the_platform_icon() {
+        if cfg!(windows) {
+            assert_eq!(lyra_device_type(), 21);
+            assert_eq!(
+                lyra_device_type(),
+                crate::discovery::TYPE_OTHER_PC,
+                "Windows must report OtherPc"
+            );
+        } else {
+            assert_eq!(lyra_device_type(), 14);
+            assert_eq!(
+                lyra_device_type(),
+                crate::discovery::TYPE_COMPUTER,
+                "macOS and other hosts keep the captured computer type"
+            );
+        }
     }
 }

@@ -105,6 +105,12 @@ pub const TYPE_PAD: u8 = 2;
 /// Devices of this type describe themselves as computers.
 pub const TYPE_COMPUTER: u8 = 14;
 
+/// Devices of this type describe themselves as other PCs (`isOtherPc()`).
+///
+/// The phone renders this type with its built-in `ic_windows_pc` icon, so
+/// Windows builds advertise it instead of [`TYPE_COMPUTER`] (`MacBook`).
+pub const TYPE_OTHER_PC: u8 = 21;
+
 /// A computer's advert, which is a different shape from a phone's.
 ///
 /// Captured from the vendor app on this machine:
@@ -124,7 +130,7 @@ pub const TYPE_COMPUTER: u8 = 14;
 /// happened here: a discovery run against this Mac's own advert returned no devices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputerAdvert {
-    /// Device type byte; 14 on a computer.
+    /// Device type byte; 14 for a `MacBook` and 21 for another PC such as Windows.
     pub device_type: u8,
     /// Device id.
     pub did: crate::did::DidShort,
@@ -154,7 +160,8 @@ impl ComputerAdvert {
     pub const ACCOUNT_HEAD_LEN: usize = 11;
     const LINK_PORT_IN_CAPABILITIES: std::ops::Range<usize> = 11..13;
 
-    /// Constructs the observed computer advert without an account hash (`00 40 0e`).
+    /// Constructs the observed computer advert without an account hash
+    /// (`00 40 0e` on macOS, `00 40 15` on Windows).
     ///
     /// The capability bytes other than the KCP port retain the values observed
     /// in the reference Mac advertisement.
@@ -186,7 +193,7 @@ impl ComputerAdvert {
         ];
         capabilities[Self::LINK_PORT_IN_CAPABILITIES].copy_from_slice(&link_port.to_be_bytes());
         Self {
-            device_type: TYPE_COMPUTER,
+            device_type: crate::platform::lyra_device_type(),
             did,
             account_hash,
             capabilities,
@@ -194,17 +201,26 @@ impl ComputerAdvert {
         }
     }
 
-    /// Parses a computer advert (`00 40 0e` or `00 41 0e`).
+    /// Parses a computer advert (`00 40 <type>` or `00 41 <type>`), where
+    /// `<type>` is either [`TYPE_COMPUTER`] or [`TYPE_OTHER_PC`].
     pub fn parse(bytes: &[u8]) -> Result<Self, ComputerAdvertError> {
-        let (head_len, account_hash) = if bytes.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
-            (Self::HEAD_LEN, None)
-        } else if bytes.starts_with(&[0x00, 0x41, TYPE_COMPUTER]) {
-            if bytes.len() < Self::ACCOUNT_HEAD_LEN {
-                return Err(ComputerAdvertError::Truncated);
-            }
-            (Self::ACCOUNT_HEAD_LEN, Some([bytes[7], bytes[8]]))
-        } else {
+        let (Some(&version), Some(&flag), Some(&device_type)) =
+            (bytes.first(), bytes.get(1), bytes.get(2))
+        else {
             return Err(ComputerAdvertError::NotComputer);
+        };
+        if version != 0x00 || !matches!(device_type, TYPE_COMPUTER | TYPE_OTHER_PC) {
+            return Err(ComputerAdvertError::NotComputer);
+        }
+        let (head_len, account_hash) = match flag {
+            0x40 => (Self::HEAD_LEN, None),
+            0x41 => {
+                if bytes.len() < Self::ACCOUNT_HEAD_LEN {
+                    return Err(ComputerAdvertError::Truncated);
+                }
+                (Self::ACCOUNT_HEAD_LEN, Some([bytes[7], bytes[8]]))
+            }
+            _ => return Err(ComputerAdvertError::NotComputer),
         };
         let name_len = usize::from(
             *bytes
@@ -219,7 +235,7 @@ impl ComputerAdvert {
         let mut did_bytes = [0_u8; 4];
         did_bytes.copy_from_slice(&bytes[3..7]);
         Ok(Self {
-            device_type: bytes[2],
+            device_type,
             did: crate::did::DidShort::from_bytes(did_bytes),
             account_hash,
             capabilities: bytes[head_len..head_len + 17].to_vec(),
@@ -534,7 +550,17 @@ mod tests {
         let raw = advert.rebadge(advert.did, &advert.name);
         assert_eq!(
             &raw[..9],
-            &[0, 0x40, TYPE_COMPUTER, 0x11, 0x22, 0x33, 0x44, 0, 8]
+            &[
+                0,
+                0x40,
+                crate::platform::lyra_device_type(),
+                0x11,
+                0x22,
+                0x33,
+                0x44,
+                0,
+                8
+            ]
         );
         assert_eq!(
             &raw[9..26],
@@ -766,7 +792,10 @@ mod tests {
         let did = crate::did::DidShort::parse("0F1E2D3C").unwrap();
         let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "MiConnectLite Test", 60_868);
         let bytes = advert.rebadge(did, "MiConnectLite Test");
-        assert_eq!(&bytes[..3], &[0x00, 0x41, TYPE_COMPUTER]);
+        assert_eq!(
+            &bytes[..3],
+            &[0x00, 0x41, crate::platform::lyra_device_type()]
+        );
         assert_eq!(&bytes[3..7], &[0x0F, 0x1E, 0x2D, 0x3C]);
         assert_eq!(&bytes[7..9], &[0xA1, 0xB2]);
         assert_eq!(u16::from_be_bytes([bytes[22], bytes[23]]), 60_868);
@@ -777,5 +806,46 @@ mod tests {
             u16::from_be_bytes([parsed.capabilities[11], parsed.capabilities[12]]),
             60_868
         );
+    }
+
+    #[test]
+    fn other_pc_advert_round_trips_with_the_windows_device_type() {
+        let did = crate::did::DidShort::parse("0F1E2D3C").unwrap();
+        let mut advert = ComputerAdvert::without_account(did, "Windows Laptop", 60_868);
+        advert.device_type = TYPE_OTHER_PC;
+        let raw = advert.rebadge(did, "Windows Laptop");
+        assert_eq!(&raw[..3], &[0x00, 0x40, 0x15]);
+        let parsed = ComputerAdvert::parse(&raw).expect("parses OtherPc advert");
+        assert_eq!(parsed.device_type, TYPE_OTHER_PC);
+        assert_eq!(parsed.name, "Windows Laptop");
+        assert_eq!(
+            u16::from_be_bytes([parsed.capabilities[11], parsed.capabilities[12]]),
+            60_868
+        );
+
+        // The signed-in (`00 41 15`) shape keeps the account hash after the did.
+        advert.account_hash = Some([0xA1, 0xB2]);
+        let raw = advert.rebadge(did, "Windows Laptop");
+        assert_eq!(&raw[..3], &[0x00, 0x41, TYPE_OTHER_PC]);
+        assert_eq!(&raw[7..9], &[0xA1, 0xB2]);
+        let parsed = ComputerAdvert::parse(&raw).expect("parses signed-in OtherPc advert");
+        assert_eq!(parsed.device_type, TYPE_OTHER_PC);
+        assert_eq!(parsed.account_hash, Some([0xA1, 0xB2]));
+
+        // Rebadging keeps the declared type instead of forcing the local platform.
+        let rebadged = parsed.rebadge(did, "renamed");
+        assert_eq!(rebadged[2], TYPE_OTHER_PC);
+    }
+
+    #[test]
+    fn computer_advert_builder_uses_the_platform_device_type() {
+        let did = crate::did::DidShort::parse("0F1E2D3C").unwrap();
+        let advert = ComputerAdvert::without_account(did, "host", 1);
+        assert_eq!(advert.device_type, crate::platform::lyra_device_type());
+        let raw = advert.rebadge(did, "host");
+        assert_eq!(raw[2], crate::platform::lyra_device_type());
+        let mut unknown = raw.clone();
+        unknown[2] = 0x0b;
+        assert!(ComputerAdvert::parse(&unknown).is_err());
     }
 }

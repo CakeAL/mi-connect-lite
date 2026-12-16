@@ -985,6 +985,15 @@ fn open_mesh_initiator(
             } => {
                 let ack = crate::mesh_initiator::connection_ack(tx, local_seq, peer_seq, &key)?;
                 primary.send(&ack)?;
+                if device_type_reset_needed() {
+                    // The phone keeps `device_type` immutable while this did is online
+                    // in `lyra-net-repo`; drop any cached entry (for example the macOS
+                    // type advertised by an older Windows build) before re-registering.
+                    let offline = build_mesh_offline_notify_frame(name, bundle);
+                    let packet =
+                        crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &offline)?;
+                    primary.send(&packet)?;
+                }
                 let sync = build_mesh_sync_frame(name, bundle);
                 let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
                 primary.send(&packet)?;
@@ -1134,6 +1143,12 @@ impl MeshSession {
                         && let Some(bundle) = identity_bundle
                     {
                         let reply = build_mesh_reply_sync_frame(local_name, bundle);
+                        if device_type_reset_needed() {
+                            let offline = build_mesh_offline_notify_frame(local_name, bundle);
+                            let offline_packet =
+                                crate::mesh_initiator::sync_frame_packet(*peer_seq, key, &offline)?;
+                            primary.send(&offline_packet)?;
+                        }
                         let mut body = vec![*peer_seq, 1];
                         body.extend_from_slice(&key.seal(&reply)?);
                         let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
@@ -1295,7 +1310,7 @@ impl MeshSession {
 }
 
 /// Builds a `00150323` `module_id = 0` `SyncFrame` (`type = 1`, `field 5 = SyncFrame`)
-/// advertising this Mac as an online same-account device.
+/// advertising this computer as an online same-account device.
 pub(crate) fn build_mesh_sync_frame(local_name: &str, bundle: &IdentityCertBundle) -> Vec<u8> {
     build_mesh_sync_frame_with_options(local_name, bundle, false)
 }
@@ -1345,8 +1360,19 @@ pub(crate) fn build_mesh_offline_notify_frame(
     out
 }
 
+/// Whether this build must take the peer's cached device entry offline before
+/// re-registering it with the platform's `device_type`.
+///
+/// Windows reports `OtherPc` (`21`) instead of the captured `MacBook` type (`14`),
+/// so a phone that saw an earlier Windows build has a stale cached type. macOS
+/// has always reported `14` and does not need the extra change notification.
+#[must_use]
+pub(crate) const fn device_type_reset_needed() -> bool {
+    cfg!(windows)
+}
+
 /// Builds a `00150323` `module_id = 0` `ReplySyncFrame` (`type = 2`, `field 6 = ReplySyncFrame`)
-/// advertising this Mac as an online same-account device in the peer's `lyra-net-sync` `DevRepo`.
+/// advertising this computer as an online same-account device in the peer's `lyra-net-sync` `DevRepo`.
 pub(crate) fn build_mesh_reply_sync_frame(
     local_name: &str,
     bundle: &IdentityCertBundle,
@@ -1418,7 +1444,7 @@ fn encode_trusted_device_info(
     let device_type = if notification_sync {
         u64::from(mc_proto::discovery::TYPE_PAD)
     } else {
-        u64::from(TYPE_COMPUTER)
+        u64::from(mc_proto::platform::lyra_device_type())
     };
 
     let mut dev = mc_proto::pb::Encoder::new();
@@ -1645,9 +1671,10 @@ pub(crate) fn negotiate_service_channel(
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
 
     // Before opening `com.xiaomi.mirror:cast`, publish a same-account `00150323`
-    // SyncFrame with `device_type = TYPE_COMPUTER (14)` so the phone's DevRepo
-    // classifies this Mac as a PC/Mac (not `TYPE_PAD` left over from notification
-    // sync), which `com.xiaomi.mirror:synergy` requires.
+    // SyncFrame with this platform's computer `device_type` (14 MacBook on macOS,
+    // 21 OtherPc on Windows) so the phone's DevRepo classifies this host as a PC
+    // (not `TYPE_PAD` left over from notification sync), which
+    // `com.xiaomi.mirror:synergy` requires.
     let mut local_seq = 1_u64;
     if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
         && let Some(bundle) = identity_bundle
@@ -1874,7 +1901,8 @@ fn sync_computer_device_info_on_primary(
     let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
     primary.send(&packet)?;
     println!(
-        "-> mirror pre-cast 00150323 sent SyncFrame (device_type=14, peer_seq={peer_seq_byte}, {} bytes)",
+        "-> mirror pre-cast 00150323 sent SyncFrame (device_type={}, peer_seq={peer_seq_byte}, {} bytes)",
+        mc_proto::platform::lyra_device_type(),
         sync.len()
     );
     let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
@@ -3076,7 +3104,16 @@ mod tests {
         let model_24 = mc_proto::pb::text(&fields, 24).unwrap_or_default();
         let os = mc_proto::pb::text(&fields, 34).unwrap_or_default();
         assert_eq!(model_20, model_24);
+        assert_eq!(
+            mc_proto::pb::varint(&fields, 2),
+            Some(u64::from(mc_proto::platform::lyra_device_type()))
+        );
         if cfg!(windows) {
+            assert_eq!(
+                mc_proto::pb::varint(&fields, 2),
+                Some(21),
+                "Windows SyncFrame must advertise OtherPc → ic_windows_pc"
+            );
             assert_eq!(model_20, "Windows PC");
             assert_eq!(os, "Windows");
             for field in [1, 20, 24, 34, 37] {
@@ -3098,6 +3135,42 @@ mod tests {
             assert_eq!(model_20, "MacBook");
             assert_eq!(os, "macOS");
         }
+    }
+
+    #[test]
+    fn trusted_device_info_uses_pad_only_for_notification_sync() {
+        let bundle = test_identity_bundle();
+        let device = encode_trusted_device_info("Test Computer", &bundle, false);
+        let fields = mc_proto::pb::decode(&device).expect("decode device info");
+        assert_eq!(
+            mc_proto::pb::varint(&fields, 2),
+            Some(u64::from(mc_proto::platform::lyra_device_type()))
+        );
+
+        let pad_device = encode_trusted_device_info("Test Computer", &bundle, true);
+        let pad_fields = mc_proto::pb::decode(&pad_device).expect("decode pad device info");
+        assert_eq!(
+            mc_proto::pb::varint(&pad_fields, 2),
+            Some(u64::from(mc_proto::discovery::TYPE_PAD))
+        );
+
+        // Windows re-registers with `OtherPc` only after a DEVICE_OFFLINE change
+        // notification so the phone drops any cached MacBook device_type.
+        let offline = build_mesh_offline_notify_frame("Test Computer", &bundle);
+        let outer = mc_proto::pb::decode(&offline[1..]).expect("decode change notify");
+        assert_eq!(mc_proto::pb::varint(&outer, 1), Some(3));
+        let notify =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&outer, 7).expect("ChangeNotifyFrame field"))
+                .expect("decode notify");
+        assert_eq!(mc_proto::pb::varint(&notify, 1), Some(7));
+        let offline_device =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&notify, 4).expect("offline device info"))
+                .expect("decode offline device");
+        assert_eq!(
+            mc_proto::pb::varint(&offline_device, 2),
+            Some(u64::from(mc_proto::platform::lyra_device_type()))
+        );
+        assert_eq!(device_type_reset_needed(), cfg!(windows));
     }
 
     #[test]

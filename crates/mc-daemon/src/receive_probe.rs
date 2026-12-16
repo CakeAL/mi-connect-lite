@@ -2675,6 +2675,19 @@ impl Link {
                     self.endpoint.send_datagrams(&ack, now)?,
                 )?;
                 if let Some(bundle) = identity_bundle {
+                    if super::native_send::device_type_reset_needed() {
+                        // Windows advertises `OtherPc` (21); clear any cached macOS/older
+                        // device_type on the phone before the first SyncFrame goes out.
+                        let offline =
+                            super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
+                        let packet =
+                            crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &offline)?;
+                        send(
+                            socket,
+                            self.remote,
+                            self.endpoint.send_datagrams(&packet, now)?,
+                        )?;
+                    }
                     let sync = super::native_send::build_mesh_sync_frame_with_options(
                         local_name,
                         bundle,
@@ -3257,6 +3270,19 @@ impl Link {
                 bundle,
                 notif_state.enabled && mesh.account_peer.is_some(),
             );
+            if super::native_send::device_type_reset_needed() {
+                // Drop a stale cached device_type before replying with the new
+                // platform type; without this the phone keeps the old entry.
+                let offline =
+                    super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
+                let offline_packet =
+                    crate::mesh_initiator::sync_frame_packet(mesh.peer_seq, &mesh.key, &offline)?;
+                send(
+                    socket,
+                    self.remote,
+                    self.endpoint.send_datagrams(&offline_packet, now)?,
+                )?;
+            }
             let mut body = vec![mesh.peer_seq, 1];
             body.extend_from_slice(&mesh.key.seal(&reply)?);
             let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
@@ -5198,8 +5224,37 @@ mod tests {
         .unwrap();
 
         let _logi_ack = next_phone_msg(&mut phone_ep, &mut now);
+        if cfg!(windows) {
+            // Windows first retires any cached device entry, then registers OtherPc.
+            let offline_msg = next_phone_msg(&mut phone_ep, &mut now);
+            assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
+            let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
+            let offline_plain =
+                crate::native_send::decode_kind41_payload(&mesh_key, &offline_env.body).unwrap();
+            assert_eq!(offline_plain[0], 0);
+            let offline_outer = mc_proto::pb::decode(&offline_plain[1..]).unwrap();
+            assert_eq!(
+                mc_proto::pb::varint(&offline_outer, 1),
+                Some(3),
+                "expected ChangeNotifyFrame(DEVICE_OFFLINE) before SyncFrame"
+            );
+        }
         let sync_frame_msg = next_phone_msg(&mut phone_ep, &mut now);
         assert_eq!(sync_frame_msg.kind, Some(KIND_ENCRYPTED));
+        let (sync_env, _) = Envelope::parse(&sync_frame_msg.bytes).unwrap();
+        let sync_plain =
+            crate::native_send::decode_kind41_payload(&mesh_key, &sync_env.body).unwrap();
+        assert_eq!(sync_plain[0], 0);
+        let sync_outer = mc_proto::pb::decode(&sync_plain[1..]).unwrap();
+        assert_eq!(mc_proto::pb::varint(&sync_outer, 1), Some(1));
+        let sync_inner =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&sync_outer, 5).unwrap()).unwrap();
+        let dev_fields =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&sync_inner, 2).unwrap()).unwrap();
+        assert_eq!(
+            mc_proto::pb::varint(&dev_fields, 2),
+            Some(u64::from(mc_proto::platform::lyra_device_type()))
+        );
 
         // Step 2: Phone REUSES this exact physical connection (no new Hello!) to offer miLyraShareTransfer!
         let file_tx = 555_666_777_u64;
@@ -5571,6 +5626,22 @@ mod tests {
         let _logi_ack = next_msg(&mut phone_ep, &mut now);
 
         // 3. Receive SyncFrame (verify TYPE_PAD=2 & NotificationTrans) and reply ReplySyncFrame.
+        if cfg!(windows) {
+            // Windows retires any cached device entry first; notification sync
+            // still advertises TYPE_PAD so the phone routes notifications over LAN.
+            let offline_msg = next_msg(&mut phone_ep, &mut now);
+            assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
+            let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
+            let offline_plain =
+                crate::native_send::decode_kind41_payload(&record_key, &offline_env.body).unwrap();
+            assert_eq!(offline_plain[0], 0);
+            let offline_outer = mc_proto::pb::decode(&offline_plain[1..]).unwrap();
+            assert_eq!(
+                mc_proto::pb::varint(&offline_outer, 1),
+                Some(3),
+                "expected ChangeNotifyFrame(DEVICE_OFFLINE) before SyncFrame"
+            );
+        }
         let sync_msg = next_msg(&mut phone_ep, &mut now);
         assert_eq!(sync_msg.kind, Some(KIND_ENCRYPTED));
         let (sync_env, _) = Envelope::parse(&sync_msg.bytes).unwrap();

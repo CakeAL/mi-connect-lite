@@ -79,7 +79,7 @@
 | 投屏音频播放与本机默认音量 | 「设置 → 妙享桌面 → 默认音量」；投屏窗口扬声器按钮 | `mc-mirror`、`mc-ffi` | `MirrorAudioPlayer`、`MirrorVolumePreference` | 无 | **真机实测 + 单测**：支持 AAC-LC / S16LE PCM 播放，默认静音，仅调节 Mac 端音量不改变手机媒体音量 |
 | 窗口置顶（Pin） | 投屏窗口标题栏图钉按钮 | — | `MirrorWindowController` | 无 | **已实现**：切换窗口浮置顶层 |
 
-> 手机端互传卡片的「我的 MacBook」名称与苹果电脑图标由 `device_type=14` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。完整规则、以及 Windows 端计划使用的 `device_type=21`（OtherPc → `ic_windows_pc`）见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+> 手机端互传卡片的「我的 MacBook」名称与苹果电脑图标由 `device_type=14` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。完整规则、以及 Windows 构建已采用的 `device_type=21`（OtherPc → `ic_windows_pc`）见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ---
 
@@ -129,4 +129,4 @@
 2. **独立应用子屏兼容**：部分手机系统状态或第三方应用可能不响应子屏创建或自由缩放，取决于 HyperOS 与应用本身的分屏支持；在 Xiaomi 16 上实测 `RequestAppScreen`（`type=62`）仅提供内置横屏（`3048×2032`）与竖屏（`1352×2032`）两档，且手机忽略 `density` 字段，因此同方向缩放统一通过 `ProtoScreenAction::Resize`（`type=12`）按 16 像素对齐的虚拟分辨率档位调节（实测稳定输出至 `3840×2560` HEVC）。手机版 QQ/小红书/微信等应用是否开启双栏或多列平板布局仍取决于应用自身在手机 ROM 上的适配策略。
 3. **系统级虚拟相机扩展**：独立 macOS CoreMediaIO Camera Extension 需要 Apple 付费开发者签名（临时签名在开启 SIP 时无法加载），当前通过 OBS Virtual Camera 直推与本地回环 HTTP MPEG-TS 流实现免签名桥接。
 4. **多平台状态**：跨平台协议与核心规则按[跨平台职责表](cross-platform.md)逐步下沉至 Rust crate；Windows 客户端已实现 GPUI 壳的 mDNS 发现与互传、剪贴板、扫码登录、锁屏通知和投屏第一阶段（H.264 + 鼠标/滚轮）。相对 macOS 仍缺 BLE 辅助发现、历史设备缓存/单播回退、设备 Pin 与手动地址、文件夹递归发送、全局拖拽框、剪贴板自动重连/手动控制/投屏互斥、通知点击直达独立应用、HEVC、独立应用窗口、应用接力、跨端拖拽、Windows Hello 远程解锁、投屏键盘/触控板手势/底部导航/置顶/音频、手机相机与 OBS/本地流、界面内改广播名、更新检查、运行日志落盘等；完整对照见 [Windows 功能缺口清单](windows-port.md)，真实 Xiaomi 手机现场验收也尚未完成。
-5. **手机端机型名称与图标不可自定义**：同账号互传卡片的主标题由 HyperOS 按 `lyraDeviceType` 本地映射（本机 `14` → 「我的 MacBook」），图标同样由手机端选择内置资源；广播名称、账号昵称和设置项都不会改变它。Windows 迁移要用 `device_type=21`（OtherPc）才能显示 `ic_windows_pc`，但投屏与拖拽兼容性尚待真机验证，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+5. **手机端机型名称与图标不可自定义**：同账号互传卡片的主标题由 HyperOS 按 `lyraDeviceType` 本地映射（本机 `14` → 「我的 MacBook」），图标同样由手机端选择内置资源；广播名称、账号昵称和设置项都不会改变它。Windows 构建已按 `device_type=21`（OtherPc）上报以使用 `ic_windows_pc` 图标，但 Windows 图标、投屏与拖拽兼容性尚待真机验证，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。

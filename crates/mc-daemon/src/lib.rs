@@ -7,7 +7,6 @@
 use std::time::Instant;
 
 use mc_proto::did::DidShort;
-use mc_proto::discovery::TYPE_COMPUTER;
 use mc_proto::discovery::{
     ComputerAdvert, MEDIUM_TYPE_OBSERVED, TXT_KEY_DEBUG_INFO, TXT_KEY_TIMESTAMP, TxtRecord,
 };
@@ -196,7 +195,7 @@ impl HelloRole {
                 device_id: identity.to_text(),
                 marker: 1,
                 account_hash: account_hash.to_owned(),
-                device_type: u64::from(TYPE_COMPUTER),
+                device_type: u64::from(mc_proto::platform::lyra_device_type()),
                 name,
                 app_version: VERSION.to_owned(),
                 // Field 15 identifies the hardware family to the peer. Left at the
@@ -246,9 +245,15 @@ pub fn computer_txt(
 }
 
 /// Builds a TXT record from a [`ComputerAdvert`], device ID, and advertised name.
+///
+/// The advert is stamped with this build's platform device type
+/// ([`mc_proto::platform::lyra_device_type`]) so a captured template or cloned
+/// advert cannot make a Windows host advertise the macOS type again.
 #[must_use]
 pub fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> TxtRecord {
     let name = crate::platform::effective_device_name(name);
+    let mut computer = computer.clone();
+    computer.device_type = mc_proto::platform::lyra_device_type();
     let mut record = TxtRecord {
         appdata_base64: Some(computer.to_base64(did, &name)),
         medium_type: Some(MEDIUM_TYPE_OBSERVED),
@@ -317,10 +322,15 @@ mod tests {
         let did = DidShort::parse("0F1E2D3C").expect("literal did");
         let hello = HelloRole::Initiator.build(did, "MiConnectLite-Windows", "A1B2");
         assert_eq!(hello.device.name, "MiConnectLite-Windows");
-        assert_eq!(hello.device.device_type, u64::from(TYPE_COMPUTER));
+        assert_eq!(
+            hello.device.device_type,
+            u64::from(mc_proto::platform::lyra_device_type())
+        );
         let parsed = Hello::parse(&hello.to_bytes()).expect("round trip");
         assert_eq!(parsed.device.name, "MiConnectLite-Windows");
+        assert_eq!(parsed.device.device_type, hello.device.device_type);
         if cfg!(windows) {
+            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
             assert_eq!(hello.device.hardware, "Windows");
             assert_eq!(hello.device.sdk_version, "windows");
             let raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
@@ -343,7 +353,14 @@ mod tests {
             .decode(encoded)
             .expect("base64");
         let parsed = ComputerAdvert::parse(&raw).expect("advert");
+        assert_eq!(
+            hello.device.device_type,
+            u64::from(mc_proto::platform::lyra_device_type())
+        );
+        assert_eq!(parsed.device_type, mc_proto::platform::lyra_device_type());
         if cfg!(windows) {
+            assert_eq!(hello.device.device_type, 21, "OtherPc → ic_windows_pc");
+            assert_eq!(parsed.device_type, 21);
             let expected = crate::platform::effective_device_name("");
             assert_ne!(expected, "");
             assert_eq!(hello.device.name, expected);
@@ -372,6 +389,11 @@ mod tests {
             .expect("base64");
         let parsed = ComputerAdvert::parse(&raw).expect("advert");
         assert_eq!(parsed.name, "MiConnectLite-Windows");
+        assert_eq!(
+            parsed.device_type,
+            mc_proto::platform::lyra_device_type(),
+            "computer_record must stamp the local platform device type"
+        );
         let text = String::from_utf8_lossy(&raw);
         assert!(!text.contains("MacBook"));
         assert!(!text.contains("macOS"));
