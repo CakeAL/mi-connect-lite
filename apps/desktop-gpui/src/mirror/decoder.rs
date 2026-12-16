@@ -16,6 +16,13 @@
 //!    and horizontal mirror flip (used by the phone camera preview);
 //! 3. [`pixels::box_downscale_bgra`] — the reference integer box filter.
 //!
+//! On the normal mirror path the decoded NV12 texture never leaves the GPU:
+//! a `ID3D11VideoProcessor` converts and scales it straight into the
+//! click-through overlay window's DXGI swapchain (see `super::overlay`), so
+//! there is no CPU readback, no BGRA conversion and no GPUI atlas upload. The
+//! pixel functions above remain as the automatic fallback (and for the phone
+//! camera preview, which still goes through a `RenderImage`).
+//!
 //! Everything Media Foundation runs on one thread with its own COM
 //! apartment; the UI only ever sees the finished [`Frame`].
 
@@ -1527,9 +1534,11 @@ pub use pixels::convert_picture_with_color;
 /// H.264 decoder report `MF_SA_D3D11_AWARE`. Without
 /// `MFT_MESSAGE_SET_D3D_MANAGER` they silently decode into system memory on the
 /// CPU (which is why Task Manager shows an idle GPU). Once the manager is
-/// attached the MFT decodes into `IMFDXGIBuffer`-backed D3D11 textures; we copy
-/// the finished NV12 surface to a staging texture and read that back for the
-/// fused RGBA conversion.
+/// attached the MFT decodes into `IMFDXGIBuffer`-backed D3D11 textures. The
+/// zero-copy path hands those textures to the VideoProcessor overlay presenter;
+/// the staging texture below is only used for the CPU fallback (and camera
+/// preview), where the NV12 surface is copied back for the fused RGBA
+/// conversion.
 struct GpuDecode {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
