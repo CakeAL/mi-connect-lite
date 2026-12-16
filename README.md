@@ -109,7 +109,10 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 产物为 `C:\mcl-target\release\MiConnectLite.exe`。调试构建、无头测试与排错见 [Windows 壳 README](apps/desktop-gpui/README.md)，首次运行可参考 [防火墙放行脚本](tools/windows/setup-firewall.ps1)。
 
-**GitHub Actions**：[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物，Release 说明取自 `docs/release-notes/<tag>.md`；手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。工作流会校验发布版本与两个 `Cargo.toml` 一致，并运行 Rust 的 fmt / clippy / test、macOS Swift 测试与 Windows GPUI 无头测试。
+**GitHub Actions**：
+
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明取自 `docs/release-notes/<tag>.md`。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在推送 `main`、Pull Request 和手动触发时运行完整门禁：Rust fmt / clippy / test、macOS Swift 测试、结构门禁与 Windows GPUI 无头测试，不再拖慢标签发布。
 
 ## 文档
 

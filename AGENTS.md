@@ -124,6 +124,8 @@ fmt/clippy/test）：
 powershell -ExecutionPolicy Bypass -File gate.ps1
 ```
 
+GitHub Actions 中，`.github/workflows/ci.yml` 在推送 `main`、PR 和手动触发时运行完整测试；`.github/workflows/release.yml` 只在 `v*` tag 或手动触发时做三平台构建发布，标签发布不运行测试套件。
+
 ### Windows 构建约定
 
 - GPUI 壳的构建**必须**走 `apps/desktop-gpui/build.ps1`（初始化 MSVC 环境、

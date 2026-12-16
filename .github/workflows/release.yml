@@ -22,6 +22,8 @@ permissions:
   contents: write
 
 jobs:
+  # Tag builds only: formatting, lint, unit/integration tests and Swift tests
+  # run in the separate CI workflow so a release is not held up by that suite.
   build:
     name: Build macOS (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -78,36 +80,17 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
-          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.rust_target }}
 
-      - name: Run Rust checks and tests
-        if: matrix.arch == 'arm64'
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
-
-      - name: Guard structural lint baseline and FFI header parity
-        if: matrix.arch == 'arm64'
-        run: ./scripts/check-structure.sh
-
       - name: Build MiConnectLite.app (${{ matrix.arch }})
         run: |
           ./scripts/build-macos-app.sh \
             --arch "${{ matrix.arch }}" \
             --version "${{ steps.meta.outputs.version }}"
-
-      - name: Run Swift tests
-        if: matrix.arch == 'arm64'
-        env:
-          MC_FFI_LIB_DIR: ${{ github.workspace }}/target/aarch64-apple-darwin/release
-        run: |
-          swift test --package-path macos/MiConnectLite
 
       - name: Verify bundle architecture, Bundle ID, and signature
         run: |
@@ -175,8 +158,6 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
 
       - name: Ensure NASM is available
         shell: pwsh
@@ -185,27 +166,6 @@ jobs:
             choco install nasm -y --no-progress
             Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
           }
-
-      - name: Check root workspace formatting
-        run: cargo fmt --all --check
-
-      - name: Lint root workspace
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Test root workspace
-        run: cargo test --locked --workspace
-
-      - name: Check desktop shell formatting
-        working-directory: apps/desktop-gpui
-        run: cargo fmt --all --check
-
-      - name: Lint desktop shell with headless tests
-        working-directory: apps/desktop-gpui
-        run: cargo clippy --locked --all-targets --features headless-tests -- -D warnings
-
-      - name: Test desktop shell with headless tests
-        working-directory: apps/desktop-gpui
-        run: cargo test --locked --features headless-tests
 
       - name: Build Windows tray shell
         shell: pwsh
