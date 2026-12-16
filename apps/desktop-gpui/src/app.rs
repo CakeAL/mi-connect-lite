@@ -626,6 +626,12 @@ impl RootView {
             Ok(handle) => {
                 let message = format!("正在连接 {} 投屏…", peer.name);
                 let _ = this.update(cx, |this, cx| {
+                    // gpui may hand back a default-sized window when the
+                    // requested placement is not honoured; pin the intended
+                    // size.
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.resize(gpui::size(px(420.), px(880.)));
+                    });
                     this.mirror_windows.push((peer.did.clone(), handle));
                     this.log.push(LogEntry::info(message));
                     cx.notify();
@@ -2750,6 +2756,14 @@ mod headless {
         }
 
         fn draw(&mut self) {
+            // A test window has no platform frame loop driving it: deliver the
+            // frame so layouts gated on a painted frame (scroll extents) run.
+            self.cx.executor().advance_clock(Duration::from_millis(16));
+            self.cx.update(|window, cx| {
+                let _clear = window.draw(cx);
+                window.simulate_next_frame(cx);
+            });
+            self.cx.run_until_parked();
             self.cx.update(|window, cx| {
                 let _clear = window.draw(cx);
             });
@@ -3322,11 +3336,25 @@ mod headless {
         assert_fixed_frame(&mut panel);
     }
 
-    /// Lets a real-time animation (switch knob, log flyout) finish: draw so
-    /// the animation starts, wait past its duration, draw again.
+    /// Lets an animation (switch knob, log flyout) finish.
+    ///
+    /// Two things differ from a live window: gpui's executor reads a virtual
+    /// clock in tests, so a wall-clock sleep never advances an animation's
+    /// start, and tests have no platform frame loop, so `request_animation_frame`
+    /// callbacks queue until `simulate_next_frame` delivers them. Draw to start
+    /// the animation, pump the clock past its duration, deliver the frame, and
+    /// draw the end state.
     fn settle(panel: &mut Panel) {
         panel.draw();
-        std::thread::sleep(Duration::from_millis(220));
+        panel
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(220));
+        panel.cx.run_until_parked();
+        panel.cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        panel.cx.run_until_parked();
         panel.draw();
     }
 

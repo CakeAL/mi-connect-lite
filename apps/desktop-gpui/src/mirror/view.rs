@@ -343,8 +343,14 @@ impl Render for MirrorView {
         div()
             .id("mirror-root")
             .key_context("Mirror")
+            // A flex column, not a block: Taffy only positions the absolute
+            // overlay against a flex container; under a block parent it was
+            // laid out in flow *below* the canvas, so the window showed an
+            // empty dark surface with no status text.
             .size_full()
             .relative()
+            .flex()
+            .flex_col()
             .bg(gpui::rgba(0xFF101010))
             .cursor_pointer()
             .on_mouse_down(
@@ -522,6 +528,13 @@ mod tests {
         let phase = |h: &Harness| h.cx.read(|app| h.view.read(app).phase().clone());
         assert_eq!(phase(&h), Phase::Connecting);
         assert!(h.cx.read(|app| h.view.read(app).shows_overlay(false)));
+        // The overlay really is on top of the canvas, centred — not laid out
+        // below it as a block child once was.
+        let overlay = h.cx.debug_bounds("mirror-overlay").expect("overlay drawn");
+        assert!(
+            overlay.center().x == px(210.) && overlay.center().y == px(440.),
+            "the overlay is centred in the canvas: {overlay:?}"
+        );
 
         h.link
             .events
