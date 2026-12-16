@@ -311,6 +311,137 @@ pub fn probe_peer_hello(
     })
 }
 
+/// Probes multiple candidate peer addresses (`"ip:port"`) concurrently using Lyra `Hello`.
+///
+/// Returns `(discovered_peers, failures)` in input order. Shared by the macOS FFI
+/// host and the Windows GPUI shell so both platforms execute the same bounded probe plan.
+#[must_use]
+pub fn probe_peers_batch(
+    self_did: DidShort,
+    device_name: &str,
+    targets: &[String],
+    local_uid_hash_hex: Option<&str>,
+    timeout: Duration,
+) -> (Vec<DiscoveredPeer>, Vec<String>) {
+    use std::sync::atomic::AtomicUsize;
+
+    if targets.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let name = if device_name.trim().is_empty() {
+        "MiConnectLite"
+    } else {
+        device_name.trim()
+    };
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker_count = targets.len().min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(raw) = targets.get(index) else {
+                        break;
+                    };
+                    let outcome = raw
+                        .trim()
+                        .parse::<SocketAddr>()
+                        .map_err(|error| format!("invalid peer socket address {raw:?}: {error}"))
+                        .and_then(|address| {
+                            probe_peer_hello(self_did, name, address, local_uid_hash_hex, timeout)
+                                .map_err(|error| format!("probe {raw}: {error}"))
+                        });
+                    if sender.send((index, outcome)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    drop(sender);
+
+    let mut outcomes: Vec<Option<Result<DiscoveredPeer, String>>> =
+        (0..targets.len()).map(|_| None).collect();
+    for (index, outcome) in receiver {
+        if let Some(slot) = outcomes.get_mut(index) {
+            *slot = Some(outcome);
+        }
+    }
+    let mut peers = Vec::new();
+    let mut failures = Vec::new();
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            Some(Ok(peer)) => peers.push(peer),
+            Some(Err(error)) => failures.push(error),
+            None => failures.push(format!("probe {} did not report a result", targets[index])),
+        }
+    }
+    (peers, failures)
+}
+
+/// Returns `true` for OS metadata / hidden junk files skipped during recursive folder expansion.
+fn is_ignored_send_entry(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    name.is_empty()
+        || name.starts_with('.')
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// Expands a list of local file and directory paths into regular files ready for sending.
+///
+/// Directories are walked recursively in deterministic sorted order; hidden dot-entries,
+/// `.DS_Store`, `._*`, `Thumbs.db`, and `desktop.ini` are skipped. Symlinks are not
+/// followed across directory cycles. Duplicate paths are removed while preserving order.
+#[must_use]
+pub fn expand_send_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut std::collections::HashSet<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        children.sort();
+        for child in children {
+            if is_ignored_send_entry(&child) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk_dir(&child, out, seen);
+            } else if meta.is_file() && seen.insert(child.clone()) {
+                out.push(child);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_dir(path, &mut out, &mut seen);
+        } else if meta.is_file() && !is_ignored_send_entry(path) && seen.insert(path.clone()) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
 /// Sends one or more files to a Lyra peer over the independent native stack.
 #[allow(clippy::too_many_lines)]
 pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::error::Error>> {
@@ -3245,5 +3376,38 @@ mod tests {
 
         std::fs::write(&cache_path, b"not json").unwrap();
         assert_eq!(load_cached_peers(&cache_path), Vec::new());
+    }
+
+    #[test]
+    fn expand_send_paths_recurses_directories_and_skips_os_junk() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("album");
+        let nested = folder.join("sub");
+        let hidden_dir = folder.join(".git");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+
+        let top_file = root.path().join("note.txt");
+        let f1 = folder.join("a.jpg");
+        let f2 = nested.join("b.png");
+        let ds_store = folder.join(".DS_Store");
+        let thumbs = nested.join("Thumbs.db");
+        let desktop_ini = nested.join("desktop.ini");
+        let hidden_file = hidden_dir.join("HEAD");
+
+        for p in [
+            &top_file,
+            &f1,
+            &f2,
+            &ds_store,
+            &thumbs,
+            &desktop_ini,
+            &hidden_file,
+        ] {
+            std::fs::write(p, b"data").unwrap();
+        }
+
+        let expanded = expand_send_paths(&[top_file.clone(), folder, top_file.clone()]);
+        assert_eq!(expanded, vec![top_file, f1, f2]);
     }
 }

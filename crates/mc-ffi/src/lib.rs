@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -522,53 +522,8 @@ fn probe_peers_value(
     let (did, bundle) = resolve_local_identity(true)?;
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
-    let name = if device_name.trim().is_empty() {
-        "MiConnectLite"
-    } else {
-        device_name.trim()
-    };
-    let next = AtomicUsize::new(0);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let worker_count = targets.len().min(8);
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let sender = sender.clone();
-            let next = &next;
-            scope.spawn(move || {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(raw) = targets.get(index) else {
-                        break;
-                    };
-                    let outcome = parse_peer_socket_address(raw).and_then(|address| {
-                        probe_peer_hello(did, name, address, local_hash, timeout)
-                            .map_err(|error| format!("probe {raw}: {error}"))
-                    });
-                    if sender.send((index, outcome)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    drop(sender);
-
-    let mut outcomes: Vec<Option<Result<mc_core::peers::DiscoveredPeer, String>>> =
-        (0..targets.len()).map(|_| None).collect();
-    for (index, outcome) in receiver {
-        if let Some(slot) = outcomes.get_mut(index) {
-            *slot = Some(outcome);
-        }
-    }
-    let mut peers = Vec::new();
-    let mut failures = Vec::new();
-    for (index, outcome) in outcomes.into_iter().enumerate() {
-        match outcome {
-            Some(Ok(peer)) => peers.push(peer),
-            Some(Err(error)) => failures.push(error),
-            None => failures.push(format!("probe {} did not report a result", targets[index])),
-        }
-    }
+    let (peers, mut failures) =
+        mc_daemon::native_send::probe_peers_batch(did, device_name, targets, local_hash, timeout);
     if !peers.is_empty()
         && let Err(error) = save_cached_peers(&default_peer_cache_path(), &peers)
     {

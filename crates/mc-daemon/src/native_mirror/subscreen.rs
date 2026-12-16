@@ -403,11 +403,14 @@ fn stream(
 }
 
 /// Serializable application metadata for the native picker.
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PhoneApp {
-    name: String,
-    pub(crate) package: String,
-    icon: String,
+    /// Human-readable application label from the phone.
+    pub name: String,
+    /// Android package name (e.g. `com.tencent.mm`).
+    pub package: String,
+    /// Base64-encoded PNG icon bytes.
+    pub icon: String,
 }
 
 /// Queries a phone's recent applications without sending an open-screen action.
