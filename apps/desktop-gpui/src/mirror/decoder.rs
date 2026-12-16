@@ -20,8 +20,12 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use mc_core::camera::CameraCropRect;
@@ -149,6 +153,12 @@ impl Drop for Decoder {
     }
 }
 
+/// Active backend decoding video access units on the worker thread.
+enum ActiveDecoder {
+    MediaFoundation(MfVideoDecoder),
+    FfmpegHevc(FfmpegHevcDecoder),
+}
+
 /// Thread body: owns the COM apartment and the Media Foundation lifetime.
 fn run(
     width: u32,
@@ -167,15 +177,23 @@ fn run(
             CoUninitialize();
             return;
         }
-        let mut fit = fit;
-        let mut transform = FrameTransform::default();
-        let mut decoder: Option<(VideoCodec, MfVideoDecoder)> = None;
+        let shared_fit = Arc::new(Mutex::new(fit));
+        let shared_transform = Arc::new(Mutex::new(FrameTransform::default()));
+        let mut decoder: Option<(VideoCodec, ActiveDecoder)> = None;
         let mut seq = 0_u64;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
             match command {
-                Command::FitWithin(w, h) => fit = (w, h),
-                Command::SetTransform(next) => transform = next,
+                Command::FitWithin(w, h) => {
+                    if let Ok(mut g) = shared_fit.lock() {
+                        *g = (w, h);
+                    }
+                }
+                Command::SetTransform(next) => {
+                    if let Ok(mut g) = shared_transform.lock() {
+                        *g = next;
+                    }
+                }
                 Command::Stop => break,
                 Command::Feed(au) => {
                     if failure.is_some() {
@@ -186,18 +204,35 @@ fn run(
                         decoder = None;
                         match MfVideoDecoder::new(au.codec, width, height) {
                             Ok(created) => {
-                                decoder = Some((au.codec, created));
+                                decoder = Some((au.codec, ActiveDecoder::MediaFoundation(created)));
+                            }
+                            Err(error) if au.codec == VideoCodec::Hevc => {
+                                match FfmpegHevcDecoder::spawn(
+                                    width,
+                                    height,
+                                    Arc::clone(&shared_fit),
+                                    Arc::clone(&shared_transform),
+                                    Arc::clone(&on_frame),
+                                ) {
+                                    Ok(ff) => {
+                                        eprintln!(
+                                            "<- mirror decoder: Media Foundation HEVC unavailable ({}); using ffmpeg.exe fallback",
+                                            describe(&error)
+                                        );
+                                        decoder = Some((au.codec, ActiveDecoder::FfmpegHevc(ff)));
+                                    }
+                                    Err(ff_err) => {
+                                        failure = Some(format!(
+                                            "手机发送的是 HEVC 视频，本机未安装系统 HEVC 解码器且未找到 ffmpeg.exe（可在 Microsoft Store 安装「HEVC 视频扩展」，或将 ffmpeg.exe 放入 PATH / 程序同目录）：MF={}; FFmpeg={ff_err}",
+                                            describe(&error)
+                                        ));
+                                        break;
+                                    }
+                                }
                             }
                             Err(error) => {
-                                failure = Some(match au.codec {
-                                    VideoCodec::Hevc => format!(
-                                        "手机发送的是 HEVC 视频，这台电脑没有可用的 HEVC 解码器（可在 Microsoft Store 安装「HEVC 视频扩展」）：{}",
-                                        describe(&error)
-                                    ),
-                                    VideoCodec::H264 => {
-                                        format!("无法创建 H.264 解码器：{}", describe(&error))
-                                    }
-                                });
+                                failure =
+                                    Some(format!("无法创建 H.264 解码器：{}", describe(&error)));
                                 break;
                             }
                         }
@@ -205,27 +240,45 @@ fn run(
                     let Some((_, active)) = decoder.as_mut() else {
                         continue;
                     };
-                    let mut pictures = Vec::new();
-                    if let Err(error) = active.decode(&au, &mut pictures) {
-                        // A corrupt unit is not fatal: the next keyframe recovers.
-                        if error.code() != MF_E_INVALIDREQUEST {
-                            eprintln!("<- mirror decode error: {}", describe(&error));
+                    match active {
+                        ActiveDecoder::MediaFoundation(mf) => {
+                            let mut pictures = Vec::new();
+                            if let Err(error) = mf.decode(&au, &mut pictures) {
+                                // A corrupt unit is not fatal: the next keyframe recovers.
+                                if error.code() != MF_E_INVALIDREQUEST {
+                                    eprintln!("<- mirror decode error: {}", describe(&error));
+                                }
+                                continue;
+                            }
+                            let cur_fit = shared_fit.lock().map(|g| *g).unwrap_or(fit);
+                            let cur_transform =
+                                shared_transform.lock().map(|g| *g).unwrap_or_default();
+                            for picture in pictures {
+                                let bgra = nv12_to_bgra(&picture);
+                                let (transformed, tw, th) = transform_bgra(
+                                    &bgra,
+                                    picture.width,
+                                    picture.height,
+                                    cur_transform,
+                                );
+                                let factor = downscale_factor(tw, th, cur_fit.0, cur_fit.1);
+                                let (scaled, w, h) =
+                                    box_downscale_bgra(&transformed, tw, th, factor);
+                                seq += 1;
+                                on_frame(Frame {
+                                    seq,
+                                    width: w,
+                                    height: h,
+                                    bgra: scaled,
+                                });
+                            }
                         }
-                        continue;
-                    }
-                    for picture in pictures {
-                        let bgra = nv12_to_bgra(&picture);
-                        let (transformed, tw, th) =
-                            transform_bgra(&bgra, picture.width, picture.height, transform);
-                        let factor = downscale_factor(tw, th, fit.0, fit.1);
-                        let (scaled, w, h) = box_downscale_bgra(&transformed, tw, th, factor);
-                        seq += 1;
-                        on_frame(Frame {
-                            seq,
-                            width: w,
-                            height: h,
-                            bgra: scaled,
-                        });
+                        ActiveDecoder::FfmpegHevc(ff) => {
+                            if let Err(err) = ff.feed(&au.annex_b) {
+                                failure = Some(format!("FFmpeg HEVC 解码进程异常退出：{err}"));
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -235,6 +288,153 @@ fn run(
         CoUninitialize();
         if let Some(message) = failure {
             on_error(message);
+        }
+    }
+}
+
+/// Win32 process creation flag that suppresses console windows for helper pipes.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Locates `ffmpeg.exe` next to the running executable or in `PATH`.
+#[must_use]
+pub fn find_ffmpeg_exe() -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    find_ffmpeg_in_dirs(&dirs)
+}
+
+fn find_ffmpeg_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join("ffmpeg.exe"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn ffmpeg_hevc_args(width: u32, height: u32) -> Vec<String> {
+    vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-fflags".to_owned(),
+        "nobuffer".to_owned(),
+        "-flags".to_owned(),
+        "low_delay".to_owned(),
+        "-f".to_owned(),
+        "hevc".to_owned(),
+        "-i".to_owned(),
+        "pipe:0".to_owned(),
+        "-f".to_owned(),
+        "rawvideo".to_owned(),
+        "-pix_fmt".to_owned(),
+        "bgra".to_owned(),
+        "-s".to_owned(),
+        format!("{width}x{height}"),
+        "pipe:1".to_owned(),
+    ]
+}
+
+/// Software HEVC fallback using an external `ffmpeg.exe` pipe when Windows
+/// lacks a registered Media Foundation HEVC decoder MFT.
+struct FfmpegHevcDecoder {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl FfmpegHevcDecoder {
+    fn spawn(
+        width: u32,
+        height: u32,
+        fit: Arc<Mutex<(u32, u32)>>,
+        transform: Arc<Mutex<FrameTransform>>,
+        on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
+    ) -> std::result::Result<Self, String> {
+        let exe = find_ffmpeg_exe().ok_or_else(|| "未找到 ffmpeg.exe".to_owned())?;
+        Self::spawn_with_exe(&exe, width, height, fit, transform, on_frame)
+    }
+
+    fn spawn_with_exe(
+        exe: &Path,
+        width: u32,
+        height: u32,
+        fit: Arc<Mutex<(u32, u32)>>,
+        transform: Arc<Mutex<FrameTransform>>,
+        on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
+    ) -> std::result::Result<Self, String> {
+        let mut child = ProcessCommand::new(exe)
+            .args(ffmpeg_hevc_args(width, height))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| format!("启动 {} 失败：{err}", exe.display()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法打开 ffmpeg 标准输入".to_owned())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法打开 ffmpeg 标准输出".to_owned())?;
+
+        let frame_bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        let reader = std::thread::Builder::new()
+            .name("mcl-ffmpeg-hevc-out".to_owned())
+            .spawn(move || {
+                if frame_bytes == 0 {
+                    return;
+                }
+                let mut raw = vec![0_u8; frame_bytes];
+                let mut seq = 0_u64;
+                while stdout.read_exact(&mut raw).is_ok() {
+                    let cur_fit = fit.lock().map(|g| *g).unwrap_or((width, height));
+                    let cur_transform = transform.lock().map(|g| *g).unwrap_or_default();
+                    let (transformed, tw, th) = transform_bgra(&raw, width, height, cur_transform);
+                    let factor = downscale_factor(tw, th, cur_fit.0, cur_fit.1);
+                    let (scaled, w, h) = box_downscale_bgra(&transformed, tw, th, factor);
+                    seq += 1;
+                    on_frame(Frame {
+                        seq,
+                        width: w,
+                        height: h,
+                        bgra: scaled,
+                    });
+                }
+            })
+            .ok();
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            reader,
+        })
+    }
+
+    fn feed(&mut self, annex_b: &[u8]) -> std::io::Result<()> {
+        if let Some(stdin) = self.stdin.as_mut() {
+            stdin.write_all(annex_b)?;
+            stdin.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FfmpegHevcDecoder {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -774,6 +974,30 @@ mod tests {
         // Row 1 originally [P2, P3]; horizontally mirrored -> [P3, P2].
         assert_eq!(&mirrored[0..4], &[3, 13, 23, 255]);
         assert_eq!(&mirrored[4..8], &[2, 12, 22, 255]);
+    }
+
+    #[test]
+    fn finds_ffmpeg_in_search_dirs_and_builds_low_latency_args() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcl-ffmpeg-find-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(find_ffmpeg_in_dirs(std::slice::from_ref(&dir)).is_none());
+        let fake = dir.join("ffmpeg.exe");
+        std::fs::write(&fake, b"").unwrap();
+        assert_eq!(
+            find_ffmpeg_in_dirs(std::slice::from_ref(&dir)).as_deref(),
+            Some(fake.as_path())
+        );
+        let args = ffmpeg_hevc_args(1080, 2400);
+        assert!(args.contains(&"hevc".to_owned()));
+        assert!(args.contains(&"bgra".to_owned()));
+        assert!(args.contains(&"1080x2400".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// End to end through Media Foundation with no phone: the system's own
