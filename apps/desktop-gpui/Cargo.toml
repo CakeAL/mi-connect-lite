@@ -17,8 +17,8 @@ headless-tests = ["gpui/test-support"]
 winresource = "0.1"
 
 [dependencies]
-gpui = { package = "gpui-fast", version = "0.1.23" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.23" }
+gpui = "0.3"
+gpui_platform = "0.3"
 rfd = "0.18"
 
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -47,10 +47,10 @@
 ## 构建与运行
 
 依赖：最新 stable Rust（MSVC 工具链）、CMake；release 构建额外需要 NASM（aws-lc-sys 用）。
-界面基于 gpui-fast 0.1.23（Cargo 中以 `gpui` / `gpui_platform` 包别名引入）。
+界面基于上游 `gpui 0.3` / `gpui_platform 0.3`（Zed 官方 crates.io 版本）。
 
-GitHub Actions 的 `Release MiConnectLite` 工作流包含 Windows job：在 `windows-latest`
-上跑格式、clippy、无头测试和 release 构建，上传
+GitHub Actions 的 `Release MiConnectLite` 工作流只在推送 `v*` tag 或手动 `workflow_dispatch`
+时触发；其 Windows job 在 `windows-latest` 上跑格式、clippy、无头测试和 release 构建，上传
 `MiConnectLite-<version>-windows-x86_64.zip` 与 `.sha256`，打 `v*` tag 时随 macOS
 产物一起发布。
 

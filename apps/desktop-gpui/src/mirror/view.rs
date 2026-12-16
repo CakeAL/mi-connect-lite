@@ -398,10 +398,6 @@ impl Render for MirrorView {
                         ScrollDelta::Pixels(delta) => {
                             (f32::from(delta.x) / 40.0, f32::from(delta.y) / 40.0)
                         }
-                        // A page-mode wheel notch arrives as one page (gpui-fast's
-                        // Windows backend). Send it with the same weight as the
-                        // three lines a notch produces in Windows' default mode.
-                        ScrollDelta::Pages(delta) => (delta.x * 3.0, delta.y * 3.0),
                     };
                     let (whole_x, whole_y) = this.scroll.take(dx, dy);
                     for action in wheel_actions(whole_x, whole_y) {
@@ -656,26 +652,6 @@ mod tests {
                 x: 540,
                 y: 1200,
                 scroll_delta: 1
-            }
-        );
-
-        // gpui-fast's Windows backend emits a page-mode wheel notch (SPI
-        // scroll setting) as one page. Normalize it to the three line units
-        // a line-mode notch produces.
-        h.cx.simulate_event(gpui::ScrollEvent {
-            position: centre,
-            delta: ScrollDelta::Pages(gpui::point(0.0, 1.0)),
-            modifiers: Modifiers::none(),
-            touch_phase: TouchPhase::Moved,
-            source: gpui::ScrollSource::Pointer,
-        });
-        assert_eq!(
-            h.commands()[5],
-            MirrorInputCommand::Mouse {
-                action: MouseAction::WheelForward,
-                x: 540,
-                y: 1200,
-                scroll_delta: 3
             }
         );
 
