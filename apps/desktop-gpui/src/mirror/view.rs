@@ -40,19 +40,6 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
-/// Ticker beats between synthetic finger moves (one 4ms beat). Moves are still
-/// separate timestamped events beyond Android's touch slop, but the wheel is
-/// immediate instead of feeling artificially animated/slow.
-const SCROLL_MOVE_TICKS: u32 = 1;
-/// Ticker beats to keep the finger stationary before lifting (32 × 4ms =
-/// 128ms). Android's VelocityTracker horizon is ~100ms; releasing sooner made
-/// it launch a slow post-wheel fling when the synthetic finger lifted.
-const SCROLL_HOLD_TICKS: u32 = 32;
-/// Re-send the endpoint as stationary Move samples during the hold so the
-/// phone explicitly observes zero velocity before Up.
-const SCROLL_STILL_SAMPLE_TICKS: u32 = 8;
-/// Minimum quiet gap between separate scroll gestures (4 × 4ms = 16ms).
-const SCROLL_RESTART_TICKS: u32 = 4;
 /// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
 /// inside the Windows mirror client area (the native title bar is outside it).
 const MIRROR_CHROME_H: f32 = 54.0;
@@ -63,17 +50,6 @@ pub(crate) const APP_WINDOW_WIDTH: f32 = 960.0;
 pub(crate) const APP_WINDOW_CANVAS_HEIGHT: f32 = 640.0;
 pub(crate) const APP_WINDOW_HEIGHT: f32 = APP_WINDOW_CANVAS_HEIGHT + MIRROR_CHROME_H;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
-/// A touch drag played over real time by the 4ms ticker. Keeping one finger
-/// down while wheel input continues lets consecutive notches extend the same
-/// move instead of producing a burst of rapid tap-like Down/Up pairs.
-struct ScrollGesture {
-    points: Vec<PhonePoint>,
-    next_move: usize,
-    move_ticks: u32,
-    hold_ticks: u32,
-    holding: bool,
-}
 
 /// Live geometry for a continuous Windows Precision Touchpad pinch.
 struct TrackpadPinchState {
@@ -334,16 +310,6 @@ pub struct MirrorView {
     painted_seq: Rc<Cell<u64>>,
     /// Whether the left button is down on the phone.
     pressed: bool,
-    /// In-progress, ticker-paced wheel-to-touch gesture.
-    scroll_gesture: Option<ScrollGesture>,
-    /// Raw wheel lines received while a gesture cannot be extended (usually
-    /// because the synthetic finger reached the screen edge).
-    scroll_pending_lines: (f32, f32),
-    /// Phone-pixel position of the latest wheel event, used to anchor the next
-    /// gesture once the previous one has lifted.
-    scroll_pointer: (i32, i32),
-    /// Prevent an immediate second Down after an Up (double-tap suppression).
-    scroll_cooldown_ticks: u32,
     /// Continuous precision-touchpad scroll finger while GPUI reports Pixels.
     trackpad_scroll: Option<TrackpadScrollState>,
     /// Active native touchpad pinch transform, or `None` outside a gesture.
@@ -427,7 +393,6 @@ impl MirrorView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let mut dirty = view.fold_events();
-                    view.advance_scroll_gesture();
                     if view.try_open_pending_subscreen(cx) {
                         dirty = true;
                     }
@@ -493,10 +458,6 @@ impl MirrorView {
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
-            scroll_gesture: None,
-            scroll_pending_lines: (0.0, 0.0),
-            scroll_pointer: (0, 0),
-            scroll_cooldown_ticks: 0,
             trackpad_scroll: None,
             trackpad_pinch: None,
             pinned: false,
@@ -748,178 +709,41 @@ impl MirrorView {
         (self.link.send)(command);
     }
 
-    /// Queues raw wheel lines as a normal, timed one-finger swipe. Some Android
-    /// WebView pages ignore injected wheel events entirely, while every scroll
-    /// container handles touch drags. Ticker pacing is essential: injecting a
-    /// zero-duration Down/Move/Up sequence looks like a tap or double-tap and
-    /// creates a huge fling velocity, which is why scrolling felt too fast.
+    /// Applies a mouse-wheel notch immediately as a complete touch drag.
+    ///
+    /// A ticker-animated gesture kept the page moving after the wheel stopped,
+    /// and a natural finger Up launches Android's own fling on top. Instead send
+    /// Down, all sampled Moves and a final **Cancel** synchronously: Android has
+    /// already applied every Move, Cancel stops the gesture at the exact target
+    /// without scheduling a click, double-tap or fling. The position is final
+    /// before the next wheel event arrives.
     fn queue_wheel_scroll(&mut self, x: i32, y: i32, delta_x: f32, delta_y: f32) {
         if !delta_x.is_finite() || !delta_y.is_finite() || (delta_x == 0.0 && delta_y == 0.0) {
             return;
         }
-        self.scroll_pointer = (x, y);
-        // Extend the finger path while it is already down and still has room
-        // to move. This lets rapid notches become one continuous drag rather
-        // than multiple tap-like gestures.
-        if self.scroll_gesture.is_some() && self.extend_scroll_gesture(delta_x, delta_y) {
-            return;
-        }
-        self.scroll_pending_lines.0 += delta_x;
-        self.scroll_pending_lines.1 += delta_y;
-        if self.scroll_gesture.is_none() && self.scroll_cooldown_ticks == 0 {
-            self.start_pending_scroll();
-        }
-    }
-
-    fn extend_scroll_gesture(&mut self, delta_x: f32, delta_y: f32) -> bool {
-        let Some(gesture) = self.scroll_gesture.as_ref() else {
-            return false;
-        };
-        // Anchor at the already-planned destination, not at the lagging
-        // emitted sample: rapid notches must add to the pending travel instead
-        // of replanning over distance that has not been played yet.
-        let Some(&current) = gesture.points.last() else {
-            return false;
-        };
-        let extension = wheel_swipe_path(
-            current.x,
-            current.y,
-            delta_x,
-            delta_y,
-            self.video.width,
-            self.video.height,
-        );
-        let Some(&entered) = extension.first() else {
-            return false;
-        };
-        let offset_x = current.x - entered.x;
-        let offset_y = current.y - entered.y;
-        let max_x = self.video.width.saturating_sub(1).min(i32::MAX as u32) as i32;
-        let max_y = self.video.height.saturating_sub(1).min(i32::MAX as u32) as i32;
-        let mut translated = Vec::with_capacity(extension.len().saturating_sub(1));
-        for point in extension.iter().skip(1) {
-            let next = PhonePoint {
-                x: point.x.saturating_add(offset_x),
-                y: point.y.saturating_add(offset_y),
-            };
-            if next.x < 0 || next.y < 0 || next.x > max_x || next.y > max_y {
-                return false;
-            }
-            translated.push(next);
-        }
-        if translated.is_empty() {
-            return false;
-        }
-        if let Some(gesture) = self.scroll_gesture.as_mut() {
-            gesture.points.extend(translated);
-            gesture.holding = false;
-            gesture.hold_ticks = 0;
-        }
-        true
-    }
-
-    fn start_pending_scroll(&mut self) {
-        let (delta_x, delta_y) = std::mem::take(&mut self.scroll_pending_lines);
-        let (x, y) = self.scroll_pointer;
         let points = wheel_swipe_path(x, y, delta_x, delta_y, self.video.width, self.video.height);
         let Some((&first, rest)) = points.split_first() else {
-            // Fractional lines rounded to zero pixels: retain them so a later
-            // event can cross the one-pixel threshold.
-            self.scroll_pending_lines.0 += delta_x;
-            self.scroll_pending_lines.1 += delta_y;
             return;
         };
-        if rest.is_empty() {
-            return;
-        }
         self.send(MirrorInputCommand::Touch {
             action: TouchAction::Down,
             x: first.x,
             y: first.y,
         });
-        self.scroll_gesture = Some(ScrollGesture {
-            points,
-            next_move: 1,
-            move_ticks: 0,
-            hold_ticks: 0,
-            holding: false,
-        });
-    }
-
-    fn advance_scroll_gesture(&mut self) {
-        let mut outgoing = Vec::new();
-        let mut finished = false;
-        if let Some(gesture) = self.scroll_gesture.as_mut() {
-            if gesture.next_move < gesture.points.len() {
-                gesture.move_ticks += 1;
-                if gesture.move_ticks >= SCROLL_MOVE_TICKS {
-                    let point = gesture.points[gesture.next_move];
-                    outgoing.push(MirrorInputCommand::Touch {
-                        action: TouchAction::Move,
-                        x: point.x,
-                        y: point.y,
-                    });
-                    gesture.next_move += 1;
-                    gesture.move_ticks = 0;
-                    if gesture.next_move == gesture.points.len() {
-                        gesture.holding = true;
-                        gesture.hold_ticks = 0;
-                    }
-                }
-            } else if gesture.holding {
-                gesture.hold_ticks += 1;
-                if let Some(&last) = gesture.points.last() {
-                    if gesture.hold_ticks >= SCROLL_HOLD_TICKS {
-                        outgoing.push(MirrorInputCommand::Touch {
-                            action: TouchAction::Up,
-                            x: last.x,
-                            y: last.y,
-                        });
-                        finished = true;
-                    } else if gesture.hold_ticks.is_multiple_of(SCROLL_STILL_SAMPLE_TICKS) {
-                        outgoing.push(MirrorInputCommand::Touch {
-                            action: TouchAction::Move,
-                            x: last.x,
-                            y: last.y,
-                        });
-                    }
-                }
-            }
-        }
-        for command in outgoing {
-            self.send(command);
-        }
-        if finished {
-            self.scroll_gesture = None;
-            self.scroll_cooldown_ticks = SCROLL_RESTART_TICKS;
-            return;
-        }
-        self.scroll_cooldown_ticks = self.scroll_cooldown_ticks.saturating_sub(1);
-        let has_pending = self.scroll_pending_lines.0 != 0.0 || self.scroll_pending_lines.1 != 0.0;
-        if self.scroll_gesture.is_none() && has_pending && self.scroll_cooldown_ticks == 0 {
-            self.start_pending_scroll();
-        }
-    }
-
-    fn cancel_scroll_gesture(&mut self) {
-        let had_gesture = self.scroll_gesture.is_some();
-        if let Some(gesture) = self.scroll_gesture.take() {
-            let index = gesture
-                .next_move
-                .saturating_sub(1)
-                .min(gesture.points.len().saturating_sub(1));
-            let Some(&last) = gesture.points.get(index) else {
-                self.scroll_pending_lines = (0.0, 0.0);
-                return;
-            };
+        for point in rest {
             self.send(MirrorInputCommand::Touch {
-                action: TouchAction::Up,
+                action: TouchAction::Move,
+                x: point.x,
+                y: point.y,
+            });
+        }
+        if let Some(&last) = points.last() {
+            self.send(MirrorInputCommand::Touch {
+                action: TouchAction::Cancel,
                 x: last.x,
                 y: last.y,
             });
         }
-        self.scroll_pending_lines = (0.0, 0.0);
-        self.scroll_cooldown_ticks = if had_gesture { SCROLL_RESTART_TICKS } else { 0 };
     }
 
     fn send_nav_button(&self, command_type: CommandType) {
@@ -1279,7 +1103,6 @@ impl MirrorView {
         use gpui::TouchPhase;
         match phase {
             TouchPhase::Started => {
-                self.cancel_scroll_gesture();
                 self.cancel_trackpad_scroll();
                 self.trackpad_scroll = Some(TrackpadScrollState {
                     x: x as f32,
@@ -1294,7 +1117,6 @@ impl MirrorView {
             }
             TouchPhase::Moved => {
                 if self.trackpad_scroll.is_none() {
-                    self.cancel_scroll_gesture();
                     self.trackpad_scroll = Some(TrackpadScrollState {
                         x: x as f32,
                         y: y as f32,
@@ -1361,7 +1183,6 @@ impl MirrorView {
                 let Some((x, y)) = self.phone_point(event.position) else {
                     return;
                 };
-                self.cancel_scroll_gesture();
                 self.cancel_trackpad_scroll();
                 let transform = PinchTransform::new(x, y, self.video.width, self.video.height);
                 let points = transform.points(1.0);
@@ -2430,7 +2251,6 @@ impl Render for MirrorView {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    this.cancel_scroll_gesture();
                     this.cancel_trackpad_scroll();
                     this.cancel_trackpad_pinch();
                     if let Some((x, y)) = this.phone_point(event.position) {
@@ -2697,27 +2517,6 @@ mod tests {
                 .advance_clock(Duration::from_millis(TICK_MS + 1));
             self.cx.run_until_parked();
             self.draw();
-        }
-
-        /// Advances the real-time ticker until the queued scroll gesture has
-        /// released (and any edge backlog has played). Returns ticks elapsed.
-        fn finish_scroll_gesture(&mut self) -> usize {
-            let busy = |h: &Self| {
-                h.cx.read(|app| {
-                    let view = h.view.read(app);
-                    view.scroll_gesture.is_some()
-                        || view.scroll_pending_lines.0 != 0.0
-                        || view.scroll_pending_lines.1 != 0.0
-                        || view.scroll_cooldown_ticks > 0
-                })
-            };
-            let mut ticks = 0;
-            while busy(self) && ticks < 500 {
-                self.tick();
-                ticks += 1;
-            }
-            assert!(!busy(self), "animated scroll gesture did not finish");
-            ticks
         }
 
         fn streaming(&mut self) {
@@ -3053,11 +2852,10 @@ mod tests {
         // A wheel tick passes its raw lines to the shared swipe helper and
         // becomes a normal touch drag centred under the cursor. Positive lines
         // move the finger downward. One ordinary 3-line Windows detent travels
-        // 72 phone pixels, close to the macOS wheel feel, with no user
-        // gain or lines-per-detent conversion. The gesture is paced over real
-        // time: initially only Down is sent, then Move samples every 4ms tick,
-        // a 24ms hold, and finally Up. Fast enough to feel immediate while
-        // every movement is still a separate timestamped Android touch event.
+        // 72 phone pixels, with no user gain or lines-per-detent conversion.
+        // The whole Down → Move… → Cancel sequence is emitted synchronously so
+        // the page reaches the final offset immediately. Cancel (not Up) makes
+        // sure there is no click/double-tap recognition and no Android fling.
         let assert_swipe = |commands: &[MirrorInputCommand], from_y: i32, to_y: i32| {
             let touches: Vec<_> = commands
                 .iter()
@@ -3070,7 +2868,7 @@ mod tests {
                 .collect();
             assert!(touches.len() >= 5, "gesture has intermediate move samples");
             assert_eq!(touches.first().map(|t| t.0), Some(TouchAction::Down));
-            assert_eq!(touches.last().map(|t| t.0), Some(TouchAction::Up));
+            assert_eq!(touches.last().map(|t| t.0), Some(TouchAction::Cancel));
             assert!(
                 touches[1..touches.len() - 1]
                     .iter()
@@ -3096,35 +2894,16 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(
-            h.commands(),
-            vec![MirrorInputCommand::Touch {
-                action: TouchAction::Down,
-                x: 540,
-                y: 1176
-            }],
-            "wheel down starts a drag; it does not emit an instant tap"
-        );
-        let ticks = h.finish_scroll_gesture();
-        assert!(
-            ticks >= 12,
-            "paced drag has distinct moves and a release hold: {ticks} ticks"
-        );
         assert_swipe(&h.commands(), 1176, 1224);
         assert!(
-            h.commands()
-                .iter()
-                .filter(|command| matches!(
-                    command,
-                    MirrorInputCommand::Touch {
-                        action: TouchAction::Move,
-                        y: 1224,
-                        ..
-                    }
-                ))
-                .count()
-                >= 3,
-            "endpoint is re-sent as stationary Moves to zero the phone's fling velocity"
+            !h.commands().iter().any(|command| matches!(
+                command,
+                MirrorInputCommand::Touch {
+                    action: TouchAction::Up,
+                    ..
+                }
+            )),
+            "Cancel terminates the drag without an Up that Android would fling"
         );
 
         // Three lines are one standard Windows detent: 3 × 24 = 72 pixels.
@@ -3136,15 +2915,6 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        assert_eq!(
-            h.commands().first(),
-            Some(&MirrorInputCommand::Touch {
-                action: TouchAction::Down,
-                x: 540,
-                y: 1164
-            })
-        );
-        h.finish_scroll_gesture();
         assert_swipe(&h.commands(), 1164, 1236);
 
         // Precision touchpad pixel deltas are a continuous native stream and
@@ -3282,7 +3052,7 @@ mod tests {
     }
 
     #[test]
-    fn rapid_wheel_notches_extend_one_smooth_drag_without_repeated_taps() {
+    fn rapid_mouse_wheel_notches_are_immediate_cancelled_swipes() {
         let mut h = Harness::new();
         h.streaming();
         let centre =
@@ -3308,40 +3078,23 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            touches,
-            vec![(TouchAction::Down, 540, 1176)],
-            "rapid notches extend the pending path without another Down"
+            touches.len(),
+            3 * 8,
+            "each notch is a complete immediate swipe"
         );
-        let ticks = h.finish_scroll_gesture();
-        assert!(
-            ticks >= 22,
-            "three notches remain paced over separate ticks"
-        );
-        let touches: Vec<_> = h
-            .commands()
-            .into_iter()
-            .filter_map(|command| match command {
-                MirrorInputCommand::Touch { action, x, y } => Some((action, x, y)),
-                _ => None,
-            })
-            .collect();
+        for swipe in touches.chunks(8) {
+            assert_eq!(swipe.first().map(|t| t.0), Some(TouchAction::Down));
+            assert!(swipe[1..7].iter().all(|touch| touch.0 == TouchAction::Move));
+            assert_eq!(swipe.last().map(|t| t.0), Some(TouchAction::Cancel));
+            assert_eq!(swipe.first().map(|t| t.2), Some(1176));
+            assert_eq!(swipe.last().map(|t| t.2), Some(1224));
+            assert!(swipe.windows(2).all(|pair| pair[0].2 <= pair[1].2));
+        }
         assert!(touches.iter().all(|touch| touch.1 == 540));
-        assert_eq!(
-            touches.iter().filter(|t| t.0 == TouchAction::Down).count(),
-            1,
-            "the whole burst is one finger-down gesture, not three taps"
+        assert!(
+            !touches.iter().any(|touch| touch.0 == TouchAction::Up),
+            "no wheel notch ends in Up/fling or tap recognition"
         );
-        assert_eq!(touches.iter().filter(|t| t.0 == TouchAction::Up).count(), 1);
-        assert_eq!(
-            touches.first().map(|t| (t.0, t.2)),
-            Some((TouchAction::Down, 1176))
-        );
-        assert_eq!(
-            touches.last().map(|t| (t.0, t.2)),
-            Some((TouchAction::Up, 1320))
-        );
-        assert!(touches.iter().filter(|t| t.0 == TouchAction::Move).count() >= 18);
-        assert!(touches.windows(2).all(|pair| pair[0].2 <= pair[1].2));
     }
 
     #[test]
