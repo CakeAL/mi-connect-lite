@@ -3168,6 +3168,7 @@ dependencies = [
  "cbc",
  "hkdf",
  "hmac",
+ "mc-core",
  "mc-proto",
  "p256",
  "rand 0.10.5",

@@ -58,6 +58,8 @@ Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`
 - `%APPDATA%\MiConnectLite\settings.json`：界面设置。
 - `%APPDATA%\mcl\peers.json`：历史设备缓存；`%APPDATA%\mcl\notification-apps.json`：通知订阅名单。
 - `%APPDATA%\mcl\trust_rsa.key`：Windows Hello 跨端解锁的 CNG RSA-2048 私钥。
+- `%APPDATA%\mcl\config.toml`、`account.json`、`identity.json`、`device.key`：CLI 配置、扫码登录凭据、设备证书身份和匿名设备密钥。这些路径固定解析到每用户 Roaming 目录，不依赖进程的当前工作目录；从资源管理器或登录自启启动时位置一致。
+- 旧版曾把最后三项写到当前目录的 `.config\mcl\`（如便携目录 `MiConnectLite.exe` 旁）。新版首次启动会一次性导入同一账号的旧凭据到 `%APPDATA%\mcl\` 并写入 `.legacy-storage-migrated` 标记，旧文件保留作备份但不再读写；之后退出登录不会把旧凭据重新导入。
 - `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`：运行日志（2 MiB 轮转）。
 - 登录时自启只写 Run 键，没有守护进程式的自动重启；需要常驻时由托盘壳自身保持运行。
 

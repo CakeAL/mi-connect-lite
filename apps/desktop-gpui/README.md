@@ -97,6 +97,8 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 脚本放行 mDNS UDP 5353、接收服务的动态 UDP/TCP 端口，并将活动网络配置为专用网络（可能与现有组网策略冲突时请手动配置防火墙）。
 
 - 界面设置：`%APPDATA%\MiConnectLite\settings.json`
+- 账号凭据与设备身份：`%APPDATA%\mcl\account.json`、`%APPDATA%\mcl\identity.json`
+- CLI 配置与匿名设备密钥：`%APPDATA%\mcl\config.toml`、`%APPDATA%\mcl\device.key`
 - 历史设备缓存：`%APPDATA%\mcl\peers.json`
 - 通知订阅名单：`%APPDATA%\mcl\notification-apps.json`
 - Windows Hello 私钥：`%APPDATA%\mcl\trust_rsa.key`

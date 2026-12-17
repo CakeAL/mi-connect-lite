@@ -281,13 +281,14 @@ pub enum ServiceCommand {
         /// Whether lock-screen notification sync should be active.
         enabled: bool,
     },
-    /// Reloads `~/.config/mcl/notification-apps.json`, unsubscribing removed packages
+    /// Reloads `notification-apps.json` from the per-user `mcl` configuration
+    /// directory, unsubscribing removed packages
     /// and re-subscribing the updated list on any synced mesh link.
     ReloadNotificationConfig,
 }
 
 /// Default path to the user-editable JSON notification subscription list
-/// (`~/.config/mcl/notification-apps.json`).
+/// (`notification-apps.json` in the per-user `mcl` configuration directory).
 #[must_use]
 pub fn notification_config_path() -> PathBuf {
     crate::config::Config::default_path().with_file_name(NOTIFICATION_CONFIG_FILENAME)
