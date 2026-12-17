@@ -2154,20 +2154,14 @@ impl Render for MirrorView {
                 Phase::Streaming { .. } => "等待画面…".to_owned(),
                 other => other.title().to_owned(),
             };
-            let mut column = div()
-                .debug_selector(|| "mirror-overlay".into())
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .line_height(px(26.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgba(0xFFFFFFFF))
-                        .child(title),
-                );
+            let mut column = div().flex().flex_col().items_center().gap(px(6.)).child(
+                div()
+                    .text_size(px(18.))
+                    .line_height(px(26.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgba(0xFFFFFFFF))
+                    .child(title),
+            );
             if let Some(detail) = phase.detail() {
                 column = column.child(
                     div()
@@ -2193,7 +2187,10 @@ impl Render for MirrorView {
             }
             Some(
                 div()
+                    .debug_selector(|| "mirror-overlay".into())
                     .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
                     .size_full()
                     .flex()
                     .items_center()
@@ -3064,6 +3061,27 @@ mod tests {
                 .iter()
                 .any(|cmd| matches!(cmd, MirrorInputCommand::ResizeApplication { .. })),
             "confirmed landscape viewport is not resent"
+        );
+    }
+
+    #[test]
+    fn mirror_status_overlay_covers_the_screen_area() {
+        let mut h = Harness::new();
+        h.draw();
+        let overlay =
+            h.cx.debug_bounds("mirror-overlay")
+                .expect("connecting overlay");
+        let canvas =
+            h.cx.read(|app| h.view.read(app).canvas_bounds())
+                .expect("mirror canvas");
+        assert!(
+            (f32::from(overlay.origin.y) - f32::from(canvas.origin.y)).abs() < 0.6,
+            "overlay {overlay:?} must start at the canvas {canvas:?}"
+        );
+        assert!(
+            (f32::from(overlay.size.width) - f32::from(canvas.size.width)).abs() < 0.6
+                && (f32::from(overlay.size.height) - f32::from(canvas.size.height)).abs() < 0.6,
+            "overlay {overlay:?} must cover the canvas {canvas:?}"
         );
     }
 

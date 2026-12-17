@@ -1047,8 +1047,12 @@ pub(crate) fn sync_camera_peer(
         bundle,
         start,
         start + Duration::from_secs(8),
-        // Camera association is happier without a transient offline notice.
-        false,
+        // The receiver's notification Mesh registers this DID as TYPE_PAD.
+        // HyperOS keeps a cached device_type immutable while the DID is online,
+        // so the camera's computer-type (14) registration is ignored unless the
+        // stale entry is taken offline first. The mirror pre-cast learned the
+        // same lesson the hard way; take camera through the identical reset.
+        true,
     )?;
     let MeshStage::Protected { key, .. } = mesh.stage else {
         return Err("未获得设备同步会话密钥".into());
@@ -1134,12 +1138,21 @@ fn open_mesh_initiator(
                 primary.send(&ack)?;
                 if reset_device_type && device_type_reset_needed() {
                     // The phone keeps `device_type` immutable while this did is online
-                    // in `lyra-net-repo`; drop any cached entry (for example the macOS
-                    // type advertised by an older Windows build) before re-registering.
+                    // in `lyra-net-repo`; drop any cached entry (for example TYPE_PAD
+                    // from notification sync, or the older OtherPc experiment) before
+                    // re-registering as the computer identity.
                     let offline = build_mesh_offline_notify_frame(name, bundle);
                     let packet =
                         crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &offline)?;
                     primary.send(&packet)?;
+                    // Give the phone's DevRepo a beat to process the offline
+                    // change before the type-14 SyncFrame arrives; a back-to-back
+                    // pair is ignored in the same way the mirror pre-cast was.
+                    let wait_until = Instant::now() + Duration::from_millis(80);
+                    while Instant::now() < wait_until {
+                        let _ = primary.tick_and_queue();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
                 let sync = build_mesh_sync_frame_with_options(name, bundle, false);
                 let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
@@ -1501,10 +1514,11 @@ pub(crate) fn build_mesh_offline_notify_frame(
 /// Whether this build must take the peer's cached device entry offline before
 /// re-registering it with the platform's `device_type`.
 ///
-/// Windows builds that previously ran the `OtherPc` (`21`) experiment can
-/// leave that stale type cached on a phone for the same DID. The first
-/// outbound mesh registration clears it once before advertising the unified
-/// `TYPE_COMPUTER` (`14`). Live replies never send this frame again.
+/// A phone can keep a stale type cached for this DID: `TYPE_PAD` (`2`) from
+/// the receiver's notification Mesh, or `OtherPc` (`21`) from older Windows
+/// builds. Any type-14 registration is ignored until that entry is taken
+/// offline. Camera sync and the mirror pre-cast clear it before advertising
+/// the unified `TYPE_COMPUTER` (`14`). Live replies never send this frame again.
 #[must_use]
 pub(crate) const fn device_type_reset_needed() -> bool {
     cfg!(windows)

@@ -20,6 +20,15 @@ use super::{CameraLink, CameraSession};
 
 const TICK_MS: u64 = 33;
 
+/// Writes camera lifecycle lines to the persistent app log; headless tests
+/// must not append to the user's real log file.
+fn camera_log(level: &str, message: &str) {
+    #[cfg(not(test))]
+    crate::logger::write_line(level, message);
+    #[cfg(test)]
+    let _ = (level, message);
+}
+
 /// One lens advertised by the phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LensEntry {
@@ -78,6 +87,7 @@ pub struct CameraView {
     painted_seq: Rc<Cell<u64>>,
     hevc_available: bool,
     hevc_warning_dismissed: bool,
+    first_frame_logged: bool,
 }
 
 impl CameraView {
@@ -90,7 +100,18 @@ impl CameraView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let changed = view.fold_events();
-                    if changed || view.new_frame_arrived() {
+                    let new_frame = view.new_frame_arrived();
+                    if new_frame && !view.first_frame_logged {
+                        view.first_frame_logged = true;
+                        camera_log(
+                            "INFO",
+                            &format!(
+                                "手机相机已收到首帧画面（{}×{}）",
+                                view.video.width, view.video.height
+                            ),
+                        );
+                    }
+                    if changed || new_frame {
                         cx.notify();
                     }
                 });
@@ -116,6 +137,7 @@ impl CameraView {
             painted_seq: Rc::new(Cell::new(0)),
             hevc_available: true,
             hevc_warning_dismissed: false,
+            first_frame_logged: false,
         }
     }
 
@@ -149,7 +171,10 @@ impl CameraView {
         let mut changed = !events.is_empty();
         for event in events {
             match event {
-                CameraStreamEvent::Connecting => self.phase = CameraPhase::Connecting,
+                CameraStreamEvent::Connecting => {
+                    self.phase = CameraPhase::Connecting;
+                    camera_log("INFO", &format!("{}：正在连接手机相机…", self.title));
+                }
                 CameraStreamEvent::Streaming {
                     camera_id,
                     facing,
@@ -157,6 +182,13 @@ impl CameraView {
                     height,
                     lenses,
                 } => {
+                    camera_log(
+                        "INFO",
+                        &format!(
+                            "{}：手机相机已开始取流（{facing} #{camera_id}，{width}×{height}）",
+                            self.title
+                        ),
+                    );
                     self.active_lens_id = Some(camera_id);
                     self.lenses = lenses
                         .iter()
@@ -186,9 +218,11 @@ impl CameraView {
                     self.push_transform();
                 }
                 CameraStreamEvent::Stopped { reason } => {
+                    camera_log("INFO", &format!("{}：手机相机已停止：{reason}", self.title));
                     self.phase = CameraPhase::Stopped(reason);
                 }
                 CameraStreamEvent::Error { message } => {
+                    camera_log("WARN", &format!("{}：手机相机失败：{message}", self.title));
                     self.phase = CameraPhase::Stopped(message);
                 }
             }
@@ -400,7 +434,10 @@ impl Render for CameraView {
             let is_hevc_err = matches!(&self.phase, CameraPhase::Stopped(r) if crate::mirror::decoder::is_hevc_missing_error(r));
             Some(
                 div()
+                    .debug_selector(|| "camera-overlay".into())
                     .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
                     .size_full()
                     .flex()
                     .flex_col()
@@ -575,6 +612,7 @@ impl Render for CameraView {
             .children(hevc_bar)
             .child(
                 div()
+                    .debug_selector(|| "camera-screen".into())
                     .relative()
                     .flex_1()
                     .min_h(px(0.))
@@ -618,6 +656,33 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn camera_connecting_state_lays_out_the_overlay_inside_the_video_area() {
+        let _serial = headless_serial();
+        let mut cx = TestAppContext::single();
+        let link = CameraLink::detached();
+        let (view, _) =
+            cx.add_window_view(|_, cx| CameraView::new("手机相机".to_owned(), link, cx));
+        let handle = cx.update(|app| app.windows().into_iter().next().expect("window"));
+        let mut vcx = VisualTestContext::from_window(handle, &cx);
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        vcx.update(|window, app| {
+            view.update(app, |_, cx| cx.notify());
+            let _ = window.draw(app);
+        });
+        let screen = vcx.debug_bounds("camera-screen");
+        let overlay = vcx.debug_bounds("camera-overlay");
+        let screen = screen.expect("camera screen bounds");
+        let overlay = overlay.expect("camera overlay bounds");
+        assert!(screen.size.height > px(100.), "screen {screen:?}");
+        assert_eq!(
+            overlay.origin, screen.origin,
+            "overlay {overlay:?} vs {screen:?}"
+        );
+        assert_eq!(overlay.size.width, screen.size.width);
+        assert_eq!(overlay.size.height, screen.size.height);
+    }
 
     #[test]
     fn camera_view_tracks_lenses_local_stream_and_commands() {

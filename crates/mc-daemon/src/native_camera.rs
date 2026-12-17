@@ -974,9 +974,17 @@ where
     V: FnMut(VideoAccessUnit) + Send + 'static,
     E: FnMut(CameraStreamEvent),
 {
+    // A just-closed window can leave its worker finishing a bounded handshake
+    // (association alone may wait up to 65 s). Failing the *new* window with
+    // "已有原生相机任务正在运行" made every retry for the next minute fail with
+    // no phone activity. Wait for the previous worker to release instead, and
+    // drop this session if its own window was closed while it waited.
     let _guard = CAMERA_SESSION_LOCK
-        .try_lock()
-        .map_err(|_| "已有原生相机任务正在运行")?;
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     on_event(CameraStreamEvent::Connecting);
 
     let sync = crate::native_send::sync_camera_peer(identity, name, peer, bundle)?;
