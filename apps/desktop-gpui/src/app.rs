@@ -1178,10 +1178,7 @@ impl RootView {
         let conditions = AutoConnectConditions {
             connection_demand: demand,
             service_running: self.service.is_running(),
-            mirror_open: !self.mirror_windows.is_empty()
-                || !self.camera_windows.is_empty()
-                || !self.pending_app_windows.is_empty()
-                || self.app_windows_opening > 0,
+            mirror_open: self.media_session_active(),
             attempt: ConnectionAttempt {
                 connecting: self.clipboard_connecting,
                 user_disconnected: self.clipboard_user_disconnected,
@@ -1285,17 +1282,45 @@ impl RootView {
     /// HyperOS reject synergy or tear down the mirror when the type changes.
     /// Closing the last media window reconnects the Mesh and resubscribes
     /// notifications automatically.
+    ///
+    /// Always queue `DisconnectMesh`: an inbound phone link can exist even
+    /// when the optimistic `mesh_synced` flag is false. Wait briefly after a
+    /// successful command so the receiver's persisted offline transition
+    /// reaches the phone before the camera/mirror primary starts handshaking.
     fn pause_mesh_for_media(&mut self) {
-        if self.mesh_synced || self.clipboard_connecting {
-            let _ = self.service.disconnect_mesh();
-            self.mesh_synced = false;
-            self.mesh_peer_did = None;
-            self.clipboard_connecting = false;
-            self.clipboard_connect_started = None;
+        let was_active = self.mesh_synced || self.clipboard_connecting;
+        let disconnect_sent = self.service.disconnect_mesh();
+        self.mesh_synced = false;
+        self.mesh_peer_did = None;
+        self.clipboard_connecting = false;
+        self.clipboard_connect_started = None;
+        if was_active {
             self.push_log(LogEntry::info(
                 "投屏/相机期间已暂停同账号同步连接，结束后自动恢复",
             ));
         }
+        if disconnect_sent {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+
+    /// Whether a mirror, camera, app window or pending launch owns the media slot.
+    fn media_session_active(&self) -> bool {
+        !self.mirror_windows.is_empty()
+            || !self.camera_windows.is_empty()
+            || !self.pending_app_windows.is_empty()
+            || self.app_windows_opening > 0
+    }
+
+    /// Periodic mDNS/unicast discovery is only safe while no same-account Mesh
+    /// is synced and no media primary owns the phone's DID route.
+    fn mesh_discovery_due(&self, now: Instant) -> bool {
+        !self.mesh_synced
+            && !self.media_session_active()
+            && !self.discovering
+            && self
+                .next_mesh_discovery_at
+                .is_some_and(|deadline| now >= deadline)
     }
 
     /// Prunes closed mirror/camera windows and schedules clipboard resumption once all close.
@@ -2564,10 +2589,7 @@ impl RootView {
         }
         if self.service.is_running()
             && (self.settings.clipboard || self.settings.notification_sync)
-            && !self.discovering
-            && self
-                .next_mesh_discovery_at
-                .is_some_and(|deadline| Instant::now() >= deadline)
+            && self.mesh_discovery_due(Instant::now())
         {
             // mDNS can go quiet while the phone sleeps. Refresh periodically
             // so a wake-up finds the same-account mesh and starts clipboard sync
@@ -6243,6 +6265,33 @@ mod headless {
             assert!(view.poll());
             assert!(!view.mesh_synced);
             assert!(view.mesh_peer_did.is_none());
+        });
+    }
+
+    #[test]
+    fn periodic_mesh_discovery_skips_synced_and_media_states() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            let now = Instant::now();
+            view.next_mesh_discovery_at = Some(now);
+            assert!(view.mesh_discovery_due(now));
+
+            view.mesh_synced = true;
+            assert!(
+                !view.mesh_discovery_due(now),
+                "sync must stop discovery from probing the live mesh"
+            );
+            view.mesh_synced = false;
+
+            view.app_windows_opening = 1;
+            assert!(
+                !view.mesh_discovery_due(now),
+                "a pending media window must stop discovery"
+            );
+            view.app_windows_opening = 0;
+
+            view.discovering = true;
+            assert!(!view.mesh_discovery_due(now));
         });
     }
 

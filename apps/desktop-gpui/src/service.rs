@@ -3,9 +3,9 @@
 //! The shell drives mc_daemon::receive_probe directly on a worker thread, so
 //! there is no child process, no console window and no IPC hop.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -191,6 +191,10 @@ pub struct Service {
     /// Control channel into the running receiver (runtime toggles that must
     /// not restart the service, such as notification sync).
     commands: Option<Sender<ServiceCommand>>,
+    /// UDP port reported by the worker's `ServerStarted` event. Sending one
+    /// loopback datagram to it wakes `recv_from` so queued commands run
+    /// immediately instead of waiting up to the 500 ms idle poll.
+    listen_port: Arc<AtomicU16>,
 }
 
 /// Cloneable handle for UI-owned workers (such as a mirror session) to report
@@ -255,6 +259,7 @@ impl Service {
             started_at: Instant::now(),
             busy: Arc::new(AtomicBool::new(false)),
             commands: None,
+            listen_port: Arc::new(AtomicU16::new(0)),
         }
     }
 
@@ -274,6 +279,7 @@ impl Service {
             let _ = join.join();
             self.stop = None;
             self.commands = None;
+            self.listen_port.store(0, Ordering::Release);
         }
     }
 
@@ -342,6 +348,8 @@ impl Service {
         let advertised = name.to_owned();
         self.identity = (Some(identity), String::new());
         self.name = name.to_owned();
+        self.listen_port.store(0, Ordering::Release);
+        let listen_port = Arc::clone(&self.listen_port);
 
         let inbox_dir = inbox;
         let (command_tx, command_rx) = std::sync::mpsc::channel();
@@ -382,6 +390,9 @@ impl Service {
                 };
                 let sink = Arc::clone(&events);
                 let on_event = move |event: NativeEvent| {
+                    if let NativeEvent::ServerStarted { port, .. } = &event {
+                        listen_port.store(*port, Ordering::Release);
+                    }
                     queue_event(&sink, Some(generation), map_event(event));
                 };
                 let outcome = receive_probe::run_with_stop_and_commands(
@@ -425,6 +436,7 @@ impl Service {
             // A stuck worker is left detached; process exit reclaims it.
         }
         self.commands = None;
+        self.listen_port.store(0, Ordering::Release);
         // Invalidate both queued and late-arriving events from the stopped
         // worker. Without this an old `Stopped` can land after a restart and
         // make a healthy new receiver look stopped forever.
@@ -497,9 +509,28 @@ impl Service {
 
     /// Posts one command to the receiver loop.
     fn send_command(&self, command: ServiceCommand) -> bool {
-        self.commands
+        let sent = self
+            .commands
             .as_ref()
-            .is_some_and(|tx| tx.send(command).is_ok())
+            .is_some_and(|tx| tx.send(command).is_ok());
+        if sent {
+            self.nudge_service_socket();
+        }
+        sent
+    }
+
+    /// Wakes the receiver's blocking `recv_from` with one loopback datagram.
+    /// The receiver ignores the one-byte payload after draining its command
+    /// queue, so the sender's order is preserved.
+    fn nudge_service_socket(&self) {
+        let port = self.listen_port.load(Ordering::Acquire);
+        if port == 0 {
+            return;
+        }
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(socket) = UdpSocket::bind(("127.0.0.1", 0)) {
+            let _ = socket.send_to(&[0_u8], target);
+        }
     }
 
     /// Asks the receiver which account hash it is advertising with.
@@ -1064,5 +1095,26 @@ mod tests {
             ServiceEvent::FileReceived { path: queued, name, bytes }
                 if queued == &path && name == "shared.jpg" && *bytes == 1_234_567
         ));
+    }
+
+    #[test]
+    fn loopback_nudge_wakes_a_blocking_receiver() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let service = Service::new();
+        service
+            .listen_port
+            .store(socket.local_addr().unwrap().port(), Ordering::Release);
+
+        let started = Instant::now();
+        service.nudge_service_socket();
+        let mut buffer = [0_u8; 1];
+        assert_eq!(socket.recv_from(&mut buffer).unwrap().0, 1);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the loopback wake datagram must interrupt recv_from"
+        );
     }
 }
