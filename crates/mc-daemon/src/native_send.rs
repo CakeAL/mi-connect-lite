@@ -103,7 +103,7 @@ pub struct SendReport {
 }
 
 pub use mc_core::peers::DiscoveredPeer;
-use mc_core::peers::{remembered, sort_peers};
+use mc_core::peers::{PeerSource, remembered, sort_peers};
 
 /// Returns the shared peer cache path (`~/.config/mcl/peers.json`).
 #[must_use]
@@ -226,7 +226,17 @@ pub fn discover_peers(
             port: endpoint.port(),
             uid_hash_hex,
             same_account,
+            source: PeerSource::Discovery,
         });
+    }
+    for peer in browser.peers().iter().filter_map(|peer| {
+        let error = peer.advert_error()?;
+        Some((peer.did, error))
+    }) {
+        eprintln!(
+            "mcl: warning: malformed mDNS AppData from {}: {}",
+            peer.0, peer.1
+        );
     }
 
     if peers.is_empty()
@@ -327,6 +337,9 @@ pub fn probe_peer_hello(
     let same_account = local_uid_hash_hex.is_some_and(|local| {
         !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
     });
+    // A `Hello` reply proves this endpoint for this DID. Batch probes still
+    // report ordinary discovery; a caller that probed a manually entered
+    // address marks the peer with `PeerSource::mark_manual`.
     Ok(DiscoveredPeer {
         did,
         name: peer_name,
@@ -334,6 +347,7 @@ pub fn probe_peer_hello(
         port: peer.port(),
         uid_hash_hex,
         same_account,
+        source: PeerSource::Discovery,
     })
 }
 
@@ -3489,6 +3503,7 @@ mod tests {
             port: 35863,
             uid_hash_hex: "AF5F".to_owned(),
             same_account: true,
+            source: PeerSource::Discovery,
         };
         let other = DiscoveredPeer {
             did: "11223344".to_owned(),
@@ -3497,6 +3512,7 @@ mod tests {
             port: 40000,
             uid_hash_hex: "0000".to_owned(),
             same_account: false,
+            source: PeerSource::Discovery,
         };
         save_cached_peers(&cache_path, &[stale, other.clone()]).unwrap();
 
@@ -3507,6 +3523,7 @@ mod tests {
             port: 38911,
             uid_hash_hex: "AF5F".to_owned(),
             same_account: true,
+            source: PeerSource::Discovery,
         };
         save_cached_peers(&cache_path, std::slice::from_ref(&fresh)).unwrap();
 

@@ -383,6 +383,13 @@ enum PeerRequest {
         device_name: String,
         timeout_ms: u32,
     },
+    /// Probes one manually entered `IP:port` and marks a response as `manual`
+    /// so later discovery rounds cannot displace it.
+    ProbeManual {
+        target: String,
+        device_name: String,
+        timeout_ms: u32,
+    },
 }
 
 fn peer_request_value(input: &str) -> Result<Value, String> {
@@ -432,6 +439,14 @@ fn peer_request_value(input: &str) -> Result<Value, String> {
             device_name,
             timeout_ms,
         } => probe_peers_value(&targets, &device_name, timeout_ms)?,
+        PeerRequest::ProbeManual {
+            target,
+            device_name,
+            timeout_ms,
+        } => {
+            let peer = probe_manual_peer_value(&target, &device_name, timeout_ms)?;
+            serde_json::to_value(peer).map_err(|e| e.to_string())?
+        }
     };
     Ok(value)
 }
@@ -503,6 +518,31 @@ fn probe_peer_value(
     let peer = probe_peer_hello(did, name, peer, local_hash, timeout).map_err(|e| e.to_string())?;
     let _ = save_cached_peers(&default_peer_cache_path(), std::slice::from_ref(&peer));
     serde_json::to_value(peer).map_err(|e| e.to_string())
+}
+
+/// Probes a manually entered address and keeps the result as `manual`.
+///
+/// The returned JSON is one peer object, unlike `probe` which reports a batch.
+fn probe_manual_peer_value(
+    peer_addr_raw: &str,
+    device_name: &str,
+    timeout_ms: u32,
+) -> Result<mc_core::peers::DiscoveredPeer, String> {
+    let peer = parse_peer_socket_address(peer_addr_raw)?;
+    let (did, bundle) = resolve_local_identity(true)?;
+    let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
+    let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
+    let name = if device_name.trim().is_empty() {
+        "MiConnectLite"
+    } else {
+        device_name.trim()
+    };
+    let mut probed =
+        probe_peer_hello(did, name, peer, local_hash, timeout).map_err(|e| e.to_string())?;
+    // The user typed this address, and the peer just answered a `Hello` probe,
+    // so this endpoint outranks unverified mDNS refreshes for the same DID.
+    mc_core::peers::PeerSource::mark_manual(&mut probed);
+    Ok(probed)
 }
 
 fn parse_peer_socket_address(raw: &str) -> Result<SocketAddr, String> {

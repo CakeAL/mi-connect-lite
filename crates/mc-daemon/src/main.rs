@@ -321,8 +321,16 @@ fn run_command(args: &[String]) -> ExitCode {
             }
         }
         "advertise" => {
-            let template = flag_value(args, "--from-appdata")
-                .and_then(|text| mc_proto::discovery::Advert::from_base64(&text).ok());
+            let template = match flag_value(args, "--from-appdata") {
+                Some(text) => match mc_proto::discovery::Advert::from_base64(&text) {
+                    Ok(template) => Some(template),
+                    Err(error) => {
+                        eprintln!("mcl: --from-appdata is not a valid AppData advert: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             let did = match flag_did(args) {
                 Ok(did) => did,
                 Err(message) => {
@@ -528,6 +536,9 @@ fn discover(seconds: u64) -> std::io::Result<()> {
                     "          appdata={}",
                     base64::engine::general_purpose::STANDARD.encode(advert.as_bytes())
                 );
+            }
+            if let Some(error) = peer.advert_error() {
+                println!("          invalid AppData: {error}");
             }
             println!(
                 "{:>8}  {:<12} host={} port={} advert={} addrs={:?}",
