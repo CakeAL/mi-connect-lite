@@ -186,13 +186,20 @@ pub fn discover_peers(
     timeout: Duration,
 ) -> Result<Vec<DiscoveredPeer>, Box<dyn std::error::Error>> {
     let mut browser = Browser::new()?.with_interval(Duration::from_secs(1));
-    let _ = browser.query_if_due();
+    let mut query_succeeded = false;
+    let mut last_query_err: Option<std::io::Error> = None;
     let deadline = Instant::now() + timeout;
 
     while Instant::now() < deadline {
-        let _ = browser.query_if_due();
-        let _ = browser.poll();
-        std::thread::sleep(Duration::from_millis(50));
+        match browser.query_if_due() {
+            Ok(true) => query_succeeded = true,
+            Ok(false) => {}
+            Err(error) => last_query_err = Some(error),
+        }
+        if let Err(error) = browser.poll() {
+            last_query_err = Some(error);
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     let mut peers = Vec::new();
@@ -220,6 +227,13 @@ pub fn discover_peers(
             uid_hash_hex,
             same_account,
         });
+    }
+
+    if peers.is_empty()
+        && !query_succeeded
+        && let Some(error) = last_query_err
+    {
+        return Err(error.into());
     }
 
     sort_peers(&mut peers);

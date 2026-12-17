@@ -33,6 +33,10 @@ const MAX_PENDING_RESOLVES: usize = 32;
 /// Maximum unicast-port datagrams drained per `poll()` call.
 const MAX_UNICAST_DRAIN: usize = 16;
 
+/// Short read timeout on the shared `:5353` socket so unicast `QU=1` replies
+/// and pending `ANY` resolves are never stalled behind a 500 ms wait.
+const POLL_READ_TIMEOUT: Duration = Duration::from_millis(50);
+
 /// A running lyra discovery browser.
 #[derive(Debug)]
 pub struct Browser {
@@ -49,7 +53,7 @@ pub struct Browser {
 impl Browser {
     /// Creates a browser, binding the mDNS port and joining the group.
     pub fn new() -> io::Result<Self> {
-        let socket = MdnsSocket::bind()?;
+        let socket = MdnsSocket::bind_with_timeout(POLL_READ_TIMEOUT)?;
         let unicast_socket = MdnsSocket::bind_ephemeral(Duration::ZERO).ok();
         Ok(Self {
             socket,
@@ -110,6 +114,23 @@ impl Browser {
         let mut changes = Vec::new();
 
         // Drain pending resolves first: they are one-shot questions.
+        self.flush_pending_resolves()?;
+        self.drain_unicast(&mut changes);
+        self.flush_pending_resolves()?;
+
+        if let Some((length, _from)) = self.socket.recv(&mut self.buffer)? {
+            let packet = self.buffer[..length].to_vec();
+            changes.extend(self.process_datagram(&packet));
+        }
+
+        // Drain any unicast replies that arrived while waiting on `:5353`,
+        // then immediately send resolves for newly discovered instances.
+        self.drain_unicast(&mut changes);
+        self.flush_pending_resolves()?;
+        Ok(changes)
+    }
+
+    fn flush_pending_resolves(&mut self) -> io::Result<()> {
         let pending: Vec<Name> = self.pending.drain(..).take(MAX_PENDING_RESOLVES).collect();
         for instance in pending {
             let message = wire::any_query(&instance);
@@ -121,26 +142,23 @@ impl Browser {
                 }
             }
         }
+        Ok(())
+    }
 
-        if let Some(unicast) = &self.unicast_socket {
-            let mut drained = Vec::new();
-            for _ in 0..MAX_UNICAST_DRAIN {
-                match unicast.recv(&mut self.buffer) {
-                    Ok(Some((length, _from))) => drained.push(self.buffer[..length].to_vec()),
-                    Ok(None) | Err(_) => break,
-                }
-            }
-            for packet in drained {
-                changes.extend(self.process_datagram(&packet));
+    fn drain_unicast(&mut self, changes: &mut Vec<Change>) {
+        let Some(unicast) = &self.unicast_socket else {
+            return;
+        };
+        let mut drained = Vec::new();
+        for _ in 0..MAX_UNICAST_DRAIN {
+            match unicast.recv(&mut self.buffer) {
+                Ok(Some((length, _from))) => drained.push(self.buffer[..length].to_vec()),
+                Ok(None) | Err(_) => break,
             }
         }
-
-        let Some((length, _from)) = self.socket.recv(&mut self.buffer)? else {
-            return Ok(changes);
-        };
-        let packet = self.buffer[..length].to_vec();
-        changes.extend(self.process_datagram(&packet));
-        Ok(changes)
+        for packet in drained {
+            changes.extend(self.process_datagram(&packet));
+        }
     }
 
     fn process_datagram(&mut self, packet: &[u8]) -> Vec<Change> {
@@ -150,16 +168,26 @@ impl Browser {
             return changes;
         };
 
+        let mut seen_services = Vec::new();
         for found in wire::read(&message) {
-            if let wire::Found::Service { instance } = &found
-                && let Ok(name) = Name::from_str(instance)
-                && !self.pending.contains(&name)
-            {
-                self.pending.push(name);
+            if let wire::Found::Service { instance } = &found {
+                seen_services.push(instance.clone());
             }
             let change = self.store.apply(&found);
             if change != Change::None {
                 changes.push(change);
+            }
+        }
+
+        for instance in seen_services {
+            let already_resolved = crate::wire::did_from_instance(&instance)
+                .and_then(|did| self.store.get(&did))
+                .is_some_and(crate::peer::PeerRecord::is_reachable);
+            if !already_resolved
+                && let Ok(name) = Name::from_str(&instance)
+                && !self.pending.contains(&name)
+            {
+                self.pending.push(name);
             }
         }
         changes
@@ -202,5 +230,49 @@ mod tests {
         }
         // And the second one is not, because the interval has not elapsed.
         assert!(!browser.query_if_due().unwrap_or(true));
+    }
+
+    #[test]
+    fn process_datagram_queues_pending_only_for_unresolved_peers() {
+        let Ok(mut browser) = Browser::new() else {
+            return;
+        };
+        let did = DidShort::parse("1A2B3C4D").expect("valid did");
+        let instance = Name::from_str("1a2b3c4d._lyra-mdns._udp.local.").expect("valid instance");
+        let host = Name::from_str("1a2b3c4d.local.").expect("valid host");
+
+        // Bare PTR leaves the peer unresolved, so an ANY resolve must be queued.
+        let mut ptr_only = Message::response(0, hickory_proto::op::OpCode::Query);
+        ptr_only.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+        browser.process_datagram(&encode(&ptr_only).expect("encode ptr"));
+        assert_eq!(browser.pending.len(), 1);
+        browser.pending.clear();
+
+        // Full PTR + SRV + TXT + A resolves the peer immediately, so no extra
+        // ANY resolve needs to be queued.
+        let advert = mc_proto::discovery::Advert::synthetic(did, [0x12, 0x34], "Xiaomi 16", 47759);
+        let txt = mc_proto::discovery::TxtRecord {
+            advert: Some(advert),
+            ..Default::default()
+        };
+        let mut full = Message::response(0, hickory_proto::op::OpCode::Query);
+        full.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+        full.add_additional(wire::srv_record(
+            instance.clone(),
+            host.clone(),
+            5353,
+            wire::RECORD_TTL,
+        ));
+        full.add_additional(wire::txt_record(instance, &txt, wire::RECORD_TTL));
+        full.add_additional(wire::a_record(
+            host,
+            std::net::Ipv4Addr::new(192, 168, 1, 3),
+            wire::RECORD_TTL,
+        ));
+        browser.process_datagram(&encode(&full).expect("encode full"));
+        assert_eq!(browser.pending, Vec::<Name>::new());
+        let peer = browser.peers().get(&did).expect("peer stored");
+        assert!(peer.is_reachable());
+        assert_eq!(peer.link_port(), Some(47759));
     }
 }
