@@ -242,6 +242,14 @@ jobs:
           rm -f *.sha256
           ls -lh
 
+      - name: Delete previous release for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Re-publishing the same version must not merge old artifacts into
+          # the fresh build. Delete the previous release (tag stays put).
+          gh release delete "${GITHUB_REF_NAME}" --yes --repo "${GITHUB_REPOSITORY}" || true
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
