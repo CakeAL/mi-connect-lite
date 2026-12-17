@@ -251,6 +251,10 @@ public final class AppModel: ObservableObject {
     @Published private var mirrors: [String: Process] = [:]
     @Published private var cameras: [String: Process] = [:]
     public var isMirrorOpen: Bool { !mirrors.isEmpty }
+    public var isCameraOpen: Bool { !cameras.isEmpty }
+    /// Mirror and phone-camera windows both own the phone's media slot and
+    /// must pause the same-account Mesh until the last window closes.
+    public var isMediaOpen: Bool { isMirrorOpen || isCameraOpen }
     public func hasCamera(for peer: DiscoveredPeer) -> Bool {
         cameras[peer.did]?.isRunning == true
     }
@@ -291,6 +295,7 @@ public final class AppModel: ObservableObject {
     private var qrCountdownTask: Task<Void, Never>?
     private var lastObservedEventSeq: UInt64 = .max
     private var lastBackgroundPeerRefreshAt = Date.distantPast
+    private var wakeObserver: NSObjectProtocol?
     private var peerLastSeen: [String: Date] = [:]
     private var lastObservedServiceError: String?
     private var clipboardRetry = ClipboardRetryState()
@@ -409,6 +414,17 @@ public final class AppModel: ObservableObject {
 
     public func bootstrap() {
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemWake()
+                }
+            }
+        }
         phoneNotifications.install { [weak self] target in
             guard let self, self.notificationSync, self.useAccount else { return }
             guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
@@ -434,6 +450,10 @@ public final class AppModel: ObservableObject {
 
     public func shutdown() {
         bleScanner.stop()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         closeMirror()
         pollTask?.cancel()
         pollTask = nil
@@ -769,6 +789,12 @@ public final class AppModel: ObservableObject {
                         self.serviceStatus = nil
                         logSwiftFailure("refresh status after clipboard connect failure", error)
                     }
+                    // A failed connect is often caused by a phone that rebooted
+                    // or moved to a new UDP port. Refresh the cached address
+                    // instead of retrying the same stale ip:port forever.
+                    if !self.isMediaOpen {
+                        self.refreshPeers(timeoutMs: 1500)
+                    }
                     if !silent {
                         self.showBanner("连接剪贴板失败: \(error.localizedDescription)", isError: true)
                     }
@@ -989,7 +1015,7 @@ public final class AppModel: ObservableObject {
     private func removeMirror(_ process: Process, key: String) {
         guard mirrors[key] === process else { return }
         mirrors[key] = nil
-        if !isMirrorOpen { resumeClipboardAfterMirror() }
+        if !isMediaOpen { resumeClipboardAfterMirror() }
     }
 
     public func syncTrustCapability() {
@@ -1046,14 +1072,42 @@ public final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.cameras[key] === finished else { return }
                 self.cameras[key] = nil
+                if !self.isMediaOpen {
+                    self.resumeClipboardAfterMirror()
+                }
             }
         }
         cameras[key] = proc
-        do {
-            try proc.run()
-        } catch {
-            cameras[key] = nil
-            showBanner("打开手机相机失败: \(error.localizedDescription)", isError: true)
+        Task { [weak self] in
+            // Opening the camera registers this DID as TYPE_COMPUTER. Like
+            // the mirror, first take the notification Mesh (TYPE_PAD) offline
+            // and give the phone a moment to commit the offline transition;
+            // otherwise the camera's association waits for the stale type to
+            // expire while both primaries compete for the same route.
+            if let service = self?.service {
+                await Task.detached {
+                    do {
+                        _ = try service.disconnectClipboard()
+                    } catch {
+                        logSwiftFailure("disconnect clipboard before camera", error)
+                    }
+                    try? await Task.sleep(for: .milliseconds(80))
+                }.value
+            }
+            guard let self, self.cameras[key] === proc else { return }
+            do {
+                try proc.run()
+                if self.service != nil {
+                    self.startPollingLoop()
+                    self.refreshStatusNow()
+                }
+            } catch {
+                self.cameras[key] = nil
+                self.showBanner("打开手机相机失败: \(error.localizedDescription)", isError: true)
+                if !self.isMediaOpen {
+                    self.resumeClipboardAfterMirror()
+                }
+            }
         }
     }
 
@@ -1151,7 +1205,7 @@ public final class AppModel: ObservableObject {
             clipboardEnabled: clipboardEnabled,
             notificationSync: notificationSync,
             serviceRunning: isServiceRunning,
-            mirrorOpen: isMirrorOpen,
+            mirrorOpen: isMediaOpen,
             connectingClipboard: isConnectingClipboard,
             userDisconnected: userDisconnectedClipboard,
             useAccount: useAccount,
@@ -1239,7 +1293,7 @@ public final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 let delayMs: Int
-                if self.isMirrorOpen {
+                if self.isMediaOpen {
                     delayMs = 100
                 } else if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
                     delayMs = 400
@@ -1305,9 +1359,12 @@ public final class AppModel: ObservableObject {
 
         self.maybeAutoConnectClipboard()
 
-        // Avoid periodic Bluetooth/mDNS radio scans while already connected or once a peer is cached.
-        if self.peers.isEmpty
-            && self.serviceStatus?.meshSynced != true
+        // A cached peer is not a fresh peer: the phone can reboot or switch
+        // Wi-Fi and keep its old IP:port in the remembered list. Refresh
+        // periodically while no Mesh is synced (but never probe alongside an
+        // active media primary that owns the same DID route).
+        if self.serviceStatus?.meshSynced != true
+            && !self.isMediaOpen
             && !self.isDiscovering
             && Date().timeIntervalSince(self.lastBackgroundPeerRefreshAt) >= 60
         {
@@ -1432,9 +1489,21 @@ public final class AppModel: ObservableObject {
         case .peerDisconnected:
             applyClipboardRetry(.peerDisconnected)
             maybeAutoConnectClipboard()
-            if selectedPeer == nil {
+            if !isMediaOpen {
                 refreshPeers(timeoutMs: 1500)
             }
+        }
+    }
+
+    /// After sleep the phone may have changed networks and its cached UDP
+    /// endpoint is stale. Refresh discovery and force a status snapshot instead
+    /// of waiting for the next ordinary polling tick.
+    private func handleSystemWake() {
+        guard isServiceRunning else { return }
+        lastBackgroundPeerRefreshAt = Date()
+        refreshStatusNow()
+        if !isMediaOpen {
+            refreshPeers(timeoutMs: 1800)
         }
     }
 
