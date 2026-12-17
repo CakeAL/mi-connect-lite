@@ -956,8 +956,11 @@ public final class AppModel: ObservableObject {
         }
         let key = device?.did ?? target
         if let existing = mirrors[key] {
-            send(command, to: existing)
-            return
+            if existing.isRunning {
+                send(command, to: existing, key: key)
+                return
+            }
+            mirrors[key] = nil
         }
         guard let helperURL = resolveMirrorHelperURL() else {
             showBanner("未找到 MiConnectMirror 投屏组件", isError: true)
@@ -1003,11 +1006,12 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func send(_ command: MirrorCommand, to process: Process) {
+    private func send(_ command: MirrorCommand, to process: Process, key: String) {
         guard let pipe = process.standardInput as? Pipe else { return }
         do {
             try pipe.fileHandleForWriting.write(contentsOf: Data((command.line + "\n").utf8))
         } catch {
+            removeMirror(process, key: key)
             showBanner("投屏已断开，请重新打开", isError: true)
         }
     }
@@ -1588,25 +1592,32 @@ public final class AppModel: ObservableObject {
     private func upsertObservedPeer(did: String, socketAddress: String, sameAccount: Bool) {
         guard !did.isEmpty else { return }
         let parts = socketAddress.split(separator: ":", maxSplits: 1)
-        guard parts.count == 2, let port = UInt16(parts[1]), port > 0 else { return }
-        let ip = String(parts[0])
-        let existing = peers.first(where: { $0.did == did })
+        let observedIP = parts.count == 2 ? String(parts[0]) : nil
+        // `PeerConnected` from an inbound phone-initiated Hello carries the
+        // phone's ephemeral UDP source port, NOT its Lyra mDNS listening port.
+        // Never overwrite a discovered listening port (or persist an unverified
+        // inbound port) with `socketAddress`; trigger discovery instead when we
+        // do not yet have a dialable endpoint or the peer's IP changed.
+        if let existing = peers.first(where: { $0.did == did })
             ?? RememberedPeerStore.loadCombined().first(where: { $0.did == did })
-        let updated = DiscoveredPeer(
-            did: did,
-            name: existing?.name ?? did,
-            ip: ip,
-            port: port,
-            uidHashHex: existing?.uidHashHex ?? (sameAccount ? (accountStatus?.uidHashHex ?? "0000") : "0000"),
-            sameAccount: sameAccount
-        )
-        peers = mergeDiscoveredPeers(
-            existing: peers,
-            lastSeen: &peerLastSeen,
-            discovered: [updated]
-        )
-        RememberedPeerStore.saveCombined([updated])
-        maybeAutoConnectClipboard()
+        {
+            peerLastSeen[did] = Date()
+            if !peers.contains(where: { $0.did == did }) {
+                peers = mergeDiscoveredPeers(
+                    existing: peers,
+                    lastSeen: &peerLastSeen,
+                    discovered: [existing]
+                )
+            }
+            if let observedIP, !observedIP.isEmpty, observedIP != existing.ip, !isMediaOpen {
+                refreshPeers(timeoutMs: 1500)
+            }
+            maybeAutoConnectClipboard()
+            return
+        }
+        if !isMediaOpen {
+            refreshPeers(timeoutMs: 1500)
+        }
     }
 
     private func trimHistory() {

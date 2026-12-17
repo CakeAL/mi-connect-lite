@@ -86,8 +86,14 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
 
         let parsed = MirrorLaunchArgs.parse(CommandLine.arguments)
         let onSessionClosed: () -> Void = { [weak self] in
-            if self?.awaitingTerminateReply == true {
-                self?.awaitingTerminateReply = false
+            guard let self else {
+                NSApp.terminate(nil)
+                return
+            }
+            self.controller = nil
+            self.cameraController = nil
+            if self.awaitingTerminateReply {
+                self.awaitingTerminateReply = false
                 NSApp.reply(toApplicationShouldTerminate: true)
             } else {
                 NSApp.terminate(nil)
@@ -213,6 +219,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         if let cameraController, cameraController.hasPendingTeardown {
             awaitingTerminateReply = true
             cameraController.close()
+            scheduleTerminateFallback()
             return .terminateLater
         }
         guard let controller, controller.hasPendingTeardown else {
@@ -220,7 +227,16 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         }
         awaitingTerminateReply = true
         controller.close()
+        scheduleTerminateFallback()
         return .terminateLater
+    }
+
+    private func scheduleTerminateFallback() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self, self.awaitingTerminateReply else { return }
+            self.awaitingTerminateReply = false
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
     }
 
     private func installSignalHandlers() {

@@ -906,6 +906,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var isPinned = false
     private var isClosing = false
     private var isStoppingSession = false
+    private var stopCompletions: [@MainActor @Sendable () -> Void] = []
     private var isStreaming = false {
         didSet {
             appsButton.isEnabled = isStreaming
@@ -1350,15 +1351,29 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         renderer.reset()
         audioPlayer.reset()
         guard let active else {
+            if isStoppingSession {
+                if let completion {
+                    stopCompletions.append(completion)
+                }
+                return
+            }
             completion?()
             return
+        }
+        if let completion {
+            stopCompletions.append(completion)
         }
         isStoppingSession = true
         Task.detached {
             active.stop()
             await MainActor.run { [weak self] in
-                self?.isStoppingSession = false
-                completion?()
+                guard let self else { return }
+                self.isStoppingSession = false
+                let callbacks = self.stopCompletions
+                self.stopCompletions.removeAll()
+                for callback in callbacks {
+                    callback()
+                }
             }
         }
     }
