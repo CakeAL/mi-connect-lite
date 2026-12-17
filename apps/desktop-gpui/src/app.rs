@@ -931,6 +931,10 @@ impl RootView {
                     if crate::tray::take_hide_request() {
                         view.request_close(cx);
                     }
+                    if crate::tray::take_wake_request() {
+                        view.handle_system_wake();
+                        changed = true;
+                    }
                     let shelf_visible = crate::tray::is_shelf_window_visible();
                     if view.shelf_visible != shelf_visible {
                         view.shelf_visible = shelf_visible;
@@ -1313,14 +1317,43 @@ impl RootView {
     }
 
     /// Periodic mDNS/unicast discovery is only safe while no same-account Mesh
-    /// is synced and no media primary owns the phone's DID route.
+    /// is synced, no outbound Mesh handshake is in flight, and no media primary
+    /// owns the phone's DID route.
     fn mesh_discovery_due(&self, now: Instant) -> bool {
         !self.mesh_synced
+            && !self.clipboard_connecting
             && !self.media_session_active()
             && !self.discovering
             && self
                 .next_mesh_discovery_at
                 .is_some_and(|deadline| now >= deadline)
+    }
+
+    /// After Windows wakes from sleep/hibernation, the phone may have switched
+    /// networks or UDP ports while the old UDP session looks half-open. Tear
+    /// down stale Mesh state, reset the reconnect window, and trigger discovery.
+    fn handle_system_wake(&mut self) {
+        if !self.service.is_running()
+            || self.media_session_active()
+            || self.clipboard_user_disconnected
+            || !(self.settings.clipboard || self.settings.notification_sync)
+        {
+            return;
+        }
+        let _ = self.service.disconnect_mesh();
+        self.mesh_synced = false;
+        self.mesh_peer_did = None;
+        self.clipboard_connecting = false;
+        self.clipboard_connect_started = None;
+        self.clipboard_retry
+            .apply(ClipboardRetryEvent::PeerDisconnected, self.now_secs());
+        if !self.discovering && self.service.discover() {
+            self.discovering = true;
+            self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
+        }
+        self.push_log(LogEntry::info(
+            "系统已从休眠唤醒，正在重新发现设备并恢复同步连接…",
+        ));
     }
 
     /// Prunes closed mirror/camera windows and schedules clipboard resumption once all close.
@@ -2370,10 +2403,19 @@ impl RootView {
                     verify_code,
                 } => {
                     let copied = verify_code.as_deref().and_then(|code| {
-                        SystemPasteboard::new()
-                            .write_text_local_only(code)
-                            .ok()
-                            .map(|()| code)
+                        // When clipboard sync is enabled, `receive_probe` has
+                        // already written `code` via `apply_local_text_without_echo`
+                        // (with the local-only marker and echo suppression).
+                        // Writing a second time on the UI thread would contend
+                        // with the worker for Win32 `OpenClipboard`.
+                        if self.settings.clipboard {
+                            Some(code)
+                        } else {
+                            SystemPasteboard::new()
+                                .write_text_local_only(code)
+                                .ok()
+                                .map(|()| code)
+                        }
                     });
                     let toast_title = if device_name.is_empty() {
                         app_name.clone()
@@ -2659,6 +2701,11 @@ impl RootView {
     /// Flips the clipboard switch and restarts the receiver.
     fn toggle_clipboard(&mut self) {
         self.settings.clipboard = !self.settings.clipboard;
+        if self.settings.clipboard {
+            // Re-enabling the switch should resume automatic connection even
+            // if the user previously clicked manual disconnect.
+            self.clipboard_user_disconnected = false;
+        }
         self.settings.save();
         self.log.push(LogEntry::info(format!(
             "跨设备剪贴板已{}",
@@ -6283,6 +6330,13 @@ mod headless {
             );
             view.mesh_synced = false;
 
+            view.clipboard_connecting = true;
+            assert!(
+                !view.mesh_discovery_due(now),
+                "an in-flight mesh handshake must stop discovery probes"
+            );
+            view.clipboard_connecting = false;
+
             view.app_windows_opening = 1;
             assert!(
                 !view.mesh_discovery_due(now),
@@ -6292,6 +6346,21 @@ mod headless {
 
             view.discovering = true;
             assert!(!view.mesh_discovery_due(now));
+        });
+    }
+
+    #[test]
+    fn re_enabling_clipboard_switch_clears_manual_disconnect() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.settings.clipboard = false;
+            view.clipboard_user_disconnected = true;
+            view.toggle_clipboard();
+            assert!(view.settings.clipboard);
+            assert!(
+                !view.clipboard_user_disconnected,
+                "turning clipboard back on must allow automatic reconnect"
+            );
         });
     }
 

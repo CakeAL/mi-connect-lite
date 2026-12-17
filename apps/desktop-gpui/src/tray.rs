@@ -50,6 +50,12 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_SHELF_SHOW: u32 = WM_APP + 2;
 /// Ends a shelf preview the same way releasing a drag does.
 const WM_SHELF_HIDE: u32 = WM_APP + 3;
+/// Win32 power broadcast sent to top-level windows when the system suspends or wakes.
+const WM_POWERBROADCAST: u32 = 0x0218;
+/// System resumed from sleep/hibernation following user activity.
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+/// System resumed automatically from a low-power state.
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 /// Menu command: show the panel.
 const CMD_SHOW: usize = 1;
 /// Menu command: open the floating quick-send drop shelf.
@@ -523,6 +529,11 @@ unsafe extern "system" fn tray_wndproc(
         SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
         return LRESULT(0);
     }
+    if msg == WM_POWERBROADCAST && matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
+    {
+        WAKE_REQUESTED.store(true, Ordering::SeqCst);
+        return LRESULT(1);
+    }
     if msg == WM_TRAY_CALLBACK {
         match (lparam.0 & 0xFFFF) as u32 {
             WM_LBUTTONUP => {
@@ -566,6 +577,13 @@ pub fn take_hide_request() -> bool {
 }
 
 static HIDE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Consumes a pending system-wake notification delivered via `WM_POWERBROADCAST`.
+pub fn take_wake_request() -> bool {
+    WAKE_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+static WAKE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether Windows has visual animations enabled (Settings → Accessibility →
 /// Visual effects). Off means the user asked for no motion, so the panel
