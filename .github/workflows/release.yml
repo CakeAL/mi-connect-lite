@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.2.0)"
+        description: "Release version (e.g. 0.2.1)"
         required: false
-        default: "0.2.0"
+        default: "0.2.1"
         type: string
 
 concurrency:
@@ -60,7 +60,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RAW_VERSION="${GITHUB_REF_NAME}"
           else
-            RAW_VERSION="${{ inputs.version || '0.2.0' }}"
+            RAW_VERSION="${{ inputs.version || '0.2.1' }}"
           fi
           VERSION="${RAW_VERSION#v}"
           VERSION="${VERSION#V}"
@@ -138,7 +138,7 @@ jobs:
             $raw = $env:GITHUB_REF_NAME
           } else {
             $raw = '${{ inputs.version }}'
-            if (-not $raw) { $raw = '0.2.0' }
+            if (-not $raw) { $raw = '0.2.1' }
           }
           $version = $raw.TrimStart('v', 'V')
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -242,21 +242,17 @@ jobs:
           rm -f *.sha256
           ls -lh
 
-      - name: Delete previous release for this tag
+      - name: Create GitHub Release from CHANGELOG.md
+        uses: taiki-e/create-gh-release-action@v1
+        with:
+          changelog: CHANGELOG.md
+          title: MiConnectLite ${{ github.ref_name }}
+
+      - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Re-publishing the same version must not merge old artifacts into
-          # the fresh build. Delete the previous release (tag stays put).
-          gh release delete "${GITHUB_REF_NAME}" --yes --repo "${GITHUB_REPOSITORY}" || true
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: MiConnectLite ${{ github.ref_name }}
-          body_path: docs/release-notes/${{ github.ref_name }}.md
-          files: |
-            artifacts/MiConnectLite-*-macos-arm64.zip
-            artifacts/MiConnectLite-*-macos-x86_64.zip
-            artifacts/MiConnectLite-*-windows-x86_64.zip
-            artifacts/SHA256SUMS.txt
+          gh release upload "${GITHUB_REF_NAME}" \
+            artifacts/MiConnectLite-*.zip \
+            artifacts/SHA256SUMS.txt \
+            --clobber

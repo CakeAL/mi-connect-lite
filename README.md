@@ -111,11 +111,12 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 **GitHub Actions**：
 
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明取自 `docs/release-notes/<tag>.md`。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明统一取自 [CHANGELOG.md](CHANGELOG.md) 中对应版本的章节（由 `taiki-e/create-gh-release-action` 解析）。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
 - 格式化、Clippy、Rust / Swift / Windows 无头测试与结构门禁保留在本地 `gate.ps1` / `scripts/check-structure.sh`，不随每次推送或标签发布自动运行。
 
 ## 文档
 
+- [更新日志（CHANGELOG）](CHANGELOG.md) — 每个版本的发布说明与下载链接
 - [macOS 功能清单](docs/macos-features.md) — 功能、交互入口、底层模块与验证状态
 - [Windows 客户端](docs/windows-port.md) — 功能、平台差异与依赖
 - [Windows 壳 README](apps/desktop-gpui/README.md) — 架构、构建、测试与截图

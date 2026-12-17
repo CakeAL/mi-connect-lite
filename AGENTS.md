@@ -124,7 +124,7 @@ fmt/clippy/test）：
 powershell -ExecutionPolicy Bypass -File gate.ps1
 ```
 
-GitHub Actions 中，`.github/workflows/release.yml` 只在 `v*` tag 或手动触发时做三平台构建发布，标签发布不运行测试套件；完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，不随每次推送自动跑测试。
+GitHub Actions 中，`.github/workflows/release.yml` 只在 `v*` tag 或手动触发时做三平台构建发布，标签发布不运行测试套件；完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，不随每次推送自动跑测试。发版时先同步根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml`、macOS `APP_VERSION` / `fallbackVersion`、workflow 默认版本与文档版本号，再在根目录 `CHANGELOG.md` 写入 `## [x.y.z] - YYYY-MM-DD` 章节；tag 发布时 `release.yml` 通过 `taiki-e/create-gh-release-action` 读取该章节作为 GitHub Release 说明，不再维护 `docs/release-notes/`。
 
 ### Windows 构建约定
 
@@ -152,7 +152,7 @@ open target/macos/MiConnectLite.app
 open target/macos/debug/MiConnectLite.app
 
 # 指定架构或版本号打包
-./scripts/build-macos-app.sh --arch arm64 --version 0.2.0
+./scripts/build-macos-app.sh --arch arm64 --version 0.2.1
 
 # 在 Apple Silicon 上使用已安装的 macOS 26 SDK 交叉构建 Intel 版
 ./scripts/build-macos-app.sh --arch x86_64 --sdk /path/to/MacOSX26.sdk --out-dir target/macos/x86_64

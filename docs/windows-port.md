@@ -65,4 +65,4 @@ Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`
 
 ## 构建与验证
 
-Release 构建由 GitHub Actions 的 `Release MiConnectLite` 工作流在 `windows-latest` 上完成：校验发布版本与两个 `Cargo.toml` 一致，执行 `apps/desktop-gpui/build.ps1 -Release`、产物校验与打包，并尝试离屏截图冒烟；标签发布不运行完整的 fmt / clippy / 测试套件，也不随普通推送自动触发。推送 `v*` tag 时，Windows x86_64 压缩包和 macOS arm64 / x86_64 压缩包一起发布到 GitHub Release；发布前会统一校验文件的换行并验证全部 SHA-256。手动触发只上传工作流 artifact。完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，命令见 [Windows 壳 README](../apps/desktop-gpui/README.md)。
+Release 构建由 GitHub Actions 的 `Release MiConnectLite` 工作流在 `windows-latest` 上完成：校验发布版本与两个 `Cargo.toml` 一致，执行 `apps/desktop-gpui/build.ps1 -Release`、产物校验与打包，并尝试离屏截图冒烟；标签发布不运行完整的 fmt / clippy / 测试套件，也不随普通推送自动触发。推送 `v*` tag 时，Windows x86_64 压缩包和 macOS arm64 / x86_64 压缩包一起发布到 GitHub Release，Release 说明取自根目录 [CHANGELOG.md](../CHANGELOG.md) 的对应版本章节；发布前会统一校验文件的换行并验证全部 SHA-256。手动触发只上传工作流 artifact。完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，命令见 [Windows 壳 README](../apps/desktop-gpui/README.md)。
