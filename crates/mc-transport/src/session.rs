@@ -34,6 +34,14 @@ pub const RTO_MIN: u32 = 30;
 /// Highest retransmission timeout, in milliseconds.
 pub const RTO_MAX: u32 = 60_000;
 
+/// Per-segment exponential backoff cap for retransmissions, in milliseconds.
+///
+/// With `MAX_RETRANSMITS = 12` and a LAN RTT clamped to `RTO_MIN = 30 ms`,
+/// capping individual retry waits at 3 s survives multi-second Wi-Fi DTIM
+/// stalls (~19 s total) without leaving a genuinely dead peer undetected for
+/// 2–3 minutes.
+pub const RETRANSMIT_MAX_BACKOFF: u32 = 3_000;
+
 /// Initial retransmission timeout, in milliseconds.
 pub const RTO_INITIAL: u32 = 200;
 
@@ -356,18 +364,16 @@ fn round_to_u32(value: f64) -> u32 {
 ///
 /// `attempts` is the number of sends already made (the first transmission is
 /// `1`), so the first retry waits the base RTO, the second twice that, and so
-/// on. The wait is capped independently of the base RTO's own maximum.
+/// on. The per-segment wait is capped at `RETRANSMIT_MAX_BACKOFF` (or `rto`
+/// itself if the measured RTT already exceeds it, up to `RTO_MAX`) so brief
+/// Wi-Fi stalls survive while dead peers still fail within ~20 s.
 fn retransmission_timeout(rto: u32, attempts: u32) -> u32 {
     if attempts <= 1 {
         return rto;
     }
     let shift = attempts.saturating_sub(1).min(16);
-    let multiplied = rto.saturating_mul(1_u32 << shift);
-    if multiplied > RTO_MAX {
-        RTO_MAX
-    } else {
-        multiplied
-    }
+    let cap = RETRANSMIT_MAX_BACKOFF.max(rto).min(RTO_MAX);
+    rto.saturating_mul(1_u32 << shift).min(cap)
 }
 
 /// Converts a `u32` to `f64` without a lossy cast lint.
@@ -601,8 +607,19 @@ mod tests {
         // 930 ms have elapsed, far more than the old 12 x 30 ms budget, but
         // only five retransmissions were spent.
         assert_eq!(client.flush(now + 1).unwrap().len(), 0);
-        assert_eq!(retransmission_timeout(RTO_MIN, 12), RTO_MAX);
+        assert_eq!(retransmission_timeout(RTO_MIN, 12), RETRANSMIT_MAX_BACKOFF);
         assert_eq!(retransmission_timeout(RTO_MAX, 12), RTO_MAX);
+
+        // Total budget from initial send to Unreachable stays well under a
+        // minute (~19 s at RTO_MIN) so a dead peer is not stuck for minutes.
+        let mut total_wait = 0_u32;
+        for attempt in 1..=MAX_RETRANSMITS {
+            total_wait = total_wait.saturating_add(retransmission_timeout(RTO_MIN, attempt));
+        }
+        assert!(
+            (10_000..=30_000).contains(&total_wait),
+            "expected ~19s total retransmit budget, got {total_wait}ms"
+        );
     }
 
     /// A push captured from the phone, replayed into a session resumed at the

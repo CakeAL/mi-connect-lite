@@ -220,6 +220,16 @@ impl MeshInitiator {
         (initiator, offer)
     }
 
+    /// Transaction id shared by every message in this mesh handshake.
+    pub(crate) fn tx(&self) -> u64 {
+        self.tx
+    }
+
+    /// Local logical connection sequence for this mesh handshake.
+    pub(crate) fn local_seq(&self) -> u64 {
+        self.local_seq
+    }
+
     /// Whether this state machine recognizes the frame as part of its exchange.
     pub(crate) fn accepts(&self, frame: &Announcement) -> bool {
         match self.stage.as_ref() {

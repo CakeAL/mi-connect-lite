@@ -206,9 +206,12 @@ pub type SystemPasteboard = NoopPasteboard;
 ///
 /// Sensitivity mirrors the macOS Concealed/Transient marker check: password
 /// managers and privacy-aware applications publish
-/// `ExcludeClipboardContentFromMonitorProcessing` (or a zero-valued
-/// `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` DWORD), and
-/// such content must not be broadcast to other devices.
+/// `ExcludeClipboardContentFromMonitorProcessing` or a zero-valued
+/// `CanIncludeInClipboardHistory` DWORD, and such content must not be
+/// broadcast to other devices. `CanUploadToCloudClipboard = 0` is intentionally
+/// NOT treated as sensitive because enterprise/RDP/local-privacy tools set it
+/// on ordinary text to opt out of Microsoft cloud sync while still expecting
+/// local LAN clipboard sync to work.
 #[cfg(windows)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsPasteboard;
@@ -220,14 +223,35 @@ impl WindowsPasteboard {
     pub const fn new() -> Self {
         Self
     }
+
+    /// Opens the Win32 clipboard with brief sleeps between bursts so transient
+    /// locks from browsers, RDP, or screenshot tools do not drop sync events.
+    fn open_with_retry() -> io::Result<clipboard_win::Clipboard> {
+        use std::time::Duration;
+        let mut last_err = None;
+        for attempt in 0..8_u32 {
+            match clipboard_win::Clipboard::new_attempts(5) {
+                Ok(clip) => return Ok(clip),
+                Err(error) => {
+                    last_err = Some(error);
+                    if attempt < 7 {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+            }
+        }
+        Err(io::Error::other(format!(
+            "cannot open the clipboard: {}",
+            last_err.map_or_else(|| "busy".to_owned(), |e| e.to_string())
+        )))
+    }
 }
 
 #[cfg(windows)]
 impl Pasteboard for WindowsPasteboard {
     fn read_text(&self) -> io::Result<Option<String>> {
-        use clipboard_win::{Clipboard, Getter, formats};
-        let _clip = Clipboard::new_attempts(10)
-            .map_err(|error| io::Error::other(format!("cannot open the clipboard: {error}")))?;
+        use clipboard_win::{Getter, formats};
+        let _clip = Self::open_with_retry()?;
         let mut text = String::new();
         match formats::Unicode.read_clipboard(&mut text) {
             Ok(_) if text.is_empty() => Ok(None),
@@ -238,19 +262,17 @@ impl Pasteboard for WindowsPasteboard {
     }
 
     fn write_text(&self, text: &str) -> io::Result<()> {
-        use clipboard_win::{Clipboard, Setter, formats};
-        let _clip = Clipboard::new_attempts(10)
-            .map_err(|error| io::Error::other(format!("cannot open the clipboard: {error}")))?;
+        use clipboard_win::{Setter, formats};
+        let _clip = Self::open_with_retry()?;
         formats::Unicode
             .write_clipboard(&text)
             .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))
     }
 
     fn write_text_local_only(&self, text: &str) -> io::Result<()> {
-        use clipboard_win::{Clipboard, Setter, formats, raw};
+        use clipboard_win::{Setter, formats, raw};
         const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
-        let _clip = Clipboard::new_attempts(10)
-            .map_err(|error| io::Error::other(format!("cannot open the clipboard: {error}")))?;
+        let _clip = Self::open_with_retry()?;
         formats::Unicode
             .write_clipboard(&text)
             .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))?;
@@ -265,11 +287,10 @@ impl Pasteboard for WindowsPasteboard {
     }
 
     fn is_sensitive(&self) -> bool {
-        use clipboard_win::{Clipboard, Getter, formats, raw};
+        use clipboard_win::{Getter, formats, raw};
         const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
         const INCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
-        const UPLOAD_CLOUD: &str = "CanUploadToCloudClipboard";
-        let Ok(_clip) = Clipboard::new_attempts(10) else {
+        let Ok(_clip) = Self::open_with_retry() else {
             return false;
         };
         if let Some(format) = raw::register_format(EXCLUDE)
@@ -277,19 +298,15 @@ impl Pasteboard for WindowsPasteboard {
         {
             return true;
         }
-        for name in [INCLUDE_HISTORY, UPLOAD_CLOUD] {
-            let Some(format) = raw::register_format(name) else {
-                continue;
-            };
-            if !raw::is_format_avail(format.get()) {
-                continue;
-            }
+        if let Some(format) = raw::register_format(INCLUDE_HISTORY)
+            && raw::is_format_avail(format.get())
+        {
             let mut data = Vec::new();
             if formats::RawData(format.get())
                 .read_clipboard(&mut data)
                 .is_ok()
             {
-                // A zero DWORD means "keep this out of history / cloud sync".
+                // A zero DWORD means "keep this out of clipboard history".
                 let value =
                     u32::from_le_bytes(data.first_chunk::<4>().copied().unwrap_or([0, 0, 0, 0]));
                 if value == 0 {

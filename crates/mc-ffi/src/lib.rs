@@ -1005,6 +1005,9 @@ fn service_connect_clipboard_value_with_timeout(
     let error = "连接剪贴板超时，请重试".to_owned();
     state_guard.clipboard_error = Some(error.clone());
     drop(state_guard);
+    // Cancel the stalled outbound handshake on the receiver worker so it
+    // does not linger and fire a late disconnect after the caller moved on.
+    let _ = send_command(handle, ServiceCommand::DisconnectMesh);
     handle.event_seq.fetch_add(1, Ordering::Release);
     Err(error)
 }
@@ -3018,7 +3021,7 @@ mod tests {
             last_error: None,
             clipboard_error: None,
         }));
-        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let handle = McServiceHandle {
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -3043,5 +3046,13 @@ mod tests {
         assert!(!guard.clipboard_active, "timeout must roll back the latch");
         assert!(guard.clipboard_peer_addr.is_none());
         assert_eq!(guard.clipboard_error.as_deref(), Some(error.as_str()));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(ServiceCommand::ConnectMesh(_))
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(ServiceCommand::DisconnectMesh)
+        ));
     }
 }

@@ -46,6 +46,25 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         })
     }
 
+    /// Initializes the bridge without failing if the system clipboard is
+    /// temporarily locked by another application (common on Windows during
+    /// startup when RDP, a browser, or a clipboard manager holds `OpenClipboard`).
+    #[must_use]
+    pub fn new_best_effort(local_did: impl Into<String>, pasteboard: P) -> Self {
+        let initial = pasteboard
+            .read_text()
+            .ok()
+            .flatten()
+            .filter(|t| !t.is_empty())
+            .map(|t| sha256(t.as_bytes()));
+        Self {
+            local_did: local_did.into(),
+            pasteboard,
+            next_seq: 1,
+            last_digest: initial,
+        }
+    }
+
     /// Borrows the underlying pasteboard.
     #[must_use]
     pub const fn pasteboard(&self) -> &P {
@@ -140,10 +159,20 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         self.apply_remote_text(&text)
     }
 
-    /// Writes `text` to the local pasteboard and records its SHA-256 digest so
-    /// subsequent local polling will not echo it back to connected peers.
+    /// Writes `text` to the local pasteboard with the platform's local-only
+    /// marker (when supported) and records its SHA-256 digest so subsequent
+    /// local polling will not echo it back to connected peers.
     pub fn apply_local_text_without_echo(&mut self, text: &str) -> Result<bool, SyncError> {
-        Ok(self.apply_remote_text(text)?.is_some())
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let digest = sha256(text.as_bytes());
+        if self.last_digest == Some(digest) {
+            return Ok(false);
+        }
+        self.pasteboard.write_text_local_only(text)?;
+        self.last_digest = Some(digest);
+        Ok(true)
     }
 
     fn apply_remote_text(&mut self, text: &str) -> Result<Option<String>, SyncError> {

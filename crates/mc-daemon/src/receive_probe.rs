@@ -68,6 +68,7 @@ const SHORT_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MDNS_POLL_TIMEOUT: Duration = Duration::ZERO;
 const MESH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const MESH_OFFLINE_SYNC_DELAY: Duration = Duration::from_millis(80);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MESH_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const PROBE_CHANNEL_ID: u32 = 1;
@@ -481,10 +482,10 @@ pub fn run_with_stop_and_commands(
         )?
     } else {
         let mut bridge = if options.clipboard {
-            Some(ClipboardBridge::new(
+            Some(ClipboardBridge::new_best_effort(
                 options.identity.to_text(),
                 SystemPasteboard::new(),
-            )?)
+            ))
         } else {
             None
         };
@@ -582,20 +583,25 @@ fn process_command<P: Pasteboard>(
             };
             if let Some(existing) = links.get_mut(&peer) {
                 existing.keepalive_enabled = true;
-                if let Some(mesh) = &existing.mesh
-                    && mesh.synced
-                {
-                    if let Some(cb) = on_event {
-                        cb(crate::NativeEvent::MeshSynced {
-                            peer_did: existing.peer_did.clone(),
-                        });
+                if let Some(mesh) = &existing.mesh {
+                    if mesh.synced {
+                        if let Some(cb) = on_event {
+                            cb(crate::NativeEvent::MeshSynced {
+                                peer_did: existing.peer_did.clone(),
+                            });
+                        }
+                        if notif_state.enabled
+                            && !matches!(notif_state.state, NotificationSyncState::Active { .. })
+                        {
+                            notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
+                        }
+                        return;
                     }
-                    if notif_state.enabled
-                        && !matches!(notif_state.state, NotificationSyncState::Active { .. })
-                    {
-                        notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
+                    if mesh.pending_sync.is_some() {
+                        // Offline-to-SyncFrame delay is already armed; avoid
+                        // replacing the link with a redundant Hello.
+                        return;
                     }
-                    return;
                 }
             }
             let mut endpoint = Endpoint::new();
@@ -653,13 +659,8 @@ fn process_command<P: Pasteboard>(
                             .as_ref()
                             .is_some_and(|m| m.synced && m.account_peer.is_some())
                         {
-                            let _ = session.send_mesh_sync_update(
-                                socket,
-                                now,
-                                options.name,
-                                bundle,
-                                false,
-                            );
+                            let _ =
+                                session.send_mesh_offline_notify(socket, now, options.name, bundle);
                         }
                     }
                 }
@@ -1225,6 +1226,16 @@ fn run_receiver<P: Pasteboard>(
 
         let mut expired = Vec::new();
         for (&remote, session) in &mut links {
+            if let Err(error) = session.flush_pending_mesh_sync(
+                socket,
+                now,
+                options.name,
+                options.identity_bundle.as_ref(),
+                &mut notif_state,
+                on_event,
+            ) {
+                eprintln!("-> failed to send deferred mesh SyncFrame to {remote}: {error}");
+            }
             if session.keepalive_enabled && session.last_ping.elapsed() >= MESH_KEEPALIVE_INTERVAL {
                 let own = session.endpoint.take_counter();
                 let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(own));
@@ -1302,6 +1313,10 @@ fn run_receiver<P: Pasteboard>(
             session.channel_sockets.is_empty()
                 && matches!(session.offer, OfferStage::Idle)
                 && session.outbound_mesh.is_none()
+                && session
+                    .mesh
+                    .as_ref()
+                    .is_none_or(|mesh| mesh.pending_sync.is_none())
                 && !session.endpoint.has_pending_work()
         });
         if want_idle != idle_timeout_active {
@@ -1544,16 +1559,25 @@ impl Subscription {
     }
 }
 
+struct PendingMeshSync {
+    due: Instant,
+    notification_sync: bool,
+    emit_synced: bool,
+}
+
 struct MeshChannel {
     app_query: Option<Receiver<Vec<String>>>,
     subscription: Subscription,
     notifications_denied: bool,
     reactive_unsub_sent: HashSet<String>,
     account_peer: Option<DidShort>,
+    tx: u64,
+    local_seq: u64,
     peer_seq: u8,
     mc_seq: u8,
     key: Box<RecordKey>,
     synced: bool,
+    pending_sync: Option<PendingMeshSync>,
 }
 
 enum OutboundMeshStage {
@@ -1612,6 +1636,15 @@ struct Link {
     /// this link's `00150323` Mesh. The receiver loop turns it into a single
     /// global disconnect only when no other synced Mesh remains.
     mesh_disconnected: bool,
+}
+
+fn disconnect_matches(frame: &Announcement, tx: u64, local_seq: u64, peer_seq: u64) -> bool {
+    if frame.sent_at == 0 && frame.sequence == 0 && frame.dest_sequence == 0 {
+        return true;
+    }
+    (tx != 0 && frame.sent_at == tx)
+        || (peer_seq != 0 && frame.sequence == peer_seq)
+        || (local_seq != 0 && frame.dest_sequence == local_seq)
 }
 
 fn has_synced_mesh(links: &HashMap<SocketAddr, Link>) -> bool {
@@ -2638,13 +2671,12 @@ impl Link {
         Ok(())
     }
 
-    fn send_mesh_sync_update(
+    fn send_mesh_offline_notify(
         &mut self,
         socket: &UdpSocket,
         now: u32,
         local_name: &str,
         bundle: &IdentityCertBundle,
-        notification_sync: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(mesh) = &mut self.mesh else {
             return Ok(());
@@ -2658,23 +2690,83 @@ impl Link {
             self.remote,
             self.endpoint.send_datagrams(&off_packet, now)?,
         )?;
-        let sync = super::native_send::build_mesh_sync_frame_with_options(
-            local_name,
-            bundle,
-            notification_sync,
-        );
-        let mut body = vec![mesh.peer_seq, 1];
-        body.extend_from_slice(&mesh.key.seal(&sync)?);
-        let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-        send(
-            socket,
-            self.remote,
-            self.endpoint.send_datagrams(&packet, now)?,
-        )?;
-        println!(
-            "-> mesh 00150323 sent updated SyncFrame (notification_sync={notification_sync}, {} bytes)",
-            sync.len()
-        );
+        Ok(())
+    }
+
+    fn send_mesh_sync_update(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        local_name: &str,
+        bundle: &IdentityCertBundle,
+        notification_sync: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.send_mesh_offline_notify(socket, now, local_name, bundle)?;
+        if let Some(mesh) = &mut self.mesh {
+            // Give HyperOS DevRepo ~80 ms to process DEVICE_OFFLINE before the
+            // new SyncFrame arrives; a back-to-back pair can be ignored.
+            mesh.pending_sync = Some(PendingMeshSync {
+                due: Instant::now() + MESH_OFFLINE_SYNC_DELAY,
+                notification_sync,
+                emit_synced: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn flush_pending_mesh_sync(
+        &mut self,
+        socket: &UdpSocket,
+        now: u32,
+        local_name: &str,
+        identity_bundle: Option<&IdentityCertBundle>,
+        notif_state: &mut NotificationRuntimeState,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let due_sync = self
+            .mesh
+            .as_ref()
+            .and_then(|mesh| mesh.pending_sync.as_ref())
+            .is_some_and(|pending| Instant::now() >= pending.due);
+        if !due_sync {
+            return Ok(());
+        }
+        let Some(mesh) = self.mesh.as_mut() else {
+            return Ok(());
+        };
+        let Some(pending) = mesh.pending_sync.take() else {
+            return Ok(());
+        };
+        if let Some(bundle) = identity_bundle {
+            let sync = super::native_send::build_mesh_sync_frame_with_options(
+                local_name,
+                bundle,
+                pending.notification_sync,
+            );
+            let packet = crate::mesh_initiator::sync_frame_packet(mesh.peer_seq, &mesh.key, &sync)?;
+            send(
+                socket,
+                self.remote,
+                self.endpoint.send_datagrams(&packet, now)?,
+            )?;
+            println!(
+                "-> mesh 00150323 sent SyncFrame to peer_seq={} (notification_sync={}, {} bytes plaintext)",
+                mesh.peer_seq,
+                pending.notification_sync,
+                sync.len()
+            );
+        }
+        if pending.emit_synced {
+            mesh.synced = true;
+            if let Some(cb) = on_event {
+                cb(crate::NativeEvent::MeshSynced {
+                    peer_did: self.peer_did.clone(),
+                });
+            }
+            if notif_state.enabled {
+                notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
+            }
+        }
         Ok(())
     }
 
@@ -2740,17 +2832,18 @@ impl Link {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn advance_outbound_mesh(
         &mut self,
-        socket: &UdpSocket,
-        now: u32,
+        ctx: &InboundContext<'_>,
         frame: &Announcement,
-        local_name: &str,
-        identity_bundle: Option<&IdentityCertBundle>,
         notif_state: &mut NotificationRuntimeState,
-        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let InboundContext {
+            socket,
+            now,
+            identity_bundle,
+            ..
+        } = *ctx;
         let accepted = self.outbound_mesh.as_ref().is_some_and(
             |stage| matches!(stage, OutboundMeshStage::Handshake(h) if h.accepts(frame)),
         );
@@ -2789,66 +2882,107 @@ impl Link {
                 tx,
                 local_seq,
             } => {
-                let ack = crate::mesh_initiator::connection_ack(tx, local_seq, peer_seq, &key)?;
-                send(
-                    socket,
-                    self.remote,
-                    self.endpoint.send_datagrams(&ack, now)?,
-                )?;
-                if let Some(bundle) = identity_bundle {
-                    if super::native_send::device_type_reset_needed() {
-                        // Clear a stale cached type (for example OtherPc 21 from an
-                        // earlier experiment) once before the first SyncFrame.
-                        let offline =
-                            super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
-                        let packet =
-                            crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &offline)?;
-                        send(
-                            socket,
-                            self.remote,
-                            self.endpoint.send_datagrams(&packet, now)?,
-                        )?;
-                    }
-                    let sync = super::native_send::build_mesh_sync_frame_with_options(
-                        local_name,
-                        bundle,
-                        notif_state.enabled,
-                    );
-                    let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
-                    send(
-                        socket,
-                        self.remote,
-                        self.endpoint.send_datagrams(&packet, now)?,
-                    )?;
-                    println!(
-                        "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} (notification_sync={}, {} bytes plaintext)",
-                        notif_state.enabled,
-                        sync.len()
-                    );
-                }
-                self.mesh = Some(MeshChannel {
-                    app_query: None,
-                    subscription: Subscription::default(),
-                    notifications_denied: false,
-                    reactive_unsub_sent: HashSet::new(),
-                    peer_seq,
-                    mc_seq: 1,
+                self.finish_outbound_mesh_connected(
+                    ctx,
+                    (tx, local_seq, peer_seq),
                     key,
-                    account_peer: DidShort::parse(&self.peer_did).ok(),
-                    synced: true,
-                });
-                self.outbound_mesh = None;
-                if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::MeshSynced {
-                        peer_did: self.peer_did.clone(),
-                    });
-                }
-                if notif_state.enabled {
-                    notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
-                }
+                    notif_state,
+                )?;
             }
         }
         Ok(true)
+    }
+
+    fn finish_outbound_mesh_connected(
+        &mut self,
+        ctx: &InboundContext<'_>,
+        ids: (u64, u64, u8),
+        key: Box<RecordKey>,
+        notif_state: &mut NotificationRuntimeState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let InboundContext {
+            socket,
+            now,
+            local_name,
+            identity_bundle,
+            on_event,
+            ..
+        } = *ctx;
+        let (tx, local_seq, peer_seq) = ids;
+        let ack = crate::mesh_initiator::connection_ack(tx, local_seq, peer_seq, &key)?;
+        send(
+            socket,
+            self.remote,
+            self.endpoint.send_datagrams(&ack, now)?,
+        )?;
+        let mut pending_sync = None;
+        let mut synced = true;
+        if let Some(bundle) = identity_bundle {
+            if super::native_send::device_type_reset_needed() {
+                // Clear a stale cached type (TYPE_PAD or older OtherPc)
+                // and give HyperOS DevRepo ~80 ms to commit the offline
+                // transition before SyncFrame arrives; a back-to-back
+                // pair can be ignored, leaving the peer thinking this
+                // computer is offline.
+                let offline =
+                    super::native_send::build_mesh_offline_notify_frame(local_name, bundle);
+                let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &offline)?;
+                send(
+                    socket,
+                    self.remote,
+                    self.endpoint.send_datagrams(&packet, now)?,
+                )?;
+                synced = false;
+                pending_sync = Some(PendingMeshSync {
+                    due: Instant::now() + MESH_OFFLINE_SYNC_DELAY,
+                    notification_sync: notif_state.enabled,
+                    emit_synced: true,
+                });
+            } else {
+                let sync = super::native_send::build_mesh_sync_frame_with_options(
+                    local_name,
+                    bundle,
+                    notif_state.enabled,
+                );
+                let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
+                send(
+                    socket,
+                    self.remote,
+                    self.endpoint.send_datagrams(&packet, now)?,
+                )?;
+                println!(
+                    "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} (notification_sync={}, {} bytes plaintext)",
+                    notif_state.enabled,
+                    sync.len()
+                );
+            }
+        }
+        self.mesh = Some(MeshChannel {
+            app_query: None,
+            subscription: Subscription::default(),
+            notifications_denied: false,
+            reactive_unsub_sent: HashSet::new(),
+            tx,
+            local_seq,
+            peer_seq,
+            mc_seq: 1,
+            key,
+            account_peer: DidShort::parse(&self.peer_did).ok(),
+            synced,
+            pending_sync,
+        });
+        self.outbound_mesh = None;
+        if synced {
+            if let Some(cb) = on_event {
+                cb(crate::NativeEvent::MeshSynced {
+                    peer_did: self.peer_did.clone(),
+                });
+            }
+            if notif_state.enabled {
+                notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3221,20 +3355,29 @@ impl Link {
                     extend,
                     full_text: None,
                 };
-                if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
-                    if let Some(cb) = on_event {
-                        cb(crate::NativeEvent::ClipboardReceived {
-                            source_did: self.peer_did.clone(),
-                            preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
-                            char_count: text.chars().count(),
-                            text: text.clone(),
-                        });
+                match bridge.apply_remote_packet(&pkt) {
+                    Ok(Some(text)) => {
+                        if let Some(cb) = on_event {
+                            cb(crate::NativeEvent::ClipboardReceived {
+                                source_did: self.peer_did.clone(),
+                                preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
+                                char_count: text.chars().count(),
+                                text: text.clone(),
+                            });
+                        }
+                        println!(
+                            "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
+                            self.peer_did,
+                            text.chars().count()
+                        );
                     }
-                    println!(
-                        "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
-                        self.peer_did,
-                        text.chars().count()
-                    );
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "<- failed to apply remote clipboard from {} via 00150323 MessageCenter: {error}",
+                            self.peer_did
+                        );
+                    }
                 }
             } else if notif_state.enabled
                 && self
@@ -3428,6 +3571,75 @@ impl Link {
         Ok(())
     }
 
+    fn handle_logical_disconnect(&mut self, frame: &Announcement) {
+        // HyperOS uses LOGI_CONN_DISCONNECT to tear down a single logical
+        // connection without closing KCP. Only clear the 00150323 Mesh when
+        // the disconnect targets the Mesh's transaction or sequence ids;
+        // disconnecting a sibling file-transfer or hardware channel on the
+        // same primary must leave a healthy clipboard Mesh untouched.
+        let mesh_matches = self.mesh.as_ref().is_some_and(|mesh| {
+            disconnect_matches(frame, mesh.tx, mesh.local_seq, u64::from(mesh.peer_seq))
+        });
+        let had_mesh = mesh_matches && self.mesh.take().is_some();
+        let offer_matches = match &self.offer {
+            OfferStage::WaitingStatus {
+                transaction,
+                local_seq,
+                peer_seq,
+                service: ServiceKind::Mesh,
+            }
+            | OfferStage::WaitingAccountFinished {
+                transaction,
+                local_seq,
+                peer_seq,
+                service: ServiceKind::Mesh,
+                ..
+            }
+            | OfferStage::WaitingKey {
+                transaction,
+                local_seq,
+                peer_seq,
+                service: ServiceKind::Mesh,
+            }
+            | OfferStage::Protected {
+                transaction,
+                local_seq,
+                peer_seq,
+                service: ServiceKind::Mesh,
+                ..
+            } => disconnect_matches(frame, *transaction, *local_seq, u64::from(*peer_seq)),
+            _ => false,
+        };
+        if offer_matches {
+            self.offer = OfferStage::Idle;
+        }
+        let handshake_matches = match &self.outbound_mesh {
+            Some(OutboundMeshStage::Handshake(h)) => {
+                disconnect_matches(frame, h.tx(), h.local_seq(), 0)
+            }
+            Some(OutboundMeshStage::Hello) => {
+                frame.sent_at == 0 && frame.sequence == 0 && frame.dest_sequence == 0
+            }
+            None => false,
+        };
+        let had_handshake = handshake_matches && self.outbound_mesh.take().is_some();
+        if had_mesh || offer_matches || had_handshake {
+            self.mesh_disconnected = true;
+            if self.channel_sockets.is_empty() && matches!(self.offer, OfferStage::Idle) {
+                self.keepalive_enabled = false;
+            }
+            println!(
+                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT): cleared 00150323 mesh on {}",
+                self.remote
+            );
+        } else {
+            println!(
+                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT, seq={}, dest={}): ignored non-mesh disconnect on {}",
+                frame.sequence, frame.dest_sequence, self.remote
+            );
+        }
+    }
+
     fn handle_announcement(
         &mut self,
         message: &Message,
@@ -3437,7 +3649,6 @@ impl Link {
         let InboundContext {
             socket,
             now,
-            local_name,
             offer_mode,
             inbox_dir,
             synergy_staging_dir,
@@ -3445,62 +3656,17 @@ impl Link {
             identity_bundle,
             trust_state,
             on_event,
+            ..
         } = *ctx;
         let Ok(frame) = Announcement::parse(&message.bytes) else {
             println!("<- kind 17 control, {} bytes", message.bytes.len());
             return Ok(());
         };
         if frame.category == 4 {
-            // HyperOS uses LOGI_CONN_DISCONNECT to tear down a logical
-            // 00150323 connection from the phone side. It does not send a KCP
-            // close, so the transport stays alive and would otherwise leave
-            // `mesh.synced` permanently true while clipboard traffic is
-            // silently dead. Drop the mesh state and let the receiver loop
-            // emit one disconnect so the host schedules a fresh handshake.
-            let had_mesh = self.mesh.take().is_some();
-            let had_offer = matches!(
-                &self.offer,
-                OfferStage::WaitingStatus {
-                    service: ServiceKind::Mesh,
-                    ..
-                } | OfferStage::WaitingAccountFinished {
-                    service: ServiceKind::Mesh,
-                    ..
-                } | OfferStage::WaitingKey {
-                    service: ServiceKind::Mesh,
-                    ..
-                } | OfferStage::Protected {
-                    service: ServiceKind::Mesh,
-                    ..
-                }
-            );
-            if had_offer {
-                self.offer = OfferStage::Idle;
-            }
-            let had_handshake = self.outbound_mesh.take().is_some();
-            if had_mesh || had_offer || had_handshake {
-                self.mesh_disconnected = true;
-                println!(
-                    "<- kind 17 category=4 (LOGI_CONN_DISCONNECT): cleared 00150323 mesh on {}",
-                    self.remote
-                );
-            } else {
-                println!(
-                    "<- kind 17 category=4 (LOGI_CONN_DISCONNECT): no active mesh on {}",
-                    self.remote
-                );
-            }
+            self.handle_logical_disconnect(&frame);
             return Ok(());
         }
-        match self.advance_outbound_mesh(
-            socket,
-            now,
-            &frame,
-            local_name,
-            identity_bundle,
-            notif_state,
-            on_event,
-        ) {
+        match self.advance_outbound_mesh(ctx, &frame, notif_state) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => {
@@ -3884,11 +4050,14 @@ impl Link {
                                 subscription: Subscription::default(),
                                 notifications_denied: false,
                                 reactive_unsub_sent: HashSet::new(),
+                                tx: transaction,
+                                local_seq,
                                 peer_seq,
                                 mc_seq: 1,
                                 key,
                                 account_peer,
                                 synced: false,
+                                pending_sync: None,
                             });
                             self.offer = OfferStage::Idle;
                             return Ok(());
@@ -3903,11 +4072,14 @@ impl Link {
                             subscription: Subscription::default(),
                             notifications_denied: false,
                             reactive_unsub_sent: HashSet::new(),
+                            tx: transaction,
+                            local_seq,
                             peer_seq,
                             mc_seq: 1,
                             key,
                             account_peer,
                             synced: false,
+                            pending_sync: None,
                         });
                         self.offer = OfferStage::Idle;
                         return Ok(());
@@ -4121,10 +4293,13 @@ impl MirrorPrimaryBridge {
             notifications_denied: false,
             reactive_unsub_sent: HashSet::new(),
             account_peer: DidShort::parse(&self.session.peer_did).ok(),
+            tx: 0,
+            local_seq: 1,
             peer_seq,
             mc_seq: 1,
             key,
             synced: true,
+            pending_sync: None,
         });
         // The camera sync handshake used local sequence 1.
         self.session.next_local_seq = 2;
@@ -4754,10 +4929,13 @@ mod tests {
                 notifications_denied: false,
                 reactive_unsub_sent: HashSet::new(),
                 account_peer: DidShort::parse("12345678").ok(),
+                tx: 0x1234_5678,
+                local_seq: 1,
                 peer_seq: 1,
                 mc_seq: 1,
                 key: Box::new(RecordKey::new(&[0_u8; 32])),
                 synced: true,
+                pending_sync: None,
             }),
             mesh_disconnected: false,
         };
@@ -4776,6 +4954,20 @@ mod tests {
             on_event: None,
         };
         let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
+        // A disconnect for a sibling logical channel (different tx and seq 2)
+        // must NOT tear down the live 00150323 Mesh.
+        let other_disconnect = Message {
+            kind: Some(announce::KIND),
+            bytes: announce::build_disconnect_with_seq(0x9999_8888, 2, 2),
+        };
+        link.handle_announcement(&other_disconnect, &ctx, &mut notif_state)
+            .unwrap();
+        assert!(
+            link.mesh.is_some(),
+            "disconnect for another logical channel must keep Mesh alive"
+        );
+        assert!(!link.mesh_disconnected);
+
         let message = Message {
             kind: Some(announce::KIND),
             bytes: announce::build_disconnect(0x1234_5678),
@@ -4788,6 +4980,10 @@ mod tests {
         assert!(
             link.mesh_disconnected,
             "the receiver must emit a reconnect signal"
+        );
+        assert!(
+            !link.keepalive_enabled,
+            "idle link without channels should stop keepalive after Mesh drop"
         );
     }
 
