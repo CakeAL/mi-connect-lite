@@ -1,4 +1,6 @@
-//! Standalone Xiaomi account credentials persisted at `~/.config/mcl/account.json`.
+//! Standalone Xiaomi account credentials persisted in the per-user `mcl`
+//! configuration directory (`%APPDATA%\mcl` on Windows, `~/.config/mcl`
+//! elsewhere).
 //!
 //! Credentials are obtained directly via Xiaomi Passport QR login (`mcl login`
 //! or in-app QR sign-in) without reading any other application's Keychain
@@ -14,7 +16,8 @@ pub enum AccountError {
     /// An account field could not be decoded as UTF-8 text.
     #[error("account entry `{0}` is not text")]
     NotText(&'static str),
-    /// Local standalone account file (`~/.config/mcl/account.json`) I/O or JSON error.
+    /// Local standalone account file (`mcl/account.json` in the per-user
+    /// configuration directory) I/O or JSON error.
     #[error("local account storage error: {0}")]
     Storage(String),
 }
@@ -60,7 +63,7 @@ impl std::fmt::Debug for AccountMaterial {
 }
 
 impl AccountMaterial {
-    /// Loads standalone credentials from `~/.config/mcl/account.json`.
+    /// Loads standalone credentials from [`StoredAccount::default_path`].
     pub fn load_standalone() -> Result<(Self, std::path::PathBuf), AccountError> {
         let path = StoredAccount::default_path();
         if !path.exists() {
@@ -90,7 +93,8 @@ impl AccountMaterial {
 }
 
 /// Standalone Xiaomi account credentials obtained via `mcl login` and stored
-/// locally at `~/.config/mcl/account.json` with `0600` permissions.
+/// locally at `mcl/account.json` in the per-user configuration directory with
+/// `0600` permissions on Unix.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredAccount {
     /// Numeric Xiaomi account id.
@@ -127,12 +131,12 @@ impl std::fmt::Debug for StoredAccount {
 }
 
 impl StoredAccount {
-    /// Default storage path: `~/.config/mcl/account.json`.
+    /// Default storage path: `account.json` under the per-user `mcl`
+    /// configuration directory (`%APPDATA%\mcl` on Windows, `~/.config/mcl`
+    /// elsewhere). It never depends on the process working directory.
     #[must_use]
     pub fn default_path() -> std::path::PathBuf {
-        let home = std::env::var_os("HOME")
-            .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
-        home.join(".config").join("mcl").join("account.json")
+        mc_core::paths::config_dir().join("account.json")
     }
 
     /// Loads standalone credentials from a JSON file on disk.

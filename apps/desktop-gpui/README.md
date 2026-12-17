@@ -97,6 +97,8 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 脚本放行 mDNS UDP 5353、接收服务的动态 UDP/TCP 端口，并将活动网络配置为专用网络（可能与现有组网策略冲突时请手动配置防火墙）。
 
 - 界面设置：`%APPDATA%\MiConnectLite\settings.json`
+- 账号凭据与设备身份：`%APPDATA%\mcl\account.json`、`%APPDATA%\mcl\identity.json`
+- CLI 配置与匿名设备密钥：`%APPDATA%\mcl\config.toml`、`%APPDATA%\mcl\device.key`
 - 历史设备缓存：`%APPDATA%\mcl\peers.json`
 - 通知订阅名单：`%APPDATA%\mcl\notification-apps.json`
 - Windows Hello 私钥：`%APPDATA%\mcl\trust_rsa.key`
@@ -104,6 +106,6 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 
 ## 发布工作流
 
-`.github/workflows/release.yml` 只负责标签发布：在推送 `v*` tag 或手动 `workflow_dispatch` 时运行，构建前校验标签（或手动输入的版本）与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 的版本一致。`build-windows` job 在 `windows-latest` 上只执行 Release 构建、exe 校验与打包，并尝试离屏截图冒烟，不再跑 fmt / clippy / 测试；产物为 `MiConnectLite-<version>-windows-x86_64.zip` 与 `.sha256`。只有 tag 触发时 `release` job 才会把三平台产物和 `SHA256SUMS.txt` 发布到 GitHub Release，发布说明取自 `docs/release-notes/<tag>.md`；发布前会统一 Windows 校验文件的 CRLF、用 `sha256sum --check` 校验全部压缩包再上传；手动触发仅保留工作流 artifact。
+`.github/workflows/release.yml` 只负责标签发布：在推送 `v*` tag 或手动 `workflow_dispatch` 时运行，构建前校验标签（或手动输入的版本）与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 的版本一致。`build-windows` job 在 `windows-latest` 上只执行 Release 构建、exe 校验与打包，并尝试离屏截图冒烟，不再跑 fmt / clippy / 测试；产物为 `MiConnectLite-<version>-windows-x86_64.zip` 与 `.sha256`。只有 tag 触发时 `release` job 才会把三平台产物和 `SHA256SUMS.txt` 发布到 GitHub Release；发布说明统一维护在根目录 [CHANGELOG.md](../../CHANGELOG.md)，由 `taiki-e/create-gh-release-action` 按标签版本读取对应章节创建 Release，再上传校验后的产物；发布前会统一 Windows 校验文件的 CRLF、用 `sha256sum --check` 校验全部压缩包；手动触发仅保留工作流 artifact。
 
 完整检查只在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，GitHub Actions 不随每次推送自动跑测试套件。

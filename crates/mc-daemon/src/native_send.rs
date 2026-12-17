@@ -105,7 +105,8 @@ pub struct SendReport {
 pub use mc_core::peers::DiscoveredPeer;
 use mc_core::peers::{PeerSource, remembered, sort_peers};
 
-/// Returns the shared peer cache path (`~/.config/mcl/peers.json`).
+/// Returns the shared peer cache path (`peers.json` in the per-user `mcl`
+/// configuration directory).
 #[must_use]
 pub fn default_peer_cache_path() -> PathBuf {
     crate::config::Config::default_path()

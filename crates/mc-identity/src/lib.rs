@@ -1,9 +1,13 @@
 //! `lyra` device identity: standalone account credentials, device ids and the cloud channel.
 //!
 //! * [`account`] manages standalone Xiaomi account credentials obtained via
-//!   Passport QR login (`mcl login` / `~/.config/mcl/account.json`);
+//!   Passport QR login (`mcl login` / `account.json` under the per-user `mcl`
+//!   configuration directory: `%APPDATA%\mcl` on Windows, `~/.config/mcl`
+//!   elsewhere);
 //! * [`cloud_cert`] enrolls a fresh P-256 device keypair and Xiaomi-signed X.509
-//!   certificate chain into `~/.config/mcl/identity.json`;
+//!   certificate chain into `identity.json` at that same location;
+//! * [`storage`] migrates credentials that old Windows builds accidentally
+//!   stored relative to their working directory;
 //! * [`dm`] implements the framing and messages of the cloud device-messaging
 //!   channel, which is how a device joins the account and receives pushes.
 
@@ -17,6 +21,7 @@ pub mod pake;
 pub mod pake_message;
 pub mod passport;
 pub mod socket_crypto;
+pub mod storage;
 pub mod tokens;
 pub mod trust;
 pub mod weaver;

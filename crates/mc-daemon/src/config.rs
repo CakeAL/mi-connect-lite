@@ -5,7 +5,9 @@
 //! error — the daemon should start on a fresh machine without being configured
 //! first.
 //!
-//! The file lives at `~/.config/mcl/config.toml` and looks like this:
+//! The file lives at `mcl/config.toml` in the per-user configuration directory
+//! (`%APPDATA%\mcl\config.toml` on Windows, `~/.config/mcl/config.toml`
+//! elsewhere) and looks like this:
 //!
 //! ```toml
 //! [identity]
@@ -154,13 +156,10 @@ impl Default for Hyperconnect {
 
 impl Config {
     /// `~/.config/mcl/config.toml` on macOS and Unix, `%APPDATA%\mcl\config.toml`
-    /// on Windows.
+    /// on Windows. The path is always absolute.
     #[must_use]
     pub fn default_path() -> PathBuf {
-        if let Some(base) = std::env::var_os("APPDATA") {
-            return PathBuf::from(base).join("mcl").join("config.toml");
-        }
-        home_dir().join(".config").join("mcl").join("config.toml")
+        mc_core::paths::config_dir().join("config.toml")
     }
 
     /// Loads the configuration, falling back to defaults when the file is absent.

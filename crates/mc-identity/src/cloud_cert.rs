@@ -12,7 +12,8 @@
 //!    `/appgateway/miot/miconnect_server/MiconnectService/common/lyra/getCert` to
 //!    obtain our Xiaomi-signed leaf certificate (`Cert3`).
 //! 4. Persist the keypair, `DidLong`, `Cert2`, and `Cert3` under
-//!    `~/.config/mcl/identity.json` with `0600` permissions.
+//!    `identity.json` under the per-user `mcl` configuration directory with
+//!    `0600` permissions on Unix.
 //!
 //! Both RPC endpoints use the `MIOT-ENCRYPT-ALGORITHM: ENCRYPT-AES` +
 //! `SHA-ALGORITHM: HASH-SHA256` wire format:
@@ -193,7 +194,8 @@ impl CloudSession {
     }
 }
 
-/// Locally persisted Xiaomi-signed Lyra identity bundle (`~/.config/mcl/identity.json`).
+/// Locally persisted Xiaomi-signed Lyra identity bundle (`identity.json` under
+/// the per-user `mcl` configuration directory).
 #[derive(Clone, PartialEq, Eq)]
 pub struct IdentityCertBundle {
     /// Numeric Xiaomi account id.
@@ -233,11 +235,12 @@ impl std::fmt::Debug for IdentityCertBundle {
 }
 
 impl IdentityCertBundle {
-    /// Default storage location: `~/.config/mcl/identity.json`.
+    /// Default storage location: `identity.json` under the per-user `mcl`
+    /// configuration directory (`%APPDATA%\mcl` on Windows, `~/.config/mcl`
+    /// elsewhere). It never depends on the process working directory.
     #[must_use]
     pub fn default_path() -> PathBuf {
-        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        home.join(".config").join("mcl").join("identity.json")
+        mc_core::paths::config_dir().join("identity.json")
     }
 
     /// Loads an existing identity bundle from `path`.

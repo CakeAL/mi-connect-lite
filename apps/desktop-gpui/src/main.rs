@@ -155,6 +155,15 @@ fn main() {
         // Second instance: tell the resident one to open its panel and leave.
         tray::show_resident_panel();
         return;
+    } else if let Err(error) = mc_identity::storage::migrate_legacy_storage() {
+        // An old build stored credentials next to the executable (or another
+        // working directory) as `.config\mcl`. Move them under %APPDATA%
+        // before anything reads the account. Failure is non-fatal: the app can
+        // still sign in again, but keep a trace for diagnosis.
+        logger::write_line(
+            "WARN",
+            &format!("旧版账号凭据迁移失败：{error}；需要在登录页重新扫码登录"),
+        );
     }
 
     // Windows 11 requires an explicit AUMID before any toast can be shown.

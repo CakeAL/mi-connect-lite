@@ -182,11 +182,12 @@ impl DeviceKey {
         Ok(())
     }
 
-    /// The default location: `~/.config/mcl/device.key`.
+    /// The default location: `device.key` under the per-user `mcl`
+    /// configuration directory (`%APPDATA%\mcl` on Windows, `~/.config/mcl`
+    /// elsewhere). It never depends on the process working directory.
     #[must_use]
     pub fn default_path() -> PathBuf {
-        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        home.join(".config").join("mcl").join("device.key")
+        mc_core::paths::config_dir().join("device.key")
     }
 }
 

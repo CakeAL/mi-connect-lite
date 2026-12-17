@@ -53,6 +53,9 @@ const MILESTONES: &[(&str, &str)] = &[
 ];
 
 fn main() -> ExitCode {
+    if let Err(error) = mc_identity::storage::migrate_legacy_storage() {
+        eprintln!("mcl: warning: legacy credential migration failed: {error}");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     run_command(&args)
 }

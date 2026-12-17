@@ -1544,7 +1544,8 @@ mod capi {
         into_c_char(out)
     }
 
-    /// Ensures `~/.config/mcl/notification-apps.json` exists with the default common
+    /// Ensures `notification-apps.json` exists in the per-user `mcl` configuration
+    /// directory with the default common
     /// apps list and returns its absolute path in a JSON envelope.
     #[unsafe(no_mangle)]
     pub extern "C" fn mc_notification_config_path() -> *mut c_char {
@@ -1570,7 +1571,8 @@ mod capi {
         })
     }
 
-    /// Reloads `~/.config/mcl/notification-apps.json` and updates active phone
+    /// Reloads `notification-apps.json` in the per-user `mcl` configuration directory
+    /// and updates active phone
     /// notification subscriptions without restarting the service.
     ///
     /// # Safety

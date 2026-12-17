@@ -111,11 +111,12 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 **GitHub Actions**：
 
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明取自 `docs/release-notes/<tag>.md`。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明统一取自 [CHANGELOG.md](CHANGELOG.md) 中对应版本的章节（由 `taiki-e/create-gh-release-action` 解析）。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
 - 格式化、Clippy、Rust / Swift / Windows 无头测试与结构门禁保留在本地 `gate.ps1` / `scripts/check-structure.sh`，不随每次推送或标签发布自动运行。
 
 ## 文档
 
+- [更新日志（CHANGELOG）](CHANGELOG.md) — 每个版本的发布说明与下载链接
 - [macOS 功能清单](docs/macos-features.md) — 功能、交互入口、底层模块与验证状态
 - [Windows 客户端](docs/windows-port.md) — 功能、平台差异与依赖
 - [Windows 壳 README](apps/desktop-gpui/README.md) — 架构、构建、测试与截图
@@ -154,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 ### 3. 账号认证与数据隐私（Account & Privacy Notice）
 
-- **mi-connect-lite / MiConnectLite** 不设任何第三方云端中转服务器。扫码登录由用户主动发起并直接与官方 Passport / 云端接口通信，生成的本地密钥、证书与凭据仅以受限权限（`0600`）存储于本机 `~/.config/mcl/` 目录；局域网传输（mDNS、UDP/KCP、TCP）及 BLE 辅助发现均在本地设备间直连完成。
+- **mi-connect-lite / MiConnectLite** 不设任何第三方云端中转服务器。扫码登录由用户主动发起并直接与官方 Passport / 云端接口通信，生成的本地密钥、证书与凭据存储在每用户配置目录的 `mcl` 下（Windows 为 `%APPDATA%\mcl\`，macOS / Unix 为 `~/.config/mcl/`，Unix 权限为 `0600`）；局域网传输（mDNS、UDP/KCP、TCP）及 BLE 辅助发现均在本地设备间直连完成。
 - 使用第三方客户端登录账号或调用相关接口可能触发官方风控或违反部分服务条款，由此产生的一切账号限制、认证失效或兼容性问题由用户自行评估并承担责任。
 
 ### 4. 无担保与免责条款（No Warranty / Limitation of Liability）

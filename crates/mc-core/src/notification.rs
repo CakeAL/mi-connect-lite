@@ -72,7 +72,8 @@ pub const APP_RESULT_SUCCESS: i32 = 1;
 /// Per-app subscription result code: app is not installed on the phone.
 pub const APP_RESULT_UNINSTALLED: i32 = -20001;
 
-/// Filename of the user-editable JSON notification subscription config inside `~/.config/mcl/`.
+/// Filename of the user-editable JSON notification subscription config inside
+/// the per-user `mcl` configuration directory.
 pub const NOTIFICATION_CONFIG_FILENAME: &str = "notification-apps.json";
 
 /// Default Android apps `(package_name, display_name)` written when initializing

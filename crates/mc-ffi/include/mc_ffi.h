@@ -81,14 +81,16 @@ char *mc_qr_login_start(void);
 
 /**
  * Blocks on Passport long-polling until the user confirms the QR login on mobile.
- * Saves `~/.config/mcl/account.json` (mode 0600) and optionally enrolls Cert2/Cert3
- * into `~/.config/mcl/identity.json`.
+ * Saves `account.json` under the per-user `mcl` configuration directory
+ * (`%APPDATA%\mcl` on Windows, `~/.config/mcl` on macOS, mode 0600 on Unix)
+ * and optionally enrolls Cert2/Cert3 into `identity.json` there.
  * Returns `{"ok": <account status>}` or `{"error": "..."}`.
  */
 char *mc_qr_login_poll(const char *session_json, bool auto_enroll);
 
 /**
- * Enrolls or refreshes Xiaomi-signed Cert2/Cert3 into `~/.config/mcl/identity.json`.
+ * Enrolls or refreshes Xiaomi-signed Cert2/Cert3 into `identity.json` under the
+ * per-user `mcl` configuration directory.
  * Returns `{"ok": <account status>}` or `{"error": "..."}`.
  */
 char *mc_cert_enroll(bool force);
@@ -174,7 +176,8 @@ char *mc_service_connect_clipboard(const McServiceHandle *handle, const char *pe
 char *mc_service_disconnect_clipboard(const McServiceHandle *handle);
 
 /**
- * Ensures `~/.config/mcl/notification-apps.json` exists with the default common
+ * Ensures `notification-apps.json` exists in the per-user `mcl` configuration
+ * directory with the default common
  * apps list and returns `{"ok": "<path>"}` or `{"error": "..."}`.
  */
 char *mc_notification_config_path(void);
