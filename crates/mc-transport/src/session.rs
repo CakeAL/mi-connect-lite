@@ -198,11 +198,18 @@ impl Session {
             .map(|(sequence, timestamp)| self.ack_segment(sequence, timestamp))
             .collect();
 
+        // A Wi-Fi DTIM sleep can drop a short burst of packets even though the
+        // LAN round trip is only a few milliseconds. Retrying every RTO_MIN
+        // burns all retransmission attempts before the phone wakes up. Back
+        // off exponentially per segment (and cap each wait) so a brief radio
+        // stall does not tear down a healthy long-lived Mesh connection.
         let due: Vec<u32> = self
             .pending
             .iter()
             .filter(|(_, pending)| {
-                pending.attempts == 0 || now.wrapping_sub(pending.last_sent) >= self.rto
+                pending.attempts == 0
+                    || now.wrapping_sub(pending.last_sent)
+                        >= retransmission_timeout(self.rto, pending.attempts)
             })
             .map(|(sequence, _)| *sequence)
             .collect();
@@ -343,6 +350,24 @@ impl Session {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn round_to_u32(value: f64) -> u32 {
     value.round() as u32
+}
+
+/// Time to wait before the next retransmission of a segment.
+///
+/// `attempts` is the number of sends already made (the first transmission is
+/// `1`), so the first retry waits the base RTO, the second twice that, and so
+/// on. The wait is capped independently of the base RTO's own maximum.
+fn retransmission_timeout(rto: u32, attempts: u32) -> u32 {
+    if attempts <= 1 {
+        return rto;
+    }
+    let shift = attempts.saturating_sub(1).min(16);
+    let multiplied = rto.saturating_mul(1_u32 << shift);
+    if multiplied > RTO_MAX {
+        RTO_MAX
+    } else {
+        multiplied
+    }
 }
 
 /// Converts a `u32` to `f64` without a lossy cast lint.
@@ -547,6 +572,37 @@ mod tests {
             now += RTO_MAX;
         }
         assert_eq!(result, Err(SessionError::Unreachable(0)));
+    }
+
+    #[test]
+    fn retransmissions_back_off_exponentially_and_survive_a_brief_outage() {
+        let mut client = Session::new(CONV);
+        client.send(b"wait for the radio").unwrap();
+
+        // Establish a fast RTT so the base timeout is the minimum (30 ms).
+        client.rto = RTO_MIN;
+        let first = client.flush(100).expect("initial send");
+        assert_eq!(first.len(), 1);
+
+        // The first retry uses the base RTO, then waits 2x, 4x, 8x and 16x.
+        let mut now = 100;
+        for expected_wait in [30, 60, 120, 240, 480] {
+            assert_eq!(
+                client.flush(now + expected_wait - 1).unwrap().len(),
+                0,
+                "must not retransmit before the backed-off deadline"
+            );
+            now += expected_wait;
+            let resend = client.flush(now).unwrap();
+            assert_eq!(resend.len(), 1);
+            assert_eq!(resend[0].sequence, 0);
+        }
+
+        // 930 ms have elapsed, far more than the old 12 x 30 ms budget, but
+        // only five retransmissions were spent.
+        assert_eq!(client.flush(now + 1).unwrap().len(), 0);
+        assert_eq!(retransmission_timeout(RTO_MIN, 12), RTO_MAX);
+        assert_eq!(retransmission_timeout(RTO_MAX, 12), RTO_MAX);
     }
 
     /// A push captured from the phone, replayed into a session resumed at the

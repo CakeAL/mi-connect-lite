@@ -426,8 +426,8 @@ pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn st
         options.peer,
         SERVICE_RECENT_APPS,
         Some(bundle),
-        start,
         deadline,
+        None,
     )?;
     let result = (|| {
         std::thread::sleep(Duration::from_millis(80));

@@ -1,6 +1,8 @@
 //! Same-account distributed camera control and live WFD RTSP video streaming,
 //! independent of the screen mirror.
-use crate::native_send::{ChannelClient, PrimaryClient, negotiate_service_channel};
+use crate::native_send::{
+    ChannelClient, OperationCancelled, PrimaryClient, negotiate_service_channel,
+};
 use crate::receive_probe::MirrorPrimaryBridge;
 use mc_core::camera::{CameraLayoutState, CameraOrientationMode, CameraPresentation};
 use mc_identity::cloud_cert::IdentityCertBundle;
@@ -287,6 +289,8 @@ struct Camera {
     tx: u64,
     id: u32,
     lens: Option<u32>,
+    /// Shared window stop flag. `None` for one-shot capability/probe sessions.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -303,13 +307,27 @@ fn check_camera_result(method: &str, result: &Value) -> Result<()> {
 }
 
 impl Camera {
+    fn is_cancelled(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
+    }
+
+    fn ensure_active(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(Box::new(OperationCancelled));
+        }
+        Ok(())
+    }
+
     fn connect(
         identity: DidShort,
         name: &str,
         peer: SocketAddr,
         bundle: &IdentityCertBundle,
         service: &str,
-        sync: Option<PrimaryClient>,
+        sync: Option<(PrimaryClient, crate::native_send::MeshSession)>,
+        stop: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let started = Instant::now();
         let (primary, channel, hello, tx) = negotiate_service_channel(
@@ -318,9 +336,15 @@ impl Camera {
             peer,
             service,
             Some(bundle),
-            started,
             started + Duration::from_secs(8),
+            stop.as_deref(),
         )?;
+        if stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(Box::new(OperationCancelled));
+        }
         if !hello
             .device
             .account_hash
@@ -329,15 +353,19 @@ impl Camera {
             return Err("仅允许同账号手机".into());
         }
         let sync = match sync {
-            Some(sync) => Some(MirrorPrimaryBridge::from_primary(
-                sync,
-                &hello,
-                name.to_owned(),
-                identity,
-                bundle.user_id.clone(),
-                None,
-                false,
-            )?),
+            Some((sync, mesh)) => {
+                let mut bridge = MirrorPrimaryBridge::from_primary(
+                    sync,
+                    &hello,
+                    name.to_owned(),
+                    identity,
+                    bundle.user_id.clone(),
+                    None,
+                    false,
+                )?;
+                bridge.restore_camera_mesh(Some(mesh));
+                Some(bridge)
+            }
             None => None,
         };
         let primary = MirrorPrimaryBridge::from_primary(
@@ -360,9 +388,12 @@ impl Camera {
             tx,
             id: 0,
             lens: None,
+            stop,
         };
+        cam.channel.set_nonblocking(true)?;
         let settle = Instant::now() + Duration::from_millis(100);
         while Instant::now() < settle {
+            cam.ensure_active()?;
             cam.pump()?;
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -377,6 +408,7 @@ impl Camera {
     }
 
     fn pump(&mut self) -> Result<()> {
+        self.ensure_active()?;
         if let Some(sync) = &mut self.sync {
             let _ = sync.poll(Some(&self.bundle), &|_| {});
             for data in sync.drain_hardware_payloads() {
@@ -393,7 +425,7 @@ impl Camera {
             }
             self.inbox.push_back(data);
         }
-        for raw in self.channel.poll_raw()? {
+        for raw in self.channel.poll_raw_batch()? {
             if let Some(
                 ChannelPayload::Bytes(data) | ChannelPayload::Message { payload: data, .. },
             ) = self.channel.decode_channel_payload(&raw)?
@@ -439,12 +471,21 @@ impl Camera {
         info: Option<&[u8]>,
         mut other: Option<&mut Self>,
     ) -> Result<HardwareReply> {
+        if action != RELEASE {
+            self.ensure_active()?;
+        }
         self.id += 1;
         self.channel
             .send_express(&hardware_packet(did, action, info, self.id))?;
         let deadline =
             Instant::now() + Duration::from_secs(if action == ASSOCIATE { 65 } else { 6 });
         while Instant::now() < deadline {
+            if self.is_cancelled() || other.as_deref().is_some_and(Camera::is_cancelled) {
+                if action == RELEASE {
+                    return Ok(HardwareReply::Unconfirmed);
+                }
+                return Err(Box::new(OperationCancelled));
+            }
             if let Some(cam) = other.as_deref_mut() {
                 cam.pump()?;
             }
@@ -455,6 +496,9 @@ impl Camera {
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.is_cancelled() && action != RELEASE {
+            return Err(Box::new(OperationCancelled));
         }
         if action != QUERY {
             return Ok(HardwareReply::Unconfirmed);
@@ -496,6 +540,9 @@ impl Camera {
         };
         let deadline = Instant::now() + Duration::from_secs(limit);
         while Instant::now() < deadline {
+            if self.is_cancelled() || hardware.as_deref().is_some_and(Camera::is_cancelled) {
+                return Err(Box::new(OperationCancelled));
+            }
             if let Some(hw) = hardware.as_deref_mut() {
                 hw.pump()?;
             }
@@ -847,6 +894,7 @@ fn release_hardware(
             bundle,
             "com.milink.service:distributedHardware",
             None,
+            None,
         )?;
         if fresh.remote != hw.remote {
             return Err("设备标识已变化，未发送释放请求".into());
@@ -867,6 +915,7 @@ pub fn capabilities(options: &crate::native_mirror::MirrorOptions) -> Result<Vec
         options.peer,
         bundle,
         "com.milink.service:distributedHardware",
+        None,
         None,
     )?;
     let info = hw.camera_info(options.identity)?;
@@ -979,15 +1028,31 @@ where
     // "已有原生相机任务正在运行" made every retry for the next minute fail with
     // no phone activity. Wait for the previous worker to release instead, and
     // drop this session if its own window was closed while it waited.
-    let _guard = CAMERA_SESSION_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Never block a freshly opened window behind a previous worker that is
+    // still finishing an obsolete handshake. If this window is itself closed
+    // while waiting, give up immediately; the old worker observes its own stop
+    // flag and releases the lock after its bounded cleanup.
+    let _guard = loop {
+        match CAMERA_SESSION_LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                break poisoned.into_inner();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
     on_event(CameraStreamEvent::Connecting);
 
-    let sync = crate::native_send::sync_camera_peer(identity, name, peer, bundle)?;
+    let sync =
+        crate::native_send::sync_camera_peer(identity, name, peer, bundle, Some(stop.as_ref()))?;
     let mut hw = Camera::connect(
         identity,
         name,
@@ -995,6 +1060,7 @@ where
         bundle,
         "com.milink.service:distributedHardware",
         Some(sync),
+        Some(Arc::clone(stop)),
     )?;
     let info = hw.camera_info(identity)?;
     let specs = parse_lens_specs(&info)?;
@@ -1010,6 +1076,7 @@ where
         bundle,
         "com.milink.service:cameraCommand",
         None,
+        Some(Arc::clone(stop)),
     )?;
     let versions = cam.call("querySupportedVersions", &json!([]))?;
     if !versions["supportedVersions"]
@@ -1268,7 +1335,7 @@ pub fn probe(
     };
     let sync = if lens.is_some() {
         Some(crate::native_send::sync_camera_peer(
-            identity, name, peer, bundle,
+            identity, name, peer, bundle, None,
         )?)
     } else {
         None
@@ -1280,6 +1347,7 @@ pub fn probe(
         bundle,
         "com.milink.service:distributedHardware",
         sync,
+        None,
     )?;
     let info = hw.camera_info(identity)?;
     let specs = parse_lens_specs(&info)?;
@@ -1296,6 +1364,7 @@ pub fn probe(
         peer,
         bundle,
         "com.milink.service:cameraCommand",
+        None,
         None,
     )?;
     let versions = cam.call("querySupportedVersions", &json!([]))?;

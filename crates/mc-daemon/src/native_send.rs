@@ -63,6 +63,18 @@ pub(crate) const USER_INFO_APP_ID: &str = "com.xiaomi.hyperConnect";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) const LOCAL_CHANNEL_ID: u32 = 1;
 
+/// A camera/media handshake was abandoned because its owning window closed.
+#[derive(Debug, thiserror::Error)]
+#[error("operation cancelled")]
+pub(crate) struct OperationCancelled;
+
+fn ensure_not_cancelled(stop: Option<&AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Box::new(OperationCancelled));
+    }
+    Ok(())
+}
+
 /// Configuration for one native Mac -> peer file transfer.
 pub struct SendOptions {
     /// Local short device ID.
@@ -550,10 +562,10 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         &mut primary,
         &peer_hello,
         tx,
-        1,
-        0,
+        (1, 0),
         options.identity_bundle.as_ref(),
         deadline,
+        None,
     )?;
 
     // 5. Protected logical connection request embedding PortRequest
@@ -847,9 +859,9 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
             &device_name,
             options.peer,
             bundle,
-            started,
             handshake_deadline,
             true,
+            Some(stop),
         ) {
             Ok((mut primary, mut mesh)) => {
                 println!(
@@ -923,8 +935,8 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         options.peer,
         SERVICE_CLIPBOARD,
         options.identity_bundle.as_ref(),
-        started,
         handshake_deadline,
+        Some(stop),
     )?;
     println!(
         "Connected native clipboard channel to {} (Ctrl-C to stop)",
@@ -1038,14 +1050,14 @@ pub(crate) fn sync_camera_peer(
     name: &str,
     peer: SocketAddr,
     bundle: &IdentityCertBundle,
-) -> Result<PrimaryClient, Box<dyn std::error::Error>> {
+    stop: Option<&AtomicBool>,
+) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let (mut primary, mesh) = open_mesh_initiator(
         identity,
         name,
         peer,
         bundle,
-        start,
         start + Duration::from_secs(8),
         // The receiver's notification Mesh registers this DID as TYPE_PAD.
         // HyperOS keeps a cached device_type immutable while the DID is online,
@@ -1053,18 +1065,20 @@ pub(crate) fn sync_camera_peer(
         // stale entry is taken offline first. The mirror pre-cast learned the
         // same lesson the hard way; take camera through the identical reset.
         true,
+        stop,
     )?;
-    let MeshStage::Protected { key, .. } = mesh.stage else {
+    let MeshStage::Protected { key, .. } = &mesh.stage else {
         return Err("未获得设备同步会话密钥".into());
     };
     let end = Instant::now() + Duration::from_secs(2);
     while Instant::now() < end {
+        ensure_not_cancelled(stop)?;
         let mut iter = primary.tick()?.into_iter();
         while let Some(msg) = iter.next() {
             let is_reply_sync = if msg.kind == Some(KIND_ENCRYPTED) {
                 Envelope::parse(&msg.bytes)
                     .ok()
-                    .and_then(|(env, _)| decode_kind41_payload(&key, &env.body).ok())
+                    .and_then(|(env, _)| decode_kind41_payload(key, &env.body).ok())
                     .filter(|plain| plain.first() == Some(&0))
                     .and_then(|plain| mc_proto::pb::decode(&plain[1..]).ok())
                     .is_some_and(|packet| matches!(mc_proto::pb::varint(&packet, 1), Some(1 | 2)))
@@ -1073,13 +1087,13 @@ pub(crate) fn sync_camera_peer(
             };
             if is_reply_sync {
                 primary.queued.extend(iter);
-                return Ok(primary);
+                return Ok((primary, mesh));
             }
             primary.queued.push(msg);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(primary)
+    Ok((primary, mesh))
 }
 
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
@@ -1089,16 +1103,18 @@ fn open_mesh_initiator(
     name: &str,
     peer: SocketAddr,
     bundle: &IdentityCertBundle,
-    started: Instant,
     deadline: Instant,
     reset_device_type: bool,
+    stop: Option<&AtomicBool>,
 ) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
+    ensure_not_cancelled(stop)?;
+    let started = Instant::now();
     let mut primary = PrimaryClient::open(peer, started)?;
     let hello =
         HelloRole::Initiator.build_for_bundle(identity, name, &bundle.uid_hash_hex, Some(bundle));
     primary.send(&hello.to_bytes())?;
 
-    let peer_hello = primary.wait_until(deadline, |msg| {
+    let peer_hello = primary.wait_until_with_stop(deadline, stop, |msg| {
         let h = Hello::parse(&msg.bytes).ok()?;
         (h.role == 2 && h.body_field == 4).then_some(h)
     })?;
@@ -1115,7 +1131,8 @@ fn open_mesh_initiator(
     primary.send(&offer)?;
 
     let (key, peer_seq) = loop {
-        let frame = primary.wait_until(deadline, |msg| {
+        ensure_not_cancelled(stop)?;
+        let frame = primary.wait_until_with_stop(deadline, stop, |msg| {
             if msg.kind != Some(announce::KIND) {
                 return None;
             }
@@ -1150,6 +1167,7 @@ fn open_mesh_initiator(
                     // pair is ignored in the same way the mirror pre-cast was.
                     let wait_until = Instant::now() + Duration::from_millis(80);
                     while Instant::now() < wait_until {
+                        ensure_not_cancelled(stop)?;
                         let _ = primary.tick_and_queue();
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -1200,7 +1218,7 @@ enum MeshStage {
     },
 }
 
-struct MeshSession {
+pub(crate) struct MeshSession {
     stage: MeshStage,
     mc_seq: u8,
     peer_did: String,
@@ -1217,6 +1235,22 @@ impl MeshSession {
 
     fn is_ready(&self) -> bool {
         matches!(self.stage, MeshStage::Protected { synced: true, .. })
+    }
+
+    /// Hands the authenticated Mesh key to a `MirrorPrimaryBridge` so camera
+    /// setup can keep reading this already-open `00150323` link instead of
+    /// dropping it as an opaque primary. Only an established, synced Mesh is
+    /// useful to the bridge.
+    pub(crate) fn into_camera_mesh(self) -> Option<(u8, Box<RecordKey>)> {
+        match self.stage {
+            MeshStage::Protected {
+                peer_seq,
+                key,
+                synced: true,
+                ..
+            } => Some((peer_seq, key)),
+            _ => None,
+        }
     }
 
     fn send_clipboard_broadcast(
@@ -1518,10 +1552,12 @@ pub(crate) fn build_mesh_offline_notify_frame(
 /// the receiver's notification Mesh, or `OtherPc` (`21`) from older Windows
 /// builds. Any type-14 registration is ignored until that entry is taken
 /// offline. Camera sync and the mirror pre-cast clear it before advertising
-/// the unified `TYPE_COMPUTER` (`14`). Live replies never send this frame again.
+/// the unified `TYPE_COMPUTER` (`14`). `HyperOS` caches the type the same way on
+/// macOS, so this must not be gated to Windows. Live replies never send this
+/// frame again.
 #[must_use]
 pub(crate) const fn device_type_reset_needed() -> bool {
-    cfg!(windows)
+    true
 }
 
 /// Builds a `00150323` `module_id = 0` `ReplySyncFrame` (`type = 2`, `field 6 = ReplySyncFrame`)
@@ -1689,11 +1725,13 @@ fn authenticate_primary_link(
     primary: &mut PrimaryClient,
     peer_hello: &Hello,
     tx: u64,
-    local_seq: u64,
-    peer_seq: u64,
+    sequences: (u64, u64),
     identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<RecordKey, Box<dyn std::error::Error>> {
+    ensure_not_cancelled(stop)?;
+    let (local_seq, peer_seq) = sequences;
     let mut request_status = true;
     if let Some(bundle) = identity_bundle
         && peer_hello
@@ -1710,7 +1748,7 @@ fn authenticate_primary_link(
         );
 
         loop {
-            let ann = primary.wait_until(deadline, |msg| {
+            let ann = primary.wait_until_with_stop(deadline, stop, |msg| {
                 if msg.kind != Some(announce::KIND) {
                     return None;
                 }
@@ -1752,7 +1790,7 @@ fn authenticate_primary_link(
 
     if request_status {
         primary.send(&announce::build_file_status_request(tx))?;
-        let status_code = primary.wait_until(deadline, |msg| {
+        let status_code = primary.wait_until_with_stop(deadline, stop, |msg| {
             if msg.kind != Some(announce::KIND) {
                 return None;
             }
@@ -1776,7 +1814,7 @@ fn authenticate_primary_link(
         &local_key.public_point(),
         tx,
     ))?;
-    let peer_key_material = primary.wait_until(deadline, |msg| {
+    let peer_key_material = primary.wait_until_with_stop(deadline, stop, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
         }
@@ -1801,16 +1839,18 @@ pub(crate) fn negotiate_service_channel(
     peer: SocketAddr,
     service_name: &str,
     identity_bundle: Option<&IdentityCertBundle>,
-    started: Instant,
     deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
+    ensure_not_cancelled(stop)?;
+    let started = Instant::now();
     let mut primary = PrimaryClient::open(peer, started)?;
     let account_hash = identity_bundle.map_or("0000", |b| b.uid_hash_hex.as_str());
     let hello =
         HelloRole::Initiator.build_for_bundle(identity, name, account_hash, identity_bundle);
     primary.send(&hello.to_bytes())?;
 
-    let peer_hello = primary.wait_until(deadline, |msg| {
+    let peer_hello = primary.wait_until_with_stop(deadline, stop, |msg| {
         let h = Hello::parse(&msg.bytes).ok()?;
         (h.role == 2 && h.body_field == 4).then_some(h)
     })?;
@@ -1839,8 +1879,8 @@ pub(crate) fn negotiate_service_channel(
             name,
             bundle,
             feature,
-            local_seq,
             deadline,
+            stop,
         ) {
             eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
         }
@@ -1860,7 +1900,7 @@ pub(crate) fn negotiate_service_channel(
         tx,
         local_seq,
     ))?;
-    let peer_seq = primary.wait_until(deadline, |msg| {
+    let peer_seq = primary.wait_until_with_stop(deadline, stop, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
         }
@@ -1872,10 +1912,10 @@ pub(crate) fn negotiate_service_channel(
         &mut primary,
         &peer_hello,
         tx,
-        local_seq,
-        peer_seq,
+        (local_seq, peer_seq),
         identity_bundle,
         deadline,
+        stop,
     )?;
 
     let mut transport_key_bytes = [0_u8; 32];
@@ -1909,7 +1949,7 @@ pub(crate) fn negotiate_service_channel(
         peer_seq,
     ))?;
 
-    let logi_status = primary.wait_until(deadline, |msg| {
+    let logi_status = primary.wait_until_with_stop(deadline, stop, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
         }
@@ -1934,7 +1974,7 @@ pub(crate) fn negotiate_service_channel(
         local_seq,
         peer_seq,
     ))?;
-    let port_response = primary.wait_until(deadline, |msg| {
+    let port_response = primary.wait_until_with_stop(deadline, stop, |msg| {
         if msg.kind != Some(KIND_ENCRYPTED) {
             return None;
         }
@@ -1955,6 +1995,7 @@ pub(crate) fn negotiate_service_channel(
     channel.send_plain(&negotiation)?;
 
     while Instant::now() < deadline {
+        ensure_not_cancelled(stop)?;
         primary.tick_and_queue()?;
         for raw in channel.poll_raw()? {
             if let Some(mtu) = decode_negotiation_mtu(&raw) {
@@ -1972,9 +2013,10 @@ fn sync_computer_device_info_on_primary(
     local_name: &str,
     bundle: &IdentityCertBundle,
     uid_feature: &[u8],
-    local_seq: u64,
     deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let local_seq = 1_u64;
     let tx = random_tx_id()?;
     primary.send(&announce::build_service_offer_with_seq(
         SERVICE_LYRA_MESH,
@@ -1983,7 +2025,7 @@ fn sync_computer_device_info_on_primary(
         tx,
         local_seq,
     ))?;
-    let peer_seq = primary.wait_until(deadline, |msg| {
+    let peer_seq = primary.wait_until_with_stop(deadline, stop, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
         }
@@ -1994,10 +2036,10 @@ fn sync_computer_device_info_on_primary(
         primary,
         peer_hello,
         tx,
-        local_seq,
-        peer_seq,
+        (local_seq, peer_seq),
         Some(bundle),
         deadline,
+        stop,
     )?;
     let logi_req = ConnectionRequest {
         service: SERVICE_LYRA_MESH.to_owned(),
@@ -2010,7 +2052,7 @@ fn sync_computer_device_info_on_primary(
         local_seq,
         peer_seq,
     ))?;
-    let status = primary.wait_until(deadline, |msg| {
+    let status = primary.wait_until_with_stop(deadline, stop, |msg| {
         if msg.kind != Some(announce::KIND) {
             return None;
         }
@@ -2048,6 +2090,7 @@ fn sync_computer_device_info_on_primary(
     );
     let off_wait = deadline.min(Instant::now() + Duration::from_millis(80));
     while Instant::now() < off_wait {
+        ensure_not_cancelled(stop)?;
         let _ = primary.tick_and_queue();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2063,7 +2106,7 @@ fn sync_computer_device_info_on_primary(
         sync.len()
     );
     let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
-    let _ = primary.wait_until(reply_deadline, |msg| {
+    let _ = primary.wait_until_with_stop(reply_deadline, stop, |msg| {
         if msg.kind != Some(KIND_ENCRYPTED) {
             return None;
         }
@@ -2374,9 +2417,19 @@ impl PrimaryClient {
     fn wait_until<T>(
         &mut self,
         deadline: Instant,
+        matcher: impl FnMut(&Message) -> Option<T>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        self.wait_until_with_stop(deadline, None, matcher)
+    }
+
+    fn wait_until_with_stop<T>(
+        &mut self,
+        deadline: Instant,
+        stop: Option<&AtomicBool>,
         mut matcher: impl FnMut(&Message) -> Option<T>,
     ) -> Result<T, Box<dyn std::error::Error>> {
         while Instant::now() < deadline {
+            ensure_not_cancelled(stop)?;
             let mut iter = self.tick()?.into_iter();
             while let Some(msg) = iter.next() {
                 if let Some(found) = matcher(&msg) {
@@ -2386,6 +2439,7 @@ impl PrimaryClient {
                 self.queued.push(msg);
             }
         }
+        ensure_not_cancelled(stop)?;
         Err("timed out waiting for response on primary Lyra link".into())
     }
 }
@@ -2419,6 +2473,14 @@ impl ChannelClient {
             byte_stream: ByteStreamReassembler::new(),
             started,
         })
+    }
+
+    /// Switches this channel socket between blocking and non-blocking receive.
+    ///
+    /// The camera pump drains all queued packets in one turn; a blocking
+    /// socket would add a full poll interval of dead time to every frame.
+    pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.socket.set_nonblocking(nonblocking)
     }
 
     fn set_mtu(&mut self, mtu: u32) {
@@ -2511,6 +2573,33 @@ impl ChannelClient {
             Ok(_) => {}
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(error) => return Err(error.into()),
+        }
+        Ok(out)
+    }
+
+    /// Drains every datagram already queued on a non-blocking channel socket.
+    pub(crate) fn poll_raw_batch(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            self.socket.send_to(&dgram, self.peer)?;
+        }
+        let mut out = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, from)) if from == self.peer => {
+                    for msg in self.endpoint.receive(&buf[..len], now)? {
+                        out.push(msg.bytes);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::TimedOut => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            self.socket.send_to(&dgram, self.peer)?;
         }
         Ok(out)
     }
@@ -3326,7 +3415,34 @@ mod tests {
             mc_proto::pb::varint(&offline_device, 2),
             Some(u64::from(mc_proto::platform::lyra_device_type()))
         );
-        assert_eq!(device_type_reset_needed(), cfg!(windows));
+        assert!(device_type_reset_needed());
+    }
+
+    #[test]
+    fn stopped_camera_negotiation_returns_without_waiting_for_a_peer() {
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        let result = negotiate_service_channel(
+            DidShort::parse("0F1E2D3C").unwrap(),
+            "Test Computer",
+            "127.0.0.1:9".parse().unwrap(),
+            "com.milink.service:cameraCommand",
+            None,
+            started + Duration::from_secs(8),
+            Some(&stop),
+        );
+        let Err(error) = result else {
+            panic!("a pre-cancelled handshake must not succeed");
+        };
+
+        assert!(
+            error.is::<OperationCancelled>(),
+            "unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "cancelled handshake must not wait for its deadline"
+        );
     }
 
     #[test]

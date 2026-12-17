@@ -416,8 +416,8 @@ fn run_mirror_with_audio(
         options.peer,
         wire::SERVICE_MIRROR_CAST,
         options.identity_bundle.as_ref(),
-        started,
         deadline,
+        None,
     )?;
     let user_id = options
         .identity_bundle

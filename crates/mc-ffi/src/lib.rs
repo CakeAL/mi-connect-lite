@@ -923,6 +923,14 @@ fn service_connect_clipboard_value(
     handle: &McServiceHandle,
     peer_addr_raw: &str,
 ) -> Result<Value, String> {
+    service_connect_clipboard_value_with_timeout(handle, peer_addr_raw, Duration::from_millis(2500))
+}
+
+fn service_connect_clipboard_value_with_timeout(
+    handle: &McServiceHandle,
+    peer_addr_raw: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     let peer: SocketAddr = peer_addr_raw
         .trim()
         .parse()
@@ -936,10 +944,18 @@ fn service_connect_clipboard_value(
     }
     handle.event_seq.fetch_add(1, Ordering::Release);
 
-    send_command(handle, ServiceCommand::ConnectMesh(peer))?;
+    if let Err(error) = send_command(handle, ServiceCommand::ConnectMesh(peer)) {
+        if let Ok(mut state_guard) = handle.state.lock() {
+            state_guard.clipboard_active = false;
+            state_guard.clipboard_peer_addr = None;
+            state_guard.clipboard_error = Some(error.clone());
+        }
+        handle.event_seq.fetch_add(1, Ordering::Release);
+        return Err(error);
+    }
 
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < deadline {
+    let deadline = Instant::now() + timeout;
+    loop {
         if let Ok(guard) = handle.state.lock() {
             if !guard.running || !guard.clipboard_active {
                 let err = guard
@@ -951,13 +967,46 @@ fn service_connect_clipboard_value(
                 return Err(err);
             }
             if guard.mesh_synced {
-                break;
+                return service_status_value(handle);
             }
+        }
+        if Instant::now() >= deadline {
+            break;
         }
         thread::sleep(Duration::from_millis(25));
     }
 
-    service_status_value(handle)
+    // A host-side timeout must release the optimistic `clipboard_active`
+    // latch. Returning Ok(active=true) here made should_auto_connect keep
+    // skipping retries until the app restarted, even though the Mesh never
+    // synced.
+    let mut state_guard = handle
+        .state
+        .lock()
+        .map_err(|_| "service state lock poisoned".to_owned())?;
+    if state_guard.mesh_synced {
+        drop(state_guard);
+        return service_status_value(handle);
+    }
+    if !state_guard.running || !state_guard.clipboard_active {
+        return Err(state_guard
+            .clipboard_error
+            .clone()
+            .or_else(|| {
+                state_guard
+                    .last_error
+                    .clone()
+                    .filter(|_| !state_guard.running)
+            })
+            .unwrap_or_else(|| "clipboard connection failed".to_owned()));
+    }
+    state_guard.clipboard_active = false;
+    state_guard.clipboard_peer_addr = None;
+    let error = "连接剪贴板超时，请重试".to_owned();
+    state_guard.clipboard_error = Some(error.clone());
+    drop(state_guard);
+    handle.event_seq.fetch_add(1, Ordering::Release);
+    Err(error)
 }
 
 fn service_push_clipboard_text_value(
@@ -2951,5 +3000,48 @@ mod tests {
         assert_eq!(hi_json["ok"]["scale"], "high_res");
 
         unsafe { mc_mirror_stop(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn clipboard_connect_timeout_releases_the_active_latch() {
+        let state = Arc::new(Mutex::new(ServiceState {
+            running: true,
+            listen_port: 0,
+            did_short: "02F72D77".to_owned(),
+            uid_hash_hex: "0000".to_owned(),
+            peer_did: None,
+            peer_connected: false,
+            mesh_synced: false,
+            received_count: 0,
+            clipboard_active: false,
+            clipboard_peer_addr: None,
+            last_error: None,
+            clipboard_error: None,
+        }));
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let handle = McServiceHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            state: Arc::clone(&state),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            event_seq: Arc::new(AtomicU64::new(0)),
+            cmd_tx: Mutex::new(cmd_tx),
+            wake_socket: None,
+        };
+
+        let started = Instant::now();
+        let error = service_connect_clipboard_value_with_timeout(
+            &handle,
+            "127.0.0.1:9",
+            Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert!(error.contains("超时"), "unexpected error: {error}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let guard = state.lock().unwrap();
+        assert!(!guard.clipboard_active, "timeout must roll back the latch");
+        assert!(guard.clipboard_peer_addr.is_none());
+        assert_eq!(guard.clipboard_error.as_deref(), Some(error.as_str()));
     }
 }

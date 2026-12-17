@@ -631,6 +631,7 @@ fn process_command<P: Pasteboard>(
                             next_local_seq: 1,
                             channel_sockets: Vec::new(),
                             mesh: None,
+                            mesh_disconnected: false,
                         },
                     );
                 }
@@ -1279,19 +1280,20 @@ fn run_receiver<P: Pasteboard>(
         }
         for remote in expired {
             if let Some(removed) = links.remove(&remote) {
-                if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::PeerDisconnected {
-                        peer_did: removed.peer_did,
-                    });
-                }
-                if notif_state.enabled
-                    && !links
-                        .values()
-                        .any(|s| s.mesh.as_ref().is_some_and(|m| m.synced))
-                {
-                    notif_state.state = NotificationSyncState::WaitingMesh;
-                    notif_state.next_subscribe_at = None;
-                    notif_state.emit_state("", on_event);
+                // A 60 s temporary file/probe link may expire while a separate
+                // synced clipboard Mesh is perfectly healthy. Only the last
+                // synced Mesh going away may clear the host's global state.
+                if !has_synced_mesh(&links) {
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::PeerDisconnected {
+                            peer_did: removed.peer_did,
+                        });
+                    }
+                    if notif_state.enabled {
+                        notif_state.state = NotificationSyncState::WaitingMesh;
+                        notif_state.next_subscribe_at = None;
+                        notif_state.emit_state("", on_event);
+                    }
                 }
             }
         }
@@ -1402,6 +1404,7 @@ fn run_receiver<P: Pasteboard>(
                     next_local_seq: 1,
                     channel_sockets: Vec::new(),
                     mesh: None,
+                    mesh_disconnected: false,
                 },
             );
         } else if let Some(session) = links.get_mut(&from) {
@@ -1446,22 +1449,41 @@ fn run_receiver<P: Pasteboard>(
                 eprintln!("<- dropping link from {from} after message error: {error}");
                 let peer_did = session.peer_did.clone();
                 links.remove(&from);
-                if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::PeerDisconnected { peer_did });
-                }
-                if notif_state.enabled
-                    && !links
-                        .values()
-                        .any(|s| s.mesh.as_ref().is_some_and(|m| m.synced))
-                {
-                    notif_state.state = NotificationSyncState::WaitingMesh;
-                    notif_state.next_subscribe_at = None;
-                    notif_state.emit_state("", on_event);
+                if !has_synced_mesh(&links) {
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::PeerDisconnected { peer_did });
+                    }
+                    if notif_state.enabled {
+                        notif_state.state = NotificationSyncState::WaitingMesh;
+                        notif_state.next_subscribe_at = None;
+                        notif_state.emit_state("", on_event);
+                    }
                 }
                 continue;
             }
+            let mesh_disconnected = std::mem::take(&mut session.mesh_disconnected);
+            let disconnected_peer_did = session.peer_did.clone();
             session.last_seen = Instant::now();
             let _ = session.flush(socket, started);
+            if mesh_disconnected {
+                // A logical disconnect applies to one logical connection only.
+                // Other file-transfer primaries can expire (or be closed) while
+                // a clipboard Mesh is healthy; never clear the host's global
+                // mesh state while another synced Mesh is still alive.
+                let other_mesh_active = has_synced_mesh_elsewhere(&links, from);
+                if !other_mesh_active {
+                    if let Some(cb) = on_event {
+                        cb(crate::NativeEvent::PeerDisconnected {
+                            peer_did: disconnected_peer_did,
+                        });
+                    }
+                    if notif_state.enabled {
+                        notif_state.state = NotificationSyncState::WaitingMesh;
+                        notif_state.next_subscribe_at = None;
+                        notif_state.emit_state("", on_event);
+                    }
+                }
+            }
         }
     }
     Ok(summary)
@@ -1586,6 +1608,22 @@ struct Link {
     next_local_seq: u64,
     channel_sockets: Vec<ChannelSocket>,
     mesh: Option<MeshChannel>,
+    /// Set when an incoming `LOGI_CONN_DISCONNECT` (`category = 4`) clears
+    /// this link's `00150323` Mesh. The receiver loop turns it into a single
+    /// global disconnect only when no other synced Mesh remains.
+    mesh_disconnected: bool,
+}
+
+fn has_synced_mesh(links: &HashMap<SocketAddr, Link>) -> bool {
+    links
+        .values()
+        .any(|session| session.mesh.as_ref().is_some_and(|mesh| mesh.synced))
+}
+
+fn has_synced_mesh_elsewhere(links: &HashMap<SocketAddr, Link>, remote: SocketAddr) -> bool {
+    links.iter().any(|(addr, session)| {
+        *addr != remote && session.mesh.as_ref().is_some_and(|mesh| mesh.synced)
+    })
 }
 
 struct ChannelSocket {
@@ -3412,6 +3450,48 @@ impl Link {
             println!("<- kind 17 control, {} bytes", message.bytes.len());
             return Ok(());
         };
+        if frame.category == 4 {
+            // HyperOS uses LOGI_CONN_DISCONNECT to tear down a logical
+            // 00150323 connection from the phone side. It does not send a KCP
+            // close, so the transport stays alive and would otherwise leave
+            // `mesh.synced` permanently true while clipboard traffic is
+            // silently dead. Drop the mesh state and let the receiver loop
+            // emit one disconnect so the host schedules a fresh handshake.
+            let had_mesh = self.mesh.take().is_some();
+            let had_offer = matches!(
+                &self.offer,
+                OfferStage::WaitingStatus {
+                    service: ServiceKind::Mesh,
+                    ..
+                } | OfferStage::WaitingAccountFinished {
+                    service: ServiceKind::Mesh,
+                    ..
+                } | OfferStage::WaitingKey {
+                    service: ServiceKind::Mesh,
+                    ..
+                } | OfferStage::Protected {
+                    service: ServiceKind::Mesh,
+                    ..
+                }
+            );
+            if had_offer {
+                self.offer = OfferStage::Idle;
+            }
+            let had_handshake = self.outbound_mesh.take().is_some();
+            if had_mesh || had_offer || had_handshake {
+                self.mesh_disconnected = true;
+                println!(
+                    "<- kind 17 category=4 (LOGI_CONN_DISCONNECT): cleared 00150323 mesh on {}",
+                    self.remote
+                );
+            } else {
+                println!(
+                    "<- kind 17 category=4 (LOGI_CONN_DISCONNECT): no active mesh on {}",
+                    self.remote
+                );
+            }
+            return Ok(());
+        }
         match self.advance_outbound_mesh(
             socket,
             now,
@@ -4004,6 +4084,7 @@ impl MirrorPrimaryBridge {
             next_local_seq: 3,
             channel_sockets: Vec::new(),
             mesh: None,
+            mesh_disconnected: false,
         };
         let mut trust_state = TrustRuntimeState::new(identity.to_text(), user_id);
         trust_state.rsa_pub_pkcs1 = rsa_pub_pkcs1;
@@ -4020,6 +4101,33 @@ impl MirrorPrimaryBridge {
             receive_file_offers: false,
             file_inbox_dir: None,
         })
+    }
+
+    /// Re-attaches the authenticated `00150323` Mesh key from camera setup to
+    /// the primary that carried it, so encrypted replies on that link are not
+    /// silently dropped after the transport wrapper changes.
+    pub(crate) fn restore_camera_mesh(
+        &mut self,
+        mesh_session: Option<super::native_send::MeshSession>,
+    ) {
+        let Some((peer_seq, key)) =
+            mesh_session.and_then(super::native_send::MeshSession::into_camera_mesh)
+        else {
+            return;
+        };
+        self.session.mesh = Some(MeshChannel {
+            app_query: None,
+            subscription: Subscription::default(),
+            notifications_denied: false,
+            reactive_unsub_sent: HashSet::new(),
+            account_peer: DidShort::parse(&self.session.peer_did).ok(),
+            peer_seq,
+            mc_seq: 1,
+            key,
+            synced: true,
+        });
+        // The camera sync handshake used local sequence 1.
+        self.session.next_local_seq = 2;
     }
 
     /// Accepts phone `miLyraShareTransfer` offers arriving on the mirror primary
@@ -4623,6 +4731,66 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn logical_conn_disconnect_clears_a_zombie_synced_mesh() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let mut link = Link {
+            endpoint: Endpoint::new(),
+            remote,
+            peer_did: "12345678".to_owned(),
+            peer_account_hash: "0000".to_owned(),
+            last_seen: Instant::now(),
+            keepalive_enabled: true,
+            last_ping: Instant::now(),
+            offer: OfferStage::Idle,
+            outbound_mesh: None,
+            outbound_synergy: None,
+            next_local_seq: 1,
+            channel_sockets: Vec::new(),
+            mesh: Some(MeshChannel {
+                app_query: None,
+                subscription: Subscription::default(),
+                notifications_denied: false,
+                reactive_unsub_sent: HashSet::new(),
+                account_peer: DidShort::parse("12345678").ok(),
+                peer_seq: 1,
+                mc_seq: 1,
+                key: Box::new(RecordKey::new(&[0_u8; 32])),
+                synced: true,
+            }),
+            mesh_disconnected: false,
+        };
+        let trust_state = TrustRuntimeState::new("TESTMAC1".to_owned(), String::new());
+        let inbox = std::env::temp_dir();
+        let ctx = InboundContext {
+            socket: &socket,
+            now: 1_000,
+            local_name: "Test Mac",
+            offer_mode: OfferMode::Observe,
+            inbox_dir: inbox.as_path(),
+            synergy_staging_dir: None,
+            auto_accept: false,
+            identity_bundle: None,
+            trust_state: &trust_state,
+            on_event: None,
+        };
+        let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
+        let message = Message {
+            kind: Some(announce::KIND),
+            bytes: announce::build_disconnect(0x1234_5678),
+        };
+
+        link.handle_announcement(&message, &ctx, &mut notif_state)
+            .unwrap();
+
+        assert!(link.mesh.is_none(), "category 4 must drop the logical Mesh");
+        assert!(
+            link.mesh_disconnected,
+            "the receiver must emit a reconnect signal"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn receiver_keeps_serving_after_a_windows_udp_connection_reset() {
@@ -4770,6 +4938,7 @@ mod tests {
                 next_local_seq: 1,
                 channel_sockets: Vec::new(),
                 mesh: None,
+                mesh_disconnected: false,
             },
             trust_state: TrustRuntimeState::new("TESTMAC1".to_owned(), String::new()),
             started: Instant::now(),
@@ -5153,6 +5322,7 @@ mod tests {
             next_local_seq: 1,
             channel_sockets: Vec::new(),
             mesh: None,
+            mesh_disconnected: false,
         };
 
         // Drain phone hello response
@@ -5530,6 +5700,7 @@ mod tests {
             next_local_seq: 1,
             channel_sockets: Vec::new(),
             mesh: None,
+            mesh_disconnected: false,
         };
 
         let mut phone_ep = Endpoint::new();
@@ -5886,21 +6057,20 @@ mod tests {
         .unwrap();
 
         let _logi_ack = next_phone_msg(&mut phone_ep, &mut now);
-        if cfg!(windows) {
-            // Windows first retires a stale cached device entry, then registers 14.
-            let offline_msg = next_phone_msg(&mut phone_ep, &mut now);
-            assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
-            let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
-            let offline_plain =
-                crate::native_send::decode_kind41_payload(&mesh_key, &offline_env.body).unwrap();
-            assert_eq!(offline_plain[0], 0);
-            let offline_outer = mc_proto::pb::decode(&offline_plain[1..]).unwrap();
-            assert_eq!(
-                mc_proto::pb::varint(&offline_outer, 1),
-                Some(3),
-                "expected ChangeNotifyFrame(DEVICE_OFFLINE) before SyncFrame"
-            );
-        }
+        // Every platform retires a stale cached device entry first, then
+        // registers 14.
+        let offline_msg = next_phone_msg(&mut phone_ep, &mut now);
+        assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
+        let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
+        let offline_plain =
+            crate::native_send::decode_kind41_payload(&mesh_key, &offline_env.body).unwrap();
+        assert_eq!(offline_plain[0], 0);
+        let offline_outer = mc_proto::pb::decode(&offline_plain[1..]).unwrap();
+        assert_eq!(
+            mc_proto::pb::varint(&offline_outer, 1),
+            Some(3),
+            "expected ChangeNotifyFrame(DEVICE_OFFLINE) before SyncFrame"
+        );
         let sync_frame_msg = next_phone_msg(&mut phone_ep, &mut now);
         assert_eq!(sync_frame_msg.kind, Some(KIND_ENCRYPTED));
         let (sync_env, _) = Envelope::parse(&sync_frame_msg.bytes).unwrap();
@@ -6288,22 +6458,20 @@ mod tests {
         let _logi_ack = next_msg(&mut phone_ep, &mut now);
 
         // 3. Receive SyncFrame (verify TYPE_PAD=2 & NotificationTrans) and reply ReplySyncFrame.
-        if cfg!(windows) {
-            // Windows retires any cached device entry first; notification sync
-            // still advertises TYPE_PAD so the phone routes notifications over LAN.
-            let offline_msg = next_msg(&mut phone_ep, &mut now);
-            assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
-            let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
-            let offline_plain =
-                crate::native_send::decode_kind41_payload(&record_key, &offline_env.body).unwrap();
-            assert_eq!(offline_plain[0], 0);
-            let offline_outer = mc_proto::pb::decode(&offline_plain[1..]).unwrap();
-            assert_eq!(
-                mc_proto::pb::varint(&offline_outer, 1),
-                Some(3),
-                "expected ChangeNotifyFrame(DEVICE_OFFLINE) before SyncFrame"
-            );
-        }
+        // Every platform retires any cached device entry first; notification
+        // sync still advertises TYPE_PAD so the phone routes notifications over LAN.
+        let offline_msg = next_msg(&mut phone_ep, &mut now);
+        assert_eq!(offline_msg.kind, Some(KIND_ENCRYPTED));
+        let (offline_env, _) = Envelope::parse(&offline_msg.bytes).unwrap();
+        let offline_plain =
+            crate::native_send::decode_kind41_payload(&record_key, &offline_env.body).unwrap();
+        assert_eq!(offline_plain[0], 0);
+        let offline_outer = mc_proto::pb::decode(&offline_plain[1..]).unwrap();
+        assert_eq!(
+            mc_proto::pb::varint(&offline_outer, 1),
+            Some(3),
+            "expected ChangeNotifyFrame(DEVICE_OFFLINE) before SyncFrame"
+        );
         let sync_msg = next_msg(&mut phone_ep, &mut now);
         assert_eq!(sync_msg.kind, Some(KIND_ENCRYPTED));
         let (sync_env, _) = Envelope::parse(&sync_msg.bytes).unwrap();
