@@ -967,7 +967,9 @@ fn service_connect_clipboard_value_with_timeout(
                 return Err(err);
             }
             if guard.mesh_synced {
-                return service_status_value(handle);
+                let snapshot = guard.snapshot();
+                drop(guard);
+                return serde_json::to_value(snapshot).map_err(|e| e.to_string());
             }
         }
         if Instant::now() >= deadline {
@@ -985,8 +987,9 @@ fn service_connect_clipboard_value_with_timeout(
         .lock()
         .map_err(|_| "service state lock poisoned".to_owned())?;
     if state_guard.mesh_synced {
+        let snapshot = state_guard.snapshot();
         drop(state_guard);
-        return service_status_value(handle);
+        return serde_json::to_value(snapshot).map_err(|e| e.to_string());
     }
     if !state_guard.running || !state_guard.clipboard_active {
         return Err(state_guard
@@ -3054,5 +3057,55 @@ mod tests {
             cmd_rx.try_recv(),
             Ok(ServiceCommand::DisconnectMesh)
         ));
+    }
+
+    #[test]
+    fn clipboard_connect_succeeds_without_mutex_self_deadlock() {
+        let state = Arc::new(Mutex::new(ServiceState {
+            running: true,
+            listen_port: 0,
+            did_short: "02F72D77".to_owned(),
+            uid_hash_hex: "AF5F".to_owned(),
+            peer_did: None,
+            peer_connected: false,
+            mesh_synced: false,
+            received_count: 0,
+            clipboard_active: false,
+            clipboard_peer_addr: None,
+            last_error: None,
+            clipboard_error: None,
+        }));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let handle = McServiceHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            state: Arc::clone(&state),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            event_seq: Arc::new(AtomicU64::new(0)),
+            cmd_tx: Mutex::new(cmd_tx),
+            wake_socket: None,
+        };
+
+        let worker_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            let cmd = cmd_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(matches!(cmd, ServiceCommand::ConnectMesh(_)));
+            if let Ok(mut guard) = worker_state.lock() {
+                guard.mesh_synced = true;
+                guard.peer_did = Some("9160C327".to_owned());
+            }
+        });
+
+        let value = service_connect_clipboard_value_with_timeout(
+            &handle,
+            "127.0.0.1:47759",
+            Duration::from_secs(1),
+        )
+        .expect("synced clipboard connect must return status without deadlocking");
+        worker.join().unwrap();
+
+        assert_eq!(value["mesh_synced"], json!(true));
+        assert_eq!(value["clipboard_active"], json!(true));
+        assert_eq!(value["peer_did"], json!("9160C327"));
     }
 }
