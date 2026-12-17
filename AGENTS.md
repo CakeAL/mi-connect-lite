@@ -124,7 +124,7 @@ fmt/clippy/test）：
 powershell -ExecutionPolicy Bypass -File gate.ps1
 ```
 
-GitHub Actions 中，`.github/workflows/ci.yml` 在推送 `main`、PR 和手动触发时运行完整测试；`.github/workflows/release.yml` 只在 `v*` tag 或手动触发时做三平台构建发布，标签发布不运行测试套件。
+GitHub Actions 中，`.github/workflows/release.yml` 只在 `v*` tag 或手动触发时做三平台构建发布，标签发布不运行测试套件；完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，不随每次推送自动跑测试。
 
 ### Windows 构建约定
 

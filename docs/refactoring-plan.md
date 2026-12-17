@@ -12,7 +12,7 @@
 - **减少无效工作**：Windows 解码线程在已有更新访问单元排队时跳过旧画面的昂贵转换，只解码必须的解码帧；GPU 与相机预览的像素转换仍按窗口物理像素需求选择下采样。
 - **媒体结束后回收资源**：投屏/相机窗口关闭时释放 D3D11 视频缓存并请求 DXGI 回收驱动缓存；最后一个媒体窗口结束、面板关闭及应用启动完成后，在没有可见面板/快传小窗且无活动媒体时回收空闲工作集（`SetProcessWorkingSetSize`），短暂延迟后检查是否已恢复活动，避免吞掉新会话。
 - **已下沉到共享 Rust 的规则**：并发单播探测（`mc-daemon::native_send::probe_peers_batch`）、文件夹递归展开与系统元数据过滤（`expand_send_paths`）、`peers.json` 规范化/写入、同账号 `AccountPair` 发起方状态机（`mesh_initiator`）、剪贴板连接/退避/媒体互斥（`mc-core::clipboard`）、通知订阅/过滤/验证码提取（`mc-core::notification`）、投屏视口/密度策略（`mc-core::mirror`）、设备身份类型（`mc-proto::platform`）、跨端拖拽/协同发流协议（`mc-mirror`、`mc-proto`、`mc-daemon`）。
-- **门禁**：仓库根 `gate.ps1` 覆盖主 workspace 与 GPUI 壳的 fmt / clippy / test；Windows 本机 2026-12-17 运行全部通过（壳 101 项中 97 通过，4 项默认 ignore）。GitHub Actions 的 CI 工作流运行 Rust / Swift / 壳测试；标签 Release 只做三平台构建与发布。
+- **门禁**：仓库根 `gate.ps1` 覆盖主 workspace 与 GPUI 壳的 fmt / clippy / test；Windows 本机 2026-12-17 运行全部通过（壳 101 项中 97 通过，4 项默认 ignore）。完整检查只在本地执行，不随推送自动运行；标签 Release 只做三平台构建与发布。
 
 ## 仍然存在
 

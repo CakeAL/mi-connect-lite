@@ -104,6 +104,6 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 
 ## 发布工作流
 
-`.github/workflows/ci.yml` 在推送 `main`、Pull Request 和手动触发时运行完整门禁（Rust fmt / clippy / test、结构门禁、macOS Swift 测试与 Windows GPUI 无头测试），与发布解耦。
-
 `.github/workflows/release.yml` 只负责标签发布：在推送 `v*` tag 或手动 `workflow_dispatch` 时运行，构建前校验标签（或手动输入的版本）与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 的版本一致。`build-windows` job 在 `windows-latest` 上只执行 Release 构建、exe 校验与打包，并尝试离屏截图冒烟，不再跑 fmt / clippy / 测试；产物为 `MiConnectLite-<version>-windows-x86_64.zip` 与 `.sha256`。只有 tag 触发时 `release` job 才会把三平台产物和 `SHA256SUMS.txt` 发布到 GitHub Release，发布说明取自 `docs/release-notes/<tag>.md`；发布前会统一 Windows 校验文件的 CRLF、用 `sha256sum --check` 校验全部压缩包再上传；手动触发仅保留工作流 artifact。
+
+完整检查只在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，GitHub Actions 不随每次推送自动跑测试套件。
