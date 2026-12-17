@@ -650,6 +650,17 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    /// Marks the peer using `address` as `connected` and persists the stronger
+    /// endpoint. Called only after a real connection succeeds.
+    private func rememberConnected(address: String) {
+        guard let index = peers.firstIndex(where: { $0.socketAddress == address }) else { return }
+        if peers[index].source >= .connected {
+            return
+        }
+        peers[index] = peers[index].markedConnected()
+        RememberedPeerStore.saveCombined(peers)
+    }
+
     public func selectPeer(_ peer: DiscoveredPeer) {
         pinnedPeerAddress = peer.socketAddress
         if (clipboardEnabled || notificationSync) && isServiceRunning && !userDisconnectedClipboard {
@@ -777,6 +788,12 @@ public final class AppModel: ObservableObject {
                 switch result {
                 case let .success(status):
                     self.serviceStatus = status
+                    // A successful native connection proves this exact endpoint;
+                    // remember it so a later background mDNS round for the same
+                    // DID cannot replace it with a stale address.
+                    if status.peerConnected {
+                        self.rememberConnected(address: targetAddr)
+                    }
                     self.applyClipboardRetry(.connectSucceeded)
                     if !silent {
                         self.showBanner("已连接剪贴板同步通道至 \(targetLabel)", isError: false)

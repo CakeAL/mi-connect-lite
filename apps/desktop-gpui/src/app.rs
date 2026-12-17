@@ -2004,6 +2004,7 @@ impl RootView {
                     ip: addr.ip().to_string(),
                     port: addr.port(),
                     same_account: true,
+                    source: mc_core::peers::PeerSource::Connected,
                 })
             })
             .or_else(|| self.peers.iter().find(|p| p.same_account).cloned());
@@ -2261,6 +2262,17 @@ impl RootView {
                 ServiceEvent::PeerConnected {
                     did, same_account, ..
                 } => {
+                    // The peer accepted a connection at the currently
+                    // displayed endpoint for this DID. Remember it as
+                    // connected so a later discovery refresh cannot replace
+                    // that endpoint solely by DID.
+                    if let Some(peer) = self
+                        .peers
+                        .iter_mut()
+                        .find(|peer| peer.did.eq_ignore_ascii_case(&did))
+                    {
+                        peer.source = mc_core::peers::PeerSource::Connected;
+                    }
                     self.push_log(LogEntry::info(format!(
                         "设备已连接：{did}{}",
                         if same_account { "（同账号）" } else { "" }
@@ -2316,6 +2328,10 @@ impl RootView {
                     self.push_log(LogEntry::warn(format!("剪贴板连接失败：{error}")));
                 }
                 ServiceEvent::PeersDiscovered { peers } => {
+                    // Keep manually confirmed / connected endpoints for this
+                    // DID even when a background mDNS round returns a stale or
+                    // misparsed address for it.
+                    let peers = mc_core::peers::overlay_verified_peers(peers, &self.peers);
                     let count = peers.len();
                     self.peers = peers;
                     self.sort_peers_with_pin();
@@ -2883,6 +2899,7 @@ impl RootView {
                 ip: "192.168.1.2".to_owned(),
                 port: 288,
                 same_account: true,
+                source: mc_core::peers::PeerSource::Discovery,
             }];
             self.transfers = vec![
                 Transfer {
@@ -6406,12 +6423,29 @@ mod headless {
     }
 
     fn peer(did: &str, name: &str, ip: &str, same_account: bool) -> Peer {
+        peer_with_source(
+            did,
+            name,
+            ip,
+            same_account,
+            mc_core::peers::PeerSource::Discovery,
+        )
+    }
+
+    fn peer_with_source(
+        did: &str,
+        name: &str,
+        ip: &str,
+        same_account: bool,
+        source: mc_core::peers::PeerSource,
+    ) -> Peer {
         Peer {
             did: did.to_owned(),
             name: name.to_owned(),
             ip: ip.to_owned(),
             port: 288,
             same_account,
+            source,
         }
     }
 

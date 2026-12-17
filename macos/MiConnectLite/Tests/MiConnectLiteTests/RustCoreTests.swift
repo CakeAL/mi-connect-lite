@@ -381,6 +381,48 @@ func tccProtectedPathDetectionMatchesProtectedFoldersOnly() {
 }
 
 @Test
+func legacyPeerJSONDefaultsToDiscoveryAndDiscoveryOmitsSource() throws {
+    let legacy = """
+    {"did":"9160C327","name":"Xiaomi 16","ip":"192.168.1.2","port":38911,
+     "uid_hash_hex":"AF5F","same_account":true}
+    """
+    let decoded = try JSONDecoder().decode(DiscoveredPeer.self, from: Data(legacy.utf8))
+    #expect(decoded.source == .discovery)
+    let encoded = try JSONEncoder().encode(decoded)
+    let object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    #expect(object?["source"] == nil)
+
+    let manual = DiscoveredPeer(
+        did: decoded.did, name: decoded.name, ip: decoded.ip, port: decoded.port,
+        uidHashHex: decoded.uidHashHex, sameAccount: decoded.sameAccount,
+        source: .manual
+    )
+    let manualJSON = try JSONEncoder().encode(manual)
+    let manualObject = try JSONSerialization.jsonObject(with: manualJSON) as? [String: Any]
+    #expect(manualObject?["source"] as? String == "manual")
+}
+
+@Test
+func aManualOrConnectedEndpointOutranksDiscoveryForTheSameDID() throws {
+    let discovered = DiscoveredPeer(
+        did: "9160C327", name: "Xiaomi 13", ip: "192.168.1.2", port: 384,
+        uidHashHex: "AF5F", sameAccount: true
+    )
+    let manual = DiscoveredPeer(
+        did: "9160C327", name: "Xiaomi 13", ip: "192.168.1.2", port: 37977,
+        uidHashHex: "AF5F", sameAccount: true, source: .manual
+    )
+    // A manual endpoint is more trusted than discovery for the same DID.
+    let merged = RememberedPeerStore.merge(existing: [manual], fresh: [discovered])
+    #expect(merged.count == 1)
+    #expect(merged[0].port == 37977)
+    #expect(merged[0].source == .manual)
+    let connected = manual.markedConnected()
+    let mergedAgain = RememberedPeerStore.merge(existing: [connected], fresh: [manual])
+    #expect(mergedAgain[0].source == .connected)
+}
+
+@Test
 func rememberedPeerStorePersistsDeduplicatesAndCapsEntries() {
     let suiteName = "mcl-test-remembered-\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!

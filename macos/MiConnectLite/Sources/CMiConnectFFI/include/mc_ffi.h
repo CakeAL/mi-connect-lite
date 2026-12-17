@@ -109,7 +109,13 @@ char *mc_discover_peers(uint32_t timeout_ms);
 /* FC66 service bytes without UUID. Invalid adverts return NULL, otherwise free JSON with mc_string_free. */
 char *mc_ble_parse_fc66(const uint8_t *data, size_t len);
 
-/* Peer policies/store/probe: operation = remembered, refresh, plan, load_file, save_file or probe. Free the JSON with mc_string_free. */
+/*
+ * Peer policies/store/probe: operation = remembered, refresh, plan, load_file, save_file or probe.
+ * A peer object is { did, name, ip, port, uid_hash_hex, same_account, source? } where source is
+ * "manual" (confirmed IP:port probe), "connected" (accepted a connection) or omitted/"discovery".
+ * Manual and connected endpoints outrank discovery when peers are merged or refreshed.
+ * Free the JSON with mc_string_free.
+ */
 char *mc_peer_request(const char *request);
 
 /* Clipboard retry/auto-connect policies: operation = apply or auto_connect. Free the JSON with mc_string_free. */

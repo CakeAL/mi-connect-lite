@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mc_core::peers::{DiscoveredPeer, PeerSnapshot, plan_probes, sort_peers};
+use mc_core::peers::{DiscoveredPeer, PeerSnapshot, PeerSource, plan_probes, sort_peers};
 use mc_daemon::NativeEvent;
 use mc_daemon::native_send;
 use mc_daemon::receive_probe::{self, OfferMode, ReceiveOptions, ServiceCommand};
@@ -165,6 +165,9 @@ pub struct Discovered {
     pub port: u16,
     /// Whether the peer shares the signed-in Xiaomi account.
     pub same_account: bool,
+    /// How this endpoint was obtained; `Manual`/`Connected` outrank discovery
+    /// when results are merged.
+    pub source: mc_core::peers::PeerSource,
 }
 
 /// Owns the receiver worker thread and the event queue it feeds.
@@ -650,6 +653,7 @@ impl Service {
                         ip: peer.ip,
                         port: peer.port,
                         same_account: peer.same_account,
+                        source: peer.source,
                     })
                     .collect();
                 queue_event(
@@ -668,6 +672,10 @@ impl Service {
 
     /// Probes a single manually entered `ip:port` address via Lyra Hello and
     /// merges a responding peer into `peers.json` and the live snapshot.
+    ///
+    /// The responding endpoint is marked [`PeerSource::Manual`] so a later
+    /// mDNS refresh with a conflicting (for example misparsed) address cannot
+    /// replace it.
     pub fn probe_manual(&self, raw_addr: String) -> bool {
         let Some(identity) = self.identity.0 else {
             return false;
@@ -703,7 +711,11 @@ impl Service {
                     non_zero,
                     Duration::from_secs(3),
                 ) {
-                    Ok(peer) => {
+                    Ok(mut peer) => {
+                        // The user entered this address and it answered Hello,
+                        // so it outranks mDNS for the same DID until replaced
+                        // by something stronger (a live connection).
+                        PeerSource::mark_manual(&mut peer);
                         let _ = native_send::save_cached_peers(
                             &native_send::default_peer_cache_path(),
                             std::slice::from_ref(&peer),
@@ -715,6 +727,7 @@ impl Service {
                                 None,
                             );
                         }
+                        let verified = peer.source;
                         queue_event(
                             &events,
                             None,
@@ -725,6 +738,7 @@ impl Service {
                                     ip: peer.ip,
                                     port: peer.port,
                                     same_account: peer.same_account,
+                                    source: verified,
                                 }),
                                 error: None,
                             },

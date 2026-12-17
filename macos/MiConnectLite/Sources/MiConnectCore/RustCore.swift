@@ -66,6 +66,28 @@ public struct QrLoginSession: Codable, Sendable, Equatable {
     }
 }
 
+/// How a peer endpoint was obtained; see the Rust `PeerSource` policy.
+public enum PeerSource: String, Codable, Sendable, Comparable {
+    /// Ordinary mDNS/BLE discovery.
+    case discovery
+    /// A manually entered address confirmed by a `Hello` probe.
+    case manual
+    /// A peer that accepted a connection at this address.
+    case connected
+
+    public static func < (lhs: PeerSource, rhs: PeerSource) -> Bool {
+        lhs.rank < rhs.rank
+    }
+
+    private var rank: Int {
+        switch self {
+        case .discovery: 0
+        case .manual: 1
+        case .connected: 2
+        }
+    }
+}
+
 public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
     public let did: String
     public let name: String
@@ -73,9 +95,29 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
     public let port: UInt16
     public let uidHashHex: String
     public let sameAccount: Bool
+    /// Where this endpoint came from. Discovery peers decode to `.discovery`.
+    public var source: PeerSource
 
     public var id: String { "\(did)-\(ip)-\(port)" }
     public var socketAddress: String { "\(ip):\(port)" }
+
+    public init(
+        did: String,
+        name: String,
+        ip: String,
+        port: UInt16,
+        uidHashHex: String,
+        sameAccount: Bool,
+        source: PeerSource = .discovery
+    ) {
+        self.did = did
+        self.name = name
+        self.ip = ip
+        self.port = port
+        self.uidHashHex = uidHashHex
+        self.sameAccount = sameAccount
+        self.source = source
+    }
 
     enum CodingKeys: String, CodingKey {
         case did
@@ -84,6 +126,41 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         case port
         case uidHashHex = "uid_hash_hex"
         case sameAccount = "same_account"
+        case source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        did = try values.decode(String.self, forKey: .did)
+        name = try values.decode(String.self, forKey: .name)
+        ip = try values.decode(String.self, forKey: .ip)
+        port = try values.decode(UInt16.self, forKey: .port)
+        uidHashHex = try values.decode(String.self, forKey: .uidHashHex)
+        sameAccount = try values.decode(Bool.self, forKey: .sameAccount)
+        // Older caches predate the source field.
+        source = try values.decodeIfPresent(PeerSource.self, forKey: .source) ?? .discovery
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(did, forKey: .did)
+        try values.encode(name, forKey: .name)
+        try values.encode(ip, forKey: .ip)
+        try values.encode(port, forKey: .port)
+        try values.encode(uidHashHex, forKey: .uidHashHex)
+        try values.encode(sameAccount, forKey: .sameAccount)
+        // Omit discovery so the Swift-owned defaults cache stays readable by
+        // older builds; keep verified sources visible to the Rust merger.
+        if source != .discovery {
+            try values.encode(source, forKey: .source)
+        }
+    }
+
+    /// The same endpoint remembered as connected after the peer accepted it.
+    public func markedConnected() -> DiscoveredPeer {
+        var copy = self
+        copy.source = .connected
+        return copy
     }
 }
 
@@ -481,6 +558,17 @@ public enum RustCore {
         let failures: [String]
     }
 
+    /// The response of the one-target `probe_manual` daemon operation.
+    struct ManualPeerProbe: Decodable, Sendable {
+        let did: String
+        let name: String
+        let ip: String
+        let port: UInt16
+        let uidHashHex: String
+        let sameAccount: Bool
+        let source: PeerSource
+    }
+
     private static func peerRequest<Input: Encodable, Output: Decodable>(_ request: Input) throws -> Output {
         let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         return try json.withCString { try decodeResult(mc_peer_request($0), as: Output.self) }
@@ -579,6 +667,26 @@ public enum RustCore {
         return try peerRequest(Request(
             targets: targets, device_name: deviceName, timeout_ms: timeoutMs
         ))
+    }
+
+    /// Probes a single `IP:port`; the result is marked `manual` by Rust.
+    static func probeManual(
+        target: String, deviceName: String, timeoutMs: UInt32 = 3000
+    ) throws -> DiscoveredPeer {
+        struct Request: Encodable {
+            let operation = "probe_manual"
+            let target: String
+            let device_name: String
+            let timeout_ms: UInt32
+        }
+        let probed: ManualPeerProbe = try peerRequest(Request(
+            target: target, device_name: deviceName, timeout_ms: timeoutMs
+        ))
+        return DiscoveredPeer(
+            did: probed.did, name: probed.name, ip: probed.ip, port: probed.port,
+            uidHashHex: probed.uidHashHex, sameAccount: probed.sameAccount,
+            source: probed.source
+        )
     }
 
     static func loadRememberedPeersFile(path: String) throws -> [DiscoveredPeer] {
