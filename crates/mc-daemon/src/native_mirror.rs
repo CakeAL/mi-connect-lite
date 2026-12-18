@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subscreen::Subscreen;
 pub use subscreen::{PhoneApp, query_recent};
 
+use mc_clipboard::pasteboard::SystemPasteboard;
+use mc_clipboard::sync::ClipboardBridge;
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
@@ -75,10 +77,10 @@ pub struct MirrorOptions {
     /// so history, the main panel banner and the Windows toast stay unchanged
     /// instead of drawing an extra banner inside the mirror window.
     pub on_file_received: Option<MirrorFileReceivedCallback>,
-    /// Whether the cast primary should pre-register its own `00150323` Mesh.
-    /// Set `false` when an existing same-account clipboard Mesh already owns
-    /// the `TYPE_COMPUTER` registration: `HyperOS` must see only one Mesh per DID.
-    pub precast_mesh: bool,
+    /// Whether this mirror session should also carry `UniversalClipboard` over
+    /// its own same-account `00150323` Mesh. The receiver Mesh is paused while
+    /// media is open, so clipboard traffic must stay on this cast primary.
+    pub sync_clipboard: bool,
 }
 
 /// File descriptor carried by a cross-device drag-and-drop operation.
@@ -414,7 +416,7 @@ fn run_mirror_with_audio(
     let started = Instant::now();
     let deadline = started + HANDSHAKE_TIMEOUT;
 
-    let (primary, mut channel, peer_hello, mirror_tx) = negotiate_service_channel(
+    let (primary, mut channel, peer_hello, mirror_tx, shared_mesh) = negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
@@ -422,7 +424,6 @@ fn run_mirror_with_audio(
         options.identity_bundle.as_ref(),
         deadline,
         None,
-        options.precast_mesh,
     )?;
     let user_id = options
         .identity_bundle
@@ -437,6 +438,11 @@ fn run_mirror_with_audio(
         options.trust_rsa_pub_pkcs1.clone(),
         options.touch_id_available,
     )?;
+    primary_bridge.restore_shared_mesh(shared_mesh);
+    let mut clipboard = (options.sync_clipboard && options.identity_bundle.is_some()).then(|| {
+        ClipboardBridge::new_best_effort(options.identity.to_text(), SystemPasteboard::new())
+    });
+    let mut last_clipboard_poll = Instant::now();
     // Keep the mirror/cast primary able to finish a phone share when HyperOS
     // routes it onto this newer `00150323` registration instead of the
     // receiver socket. Files stay in the staging directory until the window
@@ -512,9 +518,19 @@ fn run_mirror_with_audio(
             );
         }
         let bridge_events = std::cell::RefCell::new(Vec::new());
-        primary_bridge.poll(options.identity_bundle.as_ref(), &|ev| {
-            bridge_events.borrow_mut().push(ev);
-        })?;
+        primary_bridge.poll_with_clipboard(
+            options.identity_bundle.as_ref(),
+            clipboard.as_mut(),
+            &|ev| {
+                bridge_events.borrow_mut().push(ev);
+            },
+        )?;
+        if last_clipboard_poll.elapsed() >= Duration::from_millis(80) {
+            last_clipboard_poll = Instant::now();
+            if let Some(bridge) = clipboard.as_mut() {
+                primary_bridge.poll_clipboard(bridge);
+            }
+        }
         for ev in bridge_events.into_inner() {
             match ev {
                 crate::NativeEvent::TrustAuthRequest {

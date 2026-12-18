@@ -11,7 +11,7 @@ private struct MirrorLaunchArgs {
     let useAccount: Bool
     let launchCamera: Bool
     let cameraId: UInt32?
-    let sharedClipboardMesh: Bool
+    let syncClipboard: Bool
 
     static func parse(_ args: [String]) -> MirrorLaunchArgs {
         var target: String?
@@ -20,7 +20,7 @@ private struct MirrorLaunchArgs {
         var useAccount = true
         var launchCamera = false
         var cameraId: UInt32?
-        var sharedClipboardMesh = false
+        var syncClipboard = false
 
         var idx = 1
         while idx < args.count {
@@ -42,8 +42,8 @@ private struct MirrorLaunchArgs {
             case "--no-account":
                 useAccount = false
                 idx += 1
-            case "--shared-clipboard-mesh":
-                sharedClipboardMesh = true
+            case "--clipboard":
+                syncClipboard = true
                 idx += 1
             default:
                 idx += 1
@@ -56,7 +56,7 @@ private struct MirrorLaunchArgs {
             useAccount: useAccount,
             launchCamera: launchCamera,
             cameraId: cameraId,
-            sharedClipboardMesh: sharedClipboardMesh
+            syncClipboard: syncClipboard
         )
     }
 }
@@ -114,7 +114,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                     target: parsed.target,
                     deviceName: parsed.deviceName,
                     useAccount: parsed.useAccount,
-                    precastMesh: !parsed.sharedClipboardMesh
+                    syncClipboard: parsed.syncClipboard
                 ),
                 cameraId: parsed.cameraId
             )
@@ -145,7 +145,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 target: parsed.target,
                 deviceName: parsed.deviceName,
                 useAccount: parsed.useAccount,
-                precastMesh: !parsed.sharedClipboardMesh
+                syncClipboard: parsed.syncClipboard
             ), initialCommand: initialCommand
         )
     }

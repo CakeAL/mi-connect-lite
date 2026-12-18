@@ -325,7 +325,7 @@ impl Camera {
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let (primary, channel, hello, tx) = negotiate_service_channel(
+        let (primary, channel, hello, tx, _shared_mesh) = negotiate_service_channel(
             identity,
             name,
             peer,
@@ -333,7 +333,6 @@ impl Camera {
             Some(bundle),
             started + Duration::from_secs(8),
             stop.as_deref(),
-            true,
         )?;
         if stop
             .as_ref()
@@ -359,7 +358,7 @@ impl Camera {
                     None,
                     false,
                 )?;
-                bridge.restore_camera_mesh(Some(mesh));
+                bridge.restore_shared_mesh(Some(mesh));
                 Some(bridge)
             }
             None => None,

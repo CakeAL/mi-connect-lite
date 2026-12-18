@@ -121,8 +121,8 @@ struct MirrorStartRequest {
     trust_rsa_pub_pkcs1_hex: Option<String>,
     #[serde(default)]
     touch_id_available: bool,
-    #[serde(default = "default_true")]
-    precast_mesh: bool,
+    #[serde(default)]
+    sync_clipboard: bool,
 }
 
 fn default_mirror_width() -> u32 {
@@ -1141,7 +1141,7 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         touch_id_available: req.touch_id_available,
         inbox_dir: None,
         on_file_received: None,
-        precast_mesh: req.precast_mesh,
+        sync_clipboard: req.sync_clipboard,
     })
 }
 
@@ -2990,6 +2990,13 @@ mod tests {
         assert_eq!(opts.peer.to_string(), "127.0.0.1:38911");
         assert_eq!(opts.width, 1200);
         assert_eq!(opts.height, 2600);
+        assert!(!opts.sync_clipboard);
+
+        let clipboard_opts = parse_mirror_options(
+            r#"{"target":"127.0.0.1:38912","device_name":"TestMac","sync_clipboard":true}"#,
+        )
+        .expect("parse mirror options with clipboard");
+        assert!(clipboard_opts.sync_clipboard);
 
         assert_eq!(
             unsafe { mc_mirror_send_mouse(std::ptr::null_mut(), 0, 10, 20, 0) },

@@ -1258,7 +1258,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             width: options.width, height: options.height, useAccount: options.useAccount,
             trustRsaPubPKCS1Hex: capability.publicKeyPKCS1Hex,
             touchIdAvailable: capability.touchIdAvailable,
-            precastMesh: options.precastMesh
+            syncClipboard: options.syncClipboard
         )))
     }
 

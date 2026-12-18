@@ -549,9 +549,6 @@ pub struct RootView {
     /// Whether notification sync was temporarily disabled for media; restored
     /// after the last mirror/camera window closes.
     media_notifications_suspended: bool,
-    /// Whether the current mirror session should keep the clipboard Mesh alive
-    /// (and let mirror skip its own 00150323 pre-cast so only one Mesh exists).
-    media_clipboard_enabled: bool,
     /// Shared clipboard retry / backoff state machine (`mc-core::clipboard`).
     clipboard_retry: ClipboardRetryState,
     /// Monotonic clock epoch used by [`clipboard_retry`].
@@ -787,7 +784,6 @@ impl RootView {
             had_media_window: false,
             media_mesh_paused: false,
             media_notifications_suspended: false,
-            media_clipboard_enabled: false,
             clipboard_retry: ClipboardRetryState::default(),
             clock_origin: Instant::now(),
             clipboard_connecting: false,
@@ -1198,11 +1194,11 @@ impl RootView {
         let conditions = AutoConnectConditions {
             connection_demand: demand,
             service_running: self.service.is_running(),
-            // The mirror-only single-Mesh mode deliberately keeps the
-            // clipboard Mesh alive while media is open. Camera never sets
-            // this flag and continues to pause the Mesh like before.
-            mirror_open: self.media_session_active()
-                && !(self.media_clipboard_enabled && self.settings.clipboard),
+            // The receiver Mesh is always paused for media. Mirror owns its
+            // own 00150323 registration and clipboard bridge for the session,
+            // so allowing the receiver to reconnect would create a competing
+            // registration for the same DID and make HyperOS reject cast.
+            mirror_open: self.media_session_active(),
             attempt: ConnectionAttempt {
                 connecting: self.clipboard_connecting,
                 user_disconnected: self.clipboard_user_disconnected,
@@ -1311,24 +1307,12 @@ impl RootView {
     /// when the optimistic `mesh_synced` flag is false. Wait briefly after a
     /// successful command so the receiver's persisted offline transition
     /// reaches the phone before the camera/mirror primary starts handshaking.
-    fn pause_mesh_for_media(&mut self, keep_clipboard: bool) {
-        self.media_clipboard_enabled = keep_clipboard && self.settings.clipboard;
-        // With notification sync off the same-account Mesh already uses
-        // device type 14, the same type as the mirror primary. Both can stay
-        // connected, so keep clipboard/MessageCenter alive. Camera still uses
-        // the old full pause because its setup owns its own sync Mesh.
-        if keep_clipboard && !self.settings.notification_sync {
-            return;
-        }
-        if keep_clipboard && self.media_mesh_paused {
+    fn pause_mesh_for_media(&mut self) {
+        if self.media_mesh_paused {
             return;
         }
         let was_active = self.mesh_synced || self.clipboard_connecting;
         let disconnect_sent = self.service.disconnect_mesh();
-        // A notification Mesh registers as TYPE_PAD; HyperOS allows only one
-        // device type per DID at a time. Drop notifications for the media
-        // session, then reconnect the same-account Mesh as a clipboard-only
-        // (TYPE_COMPUTER) Mesh.
         if self.settings.notification_sync && !self.media_notifications_suspended {
             self.media_notifications_suspended = self.service.set_notification_sync(false);
         }
@@ -1338,17 +1322,12 @@ impl RootView {
         self.clipboard_connecting = false;
         self.clipboard_connect_started = None;
         if was_active {
-            self.push_log(LogEntry::info(if self.media_clipboard_enabled {
-                "投屏期间已暂停通知同步；剪贴板将保持连接，结束后自动恢复通知"
-            } else {
-                "投屏/相机期间已暂停同账号同步连接，结束后自动恢复"
-            }));
+            self.push_log(LogEntry::info(
+                "投屏/相机期间已暂停接收端同步连接，结束后自动恢复",
+            ));
         }
         if disconnect_sent {
             std::thread::sleep(Duration::from_millis(80));
-        }
-        if keep_clipboard && self.settings.clipboard {
-            self.maybe_auto_connect_clipboard();
         }
     }
 
@@ -1358,20 +1337,6 @@ impl RootView {
             || !self.camera_windows.is_empty()
             || !self.pending_app_windows.is_empty()
             || self.app_windows_opening > 0
-    }
-
-    /// Whether the receiver's same-account Mesh is (or is becoming) the single
-    /// `00150323` registration that will also carry mirror-time clipboard.
-    /// When true the mirror primary must skip its own pre-cast Mesh.
-    fn clipboard_mesh_covers_media(&self) -> bool {
-        self.media_clipboard_enabled
-            && self.settings.clipboard
-            && self.settings.use_account
-            && self.account_name.is_some()
-            && !self.account_hash.is_empty()
-            && self.account_hash != "0000"
-            && self.service.is_running()
-            && (self.mesh_synced || self.clipboard_connecting)
     }
 
     /// Periodic mDNS/unicast discovery is only safe while no same-account Mesh
@@ -1428,7 +1393,6 @@ impl RootView {
         MEDIA_ACTIVE.store(usize::from(any_media), Ordering::Release);
         if self.had_media_window && !any_media {
             self.had_media_window = false;
-            self.media_clipboard_enabled = false;
             if self.media_notifications_suspended && self.settings.notification_sync {
                 self.media_notifications_suspended = false;
                 if self.service.is_running() {
@@ -1439,6 +1403,7 @@ impl RootView {
                     // fresh PAD registration.
                     let _ = self.service.disconnect_mesh();
                     let _ = self.service.set_notification_sync(true);
+                    std::thread::sleep(Duration::from_millis(80));
                 }
                 self.mesh_synced = false;
                 self.mesh_peer_did = None;
@@ -1469,6 +1434,11 @@ impl RootView {
     fn build_mirror_options(&self, peer: &Peer) -> Option<mc_daemon::native_mirror::MirrorOptions> {
         let ip = peer.ip.parse::<std::net::IpAddr>().ok()?;
         let (identity, identity_bundle) = self.service.mirror_identity();
+        let sync_clipboard = self.settings.clipboard
+            && self.settings.use_account
+            && identity_bundle.is_some()
+            && self.service.is_running()
+            && !self.clipboard_user_disconnected;
         let trust_pub = self
             .settings
             .windows_hello_unlock
@@ -1491,7 +1461,7 @@ impl RootView {
             on_file_received: Some(Arc::new(move |path, name, bytes| {
                 reporting_service.report_received_file(path, name, bytes);
             })),
-            precast_mesh: true,
+            sync_clipboard,
         })
     }
 
@@ -1739,9 +1709,7 @@ impl RootView {
             return;
         };
         let hevc_available = self.check_hevc_and_warn(cx);
-        self.pause_mesh_for_media(true);
-        let mut options = options;
-        options.precast_mesh = !self.clipboard_mesh_covers_media();
+        self.pause_mesh_for_media();
         let query_opts = options.clone();
         let session = crate::mirror::MirrorSession::start(
             options,
@@ -1869,9 +1837,7 @@ impl RootView {
             return;
         };
         let hevc_available = self.check_hevc_and_warn(cx);
-        self.pause_mesh_for_media(true);
-        let mut options = options;
-        options.precast_mesh = !self.clipboard_mesh_covers_media();
+        self.pause_mesh_for_media();
         let scale = self.current_app_display_scale();
         let viewport = initial_app_viewport(scale);
         let primary = crate::mirror::MirrorSession::start(options, gpui::size(420, 880), 0.0);
@@ -2123,7 +2089,7 @@ impl RootView {
             return;
         };
         let hevc_available = self.check_hevc_and_warn(cx);
-        self.pause_mesh_for_media(false);
+        self.pause_mesh_for_media();
         let title = format!("手机相机 · {}", peer.name);
         let session = crate::camera::CameraSession::start(
             identity,
@@ -6514,14 +6480,14 @@ mod headless {
             view.clipboard_connecting = true;
             view.mesh_peer_did = Some("9160C327".to_owned());
             view.had_media_window = true;
-            view.pause_mesh_for_media(true);
+            view.pause_mesh_for_media();
             assert!(!view.mesh_synced);
             assert!(!view.clipboard_connecting);
             assert!(view.mesh_peer_did.is_none());
             assert!(
                 view.log
                     .iter()
-                    .any(|entry| { entry.message.contains("暂停通知同步") })
+                    .any(|entry| { entry.message.contains("暂停接收端同步连接") })
             );
         });
         panel.with(|view, cx| {
@@ -6548,20 +6514,20 @@ mod headless {
     }
 
     #[test]
-    fn media_keeps_the_type_computer_clipboard_mesh_when_notifications_are_off() {
+    fn media_pauses_the_type_computer_receiver_mesh_when_notifications_are_off() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.with(|view, _| {
             view.settings.notification_sync = false;
             view.settings.clipboard = true;
             view.mesh_synced = true;
             view.mesh_peer_did = Some("9160C327".to_owned());
-            view.pause_mesh_for_media(true);
+            view.pause_mesh_for_media();
             assert!(
-                view.mesh_synced,
-                "clipboard Mesh must stay alive during media"
+                !view.mesh_synced,
+                "receiver Mesh must stay paused while mirror owns the session"
             );
-            assert!(!view.media_mesh_paused);
-            assert!(view.mesh_peer_did.is_some());
+            assert!(view.media_mesh_paused);
+            assert!(view.mesh_peer_did.is_none());
         });
     }
 

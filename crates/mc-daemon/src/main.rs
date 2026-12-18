@@ -2388,7 +2388,7 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             touch_id_available: false,
             inbox_dir: None,
             on_file_received: None,
-            precast_mesh: true,
+            sync_clipboard: false,
         },
         &stop,
         None,

@@ -958,7 +958,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         }
     }
 
-    let (mut primary, mut channel, _peer_hello, _tx) = negotiate_service_channel(
+    let (mut primary, mut channel, _peer_hello, _tx, _shared_mesh) = negotiate_service_channel(
         options.identity,
         &device_name,
         options.peer,
@@ -966,7 +966,6 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         options.identity_bundle.as_ref(),
         handshake_deadline,
         Some(stop),
-        true,
     )?;
     println!(
         "Connected native clipboard channel to {} (Ctrl-C to stop)",
@@ -1264,11 +1263,10 @@ impl MeshSession {
         matches!(self.stage, MeshStage::Protected { synced: true, .. })
     }
 
-    /// Hands the authenticated Mesh key to a `MirrorPrimaryBridge` so camera
-    /// setup can keep reading this already-open `00150323` link instead of
-    /// dropping it as an opaque primary. Only an established, synced Mesh is
-    /// useful to the bridge.
-    pub(crate) fn into_camera_mesh(self) -> Option<(u8, Box<RecordKey>)> {
+    /// Hands the authenticated Mesh key to a `MirrorPrimaryBridge` so mirror
+    /// and camera setup can keep using this already-open `00150323` link
+    /// instead of dropping it as an opaque primary.
+    pub(crate) fn into_shared_mesh(self) -> Option<(u8, Box<RecordKey>)> {
         match self.stage {
             MeshStage::Protected {
                 peer_seq,
@@ -1862,6 +1860,14 @@ fn authenticate_primary_link(
     Ok(record_key)
 }
 
+type NegotiatedServiceChannel = (
+    PrimaryClient,
+    ChannelClient,
+    Hello,
+    u64,
+    Option<MeshSession>,
+);
+
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn negotiate_service_channel(
@@ -1872,8 +1878,7 @@ pub(crate) fn negotiate_service_channel(
     identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
     stop: Option<&AtomicBool>,
-    precast_mesh: bool,
-) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
+) -> Result<NegotiatedServiceChannel, Box<dyn std::error::Error>> {
     ensure_not_cancelled(stop)?;
     let started = Instant::now();
     let mut primary = PrimaryClient::open(peer, started)?;
@@ -1896,17 +1901,17 @@ pub(crate) fn negotiate_service_channel(
         })
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
 
-    // The caller pauses the notification Mesh before opening a mirror/camera
-    // (matching macOS), so this pre-cast is always the ordinary computer type
-    // (14). That is required for HyperOS to accept `com.xiaomi.mirror:synergy`
-    // when files are dropped into the mirror.
+    // The caller pauses the receiver Mesh before opening a mirror/camera.
+    // Registering this primary as the single computer-type `00150323` endpoint
+    // is required for HyperOS to accept mirror synergy and lets the mirror
+    // session itself carry UniversalClipboard traffic.
     let mut local_seq = 1_u64;
+    let mut shared_mesh = None;
     if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
-        && precast_mesh
         && let Some(bundle) = identity_bundle
         && let Some(feature) = uid_feature.as_deref()
     {
-        if let Err(err) = sync_computer_device_info_on_primary(
+        match sync_computer_device_info_on_primary(
             &mut primary,
             &peer_hello,
             name,
@@ -1915,7 +1920,10 @@ pub(crate) fn negotiate_service_channel(
             deadline,
             stop,
         ) {
-            eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
+            Ok(mesh) => shared_mesh = Some(mesh),
+            Err(err) => {
+                eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
+            }
         }
         local_seq = 2;
     }
@@ -2033,13 +2041,14 @@ pub(crate) fn negotiate_service_channel(
         for raw in channel.poll_raw()? {
             if let Some(mtu) = decode_negotiation_mtu(&raw) {
                 channel.set_mtu(mtu);
-                return Ok((primary, channel, peer_hello, tx));
+                return Ok((primary, channel, peer_hello, tx, shared_mesh));
             }
         }
     }
     Err("timed out waiting for secondary channel negotiation response".into())
 }
 
+#[allow(clippy::too_many_lines)]
 fn sync_computer_device_info_on_primary(
     primary: &mut PrimaryClient,
     peer_hello: &Hello,
@@ -2048,7 +2057,7 @@ fn sync_computer_device_info_on_primary(
     uid_feature: &[u8],
     deadline: Instant,
     stop: Option<&AtomicBool>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<MeshSession, Box<dyn std::error::Error>> {
     let local_seq = 1_u64;
     let tx = random_tx_id()?;
     primary.send(&announce::build_service_offer_with_seq(
@@ -2147,7 +2156,20 @@ fn sync_computer_device_info_on_primary(
         let plain = decode_kind41_payload(&record_key, &env.body).ok()?;
         (plain.first().copied() == Some(0)).then_some(())
     });
-    Ok(())
+    Ok(MeshSession {
+        stage: MeshStage::Protected {
+            tx,
+            peer_seq: peer_seq_byte,
+            key: Box::new(record_key),
+            response_sent: true,
+            // The phone accepted the logical 00150323 request and we sent
+            // SyncFrame on the same key. Keep this key on the cast primary so
+            // MessageCenter clipboard traffic uses the registration that is
+            // already open instead of waiting for a second offer.
+            synced: true,
+        },
+        peer_did: peer_hello.device.device_id.clone(),
+    })
 }
 
 /// Streams files dropped onto a `LiveScreen` mirror window over a secondary UDP/KCP
@@ -3463,7 +3485,6 @@ mod tests {
             None,
             started + Duration::from_secs(8),
             Some(&stop),
-            true,
         );
         let Err(error) = result else {
             panic!("a pre-cancelled handshake must not succeed");

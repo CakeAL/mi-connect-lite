@@ -991,7 +991,7 @@ fn query_notification_apps(
         touch_id_available: false,
         inbox_dir: None,
         on_file_received: None,
-        precast_mesh: true,
+        sync_clipboard: false,
     };
     std::thread::spawn(move || {
         let recent = crate::native_mirror::query_recent(&opts).unwrap_or_else(|err| {
@@ -4428,15 +4428,15 @@ impl MirrorPrimaryBridge {
         })
     }
 
-    /// Re-attaches the authenticated `00150323` Mesh key from camera setup to
+    /// Re-attaches an authenticated `00150323` Mesh key from a setup handshake to
     /// the primary that carried it, so encrypted replies on that link are not
     /// silently dropped after the transport wrapper changes.
-    pub(crate) fn restore_camera_mesh(
+    pub(crate) fn restore_shared_mesh(
         &mut self,
         mesh_session: Option<super::native_send::MeshSession>,
     ) {
         let Some((peer_seq, key)) =
-            mesh_session.and_then(super::native_send::MeshSession::into_camera_mesh)
+            mesh_session.and_then(super::native_send::MeshSession::into_shared_mesh)
         else {
             return;
         };
@@ -4454,8 +4454,6 @@ impl MirrorPrimaryBridge {
             synced: true,
             pending_sync: None,
         });
-        // The camera sync handshake used local sequence 1.
-        self.session.next_local_seq = 2;
     }
 
     /// Accepts phone `miLyraShareTransfer` offers arriving on the mirror primary
@@ -4471,6 +4469,27 @@ impl MirrorPrimaryBridge {
         identity_bundle: Option<&IdentityCertBundle>,
         on_event: &dyn Fn(crate::NativeEvent),
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.poll_inner::<NoopPasteboard>(identity_bundle, None, on_event)
+    }
+
+    /// Polls the mirror primary while serving clipboard traffic on the same
+    /// authenticated session. Keeping clipboard here avoids a second
+    /// `00150323` registration competing with the cast primary for one DID.
+    pub(crate) fn poll_with_clipboard<P: Pasteboard>(
+        &mut self,
+        identity_bundle: Option<&IdentityCertBundle>,
+        clipboard: Option<&mut ClipboardBridge<P>>,
+        on_event: &dyn Fn(crate::NativeEvent),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.poll_inner(identity_bundle, clipboard, on_event)
+    }
+
+    fn poll_inner<P: Pasteboard>(
+        &mut self,
+        identity_bundle: Option<&IdentityCertBundle>,
+        mut clipboard: Option<&mut ClipboardBridge<P>>,
+        on_event: &dyn Fn(crate::NativeEvent),
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         if self.session.last_ping.elapsed() >= Duration::from_secs(15) {
             let own = self.session.endpoint.take_counter();
@@ -4483,7 +4502,6 @@ impl MirrorPrimaryBridge {
             self.session.last_ping = Instant::now();
         }
 
-        let mut clipboard: Option<&mut ClipboardBridge<NoopPasteboard>> = None;
         let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
         let (offer_mode, auto_accept) = if self.receive_file_offers {
             (OfferMode::ReceiveFiles, true)
@@ -4565,6 +4583,24 @@ impl MirrorPrimaryBridge {
             }
         }
         Ok(())
+    }
+
+    /// Sends a newly observed local clipboard value over the mirror primary's
+    /// already-synced `00150323` Mesh.
+    pub(crate) fn poll_clipboard<P: Pasteboard>(&mut self, clipboard: &mut ClipboardBridge<P>) {
+        if !self.session.mesh.as_ref().is_some_and(|mesh| mesh.synced) {
+            return;
+        }
+        let Ok(Some(packet)) = clipboard.poll_local() else {
+            return;
+        };
+        let now = super::link_tick(self.started);
+        self.session
+            .broadcast_clip_packet(&self.socket, now, &packet, None);
+        println!(
+            "-> mirror clipboard sent via shared 00150323 (sequence={})",
+            packet.sequence
+        );
     }
 
     pub(crate) fn start_outbound_synergy(

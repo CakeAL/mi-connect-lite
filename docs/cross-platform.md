@@ -37,7 +37,7 @@
 
 手机「小米互传」同账号卡片上的「我的 MacBook」不是广播名称：HyperOS 的 `MiShareDeviceView` 用 `global_my` 模板加 `getDeviceModelName()` 本地生成；`device_type=14` 被判定为 `isMacBook()`，图标为 `ic_device_mac`。广播名称只影响广播名/投屏虚拟屏标题，不改变该卡片。
 
-当前 macOS 与 Windows 统一使用 `mc_proto::platform::lyra_device_type() == 14`（`TYPE_COMPUTER`）；Windows 的 hardware / model / OS 字段仍保留 Windows 标识。唯一例外是通知同步：开启时接收通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`，关闭后恢复 14。妙享桌面期间接收端剪贴板 Mesh 保持连接；投屏主链路不再预注册第二条 `00150323`，通知同步开启时只临时停通知并以 14 复用这一条剪贴板 Mesh，关闭最后一个媒体窗口后恢复通知重订。相机仍按旧的分时暂停。壳启动默认保留稳定 DID，仅在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时自动重签。21（OtherPc）试验因本客户端适配问题已回退，完整记录与证据边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+当前 macOS 与 Windows 统一使用 `mc_proto::platform::lyra_device_type() == 14`（`TYPE_COMPUTER`）；Windows 的 hardware / model / OS 字段仍保留 Windows 标识。唯一例外是通知同步：开启时接收通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`，关闭后恢复 14。妙享桌面期间接收端 Mesh 会暂停，投屏主链路作为唯一 `00150323` 注册同时承载 cast 与该会话的剪贴板；最后一个媒体窗口关闭并等投屏主链路退出后，才重建接收端 Mesh。这样不会让两条同 DID 的 Mesh 互相抢占，也不会沿用手机缓存的旧设备类型。相机仍按分时暂停。壳启动默认保留稳定 DID，仅在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时自动重签。21（OtherPc）试验因本客户端适配问题已回退，完整记录与证据边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ## 验证方式
 

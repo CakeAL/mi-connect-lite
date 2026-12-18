@@ -420,7 +420,7 @@ pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn st
     let start = Instant::now();
     let deadline = start + Duration::from_secs(6);
     let bundle = options.identity_bundle.as_ref().ok_or("需要同账号认证")?;
-    let (mut primary, mut channel, _, tx) = super::negotiate_service_channel(
+    let (mut primary, mut channel, _, tx, _shared_mesh) = super::negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
@@ -428,7 +428,6 @@ pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn st
         Some(bundle),
         deadline,
         None,
-        true,
     )?;
     let result = (|| {
         std::thread::sleep(Duration::from_millis(80));
