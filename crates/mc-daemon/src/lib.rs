@@ -4,6 +4,7 @@
 //! cross-device clipboard sync, and structured runtime events for both the `mcl`
 //! CLI binary and external FFI hosts such as the macOS menu bar app.
 
+use std::io;
 use std::time::Instant;
 
 use mc_proto::did::DidShort;
@@ -309,6 +310,25 @@ pub fn link_tick(started: Instant) -> u32 {
     started.elapsed().as_millis() as u32
 }
 
+/// Whether a UDP receive error is an expected transient socket event.
+///
+/// Windows reports an ICMP port-unreachable queued by an earlier `send_to` as
+/// `WSAECONNRESET` (`ConnectionReset`) on the next `recv_from` of an
+/// unconnected UDP socket. Native links are reliable at the protocol layer, so
+/// dropping one failed receive must not tear down the whole session.
+#[must_use]
+pub(crate) fn udp_recv_error_is_benign(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+    )
+}
+
 /// Milliseconds since the Unix epoch.
 #[must_use]
 pub fn now_millis() -> u64 {
@@ -354,6 +374,23 @@ mod tests {
     use base64::Engine as _;
     use mc_proto::discovery::ComputerAdvert;
     use mc_proto::hello::Hello;
+
+    #[test]
+    fn transient_udp_errors_do_not_terminate_a_native_session() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+        ] {
+            assert!(udp_recv_error_is_benign(&io::Error::from(kind)));
+        }
+        assert!(!udp_recv_error_is_benign(&io::Error::other(
+            "socket closed"
+        )));
+    }
 
     #[test]
     fn hello_reports_platform_identity_and_caller_name() {

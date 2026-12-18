@@ -39,6 +39,10 @@ pub struct Settings {
     /// Whether dragging files from Explorer pops the floating quick-send shelf.
     #[serde(default = "default_true")]
     pub drop_shelf_enabled: bool,
+    /// Whether clicking outside the main panel dismisses it like a Win11
+    /// flyout. Disable this to keep the panel open while working in other apps.
+    #[serde(default = "default_true")]
+    pub hide_panel_on_blur: bool,
     /// Preferred phone short DID pinned by the user, sorted first and used by
     /// the quick-send shelf and clipboard auto-connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +112,7 @@ impl Default for Settings {
             listen_port: default_listen_port(),
             notification_sync: false,
             drop_shelf_enabled: true,
+            hide_panel_on_blur: true,
             pinned_did: None,
             use_account: true,
             app_display_scale: default_app_display_scale(),
@@ -258,5 +263,14 @@ mod tests {
         settings.migrate();
         assert_eq!(settings.mirror_default_volume, 0.0);
         assert_eq!(settings.settings_revision, SETTINGS_REVISION);
+    }
+
+    #[test]
+    fn hide_panel_on_blur_defaults_on_and_preserves_an_explicit_choice() {
+        assert!(Settings::default().hide_panel_on_blur);
+        let legacy: Settings = serde_json::from_str(r#"{"device_name":"old"}"#).unwrap();
+        assert!(legacy.hide_panel_on_blur);
+        let pinned: Settings = serde_json::from_str(r#"{"hide_panel_on_blur":false}"#).unwrap();
+        assert!(!pinned.hide_panel_on_blur);
     }
 }

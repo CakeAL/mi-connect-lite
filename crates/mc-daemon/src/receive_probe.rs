@@ -1337,7 +1337,7 @@ fn run_receiver<P: Pasteboard>(
                 // long-lived receiver. In particular Windows reports a queued
                 // ICMP port-unreachable as WSAECONNRESET (10054) on the next
                 // recv_from of a UDP socket after sending to a retired peer.
-                if !udp_recv_error_is_benign(&error) {
+                if !crate::udp_recv_error_is_benign(&error) {
                     eprintln!("<- UDP receive error (receiver keeps listening): {error}");
                     // Avoid spinning on a persistent socket failure.
                     std::thread::sleep(Duration::from_millis(50));
@@ -1675,16 +1675,21 @@ struct ChannelSocket {
     inbox_dir: PathBuf,
     reassembler: FragmentReassembler,
     byte_stream: ByteStreamReassembler,
+    /// Sequence number for the next outbound `TlvByteStream` message.
+    /// Each channel direction owns an independent counter.
+    next_byte_stream_sn: i32,
     express_server: Option<ExpressDataServer>,
     received_files: Vec<ReceivedFile>,
     completed_tasks: usize,
-    /// The accepted `FileSendRequest` manifest. `MirrorShare` sends one
-    /// `StreamSnd` per manifest entry; a mobile sender can retry a `StreamSnd`
-    /// after a lost `StreamRcvBegin/End`, so entries must be matched and
-    /// marked saved instead of treating every announcement as a new file.
+    /// The accepted `FileSendRequest` manifest. It is an advisory identity map
+    /// used to recognize retries, never a whitelist: some phone builds expose
+    /// different names or sizes in the manifest and the actual stream.
     transfer_manifest: Option<IncomingTransfer>,
-    /// Active stream id -> manifest file index.
-    active_transfer_streams: HashMap<i32, usize>,
+    /// Active stream id -> matching manifest entry, when one was recognized.
+    active_transfer_streams: HashMap<i32, Option<usize>>,
+    /// Stream ids already published for the current task, including streams
+    /// whose manifest metadata could not be matched.
+    completed_transfer_streams: HashMap<i32, Option<usize>>,
     trust_session: Option<TrustChannelSession>,
     hardware_inbox: std::collections::VecDeque<Vec<u8>>,
     synergy_incoming: HashMap<i32, SynergyIncomingStream>,
@@ -1707,28 +1712,49 @@ impl IncomingTransfer {
         }
     }
 
-    /// Finds the manifest entry a `TlvStreamSnd` belongs to. Prefer the
-    /// manifest file id carried in `extra`; fall back to the filename+size
-    /// pair for senders that leave `extra` empty.
+    /// Finds the best manifest entry a `TlvStreamSnd` belongs to.
+    ///
+    /// Exact identity is preferred, but metadata differences are common for
+    /// document providers (for example a manifest size of zero while the
+    /// stream carries the real size). Those are only weaker matching signals,
+    /// not reasons to reject a valid transfer.
     fn match_stream(&self, send: &StreamSend) -> Option<usize> {
-        let by_id = (!send.extra.is_empty()).then(|| {
-            self.files.iter().enumerate().find_map(|(index, file)| {
-                (file.id == send.extra
-                    && (send.content_length < 0
-                        || i64::try_from(file.size).ok() == Some(send.content_length)))
-                .then_some(index)
-            })
-        });
-        if let Some(found) = by_id {
-            return found;
-        }
-        self.files.iter().enumerate().find_map(|(index, file)| {
-            (file.name == send.filename
-                && (send.content_length < 0
-                    || i64::try_from(file.size).ok() == Some(send.content_length)))
-            .then_some(index)
-        })
+        let same_size = |file: &FileInfo| {
+            send.content_length < 0 || i64::try_from(file.size).ok() == Some(send.content_length)
+        };
+        let same_id = |file: &FileInfo| !send.extra.is_empty() && file.id == send.extra;
+        let same_name = |file: &FileInfo| same_filename(&file.name, &send.filename);
+        let choose = |predicate: &dyn Fn(&FileInfo) -> bool| {
+            let mut saved = None;
+            for (index, file) in self.files.iter().enumerate() {
+                if predicate(file) {
+                    if !self.saved[index] {
+                        return Some(index);
+                    }
+                    saved.get_or_insert(index);
+                }
+            }
+            saved
+        };
+
+        choose(&|file| same_id(file) && same_size(file))
+            .or_else(|| choose(&|file| same_name(file) && same_size(file)))
+            .or_else(|| choose(&same_id))
+            .or_else(|| choose(&same_name))
     }
+}
+
+fn same_filename(left: &str, right: &str) -> bool {
+    fn basename(raw: &str) -> &str {
+        raw.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(raw)
+            .trim()
+    }
+
+    let left = basename(left);
+    let right = basename(right);
+    !left.is_empty() && left.eq_ignore_ascii_case(right)
 }
 
 struct InboundContext<'a> {
@@ -1918,28 +1944,82 @@ impl ChannelSocket {
                         bytes,
                         sha256,
                     } => {
-                        if let Some(index) = self.active_transfer_streams.remove(&stream_id)
-                            && let Some(manifest) = self.transfer_manifest.as_mut()
-                            && let Some(saved) = manifest.saved.get_mut(index)
-                        {
-                            *saved = true;
+                        let manifest_index = self
+                            .active_transfer_streams
+                            .remove(&stream_id)
+                            .flatten()
+                            .or_else(|| {
+                                self.completed_transfer_streams
+                                    .get(&stream_id)
+                                    .copied()
+                                    .flatten()
+                            });
+                        self.completed_transfer_streams
+                            .insert(stream_id, manifest_index);
+                        let duplicate = manifest_index.is_some_and(|index| {
+                            self.transfer_manifest.as_mut().is_some_and(|manifest| {
+                                let was_saved = manifest.saved[index];
+                                manifest.saved[index] = true;
+                                was_saved
+                            })
+                        });
+                        if duplicate {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => println!(
+                                    "<= discarded duplicate retry {} for manifest entry {}",
+                                    path.display(),
+                                    manifest_index.unwrap_or_default()
+                                ),
+                                Err(error) => eprintln!(
+                                    "<- failed to discard duplicate retry {}: {error}",
+                                    path.display()
+                                ),
+                            }
+                        } else {
+                            println!(
+                                "<= saved {} ({bytes} bytes, sha256 {})",
+                                path.display(),
+                                hex_digest(&sha256)
+                            );
                         }
-                        println!(
-                            "<= saved {} ({bytes} bytes, sha256 {})",
-                            path.display(),
-                            hex_digest(&sha256)
-                        );
+                        if let Some(index) = manifest_index {
+                            let superseded: Vec<i32> = self
+                                .active_transfer_streams
+                                .iter()
+                                .filter_map(|(&other_stream, other_index)| {
+                                    (*other_index == Some(index)).then_some(other_stream)
+                                })
+                                .collect();
+                            for other_stream in superseded {
+                                self.active_transfer_streams.remove(&other_stream);
+                                self.completed_transfer_streams
+                                    .insert(other_stream, Some(index));
+                                if let Some(server) = &self.express_server {
+                                    let _ = server.cancel_receive(other_stream);
+                                }
+                                let retry_end = StreamRcvEnd {
+                                    stream_id: other_stream,
+                                    result: 1,
+                                };
+                                self.send_express_frame(peer, now, &retry_end.encode())?;
+                                println!(
+                                    "-> superseded retry stream {other_stream} with saved manifest entry {index}"
+                                );
+                            }
+                        }
                         let end = StreamRcvEnd {
                             stream_id,
                             result: 1,
                         };
                         self.send_express_frame(peer, now, &end.encode())?;
-                        self.received_files.push(ReceivedFile {
-                            stream_id,
-                            path,
-                            bytes,
-                            sha256,
-                        });
+                        if !duplicate {
+                            self.received_files.push(ReceivedFile {
+                                stream_id,
+                                path,
+                                bytes,
+                                sha256,
+                            });
+                        }
                     }
                     StreamEvent::Failed { stream_id, error } => {
                         self.active_transfer_streams.remove(&stream_id);
@@ -2307,20 +2387,30 @@ impl ChannelSocket {
                     "<- express stream {} ({:?}, {} bytes, mime {:?})",
                     send.stream_id, filename, send.content_length, send.mime_type
                 );
+                if self
+                    .completed_transfer_streams
+                    .contains_key(&send.stream_id)
+                {
+                    println!(
+                        "<- duplicate completed express stream {}; re-acknowledging",
+                        send.stream_id
+                    );
+                    let end = StreamRcvEnd {
+                        stream_id: send.stream_id,
+                        result: 1,
+                    };
+                    self.send_express_frame(peer, now, &end.encode())?;
+                    return Ok(());
+                }
                 let manifest_index = match self.transfer_manifest.as_ref() {
                     None => None,
                     Some(manifest) => match manifest.match_stream(&send) {
                         None => {
                             eprintln!(
-                                "<- express stream {} is not in the accepted file manifest",
+                                "<- express stream {} metadata differs from the accepted manifest; continuing",
                                 send.stream_id
                             );
-                            let end = StreamRcvEnd {
-                                stream_id: send.stream_id,
-                                result: -1,
-                            };
-                            self.send_express_frame(peer, now, &end.encode())?;
-                            return Ok(());
+                            None
                         }
                         Some(index) if manifest.saved[index] => {
                             // A sender retry after a lost StreamRcvEnd must
@@ -2340,36 +2430,12 @@ impl ChannelSocket {
                         Some(index) => Some(index),
                     },
                 };
-                if let Some(index) = manifest_index {
-                    if let Some(&active_index) = self.active_transfer_streams.get(&send.stream_id) {
-                        if active_index != index {
-                            eprintln!(
-                                "<- express stream {} reused for a different manifest entry",
-                                send.stream_id
-                            );
-                            let end = StreamRcvEnd {
-                                stream_id: send.stream_id,
-                                result: -1,
-                            };
-                            self.send_express_frame(peer, now, &end.encode())?;
-                            return Ok(());
-                        }
-                        // Duplicate announcement of the stream we are
-                        // already receiving: repeat RcvBegin idempotently.
-                        let begin = StreamRcvBegin {
-                            stream_id: send.stream_id,
-                            mode: 2,
-                        };
-                        self.send_express_frame(peer, now, &begin.encode())?;
-                        return Ok(());
-                    }
-                    if self
-                        .active_transfer_streams
-                        .values()
-                        .any(|&active| active == index)
+                if let Some(&active_index) = self.active_transfer_streams.get(&send.stream_id) {
+                    if let (Some(active_index), Some(index)) = (active_index, manifest_index)
+                        && active_index != index
                     {
                         eprintln!(
-                            "<- manifest entry {index} announced again under a new stream id {}",
+                            "<- express stream {} reused for a different manifest entry",
                             send.stream_id
                         );
                         let end = StreamRcvEnd {
@@ -2379,6 +2445,14 @@ impl ChannelSocket {
                         self.send_express_frame(peer, now, &end.encode())?;
                         return Ok(());
                     }
+                    // Duplicate announcement of the stream we are already
+                    // receiving: repeat RcvBegin idempotently.
+                    let begin = StreamRcvBegin {
+                        stream_id: send.stream_id,
+                        mode: 2,
+                    };
+                    self.send_express_frame(peer, now, &begin.encode())?;
+                    return Ok(());
                 }
                 if let Some(server) = &self.express_server {
                     if let Err(error) = server.start_receive(send.stream_id, filename) {
@@ -2403,9 +2477,8 @@ impl ChannelSocket {
                         stream_id: send.stream_id,
                         mode: 2,
                     };
-                    if let Some(index) = manifest_index {
-                        self.active_transfer_streams.insert(send.stream_id, index);
-                    }
+                    self.active_transfer_streams
+                        .insert(send.stream_id, manifest_index);
                     self.send_express_frame(peer, now, &begin.encode())?;
                 }
             }
@@ -2600,7 +2673,7 @@ impl ChannelSocket {
         &mut self,
         peer: SocketAddr,
         now: u32,
-        sn: i32,
+        _sn: i32,
         bytes: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let protocol = match FileSendProtocol::decode(bytes) {
@@ -2639,6 +2712,7 @@ impl ChannelSocket {
                             .is_some_and(|manifest| manifest.task_id == request.task_id);
                     if !same_task {
                         self.active_transfer_streams.clear();
+                        self.completed_transfer_streams.clear();
                         self.transfer_manifest = Some(IncomingTransfer::new(
                             request.task_id.clone(),
                             request.files.clone(),
@@ -2652,9 +2726,7 @@ impl ChannelSocket {
                     println!("-> rejecting file offer (auto_accept disabled)");
                     FileSendRequestResponse::reject(request.version, 1).encode_envelope()
                 };
-                for chunk_frame in ByteStreamChunk::encode_all(sn, &reply) {
-                    self.send_express_frame(peer, now, &chunk_frame)?;
-                }
+                self.send_file_protocol_response(peer, now, &reply)?;
             }
             TYPE_SEND_COMPLETE => {
                 let complete = FileSendComplete::decode(&protocol.data)?;
@@ -2667,9 +2739,7 @@ impl ChannelSocket {
                     task_id: String::new(),
                 }
                 .encode_response();
-                for chunk_frame in ByteStreamChunk::encode_all(sn, &reply) {
-                    self.send_express_frame(peer, now, &chunk_frame)?;
-                }
+                self.send_file_protocol_response(peer, now, &reply)?;
                 self.completed_tasks += 1;
             }
             TYPE_SEND_REQUEST_RESPONSE => {
@@ -2689,6 +2759,20 @@ impl ChannelSocket {
                     protocol.data.len()
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn send_file_protocol_response(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        reply: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sn = self.next_byte_stream_sn;
+        self.next_byte_stream_sn = self.next_byte_stream_sn.wrapping_add(1);
+        for chunk_frame in ByteStreamChunk::encode_all(sn, reply) {
+            self.send_express_frame(peer, now, &chunk_frame)?;
         }
         Ok(())
     }
@@ -4851,11 +4935,13 @@ fn open_channel_socket(
         inbox_dir,
         reassembler: FragmentReassembler::new(),
         byte_stream: ByteStreamReassembler::new(),
+        next_byte_stream_sn: 0,
         express_server: None,
         received_files: Vec::new(),
         completed_tasks: 0,
         transfer_manifest: None,
         active_transfer_streams: HashMap::new(),
+        completed_transfer_streams: HashMap::new(),
         trust_session,
         hardware_inbox: std::collections::VecDeque::new(),
         synergy_incoming: HashMap::new(),
@@ -4916,26 +5002,6 @@ fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Resu
         socket.send_to(&datagram, to)?;
     }
     Ok(())
-}
-
-/// Whether a failed `recv_from` is a normal UDP event rather than a reason to
-/// tear down the long-lived receiver.
-///
-/// On Windows an ICMP port-unreachable queued by a previous `send_to` is
-/// reported as `WSAECONNRESET` (`ConnectionReset`) on the next `recv_from` for
-/// the same unconnected UDP socket. That commonly happens when a phone leaves
-/// Wi-Fi or a cached peer address is no longer listening; the socket remains
-/// valid and must simply be polled again.
-fn udp_recv_error_is_benign(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::WouldBlock
-            | ErrorKind::TimedOut
-            | ErrorKind::Interrupted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionRefused
-    )
 }
 
 fn offered_service(frame: &Announcement) -> Option<ServiceKind> {
@@ -5011,6 +5077,41 @@ mod tests {
     use mc_proto::hello::DeviceInfo;
 
     #[test]
+    fn manifest_matching_tolerates_document_metadata_differences() {
+        let manifest = IncomingTransfer::new(
+            "document-task".to_owned(),
+            vec![FileInfo {
+                name: "年度总结.pdf".to_owned(),
+                size: 1_200,
+                id: "provider-file-id".to_owned(),
+                hash: String::new(),
+                mime_type: "application/pdf".to_owned(),
+            }],
+        );
+        let stream = StreamSend {
+            reserved: 0,
+            stream_id: 4,
+            content_length: 2_048,
+            filename: r"content://provider/年度总结.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            extra: "different-local-id".to_owned(),
+        };
+
+        assert_eq!(
+            manifest.match_stream(&stream),
+            Some(0),
+            "a document provider may expose a different size, path prefix, or file id"
+        );
+
+        let unrelated = StreamSend {
+            filename: "another.docx".to_owned(),
+            extra: "unrelated".to_owned(),
+            ..stream
+        };
+        assert_eq!(manifest.match_stream(&unrelated), None);
+    }
+
+    #[test]
     fn pcmanager_file_offer_is_recognized_as_file_transfer() {
         assert_eq!(
             classify_service("pcmanager:miLyraShareTransfer"),
@@ -5075,11 +5176,11 @@ mod tests {
             ErrorKind::ConnectionRefused,
         ] {
             assert!(
-                udp_recv_error_is_benign(&io::Error::from(kind)),
+                crate::udp_recv_error_is_benign(&io::Error::from(kind)),
                 "{kind:?} must not terminate the receiver"
             );
         }
-        assert!(!udp_recv_error_is_benign(&io::Error::from(
+        assert!(!crate::udp_recv_error_is_benign(&io::Error::from(
             ErrorKind::InvalidInput
         )));
     }
@@ -5956,26 +6057,23 @@ mod tests {
         let ch_msgs = channel_pump(Some(&send_express_from_phone(&req_chunks[0])), &mut now);
         assert_eq!(ch_msgs.len(), 1);
         let accept_chunk = ByteStreamChunk::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
-        assert_eq!(accept_chunk.data.len(), 6);
+        assert_eq!(accept_chunk.sn, 0);
         let accept_proto = FileSendProtocol::decode(&accept_chunk.data).unwrap();
         assert_eq!(accept_proto.msg_type, TYPE_SEND_REQUEST_RESPONSE);
-        assert_eq!(
-            FileSendRequestResponse::decode(&accept_proto.data)
-                .unwrap()
-                .reject_reason,
-            0
-        );
+        let accepted = FileSendRequestResponse::decode(&accept_proto.data).unwrap();
+        assert_eq!(accepted.reject_reason, 0);
+        assert_eq!(accepted.task_id, "");
 
         // 9. Phone sends StreamSend -> Mac replies StreamRcvBegin
-        let stream_send = StreamSend {
+        let stream_send_desc = StreamSend {
             reserved: 0,
             stream_id: 27,
             content_length: i64::try_from(file_bytes.len()).unwrap(),
             filename: "sunset.jpg".to_owned(),
             mime_type: "image/jpeg".to_owned(),
             extra: String::new(),
-        }
-        .encode();
+        };
+        let stream_send = stream_send_desc.encode();
         let ch_msgs = channel_pump(Some(&send_express_from_phone(&stream_send)), &mut now);
         assert_eq!(ch_msgs.len(), 1);
         let begin = StreamRcvBegin::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
@@ -5983,6 +6081,23 @@ mod tests {
             begin,
             StreamRcvBegin {
                 stream_id: 27,
+                mode: 2
+            }
+        );
+        // A HyperOS sender retries the same manifest entry under a fresh
+        // stream id while the first attempt is still active. That retry must
+        // receive another RcvBegin, not a failure result.
+        let retry_stream = StreamSend {
+            stream_id: 28,
+            ..stream_send_desc
+        }
+        .encode();
+        let ch_msgs = channel_pump(Some(&send_express_from_phone(&retry_stream)), &mut now);
+        assert_eq!(ch_msgs.len(), 1);
+        assert_eq!(
+            StreamRcvBegin::decode(decode_express_from_mac(&ch_msgs[0])).unwrap(),
+            StreamRcvBegin {
+                stream_id: 28,
                 mode: 2
             }
         );
@@ -5996,41 +6111,49 @@ mod tests {
                 .unwrap(),
             file_bytes.len() as u64
         );
+        assert_eq!(
+            data_client
+                .send_stream(28, &mut file_bytes.as_slice(), 16 * 1024)
+                .unwrap(),
+            file_bytes.len() as u64
+        );
         data_client.close();
 
         // Wait briefly for ExpressDataServer to finish writing & publish, then poll Mac
-        let mut rcv_end = None;
+        let mut rcv_ends = Vec::new();
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(20));
-            let msgs = channel_pump(None, &mut now);
-            if let Some(first) = msgs.first() {
-                rcv_end = Some(StreamRcvEnd::decode(decode_express_from_mac(first)).unwrap());
+            for msg in channel_pump(None, &mut now) {
+                rcv_ends.push(StreamRcvEnd::decode(decode_express_from_mac(&msg)).unwrap());
+            }
+            if [27, 28]
+                .into_iter()
+                .all(|stream_id| rcv_ends.iter().any(|end| end.stream_id == stream_id))
+            {
                 break;
             }
         }
-        assert_eq!(
-            rcv_end,
-            Some(StreamRcvEnd {
-                stream_id: 27,
+        for stream_id in [27, 28] {
+            assert!(rcv_ends.contains(&StreamRcvEnd {
+                stream_id,
                 result: 1
-            })
-        );
+            }));
+        }
         // A retried StreamSnd for the same manifest entry must re-ack, not
         // create a second file (`sunset (1).jpg`).
         let dup_msgs = channel_pump(Some(&send_express_from_phone(&stream_send)), &mut now);
-        assert_eq!(dup_msgs.len(), 1);
-        assert_eq!(
-            StreamRcvEnd::decode(decode_express_from_mac(&dup_msgs[0])).unwrap(),
-            StreamRcvEnd {
-                stream_id: 27,
-                result: 1
-            }
-        );
+        assert!(dup_msgs.iter().any(|msg| {
+            StreamRcvEnd::decode(decode_express_from_mac(msg)).unwrap()
+                == StreamRcvEnd {
+                    stream_id: 27,
+                    result: 1,
+                }
+        }));
         std::thread::sleep(Duration::from_millis(30));
         let _ = channel_pump(None, &mut now);
         assert!(!inbox.join("sunset (1).jpg").exists());
 
-        // 11. Phone sends FileSendComplete -> Mac replies 6-byte CompleteResponse
+        // 11. Phone sends FileSendComplete -> receiver advances its own sn.
         let complete_pb = FileSendComplete {
             version: 1,
             task_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
@@ -6043,13 +6166,12 @@ mod tests {
         );
         assert_eq!(ch_msgs.len(), 1);
         let complete_ack = ByteStreamChunk::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
-        assert_eq!(complete_ack.data.len(), 6);
-        assert_eq!(
-            FileSendProtocol::decode(&complete_ack.data)
-                .unwrap()
-                .msg_type,
-            TYPE_SEND_COMPLETE_RESPONSE
-        );
+        assert_eq!(complete_ack.sn, 1);
+        let complete_protocol = FileSendProtocol::decode(&complete_ack.data).unwrap();
+        assert_eq!(complete_protocol.msg_type, TYPE_SEND_COMPLETE_RESPONSE);
+        let complete_response = FileSendComplete::decode(&complete_protocol.data).unwrap();
+        assert_eq!(complete_response.version, 1);
+        assert_eq!(complete_response.task_id, "");
 
         // 12. Verify saved file content on disk matches byte-for-byte!
         let saved = inbox.join("sunset.jpg");
@@ -7167,11 +7289,13 @@ mod tests {
             inbox_dir: inbox_dir.clone(),
             reassembler: FragmentReassembler::new(),
             byte_stream: ByteStreamReassembler::new(),
+            next_byte_stream_sn: 0,
             express_server: None,
             received_files: Vec::new(),
             completed_tasks: 0,
             transfer_manifest: None,
             active_transfer_streams: HashMap::new(),
+            completed_transfer_streams: HashMap::new(),
             trust_session: None,
             hardware_inbox: std::collections::VecDeque::new(),
             synergy_incoming: HashMap::new(),

@@ -331,6 +331,18 @@ mod tests {
         .encode_response();
         assert_eq!(complete_resp, [0x08, 0x08, 0x12, 0x02, 0x08, 0x01]);
 
+        let correlated_resp = FileSendComplete {
+            version: 1,
+            task_id: "ADBF2369-3272-40EE-AC3F-5998E88ECD9A".to_owned(),
+        }
+        .encode_response();
+        let outer = FileSendProtocol::decode(&correlated_resp).unwrap();
+        assert_eq!(outer.msg_type, TYPE_SEND_COMPLETE_RESPONSE);
+        assert_eq!(
+            FileSendComplete::decode(&outer.data).unwrap().task_id,
+            "ADBF2369-3272-40EE-AC3F-5998E88ECD9A"
+        );
+
         let complete = FileSendComplete {
             version: 1,
             task_id: "ADBF2369-3272-40EE-AC3F-5998E88ECD9A".to_owned(),

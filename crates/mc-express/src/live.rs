@@ -318,6 +318,21 @@ impl ExpressDataServer {
         guard.register_stream(stream_id, filename, &self.inbox_dir)
     }
 
+    /// Cancels an in-progress inbound stream and removes its temporary file.
+    ///
+    /// Used when a peer retries the same file under a fresh stream id and one
+    /// attempt has already completed; returns whether a stream was active.
+    #[must_use]
+    pub fn cancel_receive(&self, stream_id: i32) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        guard.streams.remove(&stream_id).is_some_and(|active| {
+            active.abort();
+            true
+        })
+    }
+
     /// Non-blocking poll for completed or failed streams.
     #[must_use]
     pub fn try_recv_event(&self) -> Option<StreamEvent> {
@@ -804,6 +819,24 @@ mod tests {
         assert_eq!(sanitize_filename(".."), "received-file");
         assert_eq!(sanitize_filename("\0\r\n"), "received-file");
         assert_eq!(sanitize_filename("照片 01.heic"), "照片 01.heic");
+    }
+
+    #[test]
+    fn cancelling_a_retry_removes_its_temporary_file() {
+        let dir = temp_dir("cancel-retry");
+        let key = generate_transfer_key().unwrap();
+        let server = ExpressDataServer::start("127.0.0.1:0", &key, dir.clone()).unwrap();
+
+        server.start_receive(42, "retry.pdf").unwrap();
+        assert!(server.cancel_receive(42));
+        assert!(!server.cancel_receive(42));
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(leftovers.len(), 0);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! The tray owns a hidden message window on its own thread. Left click
 //! raises the GPUI panel window, right click opens a small menu with an
-//! exit entry that posts WM_CLOSE so the receiver winds down gracefully.
+//! exit entry that asks the GPUI loop to shut down gracefully.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -21,19 +21,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON,
     IsWindowVisible, LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS, MSLLHOOKSTRUCT, PostMessageW,
-    PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
+    RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 /// Set when the tray menu asks the app to exit; the close interceptor then
 /// lets the window go instead of hiding it.
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static APP_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHELF_CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Process id of the shell, captured at startup so the tray callback can
 /// restrict its window search to this process.
@@ -218,6 +219,29 @@ pub fn take_shelf_release_request() -> bool {
 #[must_use]
 pub fn quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Requests an ordinary GPUI shutdown. The main-thread poller consumes this
+/// flag and calls `cx.quit()`; posting `WM_QUIT` from the tray thread skips
+/// window teardown and can hang while the quick-send shelf is alive.
+pub(crate) fn request_app_quit() {
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    APP_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Consumes a tray-initiated application quit request on the GPUI thread.
+pub fn take_app_quit_request() -> bool {
+    APP_QUIT_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// Requests the main-thread poller to hide the quick-send shelf.
+pub(crate) fn request_shelf_close() {
+    SHELF_CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Consumes a pending shelf close request.
+pub fn take_shelf_close_request() -> bool {
+    SHELF_CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 /// Starts the tray icon thread.
@@ -1103,8 +1127,18 @@ unsafe fn show_menu(tray_hwnd: HWND) {
         if menu.is_invalid() {
             return;
         }
+        let shelf_visible = is_shelf_window_visible();
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHOW, w!("显示面板"));
-        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHELF, w!("打开快传小窗"));
+        let _ = AppendMenuW(
+            menu,
+            MENU_ITEM_FLAGS(0),
+            CMD_SHELF,
+            if shelf_visible {
+                w!("关闭快传小窗")
+            } else {
+                w!("打开快传小窗")
+            },
+        );
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_QUIT, w!("退出"));
 
         let mut point = POINT::default();
@@ -1117,18 +1151,14 @@ unsafe fn show_menu(tray_hwnd: HWND) {
         match if chosen.as_bool() { chosen.0 } else { 0 } as usize {
             CMD_SHOW => show_panel(),
             CMD_SHELF => {
-                SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
+                if shelf_visible {
+                    request_shelf_close();
+                } else {
+                    SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
+                }
             }
             CMD_QUIT => {
-                crate::QUITTING.store(true, Ordering::SeqCst);
-                QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                if let Some(hwnd) = find_panel_hwnd() {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-                let tid = find_panel_thread();
-                if let Some(tid) = tid {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-                }
+                request_app_quit();
             }
             _ => {}
         }
@@ -1150,11 +1180,6 @@ pub fn find_panel_hwnd() -> Option<HWND> {
     } else {
         Some(HWND(ptr as *mut core::ffi::c_void))
     }
-}
-
-/// The thread id that owns the panel window (the GPUI main thread).
-fn find_panel_thread() -> Option<u32> {
-    find_panel_hwnd().map(|hwnd| unsafe { GetWindowThreadProcessId(hwnd, None) })
 }
 
 /// Second-instance path: ask the *resident* instance to open its panel.

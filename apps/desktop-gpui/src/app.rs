@@ -647,7 +647,11 @@ impl RootView {
             // grace period first: dragging a file from Explorer deactivates
             // the panel on mouse-down, and that drag should still be able to
             // drop into the open panel. Never hide under our own file dialog.
-            if this.revealed && !this.closing && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst) {
+            if this.revealed
+                && !this.closing
+                && this.settings.hide_panel_on_blur
+                && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst)
+            {
                 this.auto_close_at = Some(Instant::now() + Duration::from_millis(320));
             }
         })
@@ -902,6 +906,15 @@ impl RootView {
         Ok(format!("正在发送 {label} 到 {}…", peer.name))
     }
 
+    /// Hides the quick-send shelf and clears its pending auto-hide state.
+    pub(crate) fn dismiss_shelf(&mut self, cx: &mut Context<Self>) {
+        crate::tray::hide_shelf_window();
+        self.shelf_visible = false;
+        self.shelf_hide_at = None;
+        self.kept_panel_for_drag = false;
+        cx.notify();
+    }
+
     /// Background poll loop that folds worker events into the view.
     ///
     /// 60ms rather than 150ms: the tray's show/hide requests are picked up
@@ -914,6 +927,11 @@ impl RootView {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let _ = this.update(cx, |view, cx| {
+                    if crate::tray::take_app_quit_request() {
+                        crate::QUITTING.store(true, Ordering::SeqCst);
+                        cx.quit();
+                        return;
+                    }
                     let mut changed = view.poll();
                     changed |= view.advance_app_launches(cx);
                     changed |= view.reconcile_media_windows(cx);
@@ -938,6 +956,10 @@ impl RootView {
                         crate::tray::position_panel_near(crate::tray::take_click_point());
                         crate::tray::show_panel_via_existing();
                         view.reveal();
+                        changed = true;
+                    }
+                    if crate::tray::take_shelf_close_request() {
+                        view.dismiss_shelf(cx);
                         changed = true;
                     }
                     if crate::tray::take_hide_request() {
@@ -4256,6 +4278,24 @@ impl RootView {
                                 crate::tray::set_drop_shelf_enabled(
                                     this.settings.drop_shelf_enabled,
                                 );
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
+                        divider(),
+                        self.switch_row(
+                            "hide-panel-on-blur",
+                            (
+                                "点击主面板外自动收起",
+                                "关闭后，切换到其他窗口或桌面时主面板保持显示，需手动关闭",
+                            ),
+                            self.settings.hide_panel_on_blur,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.hide_panel_on_blur =
+                                    !this.settings.hide_panel_on_blur;
+                                this.auto_close_at = None;
+                                this.settings.save();
                                 cx.notify();
                             }),
                             cx,

@@ -746,14 +746,7 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     let mut total_bytes = 0_u64;
     for (index, (path, info)) in file_specs.iter().enumerate() {
         let stream_id = i32::try_from(index + 1)?;
-        let stream_send = StreamSend {
-            reserved: 0,
-            stream_id,
-            content_length: i64::try_from(info.size).unwrap_or(-1),
-            filename: info.name.clone(),
-            mime_type: String::new(),
-            extra: info.id.clone(),
-        };
+        let stream_send = file_stream_send(stream_id, info);
         channel.send_express(&stream_send.encode())?;
         println!(
             "-> sent stream offer {:?} ({} bytes, stream {stream_id})",
@@ -820,6 +813,19 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         files_sent: file_specs.len(),
         total_bytes,
     })
+}
+
+fn file_stream_send(stream_id: i32, info: &FileInfo) -> StreamSend {
+    StreamSend {
+        reserved: 0,
+        stream_id,
+        content_length: i64::try_from(info.size).unwrap_or(-1),
+        filename: info.name.clone(),
+        // Keep stream metadata consistent with FileSendRequest. Leaving this
+        // empty forced receivers to infer document routing from the extension.
+        mime_type: info.mime_type.clone(),
+        extra: info.id.clone(),
+    }
 }
 
 /// Configuration for a native bidirectional clipboard sync session.
@@ -2378,7 +2384,7 @@ impl PrimaryClient {
     pub(crate) fn send(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.send_datagrams(bytes, now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         Ok(())
     }
@@ -2386,7 +2392,7 @@ impl PrimaryClient {
     pub(crate) fn tick(&mut self) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         let mut out = Vec::new();
         let mut buf = [0_u8; 4096];
@@ -2395,7 +2401,7 @@ impl PrimaryClient {
                 self.last_rx = Instant::now();
                 let messages = self.endpoint.receive(&buf[..len], now)?;
                 for dgram in self.endpoint.flush_datagrams(now)? {
-                    self.socket.send_to(&dgram, self.peer)?;
+                    send_udp(&self.socket, &dgram, self.peer)?;
                 }
                 for msg in messages {
                     if let Some(keepalive) = msg.keepalive_body()
@@ -2411,7 +2417,7 @@ impl PrimaryClient {
                 }
             }
             Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) if crate::udp_recv_error_is_benign(&error) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(out)
@@ -2493,7 +2499,7 @@ impl ChannelClient {
     fn send_plain(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.send_datagrams(bytes, now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         Ok(())
     }
@@ -2503,14 +2509,14 @@ impl ChannelClient {
         if cf.len() + 32 <= self.peer_mtu.min(usize::from(u16::MAX)) {
             let outer = socket_crypto::seal(&self.transport_key, cf)?;
             for dgram in self.endpoint.send_datagrams(&outer, now)? {
-                self.socket.send_to(&dgram, self.peer)?;
+                send_udp(&self.socket, &dgram, self.peer)?;
             }
         } else {
             let fragments =
                 socket_crypto::seal_channel_fragments(&self.transport_key, cf, self.peer_mtu)?;
             for frag in fragments {
                 for dgram in self.endpoint.send_datagrams(&frag, now)? {
-                    self.socket.send_to(&dgram, self.peer)?;
+                    send_udp(&self.socket, &dgram, self.peer)?;
                 }
             }
         }
@@ -2560,7 +2566,7 @@ impl ChannelClient {
     pub(crate) fn poll_raw(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         let mut out = Vec::new();
         let mut buf = [0_u8; 4096];
@@ -2570,11 +2576,11 @@ impl ChannelClient {
                     out.push(msg.bytes);
                 }
                 for dgram in self.endpoint.flush_datagrams(now)? {
-                    self.socket.send_to(&dgram, self.peer)?;
+                    send_udp(&self.socket, &dgram, self.peer)?;
                 }
             }
             Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) if crate::udp_recv_error_is_benign(&error) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(out)
@@ -2584,7 +2590,7 @@ impl ChannelClient {
     pub(crate) fn poll_raw_batch(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         let mut out = Vec::new();
         let mut buf = [0_u8; 4096];
@@ -2596,13 +2602,12 @@ impl ChannelClient {
                     }
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::TimedOut => break,
+                Err(error) if crate::udp_recv_error_is_benign(&error) => break,
                 Err(error) => return Err(error.into()),
             }
         }
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         Ok(out)
     }
@@ -2734,6 +2739,30 @@ impl ChannelClient {
     }
 }
 
+/// Sends one UDP datagram while tolerating the transient reset Windows may
+/// report after a previous datagram reached a retired peer port.
+///
+/// Reliable native links retransmit an unacknowledged message on a later tick,
+/// so discarding the single failed `send_to` is safe. Other socket errors still
+/// propagate instead of being hidden.
+fn send_udp(socket: &UdpSocket, bytes: &[u8], peer: SocketAddr) -> io::Result<()> {
+    match socket.send_to(bytes, peer) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Interrupted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn decode_kind41_payload(
     record_key: &RecordKey,
     body: &[u8],
@@ -2792,6 +2821,12 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
         Some("pdf") => "application/pdf",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         Some("txt" | "log" | "md") => "text/plain",
         Some("json") => "application/json",
         Some("zip") => "application/zip",
@@ -3541,5 +3576,32 @@ mod tests {
 
         let expanded = expand_send_paths(&[top_file.clone(), folder, top_file.clone()]);
         assert_eq!(expanded, vec![top_file, f1, f2]);
+    }
+
+    #[test]
+    fn outbound_file_streams_carry_their_document_mime_and_unique_id() {
+        let info = FileInfo {
+            name: "年度总结.pdf".to_owned(),
+            size: 1_024,
+            id: "file_id_3".to_owned(),
+            hash: String::new(),
+            mime_type: "application/pdf".to_owned(),
+        };
+        let stream = file_stream_send(4, &info);
+
+        assert_eq!(stream.stream_id, 4);
+        assert_eq!(stream.filename, "年度总结.pdf");
+        assert_eq!(stream.content_length, 1_024);
+        assert_eq!(stream.mime_type, "application/pdf");
+        assert_eq!(stream.extra, "file_id_3");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            guess_mime(&dir.path().join("会议纪要.docx")),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            guess_mime(&dir.path().join("报价单.xlsx")),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
     }
 }

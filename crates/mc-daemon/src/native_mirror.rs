@@ -42,6 +42,7 @@ use crate::receive_probe::{MirrorPrimaryBridge, SynergyEvent};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const WFD_RECONNECT_ATTEMPTS: usize = 3;
 
 /// Callback delivering a completed ordinary phone share from the mirror
 /// primary to the UI's normal receiver event queue.
@@ -753,53 +754,93 @@ fn run_mirror_with_audio(
                                     let mut measured_since = Instant::now();
                                     let mut video_bytes = 0_u64;
                                     let mut video_frames = 0_u64;
-                                    let res = run_wfd_client_with_refresh(&cfg, &child_stop_bg, &refresh, |ev| match ev {
-                                        WfdEvent::Video(au) => {
-                                            let codec_name = match au.codec {
-                                                mc_mirror::ts_demux::VideoCodec::H264 => "h264",
-                                                mc_mirror::ts_demux::VideoCodec::Hevc => "hevc",
-                                            };
-                                            if last_codec != Some(codec_name) {
-                                                last_codec = Some(codec_name);
-                                                let _ = ev_tx.send(Ok(codec_name));
-                                                measured_since = Instant::now();
-                                                video_bytes = 0;
-                                                video_frames = 0;
+                                    let mut reconnect_attempt = 0_usize;
+                                    loop {
+                                        let res = run_wfd_client_with_refresh(
+                                            &cfg,
+                                            &child_stop_bg,
+                                            &refresh,
+                                            |ev| match ev {
+                                                WfdEvent::Video(au) => {
+                                                    let codec_name = match au.codec {
+                                                        mc_mirror::ts_demux::VideoCodec::H264 => {
+                                                            "h264"
+                                                        }
+                                                        mc_mirror::ts_demux::VideoCodec::Hevc => {
+                                                            "hevc"
+                                                        }
+                                                    };
+                                                    if last_codec != Some(codec_name) {
+                                                        last_codec = Some(codec_name);
+                                                        let _ = ev_tx.send(Ok(codec_name));
+                                                        measured_since = Instant::now();
+                                                        video_bytes = 0;
+                                                        video_frames = 0;
+                                                    }
+                                                    video_bytes += au.annex_b.len() as u64;
+                                                    video_frames += 1;
+                                                    vcb(au);
+                                                    let elapsed_ms =
+                                                        measured_since.elapsed().as_millis();
+                                                    if elapsed_ms >= 5_000 {
+                                                        let kbit_per_sec = u128::from(video_bytes)
+                                                            * 8
+                                                            / elapsed_ms;
+                                                        let fps_tenths =
+                                                            u128::from(video_frames) * 10_000
+                                                                / elapsed_ms;
+                                                        eprintln!(
+                                                            "<- WFD video rx {codec_name}: {kbit_per_sec} kbit/s, {}.{} fps",
+                                                            fps_tenths / 10,
+                                                            fps_tenths % 10
+                                                        );
+                                                        measured_since = Instant::now();
+                                                        video_bytes = 0;
+                                                        video_frames = 0;
+                                                    }
+                                                }
+                                                WfdEvent::Audio(au) => acb(au),
+                                                WfdEvent::Playing {
+                                                    transport,
+                                                    presentation_url,
+                                                } => {
+                                                    reconnect_attempt = 0;
+                                                    eprintln!(
+                                                        "<- WFD RTSP Playing via {transport:?} ({presentation_url})"
+                                                    );
+                                                }
+                                                WfdEvent::EncryptionParams { enc_type } => {
+                                                    eprintln!(
+                                                        "<- WFD encryption params: {enc_type}"
+                                                    );
+                                                }
+                                                WfdEvent::TransportStream(_) => {}
+                                            },
+                                        );
+                                        match res {
+                                            Ok(()) => {
+                                                eprintln!("<- mirror WFD RTSP exited cleanly");
+                                                break;
                                             }
-                                            video_bytes += au.annex_b.len() as u64;
-                                            video_frames += 1;
-                                            vcb(au);
-                                            let elapsed_ms = measured_since.elapsed().as_millis();
-                                            if elapsed_ms >= 5_000 {
-                                                let kbit_per_sec = u128::from(video_bytes) * 8 / elapsed_ms;
-                                                let fps_tenths = u128::from(video_frames) * 10_000 / elapsed_ms;
+                                            Err(err)
+                                                if err.is_recoverable()
+                                                    && reconnect_attempt
+                                                        < WFD_RECONNECT_ATTEMPTS =>
+                                            {
+                                                let delay =
+                                                    wfd_reconnect_delay(reconnect_attempt);
+                                                reconnect_attempt += 1;
                                                 eprintln!(
-                                                    "<- WFD video rx {codec_name}: {kbit_per_sec} kbit/s, {}.{} fps",
-                                                    fps_tenths / 10, fps_tenths % 10
+                                                    "<- mirror WFD RTSP reset ({err}); reconnecting ({reconnect_attempt}/{WFD_RECONNECT_ATTEMPTS}) after {delay:?}"
                                                 );
-                                                measured_since = Instant::now();
-                                                video_bytes = 0;
-                                                video_frames = 0;
+                                                if !wait_for_wfd_retry(&child_stop_bg, delay) {
+                                                    break;
+                                                }
                                             }
-                                        }
-                                        WfdEvent::Audio(au) => acb(au),
-                                        WfdEvent::Playing {
-                                            transport,
-                                            presentation_url,
-                                        } => {
-                                            eprintln!(
-                                                "<- WFD RTSP Playing via {transport:?} ({presentation_url})"
-                                            );
-                                        }
-                                        WfdEvent::EncryptionParams { enc_type } => {
-                                            eprintln!("<- WFD encryption params: {enc_type}");
-                                        }
-                                        WfdEvent::TransportStream(_) => {}
-                                    });
-                                    match res {
-                                        Ok(()) => eprintln!("<- mirror WFD RTSP exited cleanly"),
-                                        Err(err) => {
-                                            let _ = ev_tx.send(Err(err.to_string()));
+                                            Err(err) => {
+                                                let _ = ev_tx.send(Err(err.to_string()));
+                                                break;
+                                            }
                                         }
                                     }
                                 })
@@ -1051,6 +1092,27 @@ fn run_mirror_with_audio(
 struct VideoWorker {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+}
+
+fn wfd_reconnect_delay(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(250),
+        1 => Duration::from_millis(750),
+        _ => Duration::from_millis(1_500),
+    }
+}
+
+fn wait_for_wfd_retry(stop: &AtomicBool, delay: Duration) -> bool {
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let slice = remaining.min(Duration::from_millis(50));
+        std::thread::sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+    !stop.load(Ordering::Relaxed)
 }
 
 impl Drop for VideoWorker {
@@ -1885,7 +1947,10 @@ impl TrustUiTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::TrustUiTracker;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use super::{TrustUiTracker, wait_for_wfd_retry, wfd_reconnect_delay};
 
     #[test]
     fn trust_ui_tracker_keeps_bound_on_transient_status_2_until_confirmed() {
@@ -1962,5 +2027,16 @@ mod tests {
             crate::receive_probe::parse_synergy_session_id("not-json"),
             0
         );
+    }
+
+    #[test]
+    fn wfd_reconnect_backoff_is_bounded_and_honors_stop() {
+        assert_eq!(wfd_reconnect_delay(0), Duration::from_millis(250));
+        assert_eq!(wfd_reconnect_delay(1), Duration::from_millis(750));
+        assert_eq!(wfd_reconnect_delay(2), Duration::from_millis(1_500));
+        assert_eq!(wfd_reconnect_delay(99), Duration::from_millis(1_500));
+
+        let stop = AtomicBool::new(true);
+        assert!(!wait_for_wfd_retry(&stop, Duration::from_millis(10)));
     }
 }

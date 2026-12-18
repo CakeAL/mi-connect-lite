@@ -76,6 +76,10 @@ impl DropShelfView {
         };
         cx.notify();
     }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.root.update(cx, |root, cx| root.dismiss_shelf(cx));
+    }
 }
 
 fn text(
@@ -93,10 +97,10 @@ fn text(
 }
 
 impl Render for DropShelfView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(window.appearance());
         let (peers, discovering, running) = {
-            let root = self.root.read(_cx);
+            let root = self.root.read(cx);
             (
                 root.shelf_peers(),
                 root.shelf_discovering(),
@@ -208,6 +212,15 @@ impl Render for DropShelfView {
                 12.0,
                 FontWeight::NORMAL,
                 argb(p.text_tertiary),
+            ))
+            .child(ui::icon_button(
+                SharedString::from("shelf-close"),
+                ui::Icon::Dismiss,
+                14.0,
+                28.0,
+                p.text_secondary,
+                p,
+                cx.listener(|this, _, _, cx| this.close(cx)),
             ));
 
         let border = if self.drag_over {

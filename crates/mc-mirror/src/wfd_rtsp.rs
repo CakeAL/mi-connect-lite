@@ -93,6 +93,30 @@ pub enum WfdError {
     Timeout,
 }
 
+impl WfdError {
+    /// Whether reconnecting the RTSP control stream may recover the session.
+    ///
+    /// Windows surface a peer TCP reset as `WSAECONNRESET` (`ConnectionReset`).
+    /// A `HyperOS` mirror session can replace its WFD control connection while
+    /// the cast control channel remains alive, so the caller may reconnect to
+    /// the same RTSP server without reopening the whole mirror session.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        match self {
+            Self::Io(error) => matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::Interrupted
+            ),
+            Self::Closed | Self::Timeout => true,
+            Self::Protocol(_) => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum RtspMessage {
     Request {
@@ -1383,5 +1407,20 @@ mod tests {
             eof_after_resp,
             "client did not shut down write side after TEARDOWN 200 OK"
         );
+    }
+
+    #[test]
+    fn connection_resets_are_recoverable_but_protocol_errors_are_not() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::TimedOut,
+        ] {
+            assert!(WfdError::Io(io::Error::from(kind)).is_recoverable());
+        }
+        assert!(WfdError::Closed.is_recoverable());
+        assert!(WfdError::Timeout.is_recoverable());
+        assert!(!WfdError::Protocol("RTSP 403".to_owned()).is_recoverable());
     }
 }
