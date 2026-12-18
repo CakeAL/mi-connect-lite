@@ -1113,6 +1113,10 @@ public final class AppModel: ObservableObject {
             showBanner("手机相机需要同账号登录", isError: true)
             return
         }
+        guard !isMirrorOpen else {
+            showBanner("请先关闭秒享桌面，再打开手机相机", isError: true)
+            return
+        }
         let key = device.did
         if let existing = cameras[key], existing.isRunning {
             if let app = NSRunningApplication(processIdentifier: existing.processIdentifier) {

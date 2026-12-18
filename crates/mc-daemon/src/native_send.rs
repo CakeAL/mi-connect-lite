@@ -966,6 +966,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         options.identity_bundle.as_ref(),
         handshake_deadline,
         Some(stop),
+        false,
     )?;
     println!(
         "Connected native clipboard channel to {} (Ctrl-C to stop)",
@@ -1069,60 +1070,6 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         }
     }
     Ok(())
-}
-
-/// Opens a same-account `00150323` mesh session and waits briefly for the peer's
-/// `ReplySyncFrame` (`type = 2`) so the phone marks this device online before
-/// `distributedHardware` association and `rpcCamera.open`.
-pub(crate) fn sync_camera_peer(
-    identity: DidShort,
-    name: &str,
-    peer: SocketAddr,
-    bundle: &IdentityCertBundle,
-    stop: Option<&AtomicBool>,
-) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
-    let start = Instant::now();
-    let (mut primary, mesh) = open_mesh_initiator(
-        identity,
-        name,
-        peer,
-        bundle,
-        start + Duration::from_secs(8),
-        // The receiver's notification Mesh registers this DID as TYPE_PAD.
-        // HyperOS keeps a cached device_type immutable while the DID is online,
-        // so the camera's computer-type (14) registration is ignored unless the
-        // stale entry is taken offline first. The mirror pre-cast learned the
-        // same lesson the hard way; take camera through the identical reset.
-        true,
-        stop,
-    )?;
-    let MeshStage::Protected { key, .. } = &mesh.stage else {
-        return Err("未获得设备同步会话密钥".into());
-    };
-    let end = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < end {
-        ensure_not_cancelled(stop)?;
-        let mut iter = primary.tick()?.into_iter();
-        while let Some(msg) = iter.next() {
-            let is_reply_sync = if msg.kind == Some(KIND_ENCRYPTED) {
-                Envelope::parse(&msg.bytes)
-                    .ok()
-                    .and_then(|(env, _)| decode_kind41_payload(key, &env.body).ok())
-                    .filter(|plain| plain.first() == Some(&0))
-                    .and_then(|plain| mc_proto::pb::decode(&plain[1..]).ok())
-                    .is_some_and(|packet| matches!(mc_proto::pb::varint(&packet, 1), Some(1 | 2)))
-            } else {
-                false
-            };
-            if is_reply_sync {
-                primary.queued.extend(iter);
-                return Ok((primary, mesh));
-            }
-            primary.queued.push(msg);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    Ok((primary, mesh))
 }
 
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
@@ -1878,6 +1825,7 @@ pub(crate) fn negotiate_service_channel(
     identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
     stop: Option<&AtomicBool>,
+    attach_mesh: bool,
 ) -> Result<NegotiatedServiceChannel, Box<dyn std::error::Error>> {
     ensure_not_cancelled(stop)?;
     let started = Instant::now();
@@ -1907,7 +1855,7 @@ pub(crate) fn negotiate_service_channel(
     // session itself carry UniversalClipboard traffic.
     let mut local_seq = 1_u64;
     let mut shared_mesh = None;
-    if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
+    if attach_mesh
         && let Some(bundle) = identity_bundle
         && let Some(feature) = uid_feature.as_deref()
     {
@@ -3485,6 +3433,7 @@ mod tests {
             None,
             started + Duration::from_secs(8),
             Some(&stop),
+            false,
         );
         let Err(error) = result else {
             panic!("a pre-cancelled handshake must not succeed");

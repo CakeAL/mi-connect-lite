@@ -423,6 +423,7 @@ fn run_mirror_with_audio(
         options.identity_bundle.as_ref(),
         deadline,
         None,
+        true,
     )?;
     let user_id = options
         .identity_bundle

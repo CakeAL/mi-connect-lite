@@ -1,8 +1,6 @@
 //! Same-account distributed camera control and live WFD RTSP video streaming,
 //! independent of the screen mirror.
-use crate::native_send::{
-    ChannelClient, OperationCancelled, PrimaryClient, negotiate_service_channel,
-};
+use crate::native_send::{ChannelClient, OperationCancelled, negotiate_service_channel};
 use crate::receive_probe::MirrorPrimaryBridge;
 use mc_core::camera::{CameraLayoutState, CameraOrientationMode, CameraPresentation};
 use mc_identity::cloud_cert::IdentityCertBundle;
@@ -32,6 +30,19 @@ const CAMERA_TYPE: u64 = 2;
 const CATEGORY: &str = "CATEG:com.xiaomi.dist.hardware.service:hardware_service:cmd";
 
 static CAMERA_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+fn hardware_query_retry_delay(retries: u32) -> Duration {
+    // The camera SDK may still be enumerating hardware when the first query
+    // arrives. Retry quickly at first, then converge on the reference
+    // implementation's 1.5s cadence instead of idling for 1.5s after every
+    // dropped invitation.
+    match retries {
+        0 => Duration::from_millis(300),
+        1 => Duration::from_millis(600),
+        2 => Duration::from_millis(1000),
+        _ => Duration::from_millis(1500),
+    }
+}
 
 fn hardware_packet(did: DidShort, action: u64, info: Option<&[u8]>, seq: u32) -> Vec<u8> {
     let mut request = Encoder::new();
@@ -278,7 +289,6 @@ struct Camera {
     notifications: VecDeque<Value>,
     remote: String,
     bundle: IdentityCertBundle,
-    sync: Option<MirrorPrimaryBridge>,
     primary: MirrorPrimaryBridge,
     channel: ChannelClient,
     tx: u64,
@@ -321,11 +331,11 @@ impl Camera {
         peer: SocketAddr,
         bundle: &IdentityCertBundle,
         service: &str,
-        sync: Option<(PrimaryClient, crate::native_send::MeshSession)>,
+        attach_mesh: bool,
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let (primary, channel, hello, tx, _shared_mesh) = negotiate_service_channel(
+        let (primary, channel, hello, tx, shared_mesh) = negotiate_service_channel(
             identity,
             name,
             peer,
@@ -333,6 +343,7 @@ impl Camera {
             Some(bundle),
             started + Duration::from_secs(8),
             stop.as_deref(),
+            attach_mesh,
         )?;
         if stop
             .as_ref()
@@ -347,23 +358,7 @@ impl Camera {
         {
             return Err("仅允许同账号手机".into());
         }
-        let sync = match sync {
-            Some((sync, mesh)) => {
-                let mut bridge = MirrorPrimaryBridge::from_primary(
-                    sync,
-                    &hello,
-                    name.to_owned(),
-                    identity,
-                    bundle.user_id.clone(),
-                    None,
-                    false,
-                )?;
-                bridge.restore_shared_mesh(Some(mesh));
-                Some(bridge)
-            }
-            None => None,
-        };
-        let primary = MirrorPrimaryBridge::from_primary(
+        let mut primary = MirrorPrimaryBridge::from_primary(
             primary,
             &hello,
             name.to_owned(),
@@ -372,12 +367,12 @@ impl Camera {
             None,
             false,
         )?;
+        primary.restore_shared_mesh(shared_mesh);
         let mut cam = Self {
             inbox: VecDeque::new(),
             notifications: VecDeque::new(),
             remote: hello.device.device_id,
             bundle: bundle.clone(),
-            sync,
             primary,
             channel,
             tx,
@@ -404,15 +399,6 @@ impl Camera {
 
     fn pump(&mut self) -> Result<()> {
         self.ensure_active()?;
-        if let Some(sync) = &mut self.sync {
-            let _ = sync.poll(Some(&self.bundle), &|_| {});
-            for data in sync.drain_hardware_payloads() {
-                if self.inbox.len() >= 64 {
-                    return Err("相机待处理消息过多".into());
-                }
-                self.inbox.push_back(data);
-            }
-        }
         let _ = self.primary.poll(Some(&self.bundle), &|_| {});
         for data in self.primary.drain_hardware_payloads() {
             if self.inbox.len() >= 64 {
@@ -473,6 +459,7 @@ impl Camera {
         let request = hardware_packet(did, action, info, self.id);
         self.channel.send_express(&request)?;
         let mut last_sent = Instant::now();
+        let mut query_retries = 0_u32;
         let deadline = Instant::now()
             + Duration::from_secs(if action == ASSOCIATE {
                 65
@@ -501,9 +488,10 @@ impl Camera {
             // channel when the first query arrives (observed on older
             // HyperOS builds); keep retrying the read-only query instead of
             // turning a dropped packet into a hard timeout.
-            if action == QUERY && last_sent.elapsed() >= Duration::from_millis(1500) {
+            if action == QUERY && last_sent.elapsed() >= hardware_query_retry_delay(query_retries) {
                 self.channel.send_express(&request)?;
                 last_sent = Instant::now();
+                query_retries = query_retries.saturating_add(1);
                 println!("-> resend hardware query (seq {})", self.id);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -904,7 +892,7 @@ fn release_hardware(
             peer,
             bundle,
             "com.milink.service:distributedHardware",
-            None,
+            false,
             None,
         )?;
         if fresh.remote != hw.remote {
@@ -926,7 +914,7 @@ pub fn capabilities(options: &crate::native_mirror::MirrorOptions) -> Result<Vec
         options.peer,
         bundle,
         "com.milink.service:distributedHardware",
-        None,
+        false,
         None,
     )?;
     let info = hw.camera_info(options.identity)?;
@@ -1060,20 +1048,23 @@ where
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
+    let startup = Instant::now();
     on_event(CameraStreamEvent::Connecting);
 
-    let sync =
-        crate::native_send::sync_camera_peer(identity, name, peer, bundle, Some(stop.as_ref()))?;
     let mut hw = Camera::connect(
         identity,
         name,
         peer,
         bundle,
         "com.milink.service:distributedHardware",
-        Some(sync),
+        true,
         Some(Arc::clone(stop)),
     )?;
     let info = hw.camera_info(identity)?;
+    println!(
+        "<- camera hardware metadata ready after {:.2?}",
+        startup.elapsed()
+    );
     let specs = parse_lens_specs(&info)?;
     let lenses_json: Vec<Value> = specs.iter().map(LensSpec::to_json).collect();
     let hw_id = pb::text(&pb::decode(&info)?, 1)
@@ -1086,7 +1077,7 @@ where
         peer,
         bundle,
         "com.milink.service:cameraCommand",
-        None,
+        false,
         Some(Arc::clone(stop)),
     )?;
     let versions = cam.call("querySupportedVersions", &json!([]))?;
@@ -1142,6 +1133,7 @@ where
             height: endpoint.height,
             lenses: lenses_json.clone(),
         });
+        println!("-> camera stream ready after {:.2?}", startup.elapsed());
         let mut last_presentation = layout.presentation();
         on_event(CameraStreamEvent::from_presentation(last_presentation));
 
@@ -1344,20 +1336,13 @@ pub fn probe(
     } else {
         None
     };
-    let sync = if lens.is_some() {
-        Some(crate::native_send::sync_camera_peer(
-            identity, name, peer, bundle, None,
-        )?)
-    } else {
-        None
-    };
     let mut hw = Camera::connect(
         identity,
         name,
         peer,
         bundle,
         "com.milink.service:distributedHardware",
-        sync,
+        lens.is_some(),
         None,
     )?;
     let info = hw.camera_info(identity)?;
@@ -1375,7 +1360,7 @@ pub fn probe(
         peer,
         bundle,
         "com.milink.service:cameraCommand",
-        None,
+        false,
         None,
     )?;
     let versions = cam.call("querySupportedVersions", &json!([]))?;
@@ -1771,5 +1756,13 @@ mod tests {
             hardware_reply(packet.as_slice(), ASSOCIATE, 1).unwrap(),
             Some(HardwareReply::Completed)
         );
+    }
+
+    #[test]
+    fn hardware_query_starts_retrying_before_the_reference_interval() {
+        assert_eq!(hardware_query_retry_delay(0), Duration::from_millis(300));
+        assert_eq!(hardware_query_retry_delay(1), Duration::from_millis(600));
+        assert_eq!(hardware_query_retry_delay(2), Duration::from_millis(1000));
+        assert_eq!(hardware_query_retry_delay(9), Duration::from_millis(1500));
     }
 }

@@ -297,6 +297,7 @@ public struct PopoverRootView: View {
             }
             .miGlassControlButton(prominent: cameraActive)
             .controlSize(.small)
+            .disabled(appModel.isMirrorOpen && !cameraActive)
             .help("打开原生手机相机窗口，可切换镜头并嫁接到 OBS 虚拟摄像头")
         }
     }

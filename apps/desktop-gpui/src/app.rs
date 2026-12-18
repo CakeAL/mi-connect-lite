@@ -2084,6 +2084,13 @@ impl RootView {
         {
             return;
         }
+        if self.media_session_active() {
+            self.banner = Some(Banner::error(
+                "请先关闭妙享桌面或当前媒体窗口，再打开手机相机",
+            ));
+            cx.notify();
+            return;
+        }
         let Ok(ip) = peer.ip.parse::<std::net::IpAddr>() else {
             self.push_log(LogEntry::warn(format!(
                 "无法打开手机相机：{} 地址无效",

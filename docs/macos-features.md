@@ -87,7 +87,7 @@
 
 | 功能项 | 界面入口 / 触发方式 | Rust 核心 | macOS 端实现 | 权限 / 前提 | 当前状态与说明 |
 | --- | --- | --- | --- | --- | --- |
-| 原生手机相机实时预览 | 「互传 → 设备卡片 → 手机相机」 | `mc-core::camera`、`mc-daemon::native_camera`、`mc-ffi` | `CameraWindowController`、`MirrorVideoRenderer` | 同小米账号 | **真机实测**：自动优先前置镜头（回退首颗镜头），承接反向 `distributedHardware` + `cameraP2P` + WFD RTSP，1080p ~30fps HEVC 实时解码与干净释放 |
+| 原生手机相机实时预览 | 「互传 → 设备卡片 → 手机相机」 | `mc-core::camera`、`mc-daemon::native_camera`、`mc-ffi` | `CameraWindowController`、`MirrorVideoRenderer` | 同小米账号 | **真机实测**：自动优先前置镜头（回退首颗镜头），在 `distributedHardware` 主连接内复用 `00150323` 注册，再承接 `cameraP2P` + WFD RTSP；投屏未关闭时相机入口暂停 |
 | 镜头切换、镜像翻转与窗口置顶 | 手机相机窗口底部控制栏 | `mc_camera_switch_lens` | `CameraWindowController` | 手机已连接 | **真机实测**：前后置镜头实时切换、水平镜像翻转、窗口置顶 |
 | 画面比例裁切与手动旋转 | 手机相机窗口底部画面菜单 | `mc-core::camera`、`mc_camera_set_orientation_mode` / `rotate_clockwise` / `reset_rotation` | `CameraWindowController` | 无 | **真机实测 + 单测**：支持「自动（16:9 原流）」「竖屏裁切（9:16）」「横屏（16:9）」「顺时针旋转 90° / 重置旋转」，实时应答 `deviceOrientation` 回调消除超时 |
 | OBS 虚拟相机免签名直推 | 手机相机窗口「OBS 虚拟相机 → 直推 OBS Virtual Camera」 | — | `ObsVirtualCameraSink`（CoreMediaIO Sink） | 需在系统设置启用 OBS Virtual Camera 扩展 | **单测 + 打包完成（待 OBS 现场验收）**：免开 OBS 主界面直推像素流，同步裁剪/旋转/镜像 |
