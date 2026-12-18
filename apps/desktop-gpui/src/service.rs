@@ -201,6 +201,9 @@ pub struct Service {
     /// Set while a discovery round or a send is running, so the UI can
     /// refuse to stack a second one on top.
     busy: Arc<AtomicBool>,
+    /// The next discovery round replaces the visible snapshot instead of
+    /// retaining recently seen peers (manual refresh button).
+    strict_discovery: bool,
     /// Control channel into the running receiver (runtime toggles that must
     /// not restart the service, such as notification sync).
     commands: Option<Sender<ServiceCommand>>,
@@ -271,6 +274,7 @@ impl Service {
             peer_snapshot: Arc::new(Mutex::new(PeerSnapshot::default())),
             started_at: Instant::now(),
             busy: Arc::new(AtomicBool::new(false)),
+            strict_discovery: false,
             commands: None,
             listen_port: Arc::new(AtomicU16::new(0)),
         }
@@ -573,6 +577,7 @@ impl Service {
         if self.busy.swap(true, Ordering::SeqCst) {
             return false;
         }
+        let strict = std::mem::take(&mut self.strict_discovery);
         let events = Arc::clone(&self.events);
         let busy = Arc::clone(&self.busy);
         let snapshot = Arc::clone(&self.peer_snapshot);
@@ -644,7 +649,8 @@ impl Service {
                 }
 
                 let mut merged = if let Ok(mut guard) = snapshot.lock() {
-                    guard.refresh(fresh, started_at.elapsed().as_secs_f64(), None);
+                    let ttl = if strict { Some(0.0) } else { None };
+                    guard.refresh(fresh, started_at.elapsed().as_secs_f64(), ttl);
                     guard
                         .peers
                         .retain(|peer| !peer_is_local(&peer.ip, &local_ips));
@@ -678,6 +684,18 @@ impl Service {
             return false;
         }
         true
+    }
+
+    /// Runs one discovery round for the explicit「刷新」button. Peers not
+    /// seen in this round are dropped immediately instead of remaining in the
+    /// 30-minute live snapshot; the connected peer is preserved by the UI.
+    pub fn discover_strict(&mut self) -> bool {
+        self.strict_discovery = true;
+        let started = self.discover();
+        if !started {
+            self.strict_discovery = false;
+        }
+        started
     }
 
     /// Probes a single manually entered `ip:port` address via Lyra Hello and

@@ -266,6 +266,9 @@ public final class AppModel: ObservableObject {
     /// camera session so its TYPE_PAD Mesh cannot conflict with the
     /// TYPE_COMPUTER media registration. Clipboard stays connected.
     private var mediaNotificationsSuspended = false
+    /// Mirror-only mode: the receiver's clipboard Mesh is the single
+    /// `00150323` registration (the mirror helper skips its own pre-cast).
+    private var mediaClipboardEnabled = false
     public func hasCamera(for peer: DiscoveredPeer) -> Bool {
         cameras[peer.did]?.isRunning == true
     }
@@ -571,9 +574,10 @@ public final class AppModel: ObservableObject {
         startService()
     }
 
-    public func refreshPeers(timeoutMs: UInt32 = 2000) {
+    public func refreshPeers(timeoutMs: UInt32 = 2000, strict: Bool = false) {
         guard !isDiscovering else { return }
         isDiscovering = true
+        let mergeTtl: TimeInterval? = strict ? 0 : nil
         let fallbackCandidates = RememberedPeerStore.merge(
             existing: RememberedPeerStore.loadCombined(),
             fresh: peers
@@ -645,7 +649,8 @@ public final class AppModel: ObservableObject {
                     self.peers = mergeDiscoveredPeers(
                         existing: self.peers,
                         lastSeen: &self.peerLastSeen,
-                        discovered: found
+                        discovered: found,
+                        ttl: mergeTtl
                     )
                     RememberedPeerStore.saveCombined(self.peers)
                     if let pinned = self.pinnedPeerAddress,
@@ -998,6 +1003,16 @@ public final class AppModel: ObservableObject {
         proc.executableURL = helperURL
         var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions", command.line]
         if !useAccount { args.append("--no-account") }
+        // One `00150323` Mesh per DID: tell the mirror helper to skip its own
+        // pre-cast when the receiver clipboard Mesh can carry both mirror and
+        // clipboard traffic.
+        let sharesClipboardMesh = clipboardEnabled
+            && useAccount
+            && accountStatus?.certEnrolled == true
+            && service != nil
+            && !userDisconnectedClipboard
+        if sharesClipboardMesh { args.append("--shared-clipboard-mesh") }
+        mediaClipboardEnabled = sharesClipboardMesh
         proc.arguments = args
         let pipe = Pipe()
         _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -1086,6 +1101,9 @@ public final class AppModel: ObservableObject {
             showBanner("手机相机需要同账号登录", isError: true)
             return
         }
+        // Camera setup opens its own sync Mesh, so it cannot share the mirror
+        // mode's receiver clipboard Mesh. Fall back to the full media pause.
+        mediaClipboardEnabled = false
         let key = device.did
         if let existing = cameras[key], existing.isRunning {
             if let app = NSRunningApplication(processIdentifier: existing.processIdentifier) {
@@ -1120,22 +1138,19 @@ public final class AppModel: ObservableObject {
         cameras[key] = proc
         Task { [weak self] in
             // Opening the camera registers this DID as TYPE_COMPUTER. Like
-            // the mirror, suspend notification sync (TYPE_PAD) for the media
-            // session and reconnect clipboard with the same type 14 as the
-            // camera primary. With notification sync off, keep the existing
-            // clipboard Mesh connected.
-            if let service = self?.service, self?.notificationSync == true {
-                self?.mediaNotificationsSuspended = true
+            // the mirror, first take the notification Mesh (TYPE_PAD) offline
+            // and give the phone a moment to commit the offline transition;
+            // otherwise the camera's association waits for the stale type to
+            // expire while both primaries compete for the same route.
+            if let service = self?.service {
                 await Task.detached {
                     do {
                         _ = try service.disconnectClipboard()
                     } catch {
                         logSwiftFailure("disconnect clipboard before camera", error)
                     }
-                    _ = service.setNotificationSync(false)
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
-                self?.maybeAutoConnectClipboard()
             }
             guard let self, self.cameras[key] === proc else { return }
             do {
@@ -1163,6 +1178,7 @@ public final class AppModel: ObservableObject {
     }
 
     private func resumeClipboardAfterMirror() {
+        mediaClipboardEnabled = false
         if mediaNotificationsSuspended {
             mediaNotificationsSuspended = false
             if notificationSync {
@@ -1254,11 +1270,10 @@ public final class AppModel: ObservableObject {
             clipboardEnabled: clipboardEnabled,
             notificationSync: notificationSync,
             serviceRunning: isServiceRunning,
-            // Keep clipboard connected while a media window is open whenever
-            // its Mesh is a clipboard-only TYPE_COMPUTER Mesh (notification
-            // sync off or temporarily suspended for the media session).
-            mirrorOpen: isMediaOpen
-                && !(clipboardEnabled && (!notificationSync || mediaNotificationsSuspended)),
+            // Mirror-only single-Mesh mode: the receiver clipboard Mesh is
+            // allowed to stay connected while the mirror is open. Camera never
+            // sets this flag and keeps the old full pause.
+            mirrorOpen: isMediaOpen && !(mediaClipboardEnabled && clipboardEnabled),
             connectingClipboard: isConnectingClipboard,
             userDisconnected: userDisconnectedClipboard,
             useAccount: useAccount,

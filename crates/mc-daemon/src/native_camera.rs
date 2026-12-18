@@ -333,6 +333,7 @@ impl Camera {
             Some(bundle),
             started + Duration::from_secs(8),
             stop.as_deref(),
+            true,
         )?;
         if stop
             .as_ref()

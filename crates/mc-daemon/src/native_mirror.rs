@@ -75,6 +75,10 @@ pub struct MirrorOptions {
     /// so history, the main panel banner and the Windows toast stay unchanged
     /// instead of drawing an extra banner inside the mirror window.
     pub on_file_received: Option<MirrorFileReceivedCallback>,
+    /// Whether the cast primary should pre-register its own `00150323` Mesh.
+    /// Set `false` when an existing same-account clipboard Mesh already owns
+    /// the `TYPE_COMPUTER` registration: `HyperOS` must see only one Mesh per DID.
+    pub precast_mesh: bool,
 }
 
 /// File descriptor carried by a cross-device drag-and-drop operation.
@@ -418,6 +422,7 @@ fn run_mirror_with_audio(
         options.identity_bundle.as_ref(),
         deadline,
         None,
+        options.precast_mesh,
     )?;
     let user_id = options
         .identity_bundle

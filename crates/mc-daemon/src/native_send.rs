@@ -966,6 +966,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         options.identity_bundle.as_ref(),
         handshake_deadline,
         Some(stop),
+        true,
     )?;
     println!(
         "Connected native clipboard channel to {} (Ctrl-C to stop)",
@@ -1862,6 +1863,7 @@ fn authenticate_primary_link(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn negotiate_service_channel(
     identity: DidShort,
     name: &str,
@@ -1870,6 +1872,7 @@ pub(crate) fn negotiate_service_channel(
     identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
     stop: Option<&AtomicBool>,
+    precast_mesh: bool,
 ) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
     ensure_not_cancelled(stop)?;
     let started = Instant::now();
@@ -1899,6 +1902,7 @@ pub(crate) fn negotiate_service_channel(
     // when files are dropped into the mirror.
     let mut local_seq = 1_u64;
     if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
+        && precast_mesh
         && let Some(bundle) = identity_bundle
         && let Some(feature) = uid_feature.as_deref()
     {
@@ -3459,6 +3463,7 @@ mod tests {
             None,
             started + Duration::from_secs(8),
             Some(&stop),
+            true,
         );
         let Err(error) = result else {
             panic!("a pre-cancelled handshake must not succeed");

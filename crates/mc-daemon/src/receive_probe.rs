@@ -991,6 +991,7 @@ fn query_notification_apps(
         touch_id_available: false,
         inbox_dir: None,
         on_file_received: None,
+        precast_mesh: true,
     };
     std::thread::spawn(move || {
         let recent = crate::native_mirror::query_recent(&opts).unwrap_or_else(|err| {

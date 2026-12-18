@@ -1088,6 +1088,9 @@ public struct MirrorStartOptions: Encodable, Sendable {
     public let useAccount: Bool
     public let trustRsaPubPKCS1Hex: String?
     public let touchIdAvailable: Bool
+    /// Whether the cast primary should pre-register its own `00150323` Mesh.
+    /// False when the receiver clipboard Mesh is the one Mesh for this DID.
+    public let precastMesh: Bool
 
     enum CodingKeys: String, CodingKey {
         case target
@@ -1097,6 +1100,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         case useAccount = "use_account"
         case trustRsaPubPKCS1Hex = "trust_rsa_pub_pkcs1_hex"
         case touchIdAvailable = "touch_id_available"
+        case precastMesh = "precast_mesh"
     }
 
     public init(
@@ -1106,7 +1110,8 @@ public struct MirrorStartOptions: Encodable, Sendable {
         height: UInt32 = 2400,
         useAccount: Bool = true,
         trustRsaPubPKCS1Hex: String? = nil,
-        touchIdAvailable: Bool = false
+        touchIdAvailable: Bool = false,
+        precastMesh: Bool = true
     ) {
         self.target = target
         self.deviceName = deviceName
@@ -1115,6 +1120,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         self.useAccount = useAccount
         self.trustRsaPubPKCS1Hex = trustRsaPubPKCS1Hex
         self.touchIdAvailable = touchIdAvailable
+        self.precastMesh = precastMesh
     }
 }
 

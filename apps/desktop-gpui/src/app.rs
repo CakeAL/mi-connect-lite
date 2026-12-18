@@ -470,6 +470,8 @@ pub struct RootView {
     pending_send_name: String,
     /// While an mDNS discovery round is running.
     discovering: bool,
+    /// The in-flight manual discovery round must drop peers not seen in it.
+    strict_peer_refresh: bool,
     /// Next periodic peer refresh while clipboard/notification sync is enabled.
     next_mesh_discovery_at: Option<Instant>,
     /// Hover flags for Fluent fade transitions, keyed by element name.
@@ -547,6 +549,9 @@ pub struct RootView {
     /// Whether notification sync was temporarily disabled for media; restored
     /// after the last mirror/camera window closes.
     media_notifications_suspended: bool,
+    /// Whether the current mirror session should keep the clipboard Mesh alive
+    /// (and let mirror skip its own 00150323 pre-cast so only one Mesh exists).
+    media_clipboard_enabled: bool,
     /// Shared clipboard retry / backoff state machine (`mc-core::clipboard`).
     clipboard_retry: ClipboardRetryState,
     /// Monotonic clock epoch used by [`clipboard_retry`].
@@ -755,6 +760,7 @@ impl RootView {
             picked: Vec::new(),
             pending_send_name: String::new(),
             discovering: false,
+            strict_peer_refresh: false,
             next_mesh_discovery_at: None,
             hovered: std::cell::RefCell::new(std::collections::HashMap::new()),
             tab_previous: Tab::Share,
@@ -781,6 +787,7 @@ impl RootView {
             had_media_window: false,
             media_mesh_paused: false,
             media_notifications_suspended: false,
+            media_clipboard_enabled: false,
             clipboard_retry: ClipboardRetryState::default(),
             clock_origin: Instant::now(),
             clipboard_connecting: false,
@@ -1191,12 +1198,11 @@ impl RootView {
         let conditions = AutoConnectConditions {
             connection_demand: demand,
             service_running: self.service.is_running(),
-            // During a mirror/camera session the same-account Mesh is allowed
-            // to carry clipboard when notification sync is off (device type
-            // 14 matches the media primary) or temporarily suspended.
+            // The mirror-only single-Mesh mode deliberately keeps the
+            // clipboard Mesh alive while media is open. Camera never sets
+            // this flag and continues to pause the Mesh like before.
             mirror_open: self.media_session_active()
-                && !(self.settings.clipboard
-                    && (!self.settings.notification_sync || self.media_notifications_suspended)),
+                && !(self.media_clipboard_enabled && self.settings.clipboard),
             attempt: ConnectionAttempt {
                 connecting: self.clipboard_connecting,
                 user_disconnected: self.clipboard_user_disconnected,
@@ -1305,14 +1311,16 @@ impl RootView {
     /// when the optimistic `mesh_synced` flag is false. Wait briefly after a
     /// successful command so the receiver's persisted offline transition
     /// reaches the phone before the camera/mirror primary starts handshaking.
-    fn pause_mesh_for_media(&mut self) {
+    fn pause_mesh_for_media(&mut self, keep_clipboard: bool) {
+        self.media_clipboard_enabled = keep_clipboard && self.settings.clipboard;
         // With notification sync off the same-account Mesh already uses
-        // device type 14, the same type as the mirror/camera primary. Both
-        // can stay connected, so keep clipboard/MessageCenter alive.
-        if !self.settings.notification_sync {
+        // device type 14, the same type as the mirror primary. Both can stay
+        // connected, so keep clipboard/MessageCenter alive. Camera still uses
+        // the old full pause because its setup owns its own sync Mesh.
+        if keep_clipboard && !self.settings.notification_sync {
             return;
         }
-        if self.media_mesh_paused {
+        if keep_clipboard && self.media_mesh_paused {
             return;
         }
         let was_active = self.mesh_synced || self.clipboard_connecting;
@@ -1321,22 +1329,25 @@ impl RootView {
         // device type per DID at a time. Drop notifications for the media
         // session, then reconnect the same-account Mesh as a clipboard-only
         // (TYPE_COMPUTER) Mesh.
-        let notifications_suspended = self.service.set_notification_sync(false);
-        self.media_notifications_suspended = notifications_suspended;
+        if self.settings.notification_sync && !self.media_notifications_suspended {
+            self.media_notifications_suspended = self.service.set_notification_sync(false);
+        }
         self.media_mesh_paused = true;
         self.mesh_synced = false;
         self.mesh_peer_did = None;
         self.clipboard_connecting = false;
         self.clipboard_connect_started = None;
         if was_active {
-            self.push_log(LogEntry::info(
-                "投屏/相机期间已暂停通知同步；剪贴板将保持连接，结束后自动恢复通知",
-            ));
+            self.push_log(LogEntry::info(if self.media_clipboard_enabled {
+                "投屏期间已暂停通知同步；剪贴板将保持连接，结束后自动恢复通知"
+            } else {
+                "投屏/相机期间已暂停同账号同步连接，结束后自动恢复"
+            }));
         }
         if disconnect_sent {
             std::thread::sleep(Duration::from_millis(80));
         }
-        if self.settings.clipboard {
+        if keep_clipboard && self.settings.clipboard {
             self.maybe_auto_connect_clipboard();
         }
     }
@@ -1347,6 +1358,20 @@ impl RootView {
             || !self.camera_windows.is_empty()
             || !self.pending_app_windows.is_empty()
             || self.app_windows_opening > 0
+    }
+
+    /// Whether the receiver's same-account Mesh is (or is becoming) the single
+    /// `00150323` registration that will also carry mirror-time clipboard.
+    /// When true the mirror primary must skip its own pre-cast Mesh.
+    fn clipboard_mesh_covers_media(&self) -> bool {
+        self.media_clipboard_enabled
+            && self.settings.clipboard
+            && self.settings.use_account
+            && self.account_name.is_some()
+            && !self.account_hash.is_empty()
+            && self.account_hash != "0000"
+            && self.service.is_running()
+            && (self.mesh_synced || self.clipboard_connecting)
     }
 
     /// Periodic mDNS/unicast discovery is only safe while no same-account Mesh
@@ -1403,6 +1428,7 @@ impl RootView {
         MEDIA_ACTIVE.store(usize::from(any_media), Ordering::Release);
         if self.had_media_window && !any_media {
             self.had_media_window = false;
+            self.media_clipboard_enabled = false;
             if self.media_notifications_suspended && self.settings.notification_sync {
                 self.media_notifications_suspended = false;
                 if self.service.is_running() {
@@ -1455,6 +1481,7 @@ impl RootView {
             on_file_received: Some(Arc::new(move |path, name, bytes| {
                 reporting_service.report_received_file(path, name, bytes);
             })),
+            precast_mesh: true,
         })
     }
 
@@ -1702,7 +1729,9 @@ impl RootView {
             return;
         };
         let hevc_available = self.check_hevc_and_warn(cx);
-        self.pause_mesh_for_media();
+        self.pause_mesh_for_media(true);
+        let mut options = options;
+        options.precast_mesh = !self.clipboard_mesh_covers_media();
         let query_opts = options.clone();
         let session = crate::mirror::MirrorSession::start(
             options,
@@ -1830,7 +1859,9 @@ impl RootView {
             return;
         };
         let hevc_available = self.check_hevc_and_warn(cx);
-        self.pause_mesh_for_media();
+        self.pause_mesh_for_media(true);
+        let mut options = options;
+        options.precast_mesh = !self.clipboard_mesh_covers_media();
         let scale = self.current_app_display_scale();
         let viewport = initial_app_viewport(scale);
         let primary = crate::mirror::MirrorSession::start(options, gpui::size(420, 880), 0.0);
@@ -2082,7 +2113,7 @@ impl RootView {
             return;
         };
         let hevc_available = self.check_hevc_and_warn(cx);
-        self.pause_mesh_for_media();
+        self.pause_mesh_for_media(false);
         let title = format!("手机相机 · {}", peer.name);
         let session = crate::camera::CameraSession::start(
             identity,
@@ -2187,6 +2218,7 @@ impl RootView {
         self.status = Status::Stopped;
         self.peers.clear();
         self.discovering = false;
+        self.strict_peer_refresh = false;
         self.next_mesh_discovery_at = None;
         self.clipboard_connecting = false;
         self.clipboard_connect_started = None;
@@ -2376,7 +2408,24 @@ impl RootView {
                     // Keep manually confirmed / connected endpoints for this
                     // DID even when a background mDNS round returns a stale or
                     // misparsed address for it.
-                    let peers = mc_core::peers::overlay_verified_peers(peers, &self.peers);
+                    let strict = std::mem::take(&mut self.strict_peer_refresh);
+                    let peers = if strict {
+                        // 「刷新」is a strict snapshot: only what this round
+                        // found (plus the currently connected phone) stays.
+                        let mut peers = peers;
+                        if let Some(did) = self.mesh_peer_did.as_deref()
+                            && !peers.iter().any(|peer| peer.did.eq_ignore_ascii_case(did))
+                            && let Some(connected) = self
+                                .peers
+                                .iter()
+                                .find(|peer| peer.did.eq_ignore_ascii_case(did))
+                        {
+                            peers.push(connected.clone());
+                        }
+                        peers
+                    } else {
+                        mc_core::peers::overlay_verified_peers(peers, &self.peers)
+                    };
                     let count = peers.len();
                     self.peers = peers;
                     self.sort_peers_with_pin();
@@ -3201,9 +3250,10 @@ impl RootView {
         let refresh = cx.listener(|this, _, _window, cx| {
             // One discovery round per click; `discovering` clears when the
             // result arrives so the list can show a busy state.
-            if this.discovering || !this.service.discover() {
+            if this.discovering || !this.service.discover_strict() {
                 return;
             }
+            this.strict_peer_refresh = true;
             this.discovering = true;
             cx.notify();
         });
@@ -6454,7 +6504,7 @@ mod headless {
             view.clipboard_connecting = true;
             view.mesh_peer_did = Some("9160C327".to_owned());
             view.had_media_window = true;
-            view.pause_mesh_for_media();
+            view.pause_mesh_for_media(true);
             assert!(!view.mesh_synced);
             assert!(!view.clipboard_connecting);
             assert!(view.mesh_peer_did.is_none());
@@ -6495,7 +6545,7 @@ mod headless {
             view.settings.clipboard = true;
             view.mesh_synced = true;
             view.mesh_peer_did = Some("9160C327".to_owned());
-            view.pause_mesh_for_media();
+            view.pause_mesh_for_media(true);
             assert!(
                 view.mesh_synced,
                 "clipboard Mesh must stay alive during media"

@@ -203,7 +203,7 @@ public struct PopoverRootView: View {
                         .controlSize(.small)
                 }
                 Button {
-                    appModel.refreshPeers()
+                    appModel.refreshPeers(strict: true)
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                         .font(.system(size: 11))

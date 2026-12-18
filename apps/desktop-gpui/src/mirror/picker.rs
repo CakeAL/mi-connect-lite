@@ -437,6 +437,7 @@ mod ui_tests {
             touch_id_available: false,
             inbox_dir: None,
             on_file_received: None,
+            precast_mesh: true,
         }
     }
 

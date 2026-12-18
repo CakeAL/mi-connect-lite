@@ -35,7 +35,7 @@ Windows 11 的 MiConnectLite 是 `apps/desktop-gpui` 下的纯 Rust 托盘应用
 
 ## 设备身份
 
-Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`（`TYPE_COMPUTER`）。Windows 的 hardware / model / OS 字段仍为 `Windows`、`Windows PC` 等平台信息，但手机「小米互传」卡片按 `device_type` 在本地选择标题与图标，因此仍会显示「我的 MacBook」及苹果电脑图标；无法通过广播名称自定义。只有通知同步使用的 Mesh 帧是例外，使用 `TYPE_PAD (2)` + `NotificationTrans`。投屏/相机期间剪贴板 Mesh 保持连接；若通知同步开启，媒体期间只临时停掉通知，关闭最后一个媒体窗口后恢复通知订阅。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`（`TYPE_COMPUTER`）。Windows 的 hardware / model / OS 字段仍为 `Windows`、`Windows PC` 等平台信息，但手机「小米互传」卡片按 `device_type` 在本地选择标题与图标，因此仍会显示「我的 MacBook」及苹果电脑图标；无法通过广播名称自定义。只有通知同步使用的 Mesh 帧是例外，使用 `TYPE_PAD (2)` + `NotificationTrans`。妙享桌面期间接收端剪贴板 Mesh 保持连接（投屏主链路跳过自己的 `00150323` 预注册）；若通知同步开启，投屏期间只临时停掉通知，关闭最后一个媒体窗口后恢复通知订阅。相机仍按旧的分时暂停。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 壳启动默认保留已签发的稳定 DID；自动重签只在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时执行。需要重新签发证书时，请重新登录或运行 `mcl cert-enroll --force`。
 

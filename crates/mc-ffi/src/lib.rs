@@ -121,6 +121,8 @@ struct MirrorStartRequest {
     trust_rsa_pub_pkcs1_hex: Option<String>,
     #[serde(default)]
     touch_id_available: bool,
+    #[serde(default = "default_true")]
+    precast_mesh: bool,
 }
 
 fn default_mirror_width() -> u32 {
@@ -1139,6 +1141,7 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         touch_id_available: req.touch_id_available,
         inbox_dir: None,
         on_file_received: None,
+        precast_mesh: req.precast_mesh,
     })
 }
 

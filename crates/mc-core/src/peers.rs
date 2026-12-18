@@ -496,6 +496,15 @@ mod tests {
     }
 
     #[test]
+    fn ttl_zero_is_a_strict_refresh_snapshot() {
+        let mut snapshot = PeerSnapshot::default();
+        snapshot.refresh(vec![peer("A", 1), peer("B", 2)], 0.0, None);
+        snapshot.refresh(vec![peer("A", 1)], 1.0, Some(0.0));
+        assert_eq!(snapshot.peers, [peer("A", 1)]);
+        assert_eq!(snapshot.last_seen.keys().collect::<Vec<_>>(), ["A"]);
+    }
+
+    #[test]
     fn probes_prioritize_account_and_skip_self_duplicates_and_known_devices() {
         let hint = |did: &str, port, hash: &str| BleHint {
             did: did.into(),
