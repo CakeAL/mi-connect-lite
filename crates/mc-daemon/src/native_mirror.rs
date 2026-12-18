@@ -584,7 +584,6 @@ fn run_mirror_with_audio(
                 "-> mirror retrying OpenMirrorScreen after clearing stale session (attempt {reopen_attempts})"
             );
             if reopen_attempts >= 2 {
-                set_keyboard_connected(&mut channel, active_screen_id, false);
                 let close_action = ProtoScreenAction {
                     session_id: active_session_id,
                     screen_id: active_screen_id,
@@ -717,7 +716,6 @@ fn run_mirror_with_audio(
                             });
                         }
                         if cfg.port > 0 && cfg.port != active_mirror_port {
-                            set_keyboard_connected(&mut channel, active_screen_id, true);
                             active_mirror_port = cfg.port;
                             if (!trust_tracker.status_received
                                 || trust_tracker.enable_status == 0
@@ -1051,7 +1049,6 @@ fn run_mirror_with_audio(
 
     // Signal CloseScreen + WFD TEARDOWN + Kind-17 LOGI_CONN_DISCONNECT so the phone tears down
     // both the mirror control stream and Wi-Fi Display server before the next connection.
-    set_keyboard_connected(&mut channel, active_screen_id, false);
     let close_action = ProtoScreenAction {
         session_id: fresh_session_id(),
         screen_id: active_screen_id,
@@ -1140,39 +1137,11 @@ fn send_control(
     channel.send_express(&env)
 }
 
-fn set_keyboard_connected(channel: &mut ChannelClient, screen: u32, connected: bool) {
-    let _ = send_control(
-        channel,
-        MSG_VALUE_CHANGED,
-        &ProtoValueChanged::input_device(screen, connected),
-    );
-}
-
-/// Whether the phone must see an attached hardware keyboard before this event.
-///
-/// `HyperOS` decides whether to show its software IME when an input field gains
-/// focus from a touch-up/click. Reassert the hardware-keyboard state before
-/// that event, not only after the first text commit.
-fn reassert_keyboard_before_input(cmd: &MirrorInputCommand) -> bool {
-    match cmd {
-        MirrorInputCommand::Mouse { action, .. } => matches!(
-            action,
-            MouseAction::LeftDown | MouseAction::LeftUp | MouseAction::LeftDoubleClick
-        ),
-        MirrorInputCommand::Touch { action, .. } => {
-            matches!(action, TouchAction::Down | TouchAction::Up)
-        }
-        MirrorInputCommand::TouchFrame(frame) => {
-            matches!(frame.action & 0xff, 0 | 1 | 5 | 6)
-        }
-        MirrorInputCommand::Key { .. } => true,
-        MirrorInputCommand::ResizeApplication { .. }
-        | MirrorInputCommand::Command { .. }
-        | MirrorInputCommand::TrustBind { .. }
-        | MirrorInputCommand::TrustUnlock { .. }
-        | MirrorInputCommand::SubmitTrustResponse { .. }
-        | MirrorInputCommand::UpdateTrustCapability { .. }
-        | MirrorInputCommand::Drag { .. } => false,
+fn mouse_button_state(action: MouseAction) -> u32 {
+    match action {
+        MouseAction::LeftDown | MouseAction::LeftDoubleClick | MouseAction::Move => 1,
+        MouseAction::RightDown => 512,
+        _ => 0,
     }
 }
 
@@ -1182,9 +1151,6 @@ fn dispatch_input(
     screen_id: u32,
     cmd: &MirrorInputCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if reassert_keyboard_before_input(cmd) {
-        set_keyboard_connected(channel, screen_id, true);
-    }
     match cmd {
         MirrorInputCommand::Mouse {
             action,
@@ -1192,11 +1158,14 @@ fn dispatch_input(
             y,
             scroll_delta,
         } => {
+            // Match the official client and HyperClix: desktop mouse events use
+            // ProtoMouse rather than touch injection so an EditText click isn't
+            // treated as a finger tap that opens the phone IME.
             let msg = ProtoMouse {
                 session_id,
                 screen_id,
                 action: *action,
-                state: 0,
+                state: mouse_button_state(*action),
                 x: *x,
                 y: *y,
                 scroll_delta: *scroll_delta,
@@ -1974,12 +1943,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use mc_mirror::wire::{MouseAction, TouchAction};
+    use mc_mirror::wire::MouseAction;
 
-    use super::{
-        MirrorInputCommand, TrustUiTracker, reassert_keyboard_before_input, wait_for_wfd_retry,
-        wfd_reconnect_delay,
-    };
+    use super::{TrustUiTracker, mouse_button_state, wait_for_wfd_retry, wfd_reconnect_delay};
 
     #[test]
     fn trust_ui_tracker_keeps_bound_on_transient_status_2_until_confirmed() {
@@ -2070,55 +2036,13 @@ mod tests {
     }
 
     #[test]
-    fn focus_and_keyboard_events_reassert_hardware_keyboard_first() {
-        let touch = |action| MirrorInputCommand::Touch {
-            action,
-            x: 100,
-            y: 200,
-        };
-        let mouse = |action| MirrorInputCommand::Mouse {
-            action,
-            x: 100,
-            y: 200,
-            scroll_delta: 0,
-        };
-
-        assert!(reassert_keyboard_before_input(&touch(TouchAction::Down)));
-        assert!(reassert_keyboard_before_input(&touch(TouchAction::Up)));
-        assert!(!reassert_keyboard_before_input(&touch(TouchAction::Move)));
-        assert!(reassert_keyboard_before_input(&mouse(
-            MouseAction::LeftDown
-        )));
-        assert!(reassert_keyboard_before_input(&mouse(MouseAction::LeftUp)));
-        assert!(!reassert_keyboard_before_input(&mouse(MouseAction::Move)));
-
-        let frame = |action| {
-            MirrorInputCommand::TouchFrame(mc_mirror::wire::ProtoFinger::single(
-                7, 2, action, 100, 200,
-            ))
-        };
-        assert!(reassert_keyboard_before_input(&frame(TouchAction::Down)));
-        assert!(reassert_keyboard_before_input(&frame(TouchAction::Up)));
-        assert!(!reassert_keyboard_before_input(&frame(TouchAction::Move)));
-
-        let mut pointer_down =
-            mc_mirror::wire::ProtoFinger::single(7, 2, TouchAction::Down, 100, 200);
-        pointer_down.action = 5 | (1 << 8);
-        assert!(reassert_keyboard_before_input(
-            &MirrorInputCommand::TouchFrame(pointer_down)
-        ));
-
-        assert!(reassert_keyboard_before_input(&MirrorInputCommand::Key {
-            code: 29,
-            meta: 0,
-            down: true,
-            text: String::new(),
-        }));
-        assert!(reassert_keyboard_before_input(&MirrorInputCommand::Key {
-            code: 0,
-            meta: 0,
-            down: true,
-            text: "你".to_owned(),
-        }));
+    fn desktop_mouse_state_marks_held_buttons() {
+        assert_eq!(mouse_button_state(MouseAction::LeftDown), 1);
+        assert_eq!(mouse_button_state(MouseAction::LeftDoubleClick), 1);
+        assert_eq!(mouse_button_state(MouseAction::Move), 1);
+        assert_eq!(mouse_button_state(MouseAction::LeftUp), 0);
+        assert_eq!(mouse_button_state(MouseAction::RightDown), 512);
+        assert_eq!(mouse_button_state(MouseAction::RightUp), 0);
+        assert_eq!(mouse_button_state(MouseAction::WheelForward), 0);
     }
 }

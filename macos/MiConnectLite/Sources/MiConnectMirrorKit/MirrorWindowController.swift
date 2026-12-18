@@ -147,14 +147,14 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         lastClickPointInView = location
         lastMouseEvent = event
         mousePoint = point
-        onTouch?(.down, point.x, point.y)
+        onMouse?(.leftDown, point.x, point.y, 0)
     }
 
     override func mouseDragged(with event: NSEvent) {
         lastMouseEvent = event
         guard mousePoint != nil, let point = phonePoint(convert(event.locationInWindow, from: nil)) else { return }
         mousePoint = point
-        onTouch?(.move, point.x, point.y)
+        onMouse?(.move, point.x, point.y, 0)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -162,7 +162,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         guard let previous = mousePoint else { return }
         let point = phonePoint(convert(event.locationInWindow, from: nil)) ?? previous
         mousePoint = nil
-        onTouch?(.up, point.x, point.y)
+        onMouse?(.leftUp, point.x, point.y, 0)
     }
 
     // MARK: - NSDraggingDestination (Mac -> Phone drag-in)

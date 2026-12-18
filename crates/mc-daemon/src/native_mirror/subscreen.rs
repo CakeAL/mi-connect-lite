@@ -76,7 +76,6 @@ impl Subscreen {
         if let Some(child) = slot {
             if child.stop.load(Ordering::Relaxed) {
                 if let Some(id) = child.screen {
-                    super::set_keyboard_connected(channel, id, false);
                     let close = ProtoScreenAction {
                         session_id: child.session,
                         screen_id: id,
@@ -235,11 +234,6 @@ impl Subscreen {
             self.package.clone_from(&cfg.app_id);
         }
         if cfg.screen_id != 0 {
-            if self.screen != Some(cfg.screen_id)
-                && cfg.configuration != ScreenConfiguration::OnHide as u32
-            {
-                super::set_keyboard_connected(channel, cfg.screen_id, true);
-            }
             self.screen = Some(cfg.screen_id);
         }
         if cfg.configuration == ScreenConfiguration::OnHide as u32 {

@@ -27,7 +27,9 @@ use mc_mirror::input::{
     touchpad_scroll_pixels, trackpad_pinch_scale, trackpad_scroll_anchor,
     wheel_swipe_path_with_density,
 };
-use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
+use mc_mirror::wire::{
+    CommandType, DragAction, FingerCoord, MouseAction, ProtoFinger, TouchAction,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::input::{TextInput, TextInputEvent};
@@ -2620,10 +2622,11 @@ impl Render for MirrorView {
                     this.cancel_wheel_release();
                     if let Some((x, y)) = this.phone_point(event.position) {
                         this.pressed = true;
-                        this.send(MirrorInputCommand::Touch {
-                            action: TouchAction::Down,
+                        this.send(MirrorInputCommand::Mouse {
+                            action: MouseAction::LeftDown,
                             x,
                             y,
+                            scroll_delta: 0,
                         });
                     }
                 }),
@@ -2640,10 +2643,11 @@ impl Render for MirrorView {
                     if this.pressed {
                         this.pressed = false;
                         if let Some((x, y)) = this.phone_point(event.position) {
-                            this.send(MirrorInputCommand::Touch {
-                                action: TouchAction::Up,
+                            this.send(MirrorInputCommand::Mouse {
+                                action: MouseAction::LeftUp,
                                 x,
                                 y,
+                                scroll_delta: 0,
                             });
                         }
                     }
@@ -2654,10 +2658,11 @@ impl Render for MirrorView {
                     if this.pressed
                         && let Some((x, y)) = this.phone_point(event.position)
                     {
-                        this.send(MirrorInputCommand::Touch {
-                            action: TouchAction::Move,
+                        this.send(MirrorInputCommand::Mouse {
+                            action: MouseAction::Move,
                             x,
                             y,
+                            scroll_delta: 0,
                         });
                     }
                 }),
@@ -2771,7 +2776,7 @@ mod tests {
     use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext};
     use image::{Frame as ImageFrame, Rgba, RgbaImage};
     use mc_daemon::native_mirror::{MirrorInputCommand, MirrorStateEvent};
-    use mc_mirror::wire::{CommandType, TouchAction};
+    use mc_mirror::wire::{CommandType, MouseAction, TouchAction};
     use std::sync::Mutex;
 
     /// The drawn view with its recording link.
@@ -3238,13 +3243,32 @@ mod tests {
         h.cx.simulate_mouse_down(centre, MouseButton::Left, Modifiers::none());
         assert_eq!(
             h.commands(),
-            vec![MirrorInputCommand::Touch {
-                action: TouchAction::Down,
+            vec![MirrorInputCommand::Mouse {
+                action: MouseAction::LeftDown,
                 x: 540,
-                y: 1200
+                y: 1200,
+                scroll_delta: 0,
             }]
         );
         h.cx.simulate_mouse_up(centre, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            h.commands(),
+            vec![
+                MirrorInputCommand::Mouse {
+                    action: MouseAction::LeftDown,
+                    x: 540,
+                    y: 1200,
+                    scroll_delta: 0,
+                },
+                MirrorInputCommand::Mouse {
+                    action: MouseAction::LeftUp,
+                    x: 540,
+                    y: 1200,
+                    scroll_delta: 0,
+                }
+            ],
+            "desktop clicks must use the protocol's mouse path, not touch injection"
+        );
 
         // Keyboard input: Enter and Escape -> Back.
         h.sent.lock().unwrap().clear();
