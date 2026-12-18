@@ -170,6 +170,16 @@ pub struct Discovered {
     pub source: mc_core::peers::PeerSource,
 }
 
+impl mc_core::peers::PeerObservation for Discovered {
+    fn peer_did(&self) -> &str {
+        &self.did
+    }
+
+    fn peer_source(&self) -> mc_core::peers::PeerSource {
+        self.source
+    }
+}
+
 /// Owns the receiver worker thread and the event queue it feeds.
 pub struct Service {
     stop: Option<Arc<AtomicBool>>,

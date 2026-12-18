@@ -177,6 +177,27 @@ impl PeerSnapshot {
     }
 }
 
+/// What the shared verified-peer overlay needs from a peer observation.
+///
+/// Implemented for [`DiscoveredPeer`] and for the GPUI shell's lighter
+/// `Discovered` view model, so both platforms share the same merge rules.
+pub trait PeerObservation: Clone {
+    /// Short device ID used to match entries.
+    fn peer_did(&self) -> &str;
+    /// How the endpoint was obtained.
+    fn peer_source(&self) -> PeerSource;
+}
+
+impl PeerObservation for DiscoveredPeer {
+    fn peer_did(&self) -> &str {
+        &self.did
+    }
+
+    fn peer_source(&self) -> PeerSource {
+        self.source
+    }
+}
+
 /// Folds a background discovery round into an already visible browser list.
 ///
 /// Unlike [`remembered`], this keeps every discovered DID and only prevents a
@@ -191,29 +212,27 @@ impl PeerSnapshot {
 ///
 /// Ordering within the result is left to [`sort_peers`].
 #[must_use]
-pub fn overlay_verified_peers(
-    discovered: Vec<DiscoveredPeer>,
-    existing: &[DiscoveredPeer],
-) -> Vec<DiscoveredPeer> {
-    let verified: Vec<&DiscoveredPeer> = existing
+pub fn overlay_verified_peers<T: PeerObservation>(discovered: Vec<T>, existing: &[T]) -> Vec<T> {
+    let verified: Vec<&T> = existing
         .iter()
-        .filter(|peer| !peer.source.is_discovered())
+        .filter(|peer| !peer.peer_source().is_discovered())
         .collect();
     if discovered.is_empty() {
         return existing.to_vec();
     }
-    let mut result: Vec<DiscoveredPeer> = discovered
+    let mut result: Vec<T> = discovered
         .into_iter()
         .filter(|peer| {
             !verified.iter().any(|trusted| {
-                trusted.did.eq_ignore_ascii_case(&peer.did) && trusted.source > peer.source
+                trusted.peer_did().eq_ignore_ascii_case(peer.peer_did())
+                    && trusted.peer_source() > peer.peer_source()
             })
         })
         .collect();
     for trusted in verified {
         if result
             .iter()
-            .all(|peer| !peer.did.eq_ignore_ascii_case(&trusted.did))
+            .all(|peer| !peer.peer_did().eq_ignore_ascii_case(trusted.peer_did()))
         {
             result.push(trusted.clone());
         }
