@@ -35,19 +35,11 @@ static CAMERA_SESSION_LOCK: Mutex<()> = Mutex::new(());
 
 fn hardware_packet(did: DidShort, action: u64, info: Option<&[u8]>, seq: u32) -> Vec<u8> {
     let mut request = Encoder::new();
-    request
-        .varint(1, 1_000_030_001)
-        .varint(2, action)
-        .varint(
-            3,
-            if matches!(action, ASSOCIATE | REASSOCIATE) {
-                1
-            } else {
-                u64::MAX
-            },
-        )
-        .varint(4, 14)
-        .text(5, "HardwareService");
+    request.varint(1, 1_000_030_001).varint(2, action);
+    if matches!(action, ASSOCIATE | REASSOCIATE) {
+        request.varint(3, 1);
+    }
+    request.varint(4, 14).text(5, "HardwareService");
     if let Some(info) = info {
         request.varint(6, 1).bytes(7, info);
     }
@@ -71,23 +63,21 @@ enum HardwareReply {
     Completed,
 }
 
-fn hardware_reply(data: &[u8], action: u64, seq: u32) -> Result<Option<HardwareReply>> {
+fn hardware_reply(data: &[u8], action: u64, _seq: u32) -> Result<Option<HardwareReply>> {
     let fields = pb::decode(data)?;
     if pb::text(&fields, 4).as_deref() != Some(CATEGORY) {
         return Ok(None);
     }
-    let kind = pb::varint(&fields, 6).unwrap_or_default();
     if action == QUERY {
-        if kind != 2 || pb::varint(&fields, 5) != Some(seq.into()) {
-            return Ok(None);
-        }
+        // Reference implementations match the reply by category + body
+        // action + response code only. packet_type and the optional top-level
+        // seq echo are not present on every HyperOS version; requiring them
+        // made a valid Xiaomi 13 reply look like a timeout.
         if let Some(code) = pb::varint(&fields, 7)
             && code != 1
         {
             return Err(format!("手机拒绝硬件查询（状态 {code}）").into());
         }
-    } else if kind != 0 {
-        return Ok(None);
     }
     let Some(body) = pb::bytes(&fields, 8).filter(|b| !b.is_empty()) else {
         return Ok(None);
@@ -98,7 +88,12 @@ fn hardware_reply(data: &[u8], action: u64, seq: u32) -> Result<Option<HardwareR
     }
     if action != QUERY {
         let result = pb::varint(&inner, 8).unwrap_or_default();
-        if result != SUCCESS {
+        let accepted = match action + 1 {
+            6 => matches!(result, 4 | 5),
+            8 => matches!(result, 4 | 6),
+            _ => result == SUCCESS,
+        };
+        if !accepted {
             return Err(format!("手机未完成硬件操作 {action}（状态 {result}）").into());
         }
         return Ok(Some(HardwareReply::Completed));
@@ -475,10 +470,17 @@ impl Camera {
             self.ensure_active()?;
         }
         self.id += 1;
-        self.channel
-            .send_express(&hardware_packet(did, action, info, self.id))?;
-        let deadline =
-            Instant::now() + Duration::from_secs(if action == ASSOCIATE { 65 } else { 6 });
+        let request = hardware_packet(did, action, info, self.id);
+        self.channel.send_express(&request)?;
+        let mut last_sent = Instant::now();
+        let deadline = Instant::now()
+            + Duration::from_secs(if action == ASSOCIATE {
+                65
+            } else if action == QUERY {
+                15
+            } else {
+                6
+            });
         while Instant::now() < deadline {
             if self.is_cancelled() || other.as_deref().is_some_and(Camera::is_cancelled) {
                 if action == RELEASE {
@@ -494,6 +496,15 @@ impl Camera {
                 if let Some(reply) = hardware_reply(&data, action, self.id)? {
                     return Ok(reply);
                 }
+            }
+            // The phone may not have finished registering its metadata
+            // channel when the first query arrives (observed on older
+            // HyperOS builds); keep retrying the read-only query instead of
+            // turning a dropped packet into a hard timeout.
+            if action == QUERY && last_sent.elapsed() >= Duration::from_millis(1500) {
+                self.channel.send_express(&request)?;
+                last_sent = Instant::now();
+                println!("-> resend hardware query (seq {})", self.id);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1735,5 +1746,30 @@ mod tests {
         );
         assert!(check_camera_result("open", &json!({})).is_err());
         check_camera_result("open", &json!({"code":0})).unwrap();
+    }
+
+    #[test]
+    fn query_reply_without_packet_type_or_seq_echo_is_accepted() {
+        let mut hardware = Encoder::new();
+        hardware.varint(4, CAMERA_TYPE).text(1, "camera-id");
+        let mut inner = Encoder::new();
+        inner.varint(2, QUERY + 1).bytes(7, hardware.as_slice());
+        let mut packet = Encoder::new();
+        packet.text(4, CATEGORY).bytes(8, inner.as_slice());
+        assert!(matches!(
+            hardware_reply(packet.as_slice(), QUERY, 99).unwrap(),
+            Some(HardwareReply::Camera(_))
+        ));
+
+        // The reference implementation accepts the two success statuses for
+        // the association response; older HyperOS builds use 5.
+        let mut inner = Encoder::new();
+        inner.varint(2, ASSOCIATE + 1).varint(8, 5);
+        let mut packet = Encoder::new();
+        packet.text(4, CATEGORY).bytes(8, inner.as_slice());
+        assert_eq!(
+            hardware_reply(packet.as_slice(), ASSOCIATE, 1).unwrap(),
+            Some(HardwareReply::Completed)
+        );
     }
 }

@@ -52,7 +52,7 @@ use mc_proto::express_frame::{
     SELECTOR_BYTE_STREAM, SELECTOR_STREAM_SND, StreamRcvBegin, StreamRcvEnd, StreamSend,
 };
 use mc_proto::file_send::{
-    FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
+    FileInfo, FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
     TYPE_SEND_COMPLETE, TYPE_SEND_COMPLETE_RESPONSE, TYPE_SEND_REQUEST, TYPE_SEND_REQUEST_RESPONSE,
 };
 use mc_proto::hello::Hello;
@@ -1677,10 +1677,57 @@ struct ChannelSocket {
     express_server: Option<ExpressDataServer>,
     received_files: Vec<ReceivedFile>,
     completed_tasks: usize,
+    /// The accepted `FileSendRequest` manifest. `MirrorShare` sends one
+    /// `StreamSnd` per manifest entry; a mobile sender can retry a `StreamSnd`
+    /// after a lost `StreamRcvBegin/End`, so entries must be matched and
+    /// marked saved instead of treating every announcement as a new file.
+    transfer_manifest: Option<IncomingTransfer>,
+    /// Active stream id -> manifest file index.
+    active_transfer_streams: HashMap<i32, usize>,
     trust_session: Option<TrustChannelSession>,
     hardware_inbox: std::collections::VecDeque<Vec<u8>>,
     synergy_incoming: HashMap<i32, SynergyIncomingStream>,
     synergy_events: std::collections::VecDeque<SynergyEvent>,
+}
+
+struct IncomingTransfer {
+    task_id: String,
+    files: Vec<FileInfo>,
+    saved: Vec<bool>,
+}
+
+impl IncomingTransfer {
+    fn new(task_id: String, files: Vec<FileInfo>) -> Self {
+        let saved = vec![false; files.len()];
+        Self {
+            task_id,
+            files,
+            saved,
+        }
+    }
+
+    /// Finds the manifest entry a `TlvStreamSnd` belongs to. Prefer the
+    /// manifest file id carried in `extra`; fall back to the filename+size
+    /// pair for senders that leave `extra` empty.
+    fn match_stream(&self, send: &StreamSend) -> Option<usize> {
+        let by_id = (!send.extra.is_empty()).then(|| {
+            self.files.iter().enumerate().find_map(|(index, file)| {
+                (file.id == send.extra
+                    && (send.content_length < 0
+                        || i64::try_from(file.size).ok() == Some(send.content_length)))
+                .then_some(index)
+            })
+        });
+        if let Some(found) = by_id {
+            return found;
+        }
+        self.files.iter().enumerate().find_map(|(index, file)| {
+            (file.name == send.filename
+                && (send.content_length < 0
+                    || i64::try_from(file.size).ok() == Some(send.content_length)))
+            .then_some(index)
+        })
+    }
 }
 
 struct InboundContext<'a> {
@@ -1870,6 +1917,12 @@ impl ChannelSocket {
                         bytes,
                         sha256,
                     } => {
+                        if let Some(index) = self.active_transfer_streams.remove(&stream_id)
+                            && let Some(manifest) = self.transfer_manifest.as_mut()
+                            && let Some(saved) = manifest.saved.get_mut(index)
+                        {
+                            *saved = true;
+                        }
                         println!(
                             "<= saved {} ({bytes} bytes, sha256 {})",
                             path.display(),
@@ -1888,6 +1941,7 @@ impl ChannelSocket {
                         });
                     }
                     StreamEvent::Failed { stream_id, error } => {
+                        self.active_transfer_streams.remove(&stream_id);
                         eprintln!("<- express stream {stream_id} failed: {error}");
                         if let Some(cb) = on_event {
                             cb(crate::NativeEvent::FileReceiveFailed { stream_id, error });
@@ -2219,6 +2273,7 @@ impl ChannelSocket {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_express_control(
         &mut self,
         peer: SocketAddr,
@@ -2251,6 +2306,79 @@ impl ChannelSocket {
                     "<- express stream {} ({:?}, {} bytes, mime {:?})",
                     send.stream_id, filename, send.content_length, send.mime_type
                 );
+                let manifest_index = match self.transfer_manifest.as_ref() {
+                    None => None,
+                    Some(manifest) => match manifest.match_stream(&send) {
+                        None => {
+                            eprintln!(
+                                "<- express stream {} is not in the accepted file manifest",
+                                send.stream_id
+                            );
+                            let end = StreamRcvEnd {
+                                stream_id: send.stream_id,
+                                result: -1,
+                            };
+                            self.send_express_frame(peer, now, &end.encode())?;
+                            return Ok(());
+                        }
+                        Some(index) if manifest.saved[index] => {
+                            // A sender retry after a lost StreamRcvEnd must
+                            // be acknowledged again, not written as a second
+                            // `filename (1)` copy.
+                            println!(
+                                "<- duplicate express stream {} for already-saved manifest entry {index}; re-acknowledging",
+                                send.stream_id
+                            );
+                            let end = StreamRcvEnd {
+                                stream_id: send.stream_id,
+                                result: 1,
+                            };
+                            self.send_express_frame(peer, now, &end.encode())?;
+                            return Ok(());
+                        }
+                        Some(index) => Some(index),
+                    },
+                };
+                if let Some(index) = manifest_index {
+                    if let Some(&active_index) = self.active_transfer_streams.get(&send.stream_id) {
+                        if active_index != index {
+                            eprintln!(
+                                "<- express stream {} reused for a different manifest entry",
+                                send.stream_id
+                            );
+                            let end = StreamRcvEnd {
+                                stream_id: send.stream_id,
+                                result: -1,
+                            };
+                            self.send_express_frame(peer, now, &end.encode())?;
+                            return Ok(());
+                        }
+                        // Duplicate announcement of the stream we are
+                        // already receiving: repeat RcvBegin idempotently.
+                        let begin = StreamRcvBegin {
+                            stream_id: send.stream_id,
+                            mode: 2,
+                        };
+                        self.send_express_frame(peer, now, &begin.encode())?;
+                        return Ok(());
+                    }
+                    if self
+                        .active_transfer_streams
+                        .values()
+                        .any(|&active| active == index)
+                    {
+                        eprintln!(
+                            "<- manifest entry {index} announced again under a new stream id {}",
+                            send.stream_id
+                        );
+                        let end = StreamRcvEnd {
+                            stream_id: send.stream_id,
+                            result: -1,
+                        };
+                        self.send_express_frame(peer, now, &end.encode())?;
+                        return Ok(());
+                    }
+                }
                 if let Some(server) = &self.express_server {
                     if let Err(error) = server.start_receive(send.stream_id, filename) {
                         eprintln!(
@@ -2274,6 +2402,9 @@ impl ChannelSocket {
                         stream_id: send.stream_id,
                         mode: 2,
                     };
+                    if let Some(index) = manifest_index {
+                        self.active_transfer_streams.insert(send.stream_id, index);
+                    }
                     self.send_express_frame(peer, now, &begin.encode())?;
                 }
             }
@@ -2495,6 +2626,24 @@ impl ChannelSocket {
                     request.task_id,
                     names.join(", ")
                 );
+                if self.auto_accept {
+                    // Remember the accepted manifest. Later StreamSnd frames
+                    // are matched against it so a retried announcement of an
+                    // already-saved file is acknowledged, not published again
+                    // as `filename (1)`.
+                    let same_task = !request.task_id.is_empty()
+                        && self
+                            .transfer_manifest
+                            .as_ref()
+                            .is_some_and(|manifest| manifest.task_id == request.task_id);
+                    if !same_task {
+                        self.active_transfer_streams.clear();
+                        self.transfer_manifest = Some(IncomingTransfer::new(
+                            request.task_id.clone(),
+                            request.files.clone(),
+                        ));
+                    }
+                }
                 let reply = if self.auto_accept {
                     println!("-> accepting file offer (version {})", request.version);
                     FileSendRequestResponse::accept(request.version).encode_envelope()
@@ -2783,8 +2932,10 @@ impl Link {
             && mesh.synced
             && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
         {
-            let payload = encode_message_center_clipboard(mesh.mc_seq, &msg);
-            mesh.mc_seq = mesh.mc_seq.wrapping_add(1) & 0x0f;
+            // Match the phone's UniClip wire shape: the MessageCenter topic
+            // item sequence is the same 7-bit sequence already encoded in
+            // `base[0] >> 1`, not the unrelated notification mesh counter.
+            let payload = encode_message_center_clipboard(msg.version & 0x0f, &msg);
             let mut body = vec![mesh.peer_seq, 1];
             if let Ok(sealed) = mesh.key.seal(&payload) {
                 body.extend_from_slice(&sealed);
@@ -4696,6 +4847,8 @@ fn open_channel_socket(
         express_server: None,
         received_files: Vec::new(),
         completed_tasks: 0,
+        transfer_manifest: None,
+        active_transfer_streams: HashMap::new(),
         trust_session,
         hardware_inbox: std::collections::VecDeque::new(),
         synergy_incoming: HashMap::new(),
@@ -4792,7 +4945,16 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
     if raw == super::native_send::SERVICE_LYRA_MESH {
         return Some(ServiceKind::Mesh);
     }
-    if raw == CLIPBOARD_SERVICE {
+    // The phone opens the clipboard channel under one of several package
+    // aliases depending on its HyperOS build. We advertise both the
+    // `com.milink.service` and `pcmanager` service names, so recognise the
+    // full set instead of silently dropping offers for an alias.
+    if matches!(
+        raw,
+        CLIPBOARD_SERVICE
+            | "pcmanager:universalClipboard"
+            | "com.xiaomi.hyperConnect:universalClipboard"
+    ) {
         return Some(ServiceKind::Clipboard);
     }
     if raw == mc_mirror::wire::SERVICE_TRUST_SERVICE {
@@ -4855,6 +5017,14 @@ mod tests {
         assert_eq!(
             classify_service("pcmanager:synergy"),
             Some(ServiceKind::Synergy)
+        );
+        assert_eq!(
+            classify_service("pcmanager:universalClipboard"),
+            Some(ServiceKind::Clipboard)
+        );
+        assert_eq!(
+            classify_service("com.xiaomi.hyperConnect:universalClipboard"),
+            Some(ServiceKind::Clipboard)
         );
         assert_eq!(classify_service("pcmanager:unknown"), None);
     }
@@ -5838,6 +6008,20 @@ mod tests {
                 result: 1
             })
         );
+        // A retried StreamSnd for the same manifest entry must re-ack, not
+        // create a second file (`sunset (1).jpg`).
+        let dup_msgs = channel_pump(Some(&send_express_from_phone(&stream_send)), &mut now);
+        assert_eq!(dup_msgs.len(), 1);
+        assert_eq!(
+            StreamRcvEnd::decode(decode_express_from_mac(&dup_msgs[0])).unwrap(),
+            StreamRcvEnd {
+                stream_id: 27,
+                result: 1
+            }
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = channel_pump(None, &mut now);
+        assert!(!inbox.join("sunset (1).jpg").exists());
 
         // 11. Phone sends FileSendComplete -> Mac replies 6-byte CompleteResponse
         let complete_pb = FileSendComplete {
@@ -6979,6 +7163,8 @@ mod tests {
             express_server: None,
             received_files: Vec::new(),
             completed_tasks: 0,
+            transfer_manifest: None,
+            active_transfer_streams: HashMap::new(),
             trust_session: None,
             hardware_inbox: std::collections::VecDeque::new(),
             synergy_incoming: HashMap::new(),

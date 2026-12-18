@@ -1221,7 +1221,6 @@ fn open_mesh_initiator(
             response_sent: true,
             synced: true,
         },
-        mc_seq: 1,
         peer_did: peer_hello.device.device_id,
     };
     Ok((primary, mesh))
@@ -1249,7 +1248,6 @@ enum MeshStage {
 
 pub(crate) struct MeshSession {
     stage: MeshStage,
-    mc_seq: u8,
     peer_did: String,
 }
 
@@ -1257,7 +1255,6 @@ impl MeshSession {
     fn new() -> Self {
         Self {
             stage: MeshStage::Idle,
-            mc_seq: 1,
             peer_did: String::new(),
         }
     }
@@ -1290,8 +1287,11 @@ impl MeshSession {
         let MeshStage::Protected { peer_seq, key, .. } = &self.stage else {
             return Ok(());
         };
-        let payload = encode_message_center_clipboard(self.mc_seq, msg);
-        self.mc_seq = self.mc_seq.wrapping_add(1) & 0x0f;
+        // The phone's own UniClip traffic uses the same sequence id for the
+        // broadcast version (`base[0] >> 1`) and for the MessageCenter topic
+        // item's low nibble. Keep both in sync instead of advancing a
+        // separate mesh counter.
+        let payload = encode_message_center_clipboard(msg.version & 0x0f, msg);
         let mut body = vec![*peer_seq, 1];
         body.extend_from_slice(&key.seal(&payload)?);
         let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();

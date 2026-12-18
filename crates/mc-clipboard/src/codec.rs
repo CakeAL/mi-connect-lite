@@ -556,6 +556,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clipboard_topic_and_broadcast_use_the_same_sequence() {
+        let msg = BroadcastMessage::from_text_with_sequence("same sequence", 0x29);
+        let wire = encode_message_center_clipboard(msg.version & 0x0f, &msg);
+        let items = decode_topics(&wire).unwrap();
+        assert_eq!(items[0].seq, 0x09);
+        let decoded = BroadcastMessage::decode(&items[0].base, &items[0].extend).unwrap();
+        assert_eq!(decoded.version, 0x29);
+        assert_eq!(decoded.version & 0x0f, items[0].seq);
+    }
+
     fn wrap_message_center_topic_protocol(topic_protocol: &[u8]) -> Vec<u8> {
         let mut mc_frame = Encoder::new();
         mc_frame.bytes(1, topic_protocol);

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Size, size};
 use mc_core::camera::CameraCropRect;
@@ -444,6 +444,7 @@ fn run(context: RunContext) {
         let mut color_info: Option<ColorInfo> = None;
         let mut seq = 0_u64;
         let mut feed_index = 0_u64;
+        let mut last_emitted: Option<Instant> = None;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
             let (au, enqueued) = match command {
@@ -513,7 +514,14 @@ fn run(context: RunContext) {
             // converting every stale picture makes the queue grow faster than
             // real time at full3072×2048 resolution. If newer input is already
             // queued, throw away this picture's output and catch up to latest.
-            let superseded = feed_index < latest_feed.load(Ordering::Relaxed);
+            // Dropping stale pictures is fine only while another picture is
+            // still being produced at a useful rate. If the decoder is ever
+            // slower than the input (for example an H.264 software path), the
+            // queue never empties and this check would discard every frame
+            // forever ("解出 0 帧"). Guarantee at least one emitted picture
+            // every ~16 ms even while input is still queued.
+            let superseded = feed_index < latest_feed.load(Ordering::Relaxed)
+                && last_emitted.is_some_and(|at| at.elapsed() < Duration::from_millis(16));
             for picture in pictures {
                 if superseded {
                     continue;
@@ -527,6 +535,7 @@ fn run(context: RunContext) {
                             convert_picture_with_color(&picture, fit, transform, color);
                         super::diag::record_convert(convert_started.elapsed());
                         super::diag::record_decoded();
+                        last_emitted = Some(Instant::now());
                         seq += 1;
                         on_frame(Frame {
                             seq,
@@ -572,6 +581,7 @@ fn run(context: RunContext) {
                         {
                             super::diag::record_convert(started.elapsed());
                             super::diag::record_decoded();
+                            last_emitted = Some(Instant::now());
                             seq += 1;
                             on_frame(Frame {
                                 seq,
@@ -604,6 +614,7 @@ fn run(context: RunContext) {
                             convert_picture_with_color(&nv12, fit, transform, color);
                         super::diag::record_convert(convert_started.elapsed());
                         super::diag::record_decoded();
+                        last_emitted = Some(Instant::now());
                         seq += 1;
                         on_frame(Frame {
                             seq,

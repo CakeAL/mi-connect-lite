@@ -33,7 +33,20 @@ pub struct ClipboardBridge<P> {
 impl<P: Pasteboard> ClipboardBridge<P> {
     /// Initializes the bridge and snapshots the current pasteboard so startup
     /// does not immediately broadcast stale pre-existing clipboard contents.
+    ///
+    /// The first sequence id is seeded from the current time instead of
+    /// starting at 1: `HyperOS`'s `UniClip` derives its session id from
+    /// `<did>_<sequence>`, so a fixed per-process start would repeat after an
+    /// app restart and its duplicate filter can discard the first copy.
     pub fn new(local_did: impl Into<String>, pasteboard: P) -> io::Result<Self> {
+        Self::new_with_sequence(local_did, pasteboard, fresh_sequence())
+    }
+
+    fn new_with_sequence(
+        local_did: impl Into<String>,
+        pasteboard: P,
+        next_seq: u64,
+    ) -> io::Result<Self> {
         let initial = pasteboard
             .read_text()?
             .filter(|t| !t.is_empty())
@@ -41,7 +54,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         Ok(Self {
             local_did: local_did.into(),
             pasteboard,
-            next_seq: 1,
+            next_seq,
             last_digest: initial,
         })
     }
@@ -60,7 +73,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         Self {
             local_did: local_did.into(),
             pasteboard,
-            next_seq: 1,
+            next_seq: fresh_sequence(),
             last_digest: initial,
         }
     }
@@ -113,7 +126,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     fn build_local_packet(&mut self, text: &str, digest: [u8; 32]) -> ClipPacket {
         self.last_digest = Some(digest);
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.next_seq = (self.next_seq % 127) + 1;
         let seq_id = u8::try_from(((seq - 1) % 127) + 1).unwrap_or(1);
         let broadcast = BroadcastMessage::from_text_with_sequence(text, seq_id);
         let (base, extend) = broadcast.encode();
@@ -189,6 +202,13 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     }
 }
 
+fn fresh_sequence() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    ((now.as_nanos() % 127) as u64) + 1
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -204,7 +224,7 @@ mod tests {
     fn skips_stale_initial_content_and_suppresses_echo_loops() {
         let pb = MemoryPasteboard::new();
         pb.set(Some("pre-existing"), false);
-        let mut mac = ClipboardBridge::new("0F1E2D3C", pb).unwrap();
+        let mut mac = ClipboardBridge::new_with_sequence("0F1E2D3C", pb, 1).unwrap();
 
         // Stale content on startup is not broadcast.
         assert_eq!(mac.poll_local().unwrap(), None);
@@ -224,7 +244,7 @@ mod tests {
 
         // Remote peer receives it and applies locally without echoing back!
         let peer_pb = MemoryPasteboard::new();
-        let mut peer = ClipboardBridge::new("1A2B3C4D", peer_pb).unwrap();
+        let mut peer = ClipboardBridge::new_with_sequence("1A2B3C4D", peer_pb, 1).unwrap();
         assert_eq!(
             peer.apply_remote_packet(&pkt).unwrap(),
             Some("https://xiaomi.com".to_owned())
@@ -253,7 +273,7 @@ mod tests {
         use crate::pasteboard::NoopPasteboard;
 
         let pb = MemoryPasteboard::new();
-        let mut bridge = ClipboardBridge::new("53CA9587", pb).unwrap();
+        let mut bridge = ClipboardBridge::new_with_sequence("53CA9587", pb, 1).unwrap();
 
         let mut seq_ids = Vec::new();
         for text in ["copy one", "copy two", "copy three"] {
@@ -264,7 +284,8 @@ mod tests {
         assert_eq!(seq_ids, vec![1, 2, 3]);
 
         // NoopPasteboard + push_local_text: external clipboard changes work and remote writes suppress echo.
-        let mut external = ClipboardBridge::new("53CA9587", NoopPasteboard::new()).unwrap();
+        let mut external =
+            ClipboardBridge::new_with_sequence("53CA9587", NoopPasteboard::new(), 1).unwrap();
         let pkt1 = external.push_local_text("first host copy").unwrap();
         assert_eq!(pkt1.base[0] >> 1, 1);
         assert_eq!(external.push_local_text("first host copy"), None);
