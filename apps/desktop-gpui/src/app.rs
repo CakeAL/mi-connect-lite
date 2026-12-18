@@ -1432,8 +1432,18 @@ impl RootView {
             if self.media_notifications_suspended && self.settings.notification_sync {
                 self.media_notifications_suspended = false;
                 if self.service.is_running() {
+                    // Do not flip the type-14 clipboard Mesh into a PAD Mesh
+                    // in place: HyperOS caches the device type per DID and an
+                    // in-place change leaves the next media/cast offer at
+                    // status 3. Take it down and let the next connection do a
+                    // fresh PAD registration.
+                    let _ = self.service.disconnect_mesh();
                     let _ = self.service.set_notification_sync(true);
                 }
+                self.mesh_synced = false;
+                self.mesh_peer_did = None;
+                self.clipboard_connecting = false;
+                self.clipboard_connect_started = None;
                 self.push_log(LogEntry::info("投屏/相机窗口已关闭，正在恢复通知同步"));
             } else {
                 self.media_notifications_suspended = false;

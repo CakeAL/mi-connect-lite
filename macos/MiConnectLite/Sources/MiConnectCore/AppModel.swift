@@ -1179,16 +1179,27 @@ public final class AppModel: ObservableObject {
 
     private func resumeClipboardAfterMirror() {
         mediaClipboardEnabled = false
-        if mediaNotificationsSuspended {
-            mediaNotificationsSuspended = false
-            if notificationSync {
-                _ = service?.setNotificationSync(true)
-            }
-        }
+        let needsFreshMesh = mediaNotificationsSuspended
+        mediaNotificationsSuspended = false
         applyClipboardRetry(.resumeAfterMirror)
         if service != nil {
             startPollingLoop()
-            maybeAutoConnectClipboard()
+            if needsFreshMesh && notificationSync, let service {
+                // Never flip the type-14 clipboard Mesh into a PAD Mesh in
+                // place: HyperOS caches type per DID, and the next cast then
+                // gets rejected with status 3. Disconnect, switch notification
+                // sync back on, and let auto-connect do a fresh PAD handshake.
+                Task { [weak self] in
+                    await Task.detached {
+                        _ = try? service.disconnectClipboard()
+                        _ = service.setNotificationSync(true)
+                    }.value
+                    self?.refreshStatusNow()
+                    self?.maybeAutoConnectClipboard()
+                }
+            } else {
+                maybeAutoConnectClipboard()
+            }
         }
     }
 
