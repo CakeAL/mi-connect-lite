@@ -25,11 +25,11 @@ use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
 use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client_with_refresh};
 use mc_mirror::wire::{
-    self, ClipDataFormat, CommandType, DragAction, DuoScreenTrust, MSG_COMMAND, MSG_DRAG,
-    MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD, MSG_MOUSE, MSG_SCREEN_ACTION,
+    self, ClipDataFormat, CommandType, DragAction, DuoScreenTrust, MSG_CLIPBOARD, MSG_COMMAND,
+    MSG_DRAG, MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD, MSG_MOUSE, MSG_SCREEN_ACTION,
     MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION, MSG_SIMPLE_EVENT, MSG_TRUST,
     MSG_VALUE_CHANGED, MouseAction, ProtoClipData, ProtoClipDataFile, ProtoClipDataItem,
-    ProtoCommand, ProtoDrag, ProtoFinger, ProtoKeyEvent, ProtoKeyboard, ProtoMouse,
+    ProtoClipboard, ProtoCommand, ProtoDrag, ProtoFinger, ProtoKeyEvent, ProtoKeyboard, ProtoMouse,
     ProtoScreenAction, ProtoScreenConfigurationChanged, ProtoScreenPermission, ProtoSimpleEvent,
     ProtoValueChanged, ScreenActionKind, ScreenConfiguration, TouchAction, trust_msg_type,
     value_changed_type,
@@ -77,9 +77,8 @@ pub struct MirrorOptions {
     /// so history, the main panel banner and the Windows toast stay unchanged
     /// instead of drawing an extra banner inside the mirror window.
     pub on_file_received: Option<MirrorFileReceivedCallback>,
-    /// Whether this mirror session should also carry `UniversalClipboard` over
-    /// its own same-account `00150323` Mesh. The receiver Mesh is paused while
-    /// media is open, so clipboard traffic must stay on this cast primary.
+    /// Whether this mirror session should exchange clipboard text with the
+    /// phone over the cast channel's `ProtoClipboard` messages.
     pub sync_clipboard: bool,
 }
 
@@ -518,19 +517,9 @@ fn run_mirror_with_audio(
             );
         }
         let bridge_events = std::cell::RefCell::new(Vec::new());
-        primary_bridge.poll_with_clipboard(
-            options.identity_bundle.as_ref(),
-            clipboard.as_mut(),
-            &|ev| {
-                bridge_events.borrow_mut().push(ev);
-            },
-        )?;
-        if last_clipboard_poll.elapsed() >= Duration::from_millis(80) {
-            last_clipboard_poll = Instant::now();
-            if let Some(bridge) = clipboard.as_mut() {
-                primary_bridge.poll_clipboard(bridge);
-            }
-        }
+        primary_bridge.poll(options.identity_bundle.as_ref(), &|ev| {
+            bridge_events.borrow_mut().push(ev);
+        })?;
         for ev in bridge_events.into_inner() {
             match ev {
                 crate::NativeEvent::TrustAuthRequest {
@@ -882,12 +871,62 @@ fn run_mirror_with_audio(
                         );
                     }
                 }
+                MSG_CLIPBOARD => match ProtoClipboard::decode(body) {
+                    Ok(message) => {
+                        if let Some(text) = message.text() {
+                            if let Some(bridge) = clipboard.as_mut() {
+                                match bridge.apply_remote_text(text) {
+                                    Ok(Some(text)) => println!(
+                                        "<= mirror clipboard received from phone ({} chars)",
+                                        text.chars().count()
+                                    ),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        eprintln!("<- failed to apply mirror clipboard: {error}");
+                                    }
+                                }
+                            }
+                        } else {
+                            let items = message.data.as_ref().map_or(0, |data| data.items.len());
+                            println!(
+                                "<- mirror clipboard type=13 had no inline text (items={items}, {} bytes)",
+                                body.len()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "<- mirror clipboard type=13 decode error ({} bytes): {error}",
+                            body.len()
+                        );
+                    }
+                },
                 other => {
                     println!(
                         "<- mirror control message type={other} ({} bytes)",
                         body.len()
                     );
                 }
+            }
+        }
+
+        if got_config
+            && last_clipboard_poll.elapsed() >= Duration::from_millis(80)
+            && let Some(bridge) = clipboard.as_mut()
+        {
+            last_clipboard_poll = Instant::now();
+            match bridge.poll_local_text() {
+                Ok(Some(text)) => {
+                    let message =
+                        ProtoClipboard::from_text(active_session_id, active_screen_id, &text);
+                    send_control(&mut channel, MSG_CLIPBOARD, &message.encode())?;
+                    println!(
+                        "-> mirror clipboard sent to phone ({} chars)",
+                        text.chars().count()
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("<- failed to read local clipboard for mirror: {error}"),
             }
         }
 
@@ -1097,6 +1136,13 @@ fn dispatch_input(
             down,
             text,
         } => {
+            if *code == 0 && !text.is_empty() {
+                // HyperOS can reset the hardware-keyboard hint when an IME is
+                // active. Reassert it with the committed text so the phone
+                // keeps its software keyboard hidden while continuing to use
+                // the Mac input method.
+                set_keyboard_connected(channel, screen_id, true);
+            }
             let msg = ProtoKeyboard {
                 session_id,
                 screen_id,

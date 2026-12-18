@@ -434,13 +434,15 @@ public struct PopoverRootView: View {
                     Toggle("启用跨设备剪贴板同步", isOn: Binding(
                         get: { appModel.clipboardEnabled },
                         set: { newValue in
+                            guard !appModel.isMediaOpen else { return }
                             appModel.clipboardEnabled = newValue
                             appModel.restartService()
                         }
                     ))
                     .font(.system(size: 12, weight: .semibold))
+                    .disabled(appModel.isMediaOpen)
 
-                    Text("已内置 macOS 密码管理器敏感类型过滤（Concealed / Transient）与 SHA-256 防回环，短文本通过 00150323 MessageCenter 实时同步。")
+                    Text("独立同步使用 00150323 MessageCenter，秒享桌面期间使用投屏通道；已过滤密码管理器敏感类型并做 SHA-256 防回环。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
 
@@ -452,7 +454,9 @@ public struct PopoverRootView: View {
                         Button {
                             appModel.connectClipboard()
                         } label: {
-                            if appModel.isConnectingClipboard {
+                            if appModel.isMediaOpen {
+                                Text(appModel.clipboardEnabled ? "投屏中自动同步剪贴板" : "投屏中剪贴板已关闭")
+                            } else if appModel.isConnectingClipboard {
                                 HStack(spacing: 4) {
                                     ProgressView().controlSize(.mini)
                                     Text("正在连接…")
@@ -463,7 +467,13 @@ public struct PopoverRootView: View {
                         }
                         .miGlassControlButton(prominent: true)
                         .controlSize(.small)
-                        .disabled(!appModel.isServiceRunning || appModel.isConnectingClipboard || appModel.effectiveClipboardTargetAddress == nil)
+                        .disabled(
+                            appModel.isMediaOpen
+                                || !appModel.isServiceRunning
+                                || appModel.isConnectingClipboard
+                                || appModel.effectiveClipboardTargetAddress == nil
+                        )
+                        .help("秒享桌面期间由投屏通道负责剪贴板；退出投屏后可恢复独立连接")
 
                         if appModel.serviceStatus?.clipboardActive == true {
                             Button("断开") {
@@ -471,6 +481,7 @@ public struct PopoverRootView: View {
                             }
                             .miGlassControlButton()
                             .controlSize(.small)
+                            .disabled(appModel.isMediaOpen)
                         }
                     }
 

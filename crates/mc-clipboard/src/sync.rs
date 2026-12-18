@@ -90,6 +90,22 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     /// Returns `Ok(None)` when the clipboard is unchanged, empty, echoes the
     /// last remote write, or carries a concealed/transient marker.
     pub fn poll_local(&mut self) -> io::Result<Option<ClipPacket>> {
+        let Some((text, digest)) = self.take_local_change()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.build_local_packet(&text, digest)))
+    }
+
+    /// Returns newly copied local text after applying the same sensitivity and
+    /// echo checks as [`Self::poll_local`].
+    ///
+    /// Used by transports with their own text framing, such as the mirror
+    /// protocol's `ProtoClipboard` message.
+    pub fn poll_local_text(&mut self) -> io::Result<Option<String>> {
+        Ok(self.take_local_change()?.map(|(text, _)| text))
+    }
+
+    fn take_local_change(&mut self) -> io::Result<Option<(String, [u8; 32])>> {
         let Some(text) = self.pasteboard.read_text()? else {
             return Ok(None);
         };
@@ -104,7 +120,8 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             self.last_digest = Some(digest);
             return Ok(None);
         }
-        Ok(Some(self.build_local_packet(&text, digest)))
+        self.last_digest = Some(digest);
+        Ok(Some((text, digest)))
     }
 
     /// Encodes a host-supplied local clipboard text into a [`ClipPacket`] while
@@ -188,7 +205,8 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         Ok(true)
     }
 
-    fn apply_remote_text(&mut self, text: &str) -> Result<Option<String>, SyncError> {
+    /// Writes remote text locally without echoing it back to the peer.
+    pub fn apply_remote_text(&mut self, text: &str) -> Result<Option<String>, SyncError> {
         if text.is_empty() {
             return Ok(None);
         }
@@ -266,6 +284,25 @@ mod tests {
             Some(large.clone())
         );
         assert_eq!(mac.poll_local().unwrap(), None);
+    }
+
+    #[test]
+    fn raw_text_poll_and_remote_write_preserve_the_same_echo_filter() {
+        let pb = MemoryPasteboard::new();
+        let mut bridge = ClipboardBridge::new_with_sequence("TESTMAC1", pb, 1).unwrap();
+        bridge.pasteboard().set(Some("电脑文本"), false);
+
+        assert_eq!(
+            bridge.poll_local_text().unwrap().as_deref(),
+            Some("电脑文本")
+        );
+        assert_eq!(bridge.poll_local_text().unwrap(), None);
+
+        assert_eq!(
+            bridge.apply_remote_text("手机文本").unwrap().as_deref(),
+            Some("手机文本")
+        );
+        assert_eq!(bridge.poll_local_text().unwrap(), None);
     }
 
     #[test]

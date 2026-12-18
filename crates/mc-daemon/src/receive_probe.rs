@@ -4472,18 +4472,6 @@ impl MirrorPrimaryBridge {
         self.poll_inner::<NoopPasteboard>(identity_bundle, None, on_event)
     }
 
-    /// Polls the mirror primary while serving clipboard traffic on the same
-    /// authenticated session. Keeping clipboard here avoids a second
-    /// `00150323` registration competing with the cast primary for one DID.
-    pub(crate) fn poll_with_clipboard<P: Pasteboard>(
-        &mut self,
-        identity_bundle: Option<&IdentityCertBundle>,
-        clipboard: Option<&mut ClipboardBridge<P>>,
-        on_event: &dyn Fn(crate::NativeEvent),
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.poll_inner(identity_bundle, clipboard, on_event)
-    }
-
     fn poll_inner<P: Pasteboard>(
         &mut self,
         identity_bundle: Option<&IdentityCertBundle>,
@@ -4583,24 +4571,6 @@ impl MirrorPrimaryBridge {
             }
         }
         Ok(())
-    }
-
-    /// Sends a newly observed local clipboard value over the mirror primary's
-    /// already-synced `00150323` Mesh.
-    pub(crate) fn poll_clipboard<P: Pasteboard>(&mut self, clipboard: &mut ClipboardBridge<P>) {
-        if !self.session.mesh.as_ref().is_some_and(|mesh| mesh.synced) {
-            return;
-        }
-        let Ok(Some(packet)) = clipboard.poll_local() else {
-            return;
-        };
-        let now = super::link_tick(self.started);
-        self.session
-            .broadcast_clip_packet(&self.socket, now, &packet, None);
-        println!(
-            "-> mirror clipboard sent via shared 00150323 (sequence={})",
-            packet.sequence
-        );
     }
 
     pub(crate) fn start_outbound_synergy(

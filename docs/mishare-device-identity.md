@@ -11,7 +11,7 @@
 | 能自定义名称或图标吗？ | 手机端 UI 没有开放；标题由 `lyraDeviceType` 映射的机型文案决定，图标由手机按类型从内置资源选择 |
 | 现在两个平台分别上报什么类型？ | macOS 与 Windows 都上报 `lyraDeviceType = 14`（`TYPE_COMPUTER`），手机端显示「我的 MacBook」与 `ic_device_mac` |
 | Windows 的硬件信息不同吗？ | 是。Windows 的 hardware / model / OS 仍是 `Windows`、`Windows PC` 等平台字段；它们不改变卡片的机型文案与图标 |
-| 有例外吗？ | 开启手机锁屏通知同步时，承载通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`；妙享桌面期间只临时暂停通知，接收端剪贴板 Mesh 保持 `TYPE_COMPUTER`（相机仍按旧的分时暂停） |
+| 有例外吗？ | 开启手机锁屏通知同步时，承载通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`；妙享桌面期间接收端 Mesh 整体暂停，剪贴板改由投屏协议自身的 `ProtoClipboard` 承载 |
 
 ## 手机端渲染规则
 
@@ -66,7 +66,7 @@ displayName = Resources.getString(R.string.global_my, getDeviceModelName(device)
 
 - `mc_proto::platform::lyra_device_type()` 在 macOS 与 Windows 上均返回 `14`（`TYPE_COMPUTER`）。Windows 的 mDNS、Hello、证书与普通 `SyncFrame` / `ReplySyncFrame` 都使用 14，不再把 21 作为 Windows 主身份。
 - **通知同步的唯一例外**：开启通知同步时，接收通知的 Mesh 帧 `TrustedDeviceInfo.device_type` 使用 `TYPE_PAD (2)` 并附带 `NotificationTrans`；否则手机可能接受订阅但不推送。关闭通知后恢复使用 14。
-- 妙享桌面打开期间接收端 Mesh 会暂停，投屏主链路以 `TYPE_COMPUTER` 注册全 DID 唯一的 `00150323`，并在同一会话里承载 cast 与剪贴板。投屏结束后先等待该主链路退出，再让接收端按当前通知设置重建 Mesh，避免两条同 DID 连接竞争或原地切换设备类型。相机仍沿用分时暂停。
+- 妙享桌面打开期间接收端 Mesh 会暂停，投屏主链路以 `TYPE_COMPUTER` 注册全 DID 唯一的 `00150323`；剪贴板使用 cast 通道内的 `duo.screen.ProtoClipboard`，避免把剪贴板误走到普通输入法文本通道。投屏结束后先等待主链路退出，再让接收端按当前通知设置重建 Mesh。相机仍沿用分时暂停。
 - 壳启动默认保留已签发的稳定 DID；自动重签只在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时执行。需要迁移旧证书时，请重新登录或运行 `mcl cert-enroll --force`。
 - 手机端互传卡片按类型映射，故当前显示「我的 MacBook」与苹果电脑图标；这是为了保持互传、相机与通知可用而接受的显示效果，不代表 macOS 专属限制。
 

@@ -385,14 +385,11 @@ public final class AppModel: ObservableObject {
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
 
-        let remembered = RememberedPeerStore.loadCombined(from: defaults, key: Keys.rememberedPeers)
-        if !remembered.isEmpty {
-            let now = Date()
-            self.peers = remembered
-            for peer in remembered {
-                self.peerLastSeen[peer.did] = now
-            }
-        }
+        // Persisted peers are only probe candidates. Showing them before this
+        // launch has discovered or reached them makes offline devices and old
+        // test responders look like currently available phones.
+        self.peers = []
+        self.peerLastSeen = [:]
     }
 
     public func setCustomInboxDir(_ path: String) {
@@ -573,8 +570,16 @@ public final class AppModel: ObservableObject {
         guard !isDiscovering else { return }
         isDiscovering = true
         let mergeTtl: TimeInterval? = strict ? 0 : nil
+        // Discovery-only cache entries are not safe to surface across launches:
+        // tests, Docker/virtual adapters and machines that have since left the
+        // LAN can leave responders behind. Only manually confirmed or connected
+        // endpoints remain permanent probe candidates; current-session peers
+        // are still retried through `fresh`.
+        let rememberedVerified = RememberedPeerStore.loadCombined().filter {
+            $0.source != .discovery
+        }
         let fallbackCandidates = RememberedPeerStore.merge(
-            existing: RememberedPeerStore.loadCombined(),
+            existing: rememberedVerified,
             fresh: peers
         )
         let localName = deviceName
@@ -759,6 +764,17 @@ public final class AppModel: ObservableObject {
     }
 
     public func connectClipboard(to peer: DiscoveredPeer? = nil, silent: Bool = false) {
+        guard !isMediaOpen else {
+            if !silent {
+                showBanner(
+                    clipboardEnabled
+                        ? "投屏期间剪贴板由投屏通道自动同步，退出投屏后可恢复独立连接"
+                        : "当前剪贴板同步已关闭；请在退出投屏后开启",
+                    isError: false
+                )
+            }
+            return
+        }
         guard let service else {
             if !silent {
                 showBanner("请先启动后台服务再连接剪贴板", isError: true)
@@ -832,6 +848,15 @@ public final class AppModel: ObservableObject {
     }
 
     public func disconnectClipboard() {
+        guard !isMediaOpen else {
+            showBanner(
+                clipboardEnabled
+                    ? "投屏期间剪贴板由投屏通道自动同步，退出投屏后可恢复独立连接"
+                    : "投屏期间剪贴板同步处于关闭状态",
+                isError: false
+            )
+            return
+        }
         userDisconnectedClipboard = true
         guard let service else { return }
         Task.detached {
@@ -1028,6 +1053,7 @@ public final class AppModel: ObservableObject {
                     }
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
+                self?.isConnectingClipboard = false
             }
             guard let self, self.mirrors[key] === proc else { return }
             do {
@@ -1180,12 +1206,20 @@ public final class AppModel: ObservableObject {
                     _ = service.setNotificationSync(desiredNotificationSync)
                 }
                 // The media primary has just disappeared. Give the phone a
-                // moment to persist its offline transition before the
-                // receiver creates one fresh Mesh.
-                try? await Task.sleep(for: .milliseconds(80))
+                // moment to persist its offline transition and for the
+                // receiver's old connection status to settle before creating
+                // one fresh Mesh.
+                try? await Task.sleep(for: .milliseconds(1100))
             }.value
-            self?.refreshStatusNow()
-            self?.maybeAutoConnectClipboard()
+            guard let self, !self.isMediaOpen else { return }
+            let status = await Task.detached {
+                try? service.status()
+            }.value
+            if let status {
+                self.serviceStatus = status
+            }
+            self.isConnectingClipboard = false
+            self.maybeAutoConnectClipboard()
         }
     }
 

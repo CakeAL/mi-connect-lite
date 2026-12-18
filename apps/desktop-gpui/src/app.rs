@@ -1238,6 +1238,14 @@ impl RootView {
     /// Manually connects the `00150323` clipboard mesh to the preferred same-account peer
     /// (or the address typed in the manual address box).
     fn manual_connect_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.media_session_active() {
+            self.banner = Some(Banner::transient(
+                "投屏中",
+                "剪贴板由投屏通道自动同步，退出投屏后可恢复独立连接",
+            ));
+            cx.notify();
+            return;
+        }
         if !self.service.is_running() {
             self.banner = Some(Banner::error("请先启动接收服务"));
             cx.notify();
@@ -2786,6 +2794,13 @@ impl RootView {
 
     /// Flips the clipboard switch and restarts the receiver.
     fn toggle_clipboard(&mut self) {
+        if self.media_session_active() {
+            self.banner = Some(Banner::transient(
+                "投屏中",
+                "退出投屏/相机后再切换剪贴板同步开关",
+            ));
+            return;
+        }
         self.settings.clipboard = !self.settings.clipboard;
         if self.settings.clipboard {
             // Re-enabling the switch should resume automatic connection even
@@ -3676,14 +3691,10 @@ impl RootView {
         let on_disconnect = cx.listener(|this, _, _window, cx| {
             this.manual_disconnect_clipboard(cx);
         });
-        let conn_status = if self.mesh_synced {
-            if self.media_session_active() && self.media_notifications_suspended {
-                "已连接（投屏期间通知同步已暂停，剪贴板保持连接）"
-            } else {
-                "已连接同账号手机（00150323 Mesh）"
-            }
-        } else if self.media_session_active() && self.media_mesh_paused {
-            "投屏/相机期间正在重连剪贴板…"
+        let conn_status = if self.media_session_active() {
+            "投屏期间由投屏通道自动同步剪贴板"
+        } else if self.mesh_synced {
+            "已连接同账号手机（00150323 Mesh）"
         } else if self.clipboard_connecting {
             "正在连接同账号手机…"
         } else if self.clipboard_user_disconnected {
@@ -3715,7 +3726,18 @@ impl RootView {
                             }))
                             .child(conn_status),
                     )
-                    .child(if self.mesh_synced || self.clipboard_connecting {
+                    .child(if self.media_session_active() {
+                        div()
+                            .h(px(32.))
+                            .px(px(11.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .bg(argb(p.control_disabled))
+                            .text_size(px(ui::BODY.size))
+                            .text_color(argb(p.text_disabled))
+                            .child("投屏中自动同步")
+                    } else if self.mesh_synced || self.clipboard_connecting {
                         ui::button(
                             "clip-disconnect",
                             "断开",
@@ -3745,15 +3767,31 @@ impl RootView {
                             .min_w(px(0.))
                             .child(self.manual_addr_input.clone()),
                     )
-                    .child(ui::button(
-                        "clip-manual-connect",
-                        "直连",
-                        ui::ButtonVariant::Standard,
-                        p,
-                        cx.listener(|this, _, _window, cx| {
-                            this.manual_connect_clipboard(cx);
-                        }),
-                    )),
+                    .child(if self.media_session_active() {
+                        div()
+                            .h(px(32.))
+                            .px(px(11.))
+                            .min_w(px(48.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .bg(argb(p.control_disabled))
+                            .text_size(px(ui::BODY.size))
+                            .text_color(argb(p.text_disabled))
+                            .child("直连已暂停")
+                            .into_any_element()
+                    } else {
+                        ui::button(
+                            "clip-manual-connect",
+                            "直连",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.manual_connect_clipboard(cx);
+                            }),
+                        )
+                    }),
             )
             .into_any_element();
         let note = div()
