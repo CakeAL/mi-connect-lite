@@ -1675,9 +1675,9 @@ struct ChannelSocket {
     inbox_dir: PathBuf,
     reassembler: FragmentReassembler,
     byte_stream: ByteStreamReassembler,
-    /// Sequence number for the next outbound `TlvByteStream` message.
-    /// Each channel direction owns an independent counter.
-    next_byte_stream_sn: i32,
+    /// Sequence number shared by every outbound `MiExpress` control reply on
+    /// this channel, including `ByteStream`, `StreamRcvBegin` and `StreamRcvEnd`.
+    next_control_serial: i32,
     express_server: Option<ExpressDataServer>,
     received_files: Vec<ReceivedFile>,
     completed_tasks: usize,
@@ -1997,21 +1997,13 @@ impl ChannelSocket {
                                 if let Some(server) = &self.express_server {
                                     let _ = server.cancel_receive(other_stream);
                                 }
-                                let retry_end = StreamRcvEnd {
-                                    stream_id: other_stream,
-                                    result: 1,
-                                };
-                                self.send_express_frame(peer, now, &retry_end.encode())?;
+                                self.send_stream_rcv_end(peer, now, other_stream, 1)?;
                                 println!(
                                     "-> superseded retry stream {other_stream} with saved manifest entry {index}"
                                 );
                             }
                         }
-                        let end = StreamRcvEnd {
-                            stream_id,
-                            result: 1,
-                        };
-                        self.send_express_frame(peer, now, &end.encode())?;
+                        self.send_stream_rcv_end(peer, now, stream_id, 1)?;
                         if !duplicate {
                             self.received_files.push(ReceivedFile {
                                 stream_id,
@@ -2027,11 +2019,7 @@ impl ChannelSocket {
                         if let Some(cb) = on_event {
                             cb(crate::NativeEvent::FileReceiveFailed { stream_id, error });
                         }
-                        let end = StreamRcvEnd {
-                            stream_id,
-                            result: -1,
-                        };
-                        self.send_express_frame(peer, now, &end.encode())?;
+                        self.send_stream_rcv_end(peer, now, stream_id, -1)?;
                     }
                 }
             }
@@ -2395,11 +2383,7 @@ impl ChannelSocket {
                         "<- duplicate completed express stream {}; re-acknowledging",
                         send.stream_id
                     );
-                    let end = StreamRcvEnd {
-                        stream_id: send.stream_id,
-                        result: 1,
-                    };
-                    self.send_express_frame(peer, now, &end.encode())?;
+                    self.send_stream_rcv_end(peer, now, send.stream_id, 1)?;
                     return Ok(());
                 }
                 let manifest_index = match self.transfer_manifest.as_ref() {
@@ -2413,19 +2397,15 @@ impl ChannelSocket {
                             None
                         }
                         Some(index) if manifest.saved[index] => {
-                            // A sender retry after a lost StreamRcvEnd must
-                            // be acknowledged again, not written as a second
-                            // `filename (1)` copy.
+                            // A sender retry after a lost StreamRcvEnd still
+                            // expects the normal Begin -> data -> End exchange.
+                            // Receive it through the normal path and discard
+                            // the duplicate once its bytes are complete.
                             println!(
-                                "<- duplicate express stream {} for already-saved manifest entry {index}; re-acknowledging",
+                                "<- retry express stream {} for already-saved manifest entry {index}; receiving duplicate",
                                 send.stream_id
                             );
-                            let end = StreamRcvEnd {
-                                stream_id: send.stream_id,
-                                result: 1,
-                            };
-                            self.send_express_frame(peer, now, &end.encode())?;
-                            return Ok(());
+                            Some(index)
                         }
                         Some(index) => Some(index),
                     },
@@ -2438,20 +2418,12 @@ impl ChannelSocket {
                             "<- express stream {} reused for a different manifest entry",
                             send.stream_id
                         );
-                        let end = StreamRcvEnd {
-                            stream_id: send.stream_id,
-                            result: -1,
-                        };
-                        self.send_express_frame(peer, now, &end.encode())?;
+                        self.send_stream_rcv_end(peer, now, send.stream_id, -1)?;
                         return Ok(());
                     }
                     // Duplicate announcement of the stream we are already
                     // receiving: repeat RcvBegin idempotently.
-                    let begin = StreamRcvBegin {
-                        stream_id: send.stream_id,
-                        mode: 2,
-                    };
-                    self.send_express_frame(peer, now, &begin.encode())?;
+                    self.send_stream_rcv_begin(peer, now, send.stream_id, 2)?;
                     return Ok(());
                 }
                 if let Some(server) = &self.express_server {
@@ -2466,20 +2438,12 @@ impl ChannelSocket {
                                 error: error.to_string(),
                             });
                         }
-                        let end = StreamRcvEnd {
-                            stream_id: send.stream_id,
-                            result: -1,
-                        };
-                        self.send_express_frame(peer, now, &end.encode())?;
+                        self.send_stream_rcv_end(peer, now, send.stream_id, -1)?;
                         return Ok(());
                     }
-                    let begin = StreamRcvBegin {
-                        stream_id: send.stream_id,
-                        mode: 2,
-                    };
                     self.active_transfer_streams
                         .insert(send.stream_id, manifest_index);
-                    self.send_express_frame(peer, now, &begin.encode())?;
+                    self.send_stream_rcv_begin(peer, now, send.stream_id, 2)?;
                 }
             }
             other => {
@@ -2721,7 +2685,11 @@ impl ChannelSocket {
                 }
                 let reply = if self.auto_accept {
                     println!("-> accepting file offer (version {})", request.version);
-                    FileSendRequestResponse::accept(request.version).encode_envelope()
+                    FileSendRequestResponse::accept_with_task(
+                        request.version,
+                        request.task_id.clone(),
+                    )
+                    .encode_envelope()
                 } else {
                     println!("-> rejecting file offer (auto_accept disabled)");
                     FileSendRequestResponse::reject(request.version, 1).encode_envelope()
@@ -2769,12 +2737,59 @@ impl ChannelSocket {
         now: u32,
         reply: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let sn = self.next_byte_stream_sn;
-        self.next_byte_stream_sn = self.next_byte_stream_sn.wrapping_add(1);
+        let sn = self.next_control_serial();
+        println!(
+            "-> express byte response serial {sn} ({} bytes)",
+            reply.len()
+        );
         for chunk_frame in ByteStreamChunk::encode_all(sn, reply) {
             self.send_express_frame(peer, now, &chunk_frame)?;
         }
         Ok(())
+    }
+
+    fn next_control_serial(&mut self) -> i32 {
+        let serial = self.next_control_serial;
+        self.next_control_serial = self.next_control_serial.wrapping_add(1);
+        serial
+    }
+
+    fn send_stream_rcv_begin(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        stream_id: i32,
+        mode: i32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let begin = StreamRcvBegin {
+            serial: self.next_control_serial(),
+            stream_id,
+            mode,
+        };
+        println!(
+            "-> stream receive begin serial {}, stream {}, mode {}",
+            begin.serial, begin.stream_id, begin.mode
+        );
+        self.send_express_frame(peer, now, &begin.encode())
+    }
+
+    fn send_stream_rcv_end(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        stream_id: i32,
+        result: i32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let end = StreamRcvEnd {
+            serial: self.next_control_serial(),
+            stream_id,
+            result,
+        };
+        println!(
+            "-> stream receive end serial {}, stream {}, result {}",
+            end.serial, end.stream_id, end.result
+        );
+        self.send_express_frame(peer, now, &end.encode())
     }
 
     fn send_channel_frame(
@@ -4935,7 +4950,7 @@ fn open_channel_socket(
         inbox_dir,
         reassembler: FragmentReassembler::new(),
         byte_stream: ByteStreamReassembler::new(),
-        next_byte_stream_sn: 0,
+        next_control_serial: 0,
         express_server: None,
         received_files: Vec::new(),
         completed_tasks: 0,
@@ -5672,6 +5687,7 @@ mod tests {
         assert_eq!(
             StreamRcvBegin::decode(decode_express(&ch_msgs[0])).unwrap(),
             StreamRcvBegin {
+                serial: 1,
                 stream_id: 29,
                 mode: 2
             }
@@ -5702,6 +5718,7 @@ mod tests {
         assert_eq!(
             received_end,
             Some(StreamRcvEnd {
+                serial: 2,
                 stream_id: 29,
                 result: 1
             })
@@ -6062,7 +6079,7 @@ mod tests {
         assert_eq!(accept_proto.msg_type, TYPE_SEND_REQUEST_RESPONSE);
         let accepted = FileSendRequestResponse::decode(&accept_proto.data).unwrap();
         assert_eq!(accepted.reject_reason, 0);
-        assert_eq!(accepted.task_id, "");
+        assert_eq!(accepted.task_id, "550e8400-e29b-41d4-a716-446655440000");
 
         // 9. Phone sends StreamSend -> Mac replies StreamRcvBegin
         let stream_send_desc = StreamSend {
@@ -6080,6 +6097,7 @@ mod tests {
         assert_eq!(
             begin,
             StreamRcvBegin {
+                serial: 1,
                 stream_id: 27,
                 mode: 2
             }
@@ -6097,6 +6115,7 @@ mod tests {
         assert_eq!(
             StreamRcvBegin::decode(decode_express_from_mac(&ch_msgs[0])).unwrap(),
             StreamRcvBegin {
+                serial: 2,
                 stream_id: 28,
                 mode: 2
             }
@@ -6135,6 +6154,7 @@ mod tests {
         }
         for stream_id in [27, 28] {
             assert!(rcv_ends.contains(&StreamRcvEnd {
+                serial: if stream_id == 27 { 4 } else { 3 },
                 stream_id,
                 result: 1
             }));
@@ -6145,6 +6165,7 @@ mod tests {
         assert!(dup_msgs.iter().any(|msg| {
             StreamRcvEnd::decode(decode_express_from_mac(msg)).unwrap()
                 == StreamRcvEnd {
+                    serial: 6,
                     stream_id: 27,
                     result: 1,
                 }
@@ -6166,7 +6187,7 @@ mod tests {
         );
         assert_eq!(ch_msgs.len(), 1);
         let complete_ack = ByteStreamChunk::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
-        assert_eq!(complete_ack.sn, 1);
+        assert_eq!(complete_ack.sn, 7);
         let complete_protocol = FileSendProtocol::decode(&complete_ack.data).unwrap();
         assert_eq!(complete_protocol.msg_type, TYPE_SEND_COMPLETE_RESPONSE);
         let complete_response = FileSendComplete::decode(&complete_protocol.data).unwrap();
@@ -7289,7 +7310,7 @@ mod tests {
             inbox_dir: inbox_dir.clone(),
             reassembler: FragmentReassembler::new(),
             byte_stream: ByteStreamReassembler::new(),
-            next_byte_stream_sn: 0,
+            next_control_serial: 0,
             express_server: None,
             received_files: Vec::new(),
             completed_tasks: 0,
