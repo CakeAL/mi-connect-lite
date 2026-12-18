@@ -3744,6 +3744,7 @@ impl RootView {
                             .text_size(px(ui::BODY.size))
                             .text_color(argb(p.text_disabled))
                             .child("投屏中自动同步")
+                            .into_any_element()
                     } else if self.mesh_synced || self.clipboard_connecting {
                         ui::button(
                             "clip-disconnect",
