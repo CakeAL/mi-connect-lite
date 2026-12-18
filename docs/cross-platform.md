@@ -37,7 +37,7 @@
 
 手机「小米互传」同账号卡片上的「我的 MacBook」不是广播名称：HyperOS 的 `MiShareDeviceView` 用 `global_my` 模板加 `getDeviceModelName()` 本地生成；`device_type=14` 被判定为 `isMacBook()`，图标为 `ic_device_mac`。广播名称只影响广播名/投屏虚拟屏标题，不改变该卡片。
 
-当前 macOS 与 Windows 统一使用 `mc_proto::platform::lyra_device_type() == 14`（`TYPE_COMPUTER`）；Windows 的 hardware / model / OS 字段仍保留 Windows 标识。唯一例外是通知同步：开启时接收通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`，关闭后恢复 14。投屏/相机期间剪贴板 Mesh 保持连接；通知同步开启时只临时停通知并以 14 重连剪贴板 Mesh，关闭最后一个媒体窗口后恢复通知重订，因此媒体主链路始终是电脑类型 14。壳启动默认保留稳定 DID，仅在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时自动重签。21（OtherPc）试验因本客户端适配问题已回退，完整记录与证据边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+当前 macOS 与 Windows 统一使用 `mc_proto::platform::lyra_device_type() == 14`（`TYPE_COMPUTER`）；Windows 的 hardware / model / OS 字段仍保留 Windows 标识。唯一例外是通知同步：开启时接收通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`，关闭后恢复 14。投屏/相机打开前暂停同账号 Mesh，关闭最后一个媒体窗口后自动恢复并重订通知，因此媒体主链路始终是电脑类型 14。壳启动默认保留稳定 DID，仅在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时自动重签。21（OtherPc）试验因本客户端适配问题已回退，完整记录与证据边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ## 验证方式
 
