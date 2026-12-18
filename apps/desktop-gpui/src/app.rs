@@ -540,6 +540,13 @@ pub struct RootView {
     camera_windows: Vec<(String, gpui::WindowHandle<crate::camera::view::CameraView>)>,
     /// Whether any mirror or camera window was open on the previous poll tick.
     had_media_window: bool,
+    /// Whether the media session temporarily disconnected the same-account
+    /// Mesh to avoid the notification Mesh's TYPE_PAD colliding with the
+    /// mirror/camera TYPE_COMPUTER registration.
+    media_mesh_paused: bool,
+    /// Whether notification sync was temporarily disabled for media; restored
+    /// after the last mirror/camera window closes.
+    media_notifications_suspended: bool,
     /// Shared clipboard retry / backoff state machine (`mc-core::clipboard`).
     clipboard_retry: ClipboardRetryState,
     /// Monotonic clock epoch used by [`clipboard_retry`].
@@ -772,6 +779,8 @@ impl RootView {
             mirror_wheel_pixels_per_line: wheel_atomic,
             camera_windows: Vec::new(),
             had_media_window: false,
+            media_mesh_paused: false,
+            media_notifications_suspended: false,
             clipboard_retry: ClipboardRetryState::default(),
             clock_origin: Instant::now(),
             clipboard_connecting: false,
@@ -1182,7 +1191,12 @@ impl RootView {
         let conditions = AutoConnectConditions {
             connection_demand: demand,
             service_running: self.service.is_running(),
-            mirror_open: self.media_session_active(),
+            // During a mirror/camera session the same-account Mesh is allowed
+            // to carry clipboard when notification sync is off (device type
+            // 14 matches the media primary) or temporarily suspended.
+            mirror_open: self.media_session_active()
+                && !(self.settings.clipboard
+                    && (!self.settings.notification_sync || self.media_notifications_suspended)),
             attempt: ConnectionAttempt {
                 connecting: self.clipboard_connecting,
                 user_disconnected: self.clipboard_user_disconnected,
@@ -1292,19 +1306,38 @@ impl RootView {
     /// successful command so the receiver's persisted offline transition
     /// reaches the phone before the camera/mirror primary starts handshaking.
     fn pause_mesh_for_media(&mut self) {
+        // With notification sync off the same-account Mesh already uses
+        // device type 14, the same type as the mirror/camera primary. Both
+        // can stay connected, so keep clipboard/MessageCenter alive.
+        if !self.settings.notification_sync {
+            return;
+        }
+        if self.media_mesh_paused {
+            return;
+        }
         let was_active = self.mesh_synced || self.clipboard_connecting;
         let disconnect_sent = self.service.disconnect_mesh();
+        // A notification Mesh registers as TYPE_PAD; HyperOS allows only one
+        // device type per DID at a time. Drop notifications for the media
+        // session, then reconnect the same-account Mesh as a clipboard-only
+        // (TYPE_COMPUTER) Mesh.
+        let notifications_suspended = self.service.set_notification_sync(false);
+        self.media_notifications_suspended = notifications_suspended;
+        self.media_mesh_paused = true;
         self.mesh_synced = false;
         self.mesh_peer_did = None;
         self.clipboard_connecting = false;
         self.clipboard_connect_started = None;
         if was_active {
             self.push_log(LogEntry::info(
-                "投屏/相机期间已暂停同账号同步连接，结束后自动恢复",
+                "投屏/相机期间已暂停通知同步；剪贴板将保持连接，结束后自动恢复通知",
             ));
         }
         if disconnect_sent {
             std::thread::sleep(Duration::from_millis(80));
+        }
+        if self.settings.clipboard {
+            self.maybe_auto_connect_clipboard();
         }
     }
 
@@ -1370,11 +1403,23 @@ impl RootView {
         MEDIA_ACTIVE.store(usize::from(any_media), Ordering::Release);
         if self.had_media_window && !any_media {
             self.had_media_window = false;
-            self.clipboard_retry
-                .apply(ClipboardRetryEvent::ResumeAfterMirror, self.now_secs());
-            self.push_log(LogEntry::info(
-                "投屏/相机窗口已关闭，即将恢复同账号同步连接与通知订阅",
-            ));
+            if self.media_notifications_suspended && self.settings.notification_sync {
+                self.media_notifications_suspended = false;
+                if self.service.is_running() {
+                    let _ = self.service.set_notification_sync(true);
+                }
+                self.push_log(LogEntry::info("投屏/相机窗口已关闭，正在恢复通知同步"));
+            } else {
+                self.media_notifications_suspended = false;
+            }
+            if self.media_mesh_paused {
+                self.media_mesh_paused = false;
+                self.clipboard_retry
+                    .apply(ClipboardRetryEvent::ResumeAfterMirror, self.now_secs());
+                self.push_log(LogEntry::info(
+                    "投屏/相机窗口已关闭，即将恢复同账号同步连接与通知订阅",
+                ));
+            }
             schedule_idle_working_set_trim();
             return true;
         }
@@ -2742,7 +2787,17 @@ impl RootView {
         self.settings.notification_sync = !self.settings.notification_sync;
         self.settings.save();
         let enabled = self.settings.notification_sync;
-        if self.service.is_running() && !self.service.set_notification_sync(enabled) {
+        let media_active = self.media_session_active();
+        if media_active {
+            // Keep media's TYPE_COMPUTER registration intact until the last
+            // media window closes; then reconcile_media_windows applies this.
+            self.media_notifications_suspended = enabled;
+            self.log.push(LogEntry::info(if enabled {
+                "通知同步将在投屏/相机窗口关闭后生效"
+            } else {
+                "通知同步已关闭"
+            }));
+        } else if self.service.is_running() && !self.service.set_notification_sync(enabled) {
             self.log
                 .push(LogEntry::warn("通知同步设置未能即时生效，请重启服务"));
         } else if !self.service.is_running() {
@@ -2767,7 +2822,12 @@ impl RootView {
         if enabled && SERVICE_ENABLED.load(Ordering::SeqCst) {
             self.notif_permission = crate::tray::check_notification_permission();
         }
-        if enabled && self.service.is_running() && !self.discovering && self.service.discover() {
+        if enabled
+            && !media_active
+            && self.service.is_running()
+            && !self.discovering
+            && self.service.discover()
+        {
             // Discovery may already have completed while sync was off; run
             // another round so the handler opens the same-account mesh.
             self.discovering = true;
@@ -3590,10 +3650,14 @@ impl RootView {
         let on_disconnect = cx.listener(|this, _, _window, cx| {
             this.manual_disconnect_clipboard(cx);
         });
-        let conn_status = if !self.mirror_windows.is_empty() || !self.camera_windows.is_empty() {
-            "投屏/相机期间已暂停，关闭窗口后自动恢复"
-        } else if self.mesh_synced {
-            "已连接同账号手机（00150323 Mesh）"
+        let conn_status = if self.mesh_synced {
+            if self.media_session_active() && self.media_notifications_suspended {
+                "已连接（投屏期间通知同步已暂停，剪贴板保持连接）"
+            } else {
+                "已连接同账号手机（00150323 Mesh）"
+            }
+        } else if self.media_session_active() && self.media_mesh_paused {
+            "投屏/相机期间正在重连剪贴板…"
         } else if self.clipboard_connecting {
             "正在连接同账号手机…"
         } else if self.clipboard_user_disconnected {
@@ -6385,6 +6449,7 @@ mod headless {
     fn media_open_pauses_mesh_and_last_media_close_schedules_resume() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.with(|view, _| {
+            view.settings.notification_sync = true;
             view.mesh_synced = true;
             view.clipboard_connecting = true;
             view.mesh_peer_did = Some("9160C327".to_owned());
@@ -6396,7 +6461,7 @@ mod headless {
             assert!(
                 view.log
                     .iter()
-                    .any(|entry| { entry.message.contains("暂停同账号同步连接") })
+                    .any(|entry| { entry.message.contains("暂停通知同步") })
             );
         });
         panel.with(|view, cx| {
@@ -6419,6 +6484,24 @@ mod headless {
                     .iter()
                     .any(|entry| entry.message.contains("恢复同账号同步连接与通知订阅"))
             );
+        });
+    }
+
+    #[test]
+    fn media_keeps_the_type_computer_clipboard_mesh_when_notifications_are_off() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.settings.notification_sync = false;
+            view.settings.clipboard = true;
+            view.mesh_synced = true;
+            view.mesh_peer_did = Some("9160C327".to_owned());
+            view.pause_mesh_for_media();
+            assert!(
+                view.mesh_synced,
+                "clipboard Mesh must stay alive during media"
+            );
+            assert!(!view.media_mesh_paused);
+            assert!(view.mesh_peer_did.is_some());
         });
     }
 
