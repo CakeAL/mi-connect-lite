@@ -246,7 +246,7 @@ impl Render for DropShelfView {
             } else {
                 p.control_alt
             }))
-            .on_drag_move(_cx.listener(
+            .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
                     let over = event.bounds.contains(&event.event.position);
                     if this.drag_over != over {
@@ -256,7 +256,7 @@ impl Render for DropShelfView {
                 },
             ))
             .on_drop(
-                _cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
                     this.on_drop_files(paths, cx);
                 }),
             )
