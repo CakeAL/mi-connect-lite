@@ -533,8 +533,7 @@ impl Camera {
 
     fn wait_reply(&mut self, method: &str, mut hardware: Option<&mut Self>) -> Result<Value> {
         let limit = match method {
-            "open" => 30,
-            "configure" => 15,
+            "open" | "configure" => 30,
             _ => 5,
         };
         let deadline = Instant::now() + Duration::from_secs(limit);

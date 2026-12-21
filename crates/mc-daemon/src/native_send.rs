@@ -1631,62 +1631,8 @@ fn encode_trusted_device_info(
         .text(3, &full_did)
         .text(4, &uid_hex)
         .varint(10, 1)
-        .text(12, "6.0.456.10.fullCnRelease.0905162")
-        .bytes(
-            14,
-            &encode_service_info("com.milink.service", "universalClipboard"),
-        )
-        .bytes(14, &encode_service_info("pcmanager", "universalClipboard"))
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "com.xiaomi.mirror",
-                "cast",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "com.xiaomi.mirror",
-                "cast-remote",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "com.xiaomi.mirror",
-                "synergy",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "pcmanager",
-                "synergy",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info("com.milink.service", "distributedHardware"),
-        )
-        .bytes(
-            14,
-            &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),
-        );
-    if notification_sync {
-        dev.bytes(
-            14,
-            &encode_service_info_with_data(
-                mc_core::notification::SERVICE_APP_NOTIFICATION_TRANS,
-                mc_core::notification::SERVICE_NAME_NOTIFICATION_TRANS,
-                Some(&mc_core::notification::SERVICE_DATA_NOTIFICATION_TRANS),
-            ),
-        );
-    }
+        .text(12, "6.0.456.10.fullCnRelease.0905162");
+    encode_local_services(&mut dev, notification_sync);
     if let Ok(group_info) = mc_identity::account_pair::build_same_account_trusted_group_info(bundle)
     {
         dev.bytes(15, &group_info);
@@ -1708,6 +1654,84 @@ fn encode_trusted_device_info(
         .text(39, &bundle.user_id)
         .varint(40, 1);
     dev.into_vec()
+}
+
+fn encode_local_services(dev: &mut mc_proto::pb::Encoder, notification_sync: bool) {
+    dev.bytes(
+        14,
+        &encode_service_info_with_data("com.milink.service", "universalClipboard", Some(&[1])),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data("pcmanager", "universalClipboard", Some(&[1])),
+    )
+    .bytes(
+        14,
+        &encode_service_info("com.miui.mishare.connectivity", "miLyraShare"),
+    )
+    .bytes(14, &encode_service_info("pcmanager", "miLyraShare"))
+    .bytes(14, &encode_service_info("pcmanager", "miLyraShareTransfer"))
+    .bytes(14, &encode_service_info("pcmanager", "miShareBasic"))
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.milink.service",
+            "publicMetadataVersion",
+            Some(&[0, 0]),
+        ),
+    )
+    .bytes(14, &encode_service_info("com.milink.service", "cameraP2P"))
+    .bytes(14, &encode_service_info("com.milink.service", "miHandoff"))
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.xiaomi.mirror",
+            "cast",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.xiaomi.mirror",
+            "cast-remote",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.xiaomi.mirror",
+            "synergy",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "pcmanager",
+            "synergy",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info("com.milink.service", "distributedHardware"),
+    )
+    .bytes(
+        14,
+        &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),
+    );
+    if notification_sync {
+        dev.bytes(
+            14,
+            &encode_service_info_with_data(
+                mc_core::notification::SERVICE_APP_NOTIFICATION_TRANS,
+                mc_core::notification::SERVICE_NAME_NOTIFICATION_TRANS,
+                Some(&mc_core::notification::SERVICE_DATA_NOTIFICATION_TRANS),
+            ),
+        );
+    }
 }
 
 fn authenticate_primary_link(
@@ -3462,6 +3486,47 @@ mod tests {
             Some(u64::from(mc_proto::platform::lyra_device_type()))
         );
         assert!(device_type_reset_needed());
+
+        // Verify universalClipboard advertises capability bit [1] and core PC
+        // services (publicMetadataVersion, miLyraShareTransfer, cameraP2P) match HyperClix.
+        let services: Vec<(String, String, Option<Vec<u8>>)> = fields
+            .iter()
+            .filter(|f| f.number == 14)
+            .filter_map(|f| match &f.value {
+                mc_proto::pb::Field::Bytes(raw) => {
+                    let svc = mc_proto::pb::decode(raw).ok()?;
+                    Some((
+                        mc_proto::pb::text(&svc, 2)?,
+                        mc_proto::pb::text(&svc, 1)?,
+                        mc_proto::pb::bytes(&svc, 3).map(<[u8]>::to_vec),
+                    ))
+                }
+                mc_proto::pb::Field::Varint(_) | mc_proto::pb::Field::Text(_) => None,
+            })
+            .collect();
+        for app in ["com.milink.service", "pcmanager"] {
+            assert!(
+                services.iter().any(|(a, n, d)| {
+                    a == app && n == "universalClipboard" && d.as_deref() == Some(&[1][..])
+                }),
+                "missing universalClipboard capability bit for {app}"
+            );
+        }
+        assert!(services.iter().any(|(a, n, d)| {
+            a == "com.milink.service"
+                && n == "publicMetadataVersion"
+                && d.as_deref() == Some(&[0, 0][..])
+        }));
+        assert!(
+            services
+                .iter()
+                .any(|(a, n, _)| a == "pcmanager" && n == "miLyraShareTransfer")
+        );
+        assert!(
+            services
+                .iter()
+                .any(|(a, n, _)| a == "com.milink.service" && n == "cameraP2P")
+        );
     }
 
     #[test]
