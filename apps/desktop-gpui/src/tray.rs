@@ -283,8 +283,9 @@ pub fn is_panel_window_visible() -> bool {
     find_panel_hwnd().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
-/// Shows the send shelf above the tray icon without taking focus away from
-/// the window the file is being dragged from.
+/// Shows the send shelf fixed in the bottom-right corner of the primary work
+/// area, topmost over normal windows, without taking focus away from the
+/// window the file is being dragged from.
 pub fn show_shelf_window() {
     let Some(hwnd) = own_shelf_hwnd() else {
         return;
@@ -313,22 +314,13 @@ pub fn show_shelf_window() {
         let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
         let outer_width = width + frame_w;
         let outer_height = height + frame_h;
-        // Anchor above the tray icon (the last tray click), bottom-right by
-        // default. This is the same placement rule as the main panel.
+        // Always pin the quick-send shelf to the bottom-right corner of the
+        // primary work area instead of following the last tray click (which
+        // moves into Windows' hidden overflow flyout when collapsed).
         let margin = (8.0 * scale).round() as i32;
         let popup_gap = (12.0 * scale).round() as i32;
-        let anchor_x = TRAY_ANCHOR_X.load(Ordering::SeqCst);
-        let anchor_y = TRAY_ANCHOR_Y.load(Ordering::SeqCst);
-        let (anchor_x, anchor_y) = if anchor_x == 0 && anchor_y == 0 {
-            (
-                area.right - outer_width / 2 - popup_gap,
-                area.bottom - popup_gap,
-            )
-        } else {
-            (anchor_x, anchor_y)
-        };
-        let mut x = anchor_x - outer_width / 2;
-        let mut y = anchor_y - outer_height - popup_gap;
+        let mut x = area.right - outer_width - popup_gap;
+        let mut y = area.bottom - outer_height - popup_gap;
         if x < area.left + margin {
             x = area.left + margin;
         }
@@ -629,9 +621,6 @@ pub fn animations_enabled() -> bool {
 /// Screen coordinates of the last tray click (the tray icon position).
 static CLICK_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static CLICK_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-/// Last tray click position kept as the anchor for the send shelf.
-static TRAY_ANCHOR_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static TRAY_ANCHOR_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Consumes the last tray-click position (physical pixels).
 #[must_use]
@@ -871,8 +860,6 @@ fn toggle_panel() {
     }
     CLICK_X.store(point.x, Ordering::SeqCst);
     CLICK_Y.store(point.y, Ordering::SeqCst);
-    TRAY_ANCHOR_X.store(point.x, Ordering::SeqCst);
-    TRAY_ANCHOR_Y.store(point.y, Ordering::SeqCst);
     let Some(hwnd) = find_panel_hwnd() else {
         eprintln!("[tray] toggle: find_panel_hwnd = None");
         return;
@@ -956,7 +943,7 @@ pub fn panel_origin_dips() -> Option<(f32, f32)> {
     }
 }
 
-/// Resting position of the send shelf: centred near the top of the primary
+/// Resting position of the send shelf: bottom-right corner of the primary
 /// work area, in DIPs (the same coordinate space as `WindowOptions` bounds).
 #[must_use]
 pub fn shelf_origin_dips() -> Option<(f32, f32)> {
@@ -974,8 +961,10 @@ pub fn shelf_origin_dips() -> Option<(f32, f32)> {
         let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
         let width = crate::drop_shelf::SHELF_W * scale;
-        let x = (area.left + area.right) as f32 / 2.0 - width / 2.0;
-        let y = area.top as f32 + 10.0 * scale;
+        let height = crate::drop_shelf::SHELF_H * scale;
+        let margin = 12.0 * scale;
+        let x = area.right as f32 - width - margin;
+        let y = area.bottom as f32 - height - margin;
         Some((x / scale, y / scale))
     }
 }

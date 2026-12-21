@@ -1,4 +1,4 @@
-//! Compact top-of-screen send shelf shown while a file is dragged from
+//! Compact bottom-right send shelf shown while a file is dragged from
 //! Explorer or the desktop.
 //!
 //! The shelf is a separate non-activating GPUI popup window. It reads the

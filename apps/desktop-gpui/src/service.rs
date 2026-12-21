@@ -165,9 +165,19 @@ pub struct Discovered {
     pub port: u16,
     /// Whether the peer shares the signed-in Xiaomi account.
     pub same_account: bool,
+    /// Optional Lyra device type (`14` / `21` for computers).
+    pub device_type: Option<u8>,
     /// How this endpoint was obtained; `Manual`/`Connected` outrank discovery
     /// when results are merged.
     pub source: mc_core::peers::PeerSource,
+}
+
+impl Discovered {
+    /// Whether this peer advertises itself as a computer rather than a phone or tablet.
+    #[must_use]
+    pub const fn is_computer(&self) -> bool {
+        matches!(self.device_type, Some(14 | 21))
+    }
 }
 
 impl mc_core::peers::PeerObservation for Discovered {
@@ -441,6 +451,7 @@ impl Service {
     pub fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::SeqCst);
+            self.nudge_service_socket();
         }
         if let Some(join) = self.join.take() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -449,6 +460,11 @@ impl Service {
             }
             if join.is_finished() {
                 let _ = join.join();
+            } else {
+                crate::logger::write_line(
+                    "WARN",
+                    "停止接收服务超时（5s），旧线程仍未退出，可能仍占用监听端口",
+                );
             }
             // A stuck worker is left detached; process exit reclaims it.
         }
@@ -461,6 +477,12 @@ impl Service {
         if self.generation == 0 {
             self.generation = 1;
         }
+    }
+
+    /// Updates the destination directory for incoming files without restarting
+    /// the running receiver.
+    pub fn set_inbox_dir(&self, dir: PathBuf) -> bool {
+        self.send_command(ServiceCommand::SetInboxDir(dir))
     }
 
     /// Toggles lock-screen notification sync on the running receiver without
@@ -669,6 +691,7 @@ impl Service {
                         ip: peer.ip,
                         port: peer.port,
                         same_account: peer.same_account,
+                        device_type: peer.device_type,
                         source: peer.source,
                     })
                     .collect();
@@ -766,6 +789,7 @@ impl Service {
                                     ip: peer.ip,
                                     port: peer.port,
                                     same_account: peer.same_account,
+                                    device_type: peer.device_type,
                                     source: verified,
                                 }),
                                 error: None,

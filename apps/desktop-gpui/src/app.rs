@@ -300,6 +300,7 @@ struct PendingAppWindow {
     fit: gpui::Size<u32>,
     hevc_available: bool,
     started_at: Instant,
+    last_status_notice: Option<String>,
 }
 
 impl PendingAppWindow {
@@ -1127,7 +1128,8 @@ impl RootView {
         self.clock_origin.elapsed().as_secs_f64()
     }
 
-    /// Sorts `self.peers` keeping the pinned device first, then same-account peers.
+    /// Sorts `self.peers` keeping the pinned device first, then same-account
+    /// peers, then phones before other computers.
     fn sort_peers_with_pin(&mut self) {
         let pinned = self.settings.pinned_did.as_deref();
         self.peers.sort_by(|a, b| {
@@ -1136,6 +1138,7 @@ impl RootView {
             b_pin
                 .cmp(&a_pin)
                 .then_with(|| b.same_account.cmp(&a.same_account))
+                .then_with(|| a.is_computer().cmp(&b.is_computer()))
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| a.did.cmp(&b.did))
         });
@@ -1240,7 +1243,7 @@ impl RootView {
         let mesh_peer = self
             .peers
             .iter()
-            .find(|peer| peer.same_account)
+            .find(|peer| peer.same_account && !peer.is_computer())
             .and_then(|peer| {
                 format!("{}:{}", peer.ip, peer.port)
                     .parse::<std::net::SocketAddr>()
@@ -1293,7 +1296,8 @@ impl RootView {
         let mesh_peer = self
             .peers
             .iter()
-            .find(|peer| peer.same_account)
+            .find(|peer| peer.same_account && !peer.is_computer())
+            .or_else(|| self.peers.iter().find(|peer| peer.same_account))
             .and_then(|peer| {
                 format!("{}:{}", peer.ip, peer.port)
                     .parse::<std::net::SocketAddr>()
@@ -1889,6 +1893,7 @@ impl RootView {
             fit: gpui::size(960, 640),
             hevc_available,
             started_at: Instant::now(),
+            last_status_notice: None,
         };
         self.push_log(LogEntry::info(format!(
             "正在打开 {} 独立应用窗口，等待手机投屏就绪…",
@@ -1925,6 +1930,15 @@ impl RootView {
             }
             if status.ready() {
                 let pending = self.pending_app_windows.remove(index);
+                if pending.last_status_notice.is_some()
+                    && self
+                        .banner
+                        .as_ref()
+                        .and_then(|banner| banner.title.as_deref())
+                        == Some("等待手机解锁")
+                {
+                    self.banner = None;
+                }
                 match (pending.opener)(
                     pending.package.clone(),
                     pending.viewport,
@@ -1939,6 +1953,35 @@ impl RootView {
                 }
                 changed = true;
                 continue;
+            }
+            if status.authenticating || status.locked {
+                let label = self.pending_app_windows[index].label();
+                let notice = if status.authenticating {
+                    format!("正在等待 Windows Hello 解锁确认以打开 {label}…")
+                } else if !status.message.is_empty() && status.message != "手机已锁屏" {
+                    format!(
+                        "手机处于锁屏状态（{}），解锁后将自动打开 {label}",
+                        status.message
+                    )
+                } else {
+                    format!("手机处于锁屏状态，请先解锁手机后继续打开 {label}")
+                };
+                if self.pending_app_windows[index]
+                    .last_status_notice
+                    .as_deref()
+                    != Some(notice.as_str())
+                {
+                    self.pending_app_windows[index].last_status_notice = Some(notice.clone());
+                    self.banner = Some(Banner {
+                        severity: ui::Severity::Warning,
+                        title: Some("等待手机解锁".to_owned()),
+                        message: notice.clone(),
+                        action: None,
+                        expires: None,
+                    });
+                    self.push_log(LogEntry::info(notice));
+                    changed = true;
+                }
             }
             if now.duration_since(self.pending_app_windows[index].started_at)
                 >= Duration::from_secs(25)
@@ -2086,10 +2129,16 @@ impl RootView {
                     ip: addr.ip().to_string(),
                     port: addr.port(),
                     same_account: true,
+                    device_type: None,
                     source: mc_core::peers::PeerSource::Connected,
                 })
             })
-            .or_else(|| self.peers.iter().find(|p| p.same_account).cloned());
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .find(|p| p.same_account && !p.is_computer())
+                    .cloned()
+            });
         if let Some(peer) = target_peer {
             self.start_app_window(peer, activation.package_name, activation.app_name, cx);
         } else {
@@ -2255,12 +2304,17 @@ impl RootView {
                 Some(Some(dir)) => {
                     self.settings.inbox_dir = Some(dir.clone());
                     self.settings.save();
-                    self.log
-                        .push(LogEntry::success(format!("接收目录已改为 {dir}")));
-                    // Deliberately NOT restarting the receiver: the phone
-                    // keeps dialling the port it discovered, so a restart drops
-                    // its next share. The inbox path is only read when a file
-                    // lands, so persisting it is enough.
+                    // Push the new inbox directory to the running receiver (and
+                    // any active file-transfer channel) without restarting so
+                    // the phone keeps its discovered UDP port.
+                    if self.service.is_running()
+                        && !self.service.set_inbox_dir(std::path::PathBuf::from(&dir))
+                    {
+                        self.push_log(LogEntry::warn(
+                            "接收目录已保存，但未能热更新运行中的接收服务，请重启服务",
+                        ));
+                    }
+                    self.push_log(LogEntry::success(format!("接收目录已改为 {dir}")));
                     changed = true;
                 }
                 Some(None) => {
@@ -2642,8 +2696,7 @@ impl RootView {
                         format!("来自 {source_did}（{char_count} 字）"),
                         preview,
                     );
-                    self.log
-                        .push(LogEntry::info(format!("收到剪贴板（{char_count} 字符）")));
+                    self.push_log(LogEntry::info(format!("收到剪贴板（{char_count} 字符）")));
                 }
                 ServiceEvent::ClipboardSent {
                     sequence,
@@ -2660,8 +2713,9 @@ impl RootView {
                         format!("同步至手机（{channel} #{sequence}）"),
                         detail,
                     );
-                    self.log
-                        .push(LogEntry::info(format!("剪贴板已同步（{channel}）")));
+                    self.push_log(LogEntry::info(format!(
+                        "剪贴板已同步（{channel} #{sequence}）"
+                    )));
                 }
                 ServiceEvent::Log(line) => self.log.push(LogEntry::info(line)),
             }
@@ -3028,6 +3082,7 @@ impl RootView {
                 ip: "192.168.1.2".to_owned(),
                 port: 288,
                 same_account: true,
+                device_type: None,
                 source: mc_core::peers::PeerSource::Discovery,
             }];
             self.transfers = vec![
@@ -3316,18 +3371,21 @@ impl RootView {
                     let send = cx.listener(move |this, _, _window, cx| {
                         this.send_to(target.clone(), cx);
                     });
+                    let is_computer = peer.is_computer();
                     let mirror_peer = peer.clone();
-                    let on_mirror = cx.listener(move |this, _, _window, cx| {
-                        this.start_mirror(mirror_peer.clone(), false, cx);
+                    let on_mirror = (!is_computer).then(|| {
+                        Box::new(cx.listener(move |this, _, _window, cx| {
+                            this.start_mirror(mirror_peer.clone(), false, cx);
+                        })) as ui::ClickHandler
                     });
                     let apps_peer = peer.clone();
-                    let on_independent_apps = peer.same_account.then(|| {
+                    let on_independent_apps = (peer.same_account && !is_computer).then(|| {
                         Box::new(cx.listener(move |this, _, _window, cx| {
                             this.start_independent_app_picker(apps_peer.clone(), cx);
                         })) as ui::ClickHandler
                     });
                     let relay_peer = peer.clone();
-                    let on_app_relay = peer.same_account.then(|| {
+                    let on_app_relay = (peer.same_account && !is_computer).then(|| {
                         Box::new(cx.listener(move |this, _, _window, cx| {
                             this.start_app_window(
                                 relay_peer.clone(),
@@ -3338,7 +3396,7 @@ impl RootView {
                         })) as ui::ClickHandler
                     });
                     let cam_peer = peer.clone();
-                    let on_camera = peer.same_account.then(|| {
+                    let on_camera = (peer.same_account && !is_computer).then(|| {
                         Box::new(cx.listener(move |this, _, _window, cx| {
                             this.start_camera(cam_peer.clone(), cx);
                         })) as ui::ClickHandler
@@ -3358,10 +3416,11 @@ impl RootView {
                             name: &peer.name,
                             addr: &format!("{}:{}", peer.ip, peer.port),
                             same_account: peer.same_account,
+                            is_computer,
                             pinned,
                             enabled: has_files && !busy,
                             on_pin: Some(Box::new(on_pin) as ui::ClickHandler),
-                            on_mirror: Some(Box::new(on_mirror) as ui::ClickHandler),
+                            on_mirror,
                             on_independent_apps,
                             on_app_relay,
                             on_camera,
@@ -4267,7 +4326,7 @@ impl RootView {
                             "drop-shelf",
                             (
                                 "全局拖拽快传小窗",
-                                "从资源管理器拖起文件或文件夹时在托盘上方弹出快传接收框",
+                                "从资源管理器拖起文件或文件夹时固定在右下角置顶弹出快传接收框",
                             ),
                             self.settings.drop_shelf_enabled,
                             p,
@@ -6640,6 +6699,7 @@ mod headless {
             ip: ip.to_owned(),
             port: 288,
             same_account,
+            device_type: None,
             source,
         }
     }

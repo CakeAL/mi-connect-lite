@@ -1275,6 +1275,8 @@ pub struct PeerCardInfo<'a> {
     pub addr: &'a str,
     /// Whether the peer shares the signed-in Xiaomi account.
     pub same_account: bool,
+    /// Whether this peer is another computer rather than a phone or tablet.
+    pub is_computer: bool,
     /// Whether this device is pinned as the preferred target.
     pub pinned: bool,
     /// Whether clicking would send (files staged, nothing in flight).
@@ -1313,6 +1315,7 @@ pub fn peer_card(
         name,
         addr,
         same_account,
+        is_computer,
         pinned,
         enabled,
         on_pin,
@@ -1329,6 +1332,9 @@ pub fn peer_card(
     );
     if same_account {
         title = title.child(info_badge("同账号", p.success_bg, p.success));
+    }
+    if is_computer {
+        title = title.child(info_badge("电脑", p.control_hover, p.text_secondary));
     }
     if pinned {
         title = title.child(info_badge("首选", p.attention_bg, p.accent_text));

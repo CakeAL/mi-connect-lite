@@ -104,7 +104,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             settings_revision: SETTINGS_REVISION,
-            device_name: "MiConnectLite-Windows".to_owned(),
+            device_name: mc_daemon::platform::host_name()
+                .unwrap_or_else(|| "MiConnectLite-Windows".to_owned()),
             clipboard: true,
             autostart_service: true,
             launch_at_login: false,

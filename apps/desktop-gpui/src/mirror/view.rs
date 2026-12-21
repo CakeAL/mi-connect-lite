@@ -389,6 +389,10 @@ pub struct MirrorView {
     pending_text_echo: Option<String>,
     /// Whether the missing-HEVC warning bar has been dismissed for this window.
     hevc_warning_dismissed: bool,
+    /// Last overlay geometry passed to `SetWindowPos`, avoiding per-frame churn.
+    last_overlay_rect: Rc<Cell<Option<(isize, i32, i32, u32, u32)>>>,
+    /// Last overlay visibility passed to `ShowWindow`, avoiding per-frame churn.
+    last_overlay_visible: Rc<Cell<Option<(isize, bool)>>>,
 }
 
 impl Focusable for MirrorView {
@@ -522,6 +526,8 @@ impl MirrorView {
             ime_marked: None,
             pending_text_echo: None,
             hevc_warning_dismissed: false,
+            last_overlay_rect: Rc::new(Cell::new(None)),
+            last_overlay_visible: Rc::new(Cell::new(None)),
         }
     }
 
@@ -2017,6 +2023,8 @@ impl Render for MirrorView {
         let painted = Rc::clone(&self.painted);
         let painted_seq = Rc::clone(&self.painted_seq);
         let link = self.link.clone();
+        let last_overlay_rect = Rc::clone(&self.last_overlay_rect);
+        let last_overlay_visible = Rc::clone(&self.last_overlay_visible);
         let is_app_window = self.config.is_app_window;
         let prev_size = fitted_for.get();
         let resize_flag = Rc::new(Cell::new(false));
@@ -2095,13 +2103,25 @@ impl Render for MirrorView {
                                         as i32;
                                 let width = (fit.w * scale).round().max(1.0) as u32;
                                 let height = (fit.h * scale).round().max(1.0) as u32;
-                                super::overlay::place_overlay_window(hwnd, x, y, width, height);
-                                super::overlay::set_overlay_visible(hwnd, frame_external);
+                                let next_rect = (hwnd, x, y, width, height);
+                                if last_overlay_rect.get() != Some(next_rect) {
+                                    super::overlay::place_overlay_window(hwnd, x, y, width, height);
+                                    last_overlay_rect.set(Some(next_rect));
+                                }
+                                let next_visible = (hwnd, frame_external);
+                                if last_overlay_visible.get() != Some(next_visible) {
+                                    super::overlay::set_overlay_visible(hwnd, frame_external);
+                                    last_overlay_visible.set(Some(next_visible));
+                                }
                             }
                         }
                     }
                 } else if overlay_hwnd != 0 {
-                    super::overlay::set_overlay_visible(overlay_hwnd, false);
+                    let next_visible = (overlay_hwnd, false);
+                    if last_overlay_visible.get() != Some(next_visible) {
+                        super::overlay::set_overlay_visible(overlay_hwnd, false);
+                        last_overlay_visible.set(Some(next_visible));
+                    }
                 }
                 video
             },
@@ -2616,6 +2636,9 @@ impl Render for MirrorView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !window.is_window_active() {
+                        window.activate_window();
+                    }
                     window.focus(&this.focus_handle, cx);
                     this.cancel_trackpad_scroll();
                     this.cancel_trackpad_pinch();
