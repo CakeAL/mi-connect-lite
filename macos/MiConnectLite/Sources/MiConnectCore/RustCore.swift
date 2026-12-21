@@ -1322,6 +1322,21 @@ public struct MirrorAudioPacket: Sendable {
     public let pts90kHz: UInt64?
 }
 
+public enum MirrorAudioPolicy {
+    public static var maxSubmissions: Int {
+        Int(mc_mirror_audio_max_submissions())
+    }
+
+    public static func maxQueuedFrames(sampleRate: UInt32) -> UInt32 {
+        mc_mirror_audio_max_queued_frames(sampleRate)
+    }
+
+    public static func softLimit(_ samples: UnsafeMutablePointer<Float>, count: Int) {
+        guard count > 0 else { return }
+        mc_mirror_audio_soft_limit_f32(samples, count)
+    }
+}
+
 public final class ManagedMirrorSession: @unchecked Sendable {
     private final class CallbackBox: @unchecked Sendable {
         let onVideo: @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void

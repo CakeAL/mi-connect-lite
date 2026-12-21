@@ -396,6 +396,15 @@ bool mc_mirror_update_trust_capability(
  */
 void mc_mirror_stop(McMirrorHandle *handle);
 
+/** Returns the shared jitter buffer frame limit for the given sample rate. */
+uint32_t mc_mirror_audio_max_queued_frames(uint32_t sample_rate);
+
+/** Returns the shared maximum number of pending host audio submissions. */
+uint32_t mc_mirror_audio_max_submissions(void);
+
+/** Smoothly soft-limits normalized float PCM samples into (-1.0, 1.0) in place. */
+void mc_mirror_audio_soft_limit_f32(float *samples, size_t count);
+
 #ifdef __cplusplus
 }
 #endif

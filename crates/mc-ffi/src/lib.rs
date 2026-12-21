@@ -2640,6 +2640,32 @@ mod capi {
         let mut boxed = unsafe { Box::from_raw(handle) };
         boxed.controller.stop();
     }
+
+    /// Returns the shared jitter buffer frame limit for the given sample rate.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_mirror_audio_max_queued_frames(sample_rate: u32) -> u32 {
+        mc_mirror::audio::max_queued_audio_frames(sample_rate)
+    }
+
+    /// Returns the shared maximum number of pending host audio submissions.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_mirror_audio_max_submissions() -> u32 {
+        u32::try_from(mc_mirror::audio::MAX_AUDIO_SUBMISSIONS).unwrap_or(u32::MAX)
+    }
+
+    /// Smoothly soft-limits normalized float PCM samples into `(-1.0, 1.0)` in place.
+    ///
+    /// # Safety
+    /// When `samples` is non-null, it must point to `count` initialized `f32` values.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_audio_soft_limit_f32(samples: *mut f32, count: usize) {
+        if samples.is_null() || count == 0 || count > isize::MAX as usize / size_of::<f32>() {
+            return;
+        }
+        // SAFETY: caller guarantees `samples` points to `count` valid mutable floats.
+        let slice = unsafe { std::slice::from_raw_parts_mut(samples, count) };
+        mc_mirror::audio::soft_limit_f32_in_place(slice);
+    }
 }
 
 pub use capi::*;
