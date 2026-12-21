@@ -309,6 +309,11 @@ impl ExpressDataServer {
         &self.key
     }
 
+    /// Updates the destination directory used by subsequently registered streams.
+    pub fn set_inbox_dir(&mut self, inbox_dir: PathBuf) {
+        self.inbox_dir = inbox_dir;
+    }
+
     /// Registers an incoming stream announced by `TlvStreamSnd`.
     pub fn start_receive(&self, stream_id: i32, filename: &str) -> Result<(), LiveError> {
         let mut guard = self
@@ -972,5 +977,23 @@ mod tests {
 
         drop(server);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_inbox_dir_redirects_subsequent_streams() {
+        let first = temp_dir("inbox-first");
+        let second = temp_dir("inbox-second");
+        let key = generate_transfer_key().unwrap();
+        let mut server = ExpressDataServer::start("127.0.0.1:0", &key, first.clone()).unwrap();
+        server.set_inbox_dir(second.clone());
+        server.start_receive(42, "moved.bin").unwrap();
+
+        let entries: Vec<_> = fs::read_dir(&second).unwrap().collect();
+        assert_eq!(entries.len(), 1, "staging file must live in updated inbox");
+        assert!(fs::read_dir(&first).unwrap().next().is_none());
+
+        drop(server);
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
     }
 }

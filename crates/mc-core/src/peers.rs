@@ -47,6 +47,11 @@ impl PeerSource {
     }
 }
 
+/// Lyra device type for a computer (`TYPE_COMPUTER` in `mc-proto`).
+const DEVICE_TYPE_COMPUTER: u8 = 14;
+/// Lyra device type for another PC (`TYPE_OTHER_PC` in `mc-proto`).
+const DEVICE_TYPE_OTHER_PC: u8 = 21;
+
 /// A nearby Lyra device discovered via `_lyra-mdns._udp`, BLE `FC66`, or direct probe.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveredPeer {
@@ -62,6 +67,10 @@ pub struct DiscoveredPeer {
     pub uid_hash_hex: String,
     /// Whether `uid_hash_hex` matches the local Xiaomi account hash.
     pub same_account: bool,
+    /// Optional Lyra device type (`14` / `21` for computers). Older caches
+    /// omit this field and decode as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_type: Option<u8>,
     /// How this endpoint was obtained. Older caches omit the field and default
     /// to [`PeerSource::Discovery`]; discovery peers are serialized without it
     /// so old readers keep working.
@@ -70,6 +79,16 @@ pub struct DiscoveredPeer {
 }
 
 impl DiscoveredPeer {
+    /// Whether this peer advertises itself as a computer (`14` or `21`) rather
+    /// than a phone or tablet.
+    #[must_use]
+    pub const fn is_computer(&self) -> bool {
+        matches!(
+            self.device_type,
+            Some(DEVICE_TYPE_COMPUTER | DEVICE_TYPE_OTHER_PC)
+        )
+    }
+
     fn key(&self) -> String {
         self.did.to_ascii_uppercase()
     }
@@ -117,12 +136,13 @@ pub fn remembered(
     merged
 }
 
-/// Put same-account peers first and break ties deterministically.
+/// Put same-account peers first, phones before computers, and break ties deterministically.
 pub fn sort_peers(peers: &mut [DiscoveredPeer]) {
     peers.sort_by(|left, right| {
         right
             .same_account
             .cmp(&left.same_account)
+            .then_with(|| left.is_computer().cmp(&right.is_computer()))
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.did.cmp(&right.did))
     });
@@ -310,6 +330,7 @@ mod tests {
             port,
             uid_hash_hex: "0000".into(),
             same_account: false,
+            device_type: None,
             source: PeerSource::Discovery,
         }
     }
@@ -431,13 +452,33 @@ mod tests {
             "uid_hash_hex":"0000","same_account":false}]"#;
         let peers: Vec<DiscoveredPeer> = serde_json::from_str(json).expect("legacy peer");
         assert_eq!(peers[0].source, PeerSource::Discovery);
+        assert_eq!(peers[0].device_type, None);
+        assert!(!peers[0].is_computer());
         // Discovery keeps the field out of new JSON, so old readers still work.
         let encoded = serde_json::to_string(&peers[0]).expect("encode");
         assert!(!encoded.contains("source"));
+        assert!(!encoded.contains("device_type"));
         let mut manual_peer = peer("11223344", 1234);
         manual_peer.source = PeerSource::Manual;
+        manual_peer.device_type = Some(DEVICE_TYPE_COMPUTER);
+        assert!(manual_peer.is_computer());
         let encoded = serde_json::to_string(&manual_peer).expect("encode");
         assert!(encoded.contains("\"source\":\"manual\""));
+        assert!(encoded.contains("\"device_type\":14"));
+    }
+
+    #[test]
+    fn sort_peers_prefers_phones_over_computers_within_same_account() {
+        let mut pc = peer("PC1", 60562);
+        pc.name = "aaa-pc".into();
+        pc.same_account = true;
+        pc.device_type = Some(DEVICE_TYPE_COMPUTER);
+        let mut phone = peer("PH1", 37_977);
+        phone.name = "奔跑的Xiaomi 13".into();
+        phone.same_account = true;
+        let mut peers = vec![pc.clone(), phone.clone()];
+        sort_peers(&mut peers);
+        assert_eq!(peers, vec![phone, pc]);
     }
 
     #[test]

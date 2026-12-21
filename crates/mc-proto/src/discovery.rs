@@ -638,6 +638,25 @@ impl Advert {
         tlv_model_name(&self.raw[start..])
     }
 
+    /// Device type reported by a computer advert (`14` for `TYPE_COMPUTER`,
+    /// `21` for `TYPE_OTHER_PC`), or `None` for phone adverts.
+    #[must_use]
+    pub fn computer_device_type(&self) -> Option<u8> {
+        let (Some(&version), Some(&flag), Some(&device_type)) =
+            (self.raw.first(), self.raw.get(1), self.raw.get(2))
+        else {
+            return None;
+        };
+        if version == 0x00
+            && matches!(flag, 0x40 | 0x41)
+            && matches!(device_type, TYPE_COMPUTER | TYPE_OTHER_PC)
+        {
+            Some(device_type)
+        } else {
+            None
+        }
+    }
+
     /// Checks whether this advert is structurally valid and what is wrong if not.
     pub fn open(&self) -> Result<Vec<Tlv<'_>>, TlvError> {
         let start = Self::tail_start(&self.raw).map_err(|_| TlvError::Truncated)?;
@@ -1285,5 +1304,15 @@ mod tests {
         let mut truncated = raw.clone();
         truncated.pop();
         assert!(ComputerAdvert::parse(&truncated).is_err());
+
+        let parsed = Advert::from_bytes(raw).unwrap();
+        assert_eq!(parsed.computer_device_type(), Some(TYPE_COMPUTER));
+        let phone = Advert::synthetic(
+            crate::did::DidShort::parse("1A2B3C4D").unwrap(),
+            [0x12, 0x34],
+            "Xiaomi 15",
+            37_977,
+        );
+        assert_eq!(phone.computer_device_type(), None);
     }
 }

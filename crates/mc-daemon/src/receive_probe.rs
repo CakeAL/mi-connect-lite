@@ -285,6 +285,9 @@ pub enum ServiceCommand {
     /// directory, unsubscribing removed packages
     /// and re-subscribing the updated list on any synced mesh link.
     ReloadNotificationConfig,
+    /// Updates the destination directory used for incoming file transfers
+    /// without restarting the receiver or dropping active peers.
+    SetInboxDir(PathBuf),
 }
 
 /// Default path to the user-editable JSON notification subscription list
@@ -566,6 +569,7 @@ fn process_command<P: Pasteboard>(
     socket: &UdpSocket,
     now: u32,
     options: &ReceiveOptions<'_>,
+    inbox_dir: &mut PathBuf,
     links: &mut HashMap<SocketAddr, Link>,
     trust_state: &mut TrustRuntimeState,
     notif_state: &mut NotificationRuntimeState,
@@ -864,6 +868,19 @@ fn process_command<P: Pasteboard>(
                 notif_state.emit_state(&peer_did, on_event);
             }
         }
+        ServiceCommand::SetInboxDir(next_dir) => {
+            inbox_dir.clone_from(&next_dir);
+            for session in links.values_mut() {
+                for ch in &mut session.channel_sockets {
+                    if ch.service_kind == ServiceKind::FileTransfer {
+                        ch.inbox_dir.clone_from(&next_dir);
+                        if let Some(server) = &mut ch.express_server {
+                            server.set_inbox_dir(next_dir.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1050,6 +1067,8 @@ fn run_receiver<P: Pasteboard>(
 
     let started = Instant::now();
     let mut last_clip_poll = Instant::now();
+    let mut last_clip_poll_err: Option<String> = None;
+    let mut inbox_dir = options.inbox_dir.clone();
     let mut links: HashMap<SocketAddr, Link> = HashMap::new();
     let mut trust_state = TrustRuntimeState::new(
         options.identity.to_text(),
@@ -1090,6 +1109,7 @@ fn run_receiver<P: Pasteboard>(
                     socket,
                     now,
                     options,
+                    &mut inbox_dir,
                     &mut links,
                     &mut trust_state,
                     &mut notif_state,
@@ -1110,11 +1130,25 @@ fn run_receiver<P: Pasteboard>(
                             && ch.remote.is_some()
                     })
             });
-            if any_clip_ready
-                && let Some(bridge) = clipboard.as_deref_mut()
-                && let Ok(Some(pkt)) = bridge.poll_local()
-            {
-                Some(pkt)
+            if any_clip_ready && let Some(bridge) = clipboard.as_deref_mut() {
+                match bridge.poll_local() {
+                    Ok(Some(pkt)) => {
+                        last_clip_poll_err = None;
+                        Some(pkt)
+                    }
+                    Ok(None) => {
+                        last_clip_poll_err = None;
+                        None
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if last_clip_poll_err.as_deref() != Some(msg.as_str()) {
+                            eprintln!("<- failed to read local clipboard: {msg}");
+                            last_clip_poll_err = Some(msg);
+                        }
+                        None
+                    }
+                }
             } else {
                 None
             }
@@ -1437,7 +1471,7 @@ fn run_receiver<P: Pasteboard>(
                 now,
                 local_name: options.name,
                 offer_mode: options.offer_mode,
-                inbox_dir: &options.inbox_dir,
+                inbox_dir: &inbox_dir,
                 synergy_staging_dir: None,
                 auto_accept: options.auto_accept,
                 identity_bundle: options.identity_bundle.as_ref(),
@@ -3568,8 +3602,13 @@ impl Link {
         };
         let module_id = plain.first().copied().unwrap_or(0xff);
         if module_id == MODULE_ID_MESSAGE_CENTER {
-            if let Ok(items) = decode_topics(&plain) {
-                self.handle_message_center(items, ctx, notif_state, clipboard);
+            match decode_topics(&plain) {
+                Ok(items) => {
+                    self.handle_message_center(items, ctx, notif_state, clipboard);
+                }
+                Err(error) => {
+                    eprintln!("<- mesh 00150323 MessageCenter decode error: {error}");
+                }
             }
         } else if module_id == 0 {
             self.handle_mesh_sync(&plain, ctx, notif_state)?;
@@ -3594,41 +3633,54 @@ impl Link {
         let mut clipboard_ref = clipboard;
         let mut pending_notif_payloads: Vec<Vec<u8>> = Vec::new();
         for item in items {
-            if (item.static_topic_id == Some(STATIC_TOPIC_ID_CLIPBOARD)
-                || item.topic_name == CLIPBOARD_TOPIC_NAME)
-                && let Ok(clip) = BroadcastMessage::decode(&item.base, &item.extend)
-                && let Some(bridge) = clipboard_ref.as_deref_mut()
+            if item.static_topic_id == Some(STATIC_TOPIC_ID_CLIPBOARD)
+                || item.topic_name == CLIPBOARD_TOPIC_NAME
             {
-                let (base, extend) = clip.encode();
-                let pkt = ClipPacket {
-                    sequence: u64::from(item.seq),
-                    source_did: self.peer_did.clone(),
-                    base,
-                    extend,
-                    full_text: None,
-                };
-                match bridge.apply_remote_packet(&pkt) {
-                    Ok(Some(text)) => {
-                        if let Some(cb) = on_event {
-                            cb(crate::NativeEvent::ClipboardReceived {
-                                source_did: self.peer_did.clone(),
-                                preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
-                                char_count: text.chars().count(),
-                                text: text.clone(),
-                            });
-                        }
-                        println!(
-                            "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
-                            self.peer_did,
-                            text.chars().count()
-                        );
-                    }
-                    Ok(None) => {}
+                let clip = match BroadcastMessage::decode(&item.base, &item.extend) {
+                    Ok(clip) => clip,
                     Err(error) => {
                         eprintln!(
-                            "<- failed to apply remote clipboard from {} via 00150323 MessageCenter: {error}",
-                            self.peer_did
+                            "<- clipboard broadcast decode failed from {} (seq={}, base={}B, extend={}B): {error}",
+                            self.peer_did,
+                            item.seq,
+                            item.base.len(),
+                            item.extend.len()
                         );
+                        continue;
+                    }
+                };
+                if let Some(bridge) = clipboard_ref.as_deref_mut() {
+                    let (base, extend) = clip.encode();
+                    let pkt = ClipPacket {
+                        sequence: u64::from(item.seq),
+                        source_did: self.peer_did.clone(),
+                        base,
+                        extend,
+                        full_text: None,
+                    };
+                    match bridge.apply_remote_packet(&pkt) {
+                        Ok(Some(text)) => {
+                            if let Some(cb) = on_event {
+                                cb(crate::NativeEvent::ClipboardReceived {
+                                    source_did: self.peer_did.clone(),
+                                    preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
+                                    char_count: text.chars().count(),
+                                    text: text.clone(),
+                                });
+                            }
+                            println!(
+                                "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
+                                self.peer_did,
+                                text.chars().count()
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "<- failed to apply remote clipboard from {} via 00150323 MessageCenter: {error}",
+                                self.peer_did
+                            );
+                        }
                     }
                 }
             } else if notif_state.enabled
@@ -7402,5 +7454,111 @@ mod tests {
             other => panic!("expected FileReceived, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn set_inbox_dir_updates_runtime_path_and_active_file_transfer_channel() {
+        let root = std::env::temp_dir().join(format!(
+            "mcl-set-inbox-{}-{}",
+            std::process::id(),
+            crate::now_millis()
+        ));
+        let initial = root.join("initial");
+        let updated = root.join("updated");
+        std::fs::create_dir_all(&initial).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = socket.local_addr().unwrap();
+        let options = ReceiveOptions {
+            template: None,
+            identity: DidShort::parse("0F1E2D3C").unwrap(),
+            name: "test",
+            phone: None,
+            port: 0,
+            duration: None,
+            offer_mode: OfferMode::ReceiveFiles,
+            inbox_dir: initial.clone(),
+            auto_accept: true,
+            clipboard: false,
+            external_clipboard: false,
+            notification_sync: false,
+            identity_bundle: None,
+        };
+        let key = generate_transfer_key().unwrap();
+        let server = ExpressDataServer::start("127.0.0.1:0", &key, initial.clone()).unwrap();
+        let ch_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        ch_sock.set_nonblocking(true).unwrap();
+        let mut links = HashMap::new();
+        links.insert(
+            peer_addr,
+            Link {
+                endpoint: Endpoint::new(),
+                remote: peer_addr,
+                peer_did: "BA1BB132".to_owned(),
+                peer_account_hash: "0000".to_owned(),
+                last_seen: Instant::now(),
+                keepalive_enabled: false,
+                last_ping: Instant::now(),
+                offer: OfferStage::Idle,
+                outbound_mesh: None,
+                outbound_synergy: None,
+                next_local_seq: 1,
+                channel_sockets: vec![ChannelSocket {
+                    socket: ch_sock,
+                    endpoint: Endpoint::new(),
+                    transport_key: RecordKey::new(&[0x11; 32]),
+                    remote: None,
+                    service_kind: ServiceKind::FileTransfer,
+                    negotiated: true,
+                    pending_handshake_at: None,
+                    peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
+                    receive_files: true,
+                    auto_accept: true,
+                    inbox_dir: initial.clone(),
+                    reassembler: FragmentReassembler::new(),
+                    byte_stream: ByteStreamReassembler::new(),
+                    next_control_serial: 0,
+                    express_server: Some(server),
+                    received_files: Vec::new(),
+                    completed_tasks: 0,
+                    transfer_manifest: None,
+                    active_transfer_streams: HashMap::new(),
+                    completed_transfer_streams: HashMap::new(),
+                    trust_session: None,
+                    hardware_inbox: std::collections::VecDeque::new(),
+                    synergy_incoming: HashMap::new(),
+                    synergy_events: std::collections::VecDeque::new(),
+                }],
+                mesh: None,
+                mesh_disconnected: false,
+            },
+        );
+        let mut active_inbox = initial;
+        let mut trust_state = TrustRuntimeState::new("0F1E2D3C".to_owned(), String::new());
+        let mut notif_state = NotificationRuntimeState::new(false, root.join("notif.json"));
+
+        process_command::<NoopPasteboard>(
+            ServiceCommand::SetInboxDir(updated.clone()),
+            &socket,
+            0,
+            &options,
+            &mut active_inbox,
+            &mut links,
+            &mut trust_state,
+            &mut notif_state,
+            None,
+            None,
+        );
+
+        assert_eq!(active_inbox, updated);
+        let ch = &links[&peer_addr].channel_sockets[0];
+        assert_eq!(ch.inbox_dir, updated);
+        ch.express_server
+            .as_ref()
+            .unwrap()
+            .start_receive(9, "after-switch.bin")
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&updated).unwrap().count(), 1);
+        drop(links);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

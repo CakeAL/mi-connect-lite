@@ -217,6 +217,9 @@ pub fn discover_peers(
                 format!("{:02X}{:02X}", hash[0], hash[1])
             },
         );
+        let device_type = peer
+            .advert()
+            .and_then(mc_proto::discovery::Advert::computer_device_type);
         let same_account = local_uid_hash_hex.is_some_and(|local| {
             !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
         });
@@ -227,6 +230,7 @@ pub fn discover_peers(
             port: endpoint.port(),
             uid_hash_hex,
             same_account,
+            device_type,
             source: PeerSource::Discovery,
         });
     }
@@ -338,6 +342,9 @@ pub fn probe_peer_hello(
     let same_account = local_uid_hash_hex.is_some_and(|local| {
         !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
     });
+    let device_type = u8::try_from(peer_hello.device.device_type)
+        .ok()
+        .filter(|&value| value != 0);
     // A `Hello` reply proves this endpoint for this DID. Batch probes still
     // report ordinary discovery; a caller that probed a manually entered
     // address marks the peer with `PeerSource::mark_manual`.
@@ -348,6 +355,7 @@ pub fn probe_peer_hello(
         port: peer.port(),
         uid_hash_hex,
         same_account,
+        device_type,
         source: PeerSource::Discovery,
     })
 }
@@ -3514,6 +3522,7 @@ mod tests {
             port: 35863,
             uid_hash_hex: "AF5F".to_owned(),
             same_account: true,
+            device_type: None,
             source: PeerSource::Discovery,
         };
         let other = DiscoveredPeer {
@@ -3523,6 +3532,7 @@ mod tests {
             port: 40000,
             uid_hash_hex: "0000".to_owned(),
             same_account: false,
+            device_type: None,
             source: PeerSource::Discovery,
         };
         save_cached_peers(&cache_path, &[stale, other.clone()]).unwrap();
@@ -3534,6 +3544,7 @@ mod tests {
             port: 38911,
             uid_hash_hex: "AF5F".to_owned(),
             same_account: true,
+            device_type: None,
             source: PeerSource::Discovery,
         };
         save_cached_peers(&cache_path, std::slice::from_ref(&fresh)).unwrap();
