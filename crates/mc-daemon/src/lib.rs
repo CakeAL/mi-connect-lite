@@ -165,6 +165,11 @@ pub enum NativeEvent {
         /// Optional detail / error message.
         message: String,
     },
+    /// Non-fatal diagnostic message surfaced for GUI logs (no clipboard payload text).
+    DiagnosticLog {
+        /// Human-readable diagnostic line.
+        message: String,
+    },
     /// The FFI host's bounded event queue discarded older events before delivery.
     ///
     /// Native daemon loops never emit this themselves; it is inserted by the in-process

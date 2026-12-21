@@ -81,7 +81,7 @@ const fn default_mirror_wheel_pixels_per_line() -> u32 {
 }
 
 /// Current settings schema revision.
-pub const SETTINGS_REVISION: u32 = 1;
+pub const SETTINGS_REVISION: u32 = 2;
 /// Default local mirror volume: audible at full volume instead of the old mute.
 pub const DEFAULT_MIRROR_VOLUME: f32 = 1.0;
 /// Upper bound for the percent value accepted by the mirror-volume input.
@@ -195,15 +195,22 @@ impl Settings {
 
     /// One-time migration of files written by older versions.
     ///
-    /// The old Windows shell persisted its default of `0.0` whenever any other
-    /// setting was saved, leaving every mirror window silent. Revision 0 files
-    /// therefore adopt the new audible default; once revision 1 is written, an
-    /// explicit choice of 0% is preserved across launches.
+    /// * Revision 0 persisted a muted `mirror_default_volume: 0.0` default;
+    ///   revision 1 adopts the audible default while preserving later explicit
+    ///   mutes.
+    /// * Revision 1 and older persisted the hardcoded `"MiConnectLite-Windows"`
+    ///   device name, making two Windows PCs look identical in nearby-device
+    ///   lists; revision 2 replaces that untouched default with the real host
+    ///   name while preserving custom names.
     fn migrate(&mut self) {
+        if self.settings_revision < 1 && self.mirror_default_volume <= 0.000_1 {
+            self.mirror_default_volume = DEFAULT_MIRROR_VOLUME;
+        }
+        if self.settings_revision < 2 && self.device_name == "MiConnectLite-Windows" {
+            self.device_name = mc_daemon::platform::host_name()
+                .unwrap_or_else(|| "MiConnectLite-Windows".to_owned());
+        }
         if self.settings_revision < SETTINGS_REVISION {
-            if self.mirror_default_volume <= 0.000_1 {
-                self.mirror_default_volume = DEFAULT_MIRROR_VOLUME;
-            }
             self.settings_revision = SETTINGS_REVISION;
         }
         self.mirror_default_volume = self.effective_mirror_volume();
@@ -273,5 +280,31 @@ mod tests {
         assert!(legacy.hide_panel_on_blur);
         let pinned: Settings = serde_json::from_str(r#"{"hide_panel_on_blur":false}"#).unwrap();
         assert!(!pinned.hide_panel_on_blur);
+    }
+
+    #[test]
+    fn revision_one_migrates_legacy_default_windows_name_but_preserves_custom_name() {
+        let mut legacy: Settings = serde_json::from_str(
+            r#"{"settings_revision":1,"device_name":"MiConnectLite-Windows"}"#,
+        )
+        .unwrap();
+        legacy.migrate();
+        assert_eq!(legacy.settings_revision, SETTINGS_REVISION);
+        if let Some(host) = mc_daemon::platform::host_name() {
+            assert_eq!(legacy.device_name, host);
+        }
+
+        let mut custom: Settings =
+            serde_json::from_str(r#"{"settings_revision":1,"device_name":"Office-PC"}"#).unwrap();
+        custom.migrate();
+        assert_eq!(custom.settings_revision, SETTINGS_REVISION);
+        assert_eq!(custom.device_name, "Office-PC");
+
+        let mut explicit: Settings = serde_json::from_str(
+            r#"{"settings_revision":2,"device_name":"MiConnectLite-Windows"}"#,
+        )
+        .unwrap();
+        explicit.migrate();
+        assert_eq!(explicit.device_name, "MiConnectLite-Windows");
     }
 }

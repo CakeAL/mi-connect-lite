@@ -1143,7 +1143,10 @@ fn run_receiver<P: Pasteboard>(
                     Err(error) => {
                         let msg = error.to_string();
                         if last_clip_poll_err.as_deref() != Some(msg.as_str()) {
-                            eprintln!("<- failed to read local clipboard: {msg}");
+                            emit_diagnostic(
+                                on_event,
+                                format!("<- failed to read local clipboard: {msg}"),
+                            );
                             last_clip_poll_err = Some(msg);
                         }
                         None
@@ -3071,27 +3074,41 @@ impl Link {
             // `base[0] >> 1`, not the unrelated notification mesh counter.
             let payload = encode_message_center_clipboard(msg.version & 0x0f, &msg);
             let mut body = vec![mesh.peer_seq, 1];
-            if let Ok(sealed) = mesh.key.seal(&payload) {
-                body.extend_from_slice(&sealed);
-                let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-                match self.endpoint.send_datagrams(&packet, now) {
-                    Ok(dgrams) => match send(socket, self.remote, dgrams) {
-                        Ok(()) => {
-                            if let Some(cb) = on_event {
-                                cb(crate::NativeEvent::ClipboardSent {
-                                    sequence: pkt.sequence,
-                                    channel: "mesh".to_owned(),
-                                    preview: preview.clone(),
-                                });
+            match mesh.key.seal(&payload) {
+                Ok(sealed) => {
+                    body.extend_from_slice(&sealed);
+                    let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+                    match self.endpoint.send_datagrams(&packet, now) {
+                        Ok(dgrams) => match send(socket, self.remote, dgrams) {
+                            Ok(()) => {
+                                if let Some(cb) = on_event {
+                                    cb(crate::NativeEvent::ClipboardSent {
+                                        sequence: pkt.sequence,
+                                        channel: "mesh".to_owned(),
+                                        preview: preview.clone(),
+                                    });
+                                }
                             }
-                        }
+                            Err(error) => {
+                                emit_diagnostic(
+                                    on_event,
+                                    format!("-> failed to push mesh clipboard update: {error}"),
+                                );
+                            }
+                        },
                         Err(error) => {
-                            eprintln!("-> failed to push mesh clipboard update: {error}");
+                            emit_diagnostic(
+                                on_event,
+                                format!("-> failed to segment mesh clipboard update: {error}"),
+                            );
                         }
-                    },
-                    Err(error) => {
-                        eprintln!("-> failed to segment mesh clipboard update: {error}");
                     }
+                }
+                Err(error) => {
+                    emit_diagnostic(
+                        on_event,
+                        format!("-> failed to seal mesh clipboard update: {error}"),
+                    );
                 }
             }
         }
@@ -3111,7 +3128,10 @@ impl Link {
                         }
                     }
                     Err(error) => {
-                        eprintln!("-> failed to push local clipboard update: {error}");
+                        emit_diagnostic(
+                            on_event,
+                            format!("-> failed to push local clipboard update: {error}"),
+                        );
                     }
                 }
             }
@@ -3607,7 +3627,10 @@ impl Link {
                     self.handle_message_center(items, ctx, notif_state, clipboard);
                 }
                 Err(error) => {
-                    eprintln!("<- mesh 00150323 MessageCenter decode error: {error}");
+                    emit_diagnostic(
+                        ctx.on_event,
+                        format!("<- mesh 00150323 MessageCenter decode error: {error}"),
+                    );
                 }
             }
         } else if module_id == 0 {
@@ -3639,12 +3662,15 @@ impl Link {
                 let clip = match BroadcastMessage::decode(&item.base, &item.extend) {
                     Ok(clip) => clip,
                     Err(error) => {
-                        eprintln!(
-                            "<- clipboard broadcast decode failed from {} (seq={}, base={}B, extend={}B): {error}",
-                            self.peer_did,
-                            item.seq,
-                            item.base.len(),
-                            item.extend.len()
+                        emit_diagnostic(
+                            on_event,
+                            format!(
+                                "<- clipboard broadcast decode failed from {} (seq={}, base={}B, extend={}B): {error}",
+                                self.peer_did,
+                                item.seq,
+                                item.base.len(),
+                                item.extend.len()
+                            ),
                         );
                         continue;
                     }
@@ -3676,9 +3702,12 @@ impl Link {
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            eprintln!(
-                                "<- failed to apply remote clipboard from {} via 00150323 MessageCenter: {error}",
-                                self.peer_did
+                            emit_diagnostic(
+                                on_event,
+                                format!(
+                                    "<- failed to apply remote clipboard from {} via 00150323 MessageCenter: {error}",
+                                    self.peer_did
+                                ),
                             );
                         }
                     }
@@ -4855,6 +4884,13 @@ impl MirrorPrimaryBridge {
             data_hex,
             error_code,
         );
+    }
+}
+
+fn emit_diagnostic(on_event: Option<&dyn Fn(crate::NativeEvent)>, message: String) {
+    eprintln!("{message}");
+    if let Some(cb) = on_event {
+        cb(crate::NativeEvent::DiagnosticLog { message });
     }
 }
 
@@ -7560,5 +7596,18 @@ mod tests {
         assert_eq!(std::fs::read_dir(&updated).unwrap().count(), 1);
         drop(links);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn emit_diagnostic_forwards_message_to_event_callback() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let cb = |ev: crate::NativeEvent| seen.borrow_mut().push(ev);
+        emit_diagnostic(Some(&cb), "clipboard read busy".to_owned());
+        let events = seen.into_inner();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            crate::NativeEvent::DiagnosticLog { message } if message == "clipboard read busy"
+        ));
     }
 }

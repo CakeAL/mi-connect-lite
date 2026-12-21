@@ -2717,7 +2717,7 @@ impl RootView {
                         "剪贴板已同步（{channel} #{sequence}）"
                     )));
                 }
-                ServiceEvent::Log(line) => self.log.push(LogEntry::info(line)),
+                ServiceEvent::Log(line) => self.push_log(LogEntry::info(line)),
             }
         }
         let events = self

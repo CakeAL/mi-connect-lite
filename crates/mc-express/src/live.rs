@@ -37,7 +37,8 @@ pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 pub const MAX_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_millis(250);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
 const MAX_PENDING_STREAMS: usize = 16;
 
@@ -524,7 +525,7 @@ fn connection_worker(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let writer_id = stream.try_clone().ok().and_then(|writer| {
         state
             .lock()
@@ -533,7 +534,7 @@ fn connection_worker(
     });
     let mut reader = RecordReader::new(stream);
     while !stop.load(Ordering::Relaxed) {
-        let record = match reader.next_record() {
+        let record = match reader.next_record_cancellable(|| stop.load(Ordering::Relaxed)) {
             Ok(Some(record)) => record,
             Err(IngressError::Read { source, .. })
                 if matches!(
@@ -995,5 +996,28 @@ mod tests {
         drop(server);
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
+    }
+
+    #[test]
+    fn drop_stops_promptly_with_an_idle_tcp_connection() {
+        let dir = temp_dir("drop-idle");
+        let key = generate_transfer_key().unwrap();
+        let server = ExpressDataServer::start("127.0.0.1:0", &key, dir.clone()).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+        let _idle_peer = TcpStream::connect(addr).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.connected_peer_count() == 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.connected_peer_count(), 1);
+
+        let started = std::time::Instant::now();
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "ExpressDataServer::drop waited {:?} with an idle connection",
+            started.elapsed()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

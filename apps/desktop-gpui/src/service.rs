@@ -1013,6 +1013,7 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             subscribed_count,
             message,
         },
+        NativeEvent::DiagnosticLog { message } => ServiceEvent::Log(message),
         NativeEvent::EventsDropped { count } => {
             ServiceEvent::Log(format!("事件队列积压，已丢弃 {count} 条旧事件"))
         }

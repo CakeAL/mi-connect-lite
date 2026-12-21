@@ -737,6 +737,7 @@ fn push_event(
             | NativeEvent::TrustAuthRequest { .. }
             | NativeEvent::PhoneNotificationReceived { .. }
             | NativeEvent::NotificationSyncStateChanged { .. }
+            | NativeEvent::DiagnosticLog { .. }
             | NativeEvent::EventsDropped { .. } => {}
         }
     }
