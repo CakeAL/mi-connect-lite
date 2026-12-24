@@ -364,6 +364,9 @@ pub struct MirrorView {
     /// Settings volume observed on the previous ticker pass; a change there
     /// (not a toolbar mute) is applied to this window.
     last_settings_volume: f32,
+    sound_until: Option<Instant>,
+    sound_drag: bool,
+    sound_track: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Current lock/trust state from `Duo_Screen_Trust`.
     trust: TrustUiState,
     trust_dismissed: bool,
@@ -415,6 +418,14 @@ impl MirrorView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let mut dirty = view.fold_events();
+                    if !view.sound_drag
+                        && view
+                            .sound_until
+                            .is_some_and(|end| cx.background_executor().now() >= end)
+                    {
+                        view.sound_until = None;
+                        dirty = true;
+                    }
                     view.advance_wheel_release();
                     if view.try_open_pending_subscreen(cx) {
                         dirty = true;
@@ -491,6 +502,9 @@ impl MirrorView {
             shown_title: String::new(),
             volume: mc_mirror::audio::PlaybackVolume::new(initial_volume),
             last_settings_volume: initial_volume,
+            sound_until: None,
+            sound_drag: false,
+            sound_track: Rc::default(),
             trust: TrustUiState::default(),
             trust_dismissed: false,
             active_drag: None,
@@ -1030,6 +1044,9 @@ impl MirrorView {
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.volume.toggle_mute();
         (self.link.set_volume)(self.volume.gain());
+        if self.sound_until.is_some() {
+            self.show_volume(cx);
+        }
         cx.notify();
     }
 
@@ -1644,6 +1661,8 @@ impl MirrorView {
         let mut viewport = window.viewport_size();
         let rail = px(chrome::RAIL);
         self.rail_hidden = !self.rail_hidden;
+        self.sound_until = None;
+        self.sound_drag = false;
         let already_fits =
             !self.rail_hidden && self.rail_resize_from.take() == Some(viewport.width);
         let can_grow = self.rail_hidden
@@ -1688,6 +1707,10 @@ impl MirrorView {
             return false;
         }
         match (key.as_str(), m.control) {
+            ("escape", false) if self.sound_until.is_some() => {
+                self.sound_until = None;
+                self.sound_drag = false;
+            }
             ("m", true) => self.toggle_mute(cx),
             ("t", true) => self.toggle_pin(window, cx),
             ("b", true) if !self.config.is_app_window => self.toggle_rail(window, cx),
@@ -3070,6 +3093,11 @@ mod tests {
         h.draw();
         assert!(h.cx.debug_bounds("mirror-rail").is_some());
         assert_eq!(h.volumes.lock().unwrap().last(), Some(&0.));
+        h.click("mirror-vol-toggle");
+        assert!(h.cx.debug_bounds("mirror-volume").is_some());
+        h.cx.simulate_keystrokes("escape");
+        h.draw();
+        assert!(h.cx.debug_bounds("mirror-volume").is_none());
         assert!(h.commands().is_empty());
     }
 
@@ -3165,6 +3193,8 @@ mod tests {
         h.draw();
         let narrow = geometry(&mut h);
         let toggle = h.cx.debug_bounds("mirror-rail-toggle").unwrap();
+        h.click("mirror-vol-toggle");
+        assert_eq!(h.cx.debug_bounds("mirror-rail-toggle"), Some(toggle));
         h.click("mirror-rail-toggle");
         assert_eq!(geometry(&mut h).0.size, narrow.0.size);
         assert_eq!(h.cx.debug_bounds("mirror-rail-toggle"), Some(toggle));
@@ -3881,6 +3911,61 @@ mod tests {
             span(&zoom_out[0]) < rest_span,
             "negative delta closes fingers"
         );
+    }
+
+    #[test]
+    fn slider_and_wheel_change_only_local_gain_and_keep_canvas_stable() {
+        let mut h = Harness::new();
+        h.streaming();
+        let bounds = |h: &mut Harness| h.cx.read(|app| h.view.read(app).canvas_bounds());
+        let initial = bounds(&mut h);
+        h.click("mirror-vol-toggle");
+        let track = h.cx.debug_bounds("mirror-slider").unwrap();
+        h.cx.simulate_click(track.center(), Modifiers::none());
+        h.draw();
+        let gain = |h: &mut Harness| h.cx.read(|app| h.view.read(app).volume.gain());
+        assert!((gain(&mut h) - 0.5).abs() < 0.011);
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: track.center(),
+            delta: ScrollDelta::Lines(point(0., -2.)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        h.draw();
+        let adjusted = gain(&mut h);
+        assert!((adjusted - 0.46).abs() < 0.011);
+        h.click("mirror-mute-btn");
+        assert_eq!(gain(&mut h), 0.);
+        h.click("mirror-mute-btn");
+        assert_eq!(gain(&mut h), adjusted);
+        h.click("mirror-volume-close");
+        assert_eq!(initial, bounds(&mut h));
+        assert!(h.commands().is_empty());
+    }
+
+    #[test]
+    fn volume_timeout_waits_for_release_and_restores_navigation() {
+        let mut h = Harness::new();
+        h.streaming();
+        h.click("mirror-vol-toggle");
+        let slider = h.cx.debug_bounds("mirror-slider").unwrap();
+        h.cx.simulate_mouse_down(slider.center(), MouseButton::Left, Modifiers::none());
+        h.cx.executor().advance_clock(Duration::from_secs(3));
+        h.tick();
+        assert!(h.cx.debug_bounds("mirror-slider").is_some());
+        h.cx.simulate_mouse_up(slider.center(), MouseButton::Left, Modifiers::none());
+        h.cx.executor().advance_clock(Duration::from_millis(1500));
+        h.tick();
+        h.click("mirror-mute-btn");
+        h.cx.executor().advance_clock(Duration::from_secs(1));
+        h.tick();
+        assert!(h.cx.debug_bounds("mirror-slider").is_some());
+        h.cx.executor().advance_clock(Duration::from_secs(1));
+        h.tick();
+        assert!(h.cx.debug_bounds("mirror-slider").is_none());
+        assert!(h.cx.debug_bounds("mirror-nav-home").is_some());
+        assert!(h.commands().is_empty());
     }
 
     #[test]
