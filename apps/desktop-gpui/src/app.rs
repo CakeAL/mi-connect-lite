@@ -6809,6 +6809,33 @@ mod headless {
     }
 
     #[test]
+    fn long_peer_names_leave_the_shelf_drop_target_visible() {
+        use crate::drop_shelf::{DropShelfView, SHELF_H, SHELF_W};
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.peers = vec![peer(
+                "28DD5FF0",
+                &"较长的设备名称".repeat(10),
+                "192.168.1.2",
+                true,
+            )];
+        });
+        let root = panel.view.clone();
+        let (_, shelf) = panel
+            .cx
+            .add_window_view(|window, cx| DropShelfView::new(root, window, cx));
+        shelf.simulate_resize(size(px(SHELF_W), px(SHELF_H)));
+        shelf.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        let target = shelf.debug_bounds("shelf-drop").unwrap();
+        assert!(
+            bottom(target) <= SHELF_H && height(target) >= 70.,
+            "{target:?}"
+        );
+    }
+
+    #[test]
     fn settings_cards_hold_switches_at_their_right_edge() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         // Short texts on purpose: a card that only *shrinks to* its content
