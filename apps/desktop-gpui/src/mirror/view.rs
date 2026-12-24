@@ -296,6 +296,9 @@ struct DragOutNotice {
 /// Asynchronous slot carrying the result of `query_recent`.
 type RecentAppsSlot = Arc<std::sync::Mutex<Option<Result<Vec<PhoneApp>, String>>>>;
 
+/// Owner handle and the last on-screen video rectangle in physical pixels.
+type OverlayRect = (isize, i32, i32, u32, u32);
+
 /// The mirror window's root view.
 pub struct MirrorView {
     config: MirrorWindowConfig,
@@ -390,7 +393,7 @@ pub struct MirrorView {
     /// Whether the missing-HEVC warning bar has been dismissed for this window.
     hevc_warning_dismissed: bool,
     /// Last overlay geometry passed to `SetWindowPos`, avoiding per-frame churn.
-    last_overlay_rect: Rc<Cell<Option<(isize, i32, i32, u32, u32)>>>,
+    last_overlay_rect: Rc<Cell<Option<OverlayRect>>>,
     /// Last overlay visibility passed to `ShowWindow`, avoiding per-frame churn.
     last_overlay_visible: Rc<Cell<Option<(isize, bool)>>>,
 }

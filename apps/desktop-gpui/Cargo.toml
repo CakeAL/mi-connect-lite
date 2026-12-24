@@ -83,3 +83,8 @@ sha2 = "0.11"
 # code so a plain `cargo build` is usable for real mirroring too.
 [profile.dev]
 opt-level = 2
+
+# build.ps1 uses the NASM-free C fallback in debug. aws-lc-sys rejects
+# opt-level 2 in that mode. Keep the video pipeline optimised.
+[profile.dev.package.aws-lc-sys]
+opt-level = 0
