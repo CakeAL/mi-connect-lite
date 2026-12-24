@@ -124,6 +124,8 @@ fn fitted_mirror_content_size(
     )
 }
 
+pub(crate) type ScaleChanged = Rc<dyn Fn(AppDisplayScale, &mut App)>;
+
 /// Configuration describing what kind of mirror window [`MirrorView`] displays.
 #[derive(Clone)]
 pub struct MirrorWindowConfig {
@@ -135,9 +137,8 @@ pub struct MirrorWindowConfig {
     pub initial_volume: f32,
     /// Shared user-selected mouse wheel travel in phone pixels per scroll line.
     pub wheel_pixels_per_line: Arc<AtomicU32>,
-    /// Shared Settings volume (IEEE-754 bits of `0.0..=1.0`), applied live to
-    /// every open mirror window and standalone-app window.
-    pub default_volume: Arc<AtomicU32>,
+    /// Explicit saves apply to every window, even if the default is unchanged.
+    pub default_volume: Option<gpui::Entity<f32>>,
     /// Inbox directory where files dragged out from the phone are saved.
     pub inbox_dir: PathBuf,
     /// Whether this window is a standalone application / relay subscreen.
@@ -148,8 +149,8 @@ pub struct MirrorWindowConfig {
     pub windows_hello_enabled: Arc<AtomicBool>,
     /// Whether the Windows OEM HEVC Video Extension (or another HEVC MFT) is installed.
     pub hevc_available: bool,
-    /// Optional callback invoked when the user changes display scale or default volume.
-    pub on_scale_changed: Option<Arc<dyn Fn(AppDisplayScale) + Send + Sync>>,
+    /// Updates the root panel's default scale for subsequent windows.
+    pub on_scale_changed: Option<ScaleChanged>,
     /// Optional callback to show the main mirror window (used from app-relay windows).
     pub on_show_main: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -163,9 +164,7 @@ impl Default for MirrorWindowConfig {
             wheel_pixels_per_line: Arc::new(AtomicU32::new(
                 mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
             )),
-            default_volume: Arc::new(AtomicU32::new(
-                crate::settings::DEFAULT_MIRROR_VOLUME.to_bits(),
-            )),
+            default_volume: None,
             inbox_dir: crate::settings::Settings::default_inbox_dir(),
             is_app_window: false,
             display_scale: AppDisplayScale::default(),
@@ -365,9 +364,6 @@ pub struct MirrorView {
     shown_title: String,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
     volume: mc_mirror::audio::PlaybackVolume,
-    /// Settings volume observed on the previous ticker pass; a change there
-    /// (not a toolbar mute) is applied to this window.
-    last_settings_volume: f32,
     sound_until: Option<Instant>,
     sound_drag: bool,
     sound_track: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -414,6 +410,13 @@ impl MirrorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_volume = config.initial_volume.clamp(0.0, 1.0);
+        if let Some(volume) = &config.default_volume {
+            cx.observe(volume, |view, volume, cx| {
+                view.apply_volume(*volume.read(cx));
+                cx.notify();
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             let mut last_report = Instant::now();
             loop {
@@ -432,13 +435,6 @@ impl MirrorView {
                     }
                     view.advance_wheel_release();
                     if view.try_open_pending_subscreen(cx) {
-                        dirty = true;
-                    }
-                    let settings_volume =
-                        f32::from_bits(view.config.default_volume.load(Ordering::Relaxed));
-                    if (settings_volume - view.last_settings_volume).abs() > 0.000_1 {
-                        view.last_settings_volume = settings_volume;
-                        view.apply_volume(settings_volume);
                         dirty = true;
                     }
                     if view.maybe_send_debounced_app_resize() {
@@ -506,7 +502,6 @@ impl MirrorView {
             local_keys: Vec::new(),
             shown_title: String::new(),
             volume: mc_mirror::audio::PlaybackVolume::new(initial_volume),
-            last_settings_volume: initial_volume,
             sound_until: None,
             sound_drag: false,
             sound_track: Rc::default(),
@@ -586,8 +581,6 @@ impl MirrorView {
         cx: &mut Context<Self>,
         save: impl FnOnce(crate::settings::MirrorLayout, &mut App) + 'static,
     ) {
-        self.last_settings_volume =
-            f32::from_bits(self.config.default_volume.load(Ordering::Relaxed));
         self.rail_hidden = layout.rail_hidden;
         self.restored = layout.bounds.is_some();
         self.last_normal = layout.bounds;
@@ -1099,7 +1092,7 @@ impl MirrorView {
     fn apply_display_scale(&mut self, scale: AppDisplayScale, cx: &mut Context<Self>) {
         self.config.display_scale = scale;
         if let Some(cb) = &self.config.on_scale_changed {
-            cb(scale);
+            cb(scale, cx);
         }
         if self.config.is_app_window {
             let canvas_sz = self.canvas.get().map_or(
@@ -1365,7 +1358,7 @@ impl MirrorView {
             peer_name: self.config.peer_name.clone(),
             initial_volume: volume,
             wheel_pixels_per_line: Arc::clone(&self.config.wheel_pixels_per_line),
-            default_volume: Arc::clone(&self.config.default_volume),
+            default_volume: self.config.default_volume.clone(),
             inbox_dir: self.config.inbox_dir.clone(),
             is_app_window: true,
             display_scale: scale,
@@ -2802,6 +2795,8 @@ mod tests {
                 Err("test opener".to_owned())
             }));
             let mut cx = TestAppContext::single();
+            let mut config = config;
+            config.default_volume = Some(cx.new(|_| config.initial_volume));
             let for_view = link.clone();
             let (view, _) =
                 cx.add_window_view(|_window, cx| MirrorView::new_with_config(for_view, config, cx));
@@ -4096,15 +4091,15 @@ mod tests {
 
         // Typing a Settings percentage updates the already-open window's
         // audio worker; no reopen is needed to hear the change.
+        let setting =
+            h.cx.read(|app| view.read(app).config.default_volume.clone().unwrap());
         h.cx.update(|_, app| {
-            view.update(app, |view, _| {
-                view.config
-                    .default_volume
-                    .store(0.55_f32.to_bits(), Ordering::Relaxed);
-            });
+            view.update(app, |view, _| view.apply_volume(0.3));
+            setting.write(app, 1.0);
         });
-        h.cx.executor()
-            .advance_clock(Duration::from_millis(TICK_MS + 1));
+        h.cx.run_until_parked();
+        assert_eq!(volume(&mut h).to_bits(), 1.0_f32.to_bits());
+        h.cx.update(|_, app| setting.write(app, 0.55));
         h.cx.run_until_parked();
         h.draw();
         assert_eq!(volume(&mut h).to_bits(), 0.55_f32.to_bits());
@@ -4117,13 +4112,7 @@ mod tests {
         );
 
         // An explicit 0% choice through Settings really mutes the live worker.
-        h.cx.update(|_, app| {
-            view.update(app, |view, _| {
-                view.config.default_volume.store(0, Ordering::Relaxed);
-            });
-        });
-        h.cx.executor()
-            .advance_clock(Duration::from_millis(TICK_MS + 1));
+        h.cx.update(|_, app| setting.write(app, 0.));
         h.cx.run_until_parked();
         h.draw();
         assert!(volume(&mut h) <= 0.000_1);

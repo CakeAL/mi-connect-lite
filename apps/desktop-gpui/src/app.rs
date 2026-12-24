@@ -533,7 +533,7 @@ pub struct RootView {
     /// auto-reconnect and race the media primary's computer-type registration.
     app_windows_opening: usize,
     /// Local mirror-volume preference shared with all open mirror windows.
-    mirror_default_volume: Arc<AtomicU32>,
+    mirror_default_volume: Entity<f32>,
     windows_hello_enabled: Arc<AtomicBool>,
     /// Mouse-wheel travel in phone pixels per host line, shared live.
     mirror_wheel_pixels_per_line: Arc<AtomicU32>,
@@ -737,7 +737,7 @@ impl RootView {
         )
         .detach();
 
-        let mirror_default_volume = Arc::new(AtomicU32::new(volume.to_bits()));
+        let mirror_default_volume = cx.new(|_| volume);
         let windows_hello_enabled = Arc::new(AtomicBool::new(settings.windows_hello_unlock));
         let view = Self {
             appearance,
@@ -1506,6 +1506,19 @@ impl RootView {
         AppDisplayScale::parse(&self.settings.app_display_scale).unwrap_or_default()
     }
 
+    fn set_app_display_scale(&mut self, scale: AppDisplayScale, cx: &mut Context<Self>) {
+        self.settings.app_display_scale = scale.as_str().to_owned();
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn scale_changed(cx: &Context<Self>) -> crate::mirror::view::ScaleChanged {
+        let root = cx.weak_entity();
+        Rc::new(move |scale, app| {
+            let _ = root.update(app, |this, cx| this.set_app_display_scale(scale, cx));
+        })
+    }
+
     /// Applies and persists mouse-wheel pixels per line to all open windows.
     fn set_mirror_wheel_lines(&mut self, pixels: u32, cx: &mut Context<Self>) {
         let pixels = pixels.clamp(
@@ -1545,15 +1558,14 @@ impl RootView {
     }
 
     /// Applies and persists a 0–100 local mirror-volume percentage, updating
-    /// open mirror windows and subscreens live through their shared atomic.
+    /// open mirror windows and subscreens on every explicit save.
     fn set_mirror_volume_percent(&mut self, percent: u32, cx: &mut Context<Self>) {
         let max_percent = mirror_volume_percent(MAX_MIRROR_VOLUME);
         let percent = percent.min(max_percent);
         let volume = f32::from(u16::try_from(percent).unwrap_or(u16::MAX)) / 100.0;
         self.settings.mirror_default_volume = volume;
         self.settings.mirror_layout.last_volume = None;
-        self.mirror_default_volume
-            .store(volume.to_bits(), Ordering::Relaxed);
+        self.mirror_default_volume.write(cx, volume);
         self.settings.save();
         self.mirror_volume_input.update(cx, |input, cx| {
             input.set_text(percent.to_string(), cx);
@@ -1751,17 +1763,13 @@ impl RootView {
             peer_name: peer.name.clone(),
             initial_volume,
             wheel_pixels_per_line: Arc::clone(&self.mirror_wheel_pixels_per_line),
-            default_volume: Arc::clone(&self.mirror_default_volume),
+            default_volume: Some(self.mirror_default_volume.clone()),
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: false,
             display_scale: self.current_app_display_scale(),
             windows_hello_enabled: Arc::clone(&self.windows_hello_enabled),
             hevc_available,
-            on_scale_changed: Some(Arc::new(|scale: AppDisplayScale| {
-                let mut s = Settings::load();
-                s.app_display_scale = scale.as_str().to_owned();
-                s.save();
-            })),
+            on_scale_changed: Some(Self::scale_changed(cx)),
             on_show_main: None,
         };
         let bounds = layout.opening_bounds(cx);
@@ -2037,17 +2045,13 @@ impl RootView {
             peer_name: peer.name.clone(),
             initial_volume: volume,
             wheel_pixels_per_line: Arc::clone(&self.mirror_wheel_pixels_per_line),
-            default_volume: Arc::clone(&self.mirror_default_volume),
+            default_volume: Some(self.mirror_default_volume.clone()),
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: true,
             display_scale: scale,
             windows_hello_enabled: Arc::clone(&self.windows_hello_enabled),
             hevc_available,
-            on_scale_changed: Some(Arc::new(|next_scale: AppDisplayScale| {
-                let mut s = Settings::load();
-                s.app_display_scale = next_scale.as_str().to_owned();
-                s.save();
-            })),
+            on_scale_changed: Some(Self::scale_changed(cx)),
             on_show_main: None,
         };
         let bounds = gpui::Bounds::new(
@@ -4533,9 +4537,7 @@ impl RootView {
                                         AppDisplayScale::Compact => AppDisplayScale::HighRes,
                                         AppDisplayScale::HighRes => AppDisplayScale::Native,
                                     };
-                                    this.settings.app_display_scale = next.as_str().to_owned();
-                                    this.settings.save();
-                                    cx.notify();
+                                    this.set_app_display_scale(next, cx);
                                 }),
                             ))
                             .into_any_element(),
@@ -6899,6 +6901,25 @@ mod headless {
     }
 
     #[test]
+    fn app_scale_survives_saving_the_main_mirror_layout() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        let change = panel
+            .cx
+            .update(|_, app| panel.view.update(app, |_, cx| RootView::scale_changed(cx)));
+        panel
+            .cx
+            .update(|_, app| change(AppDisplayScale::HighRes, app));
+        panel.with(|root, _| {
+            assert_eq!(root.current_app_display_scale(), AppDisplayScale::HighRes);
+            root.settings.mirror_layout.rail_hidden = true;
+            root.settings.save();
+        });
+        let saved = Settings::load();
+        assert!(saved.mirror_layout.rail_hidden);
+        assert_eq!(saved.app_display_scale, AppDisplayScale::HighRes.as_str());
+    }
+
+    #[test]
     fn mirror_volume_accepts_custom_percent_in_settings() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.open_tab(Tab::Settings);
@@ -6947,7 +6968,12 @@ mod headless {
             0.55_f32.to_bits()
         );
         assert_eq!(
-            panel.read(|view| view.mirror_default_volume.load(Ordering::Relaxed)),
+            panel.cx.read(|app| panel
+                .view
+                .read(app)
+                .mirror_default_volume
+                .read(app)
+                .to_bits()),
             0.55_f32.to_bits()
         );
         let saved = Settings::load();
