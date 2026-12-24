@@ -33,6 +33,7 @@ use mc_mirror::wire::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::input::{TextInput, TextInputEvent};
+use crate::ui::{self, argb};
 
 use super::{MirrorLink, MirrorSession, SubscreenSession};
 
@@ -366,6 +367,7 @@ pub struct MirrorView {
     last_settings_volume: f32,
     /// Current lock/trust state from `Duo_Screen_Trust`.
     trust: TrustUiState,
+    trust_dismissed: bool,
     /// Active outgoing PC -> phone drag-over session.
     active_drag: Option<ActiveDragIn>,
     /// Transient status banner inside the mirror window (drag status / app errors).
@@ -390,6 +392,8 @@ pub struct MirrorView {
     pending_text_echo: Option<String>,
     /// Whether the missing-HEVC warning bar has been dismissed for this window.
     hevc_warning_dismissed: bool,
+    trust_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    overlay_clip: Rc<Cell<Option<super::overlay::OverlayClip>>>,
     /// Last overlay geometry passed to `SetWindowPos`, avoiding per-frame churn.
     last_overlay_rect: Rc<Cell<Option<OverlayRect>>>,
     /// Last overlay visibility passed to `ShowWindow`, avoiding per-frame churn.
@@ -510,6 +514,7 @@ impl MirrorView {
             volume: mc_mirror::audio::PlaybackVolume::new(initial_volume),
             last_settings_volume: initial_volume,
             trust: TrustUiState::default(),
+            trust_dismissed: false,
             active_drag: None,
             notice: None,
             drag_out_file: None,
@@ -521,6 +526,8 @@ impl MirrorView {
             ime_marked: None,
             pending_text_echo: None,
             hevc_warning_dismissed: false,
+            trust_bounds: Rc::default(),
+            overlay_clip: Rc::default(),
             last_overlay_rect: Rc::new(Cell::new(None)),
             last_overlay_visible: Rc::new(Cell::new(None)),
         }
@@ -624,6 +631,9 @@ impl MirrorView {
                     message,
                     ..
                 } => {
+                    if !locked {
+                        self.trust_dismissed = false;
+                    }
                     self.trust = TrustUiState {
                         locked: *locked,
                         bound: *bound,
@@ -710,6 +720,106 @@ impl MirrorView {
         } else {
             staged.to_path_buf()
         }
+    }
+
+    // The card is a sibling of the phone input area, so clicks stay local.
+    fn unlock_card(&self, p: &ui::Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        let enabled = self.config.windows_hello_enabled;
+        let busy = self.trust.authenticating;
+        let bound = self.trust.bound;
+        let detail = if !enabled {
+            "请在手机上解锁。可在设置中启用 Windows Hello。"
+        } else if busy && bound {
+            "请完成 Windows Hello 验证…"
+        } else if busy {
+            "请在手机上确认绑定…"
+        } else if !self.trust.message.is_empty() {
+            &self.trust.message
+        } else {
+            "可直接在手机上解锁"
+        };
+        let mut card = div()
+            .debug_selector(|| "mirror-trust-card".into())
+            .w_full()
+            .flex_shrink_0()
+            .p(px(10.))
+            .bg(argb(p.bg))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(ui::icon(ui::Icon::Phone, 20., p.accent_text, false))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(argb(p.text))
+                            .child(if bound || !enabled {
+                                "手机已锁定"
+                            } else {
+                                "设置跨设备解锁"
+                            }),
+                    )
+                    .child(ui::icon_button(
+                        "mirror-trust-dismiss".into(),
+                        ui::Icon::Dismiss,
+                        14.,
+                        28.,
+                        p.text_secondary,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.trust_dismissed = true;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(argb(p.text_secondary))
+                    .child(detail.to_owned()),
+            );
+        if enabled && !busy {
+            card = card.child(div().flex().justify_end().child(ui::button(
+                "mirror-trust-action",
+                if bound {
+                    "Windows Hello 解锁"
+                } else {
+                    "绑定 Windows Hello"
+                },
+                ui::ButtonVariant::Accent,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    if !this.trust.locked
+                        || this.trust.authenticating
+                        || !this.config.windows_hello_enabled
+                    {
+                        return;
+                    }
+                    this.send(if this.trust.bound {
+                        MirrorInputCommand::TrustUnlock { unlock_ui: true }
+                    } else {
+                        MirrorInputCommand::TrustBind { unlock_ui: true }
+                    });
+                    this.trust.authenticating = true;
+                    cx.notify();
+                }),
+            )));
+        }
+        let slot = self.trust_bounds.clone();
+        div()
+            .absolute()
+            .top(px(0.))
+            .w_full()
+            .occlude()
+            .on_children_prepainted(move |bounds, _, _| slot.set(bounds.first().copied()))
+            .child(card)
+            .into_any_element()
     }
 
     fn set_notice(&mut self, msg: String) {
@@ -2015,8 +2125,13 @@ impl Render for MirrorView {
         let resize_flag = Rc::new(Cell::new(false));
         let resize_flag_prepaint = Rc::clone(&resize_flag);
 
+        let clear_card = self.trust_bounds.clone();
+        let card = self.trust_bounds.clone();
+        let clip = self.overlay_clip.clone();
+        let popup = self.last_overlay_rect.clone();
         let picture = canvas(
             move |bounds, window, _cx| {
+                clear_card.set(None);
                 let view_w = f32::from(bounds.size.width);
                 let view_h = f32::from(bounds.size.height);
                 fit_cell.set(fit_rect(view_w, view_h, video.width, video.height));
@@ -2122,6 +2237,21 @@ impl Render for MirrorView {
                     origin: point(bounds.origin.x + px(fit.x), bounds.origin.y + px(fit.y)),
                     size: size(px(fit.w), px(fit.h)),
                 };
+                // Show GPUI controls through the separate D3D11 popup.
+                if let Some((hwnd, ..)) = popup.get() {
+                    let next = if frame_external {
+                        super::overlay::OverlayClip::new(
+                            target,
+                            [card.get(), None],
+                            window.scale_factor(),
+                        )
+                    } else {
+                        None
+                    };
+                    if clip.get() != next && super::overlay::apply_clip(hwnd, next) {
+                        clip.set(next);
+                    }
+                }
                 painted_seq.set(frame.seq);
                 super::diag::record_paint(frame.seq);
                 if let Some(image) = frame.image {
@@ -2260,54 +2390,11 @@ impl Render for MirrorView {
                     .into_any_element()
             });
 
-        // Trust / Windows Hello unlock bar shown when the phone reports keyguard locked.
-        let trust_bar: Option<gpui::AnyElement> = self.trust.locked.then(|| {
-            let label = if self.trust.authenticating {
-                "正在验证 Windows Hello…".to_owned()
-            } else if !self.trust.message.is_empty() {
-                self.trust.message.clone()
-            } else {
-                "手机当前处于锁屏状态".to_owned()
-            };
-            let bound = self.trust.bound;
-            div()
-                .w_full()
-                .px(px(10.))
-                .py(px(6.))
-                .bg(rgba(0x2B2418FF))
-                .border_b_1()
-                .border_color(rgba(0x524222FF))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgba(0xFFE5A3FF))
-                        .child(label),
-                )
-                .child(tool_btn(
-                    "mirror-trust-action",
-                    if bound {
-                        "Windows Hello 解锁"
-                    } else {
-                        "绑定跨端解锁"
-                    },
-                    true,
-                    cx.listener(move |this, _, _, cx| {
-                        if bound {
-                            this.send(MirrorInputCommand::TrustUnlock { unlock_ui: true });
-                        } else {
-                            this.send(MirrorInputCommand::TrustBind { unlock_ui: true });
-                        }
-                        this.trust.authenticating = true;
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element()
-        });
+        let p = ui::palette(_window.appearance());
+        let trust_bar = (self.trust.locked
+            && !self.trust_dismissed
+            && !matches!(self.phase, Phase::Stopped(_)))
+        .then(|| self.unlock_card(p, cx));
 
         // Recent Apps / Package Name launcher panel overlay.
         let app_picker_overlay: Option<gpui::AnyElement> = self.app_picker_open.then(|| {
@@ -2767,11 +2854,11 @@ impl Render for MirrorView {
             }))
             .child(ime_sink)
             .children(hevc_bar)
-            .children(trust_bar)
             .children(notice_bar)
             .children(drag_out_bar)
             .child(screen_area)
             .child(dock_bar)
+            .children(trust_bar)
     }
 }
 
@@ -2871,6 +2958,15 @@ mod tests {
                 let _clear = window.draw(cx);
             });
             self.cx.run_until_parked();
+        }
+
+        fn click(&mut self, id: &'static str) {
+            let bounds = self
+                .cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            self.cx.simulate_click(bounds.center(), Modifiers::none());
+            self.draw();
         }
 
         fn commands(&self) -> Vec<MirrorInputCommand> {
@@ -3096,6 +3192,65 @@ mod tests {
                 && (f32::from(overlay.size.height) - f32::from(canvas.size.height)).abs() < 0.6,
             "overlay {overlay:?} must cover the canvas {canvas:?}"
         );
+    }
+
+    #[test]
+    fn unlock_card_respects_settings_and_dismissal_only_lasts_one_lock() {
+        let mut h = Harness::new();
+        h.streaming();
+        h.push_frame(1);
+        h.draw();
+        let geometry = |h: &Harness| {
+            h.cx.read(|app| {
+                let v = h.view.read(app);
+                (v.canvas_bounds(), v.decoder_fit.get())
+            })
+        };
+        let initial = geometry(&h);
+        let lock = |h: &mut Harness, locked, bound| {
+            h.link
+                .events
+                .lock()
+                .unwrap()
+                .push(MirrorStateEvent::TrustStatus {
+                    locked,
+                    bound,
+                    enable_status: 1,
+                    authenticating: false,
+                    message: String::new(),
+                });
+            h.draw();
+            assert_eq!(geometry(h), initial);
+            assert_eq!(
+                h.cx.read(|app| h.view.read(app).trust_bounds.get()),
+                h.cx.debug_bounds("mirror-trust-card")
+            );
+        };
+        lock(&mut h, true, false);
+        h.click("mirror-trust-action");
+        assert!(matches!(
+            h.commands().last(),
+            Some(MirrorInputCommand::TrustBind { unlock_ui: true })
+        ));
+        assert!(h.cx.debug_bounds("mirror-trust-action").is_none());
+        h.click("mirror-trust-dismiss");
+        assert_eq!(geometry(&h), initial);
+        lock(&mut h, true, true);
+        assert!(h.cx.debug_bounds("mirror-trust-card").is_none());
+        lock(&mut h, false, true);
+        lock(&mut h, true, true);
+        h.click("mirror-trust-action");
+        assert!(matches!(
+            h.commands().last(),
+            Some(MirrorInputCommand::TrustUnlock { unlock_ui: true })
+        ));
+        h.cx.update(|_, app| {
+            h.view
+                .update(app, |view, _| view.config.windows_hello_enabled = false);
+        });
+        lock(&mut h, true, false);
+        assert!(h.cx.debug_bounds("mirror-trust-card").is_some());
+        assert!(h.cx.debug_bounds("mirror-trust-action").is_none());
     }
 
     #[test]

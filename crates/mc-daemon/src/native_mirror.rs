@@ -1004,12 +1004,11 @@ fn run_mirror_with_audio(
                     other => {
                         match &other {
                             MirrorInputCommand::TrustBind { .. } => {
-                                trust_tracker
-                                    .emit(&mut on_state, "请在手机上确认绑定 Mac 触控 ID…");
+                                trust_tracker.emit(&mut on_state, "请在手机上确认绑定这台电脑…");
                             }
                             MirrorInputCommand::TrustUnlock { .. } => {
                                 trust_tracker.authenticating = true;
-                                trust_tracker.emit(&mut on_state, "正在拉起 Mac 触控 ID 解锁…");
+                                trust_tracker.emit(&mut on_state, "正在请求跨设备解锁…");
                             }
                             MirrorInputCommand::Drag {
                                 session_id,
@@ -1833,12 +1832,12 @@ impl TrustUiTracker {
         self.authenticating = false;
         if code == 0 {
             if self.locked {
-                "触控 ID 验证通过，正在解锁手机…"
+                "验证通过，正在解锁手机…"
             } else {
                 ""
             }
         } else {
-            "触控 ID 解锁已取消或失败，可点击重试"
+            "解锁已取消或失败，请重试"
         }
     }
 
@@ -1869,11 +1868,11 @@ impl TrustUiTracker {
                     let note = if !self.locked {
                         ""
                     } else if self.authenticating {
-                        "请使用 Mac 触控 ID 解锁手机…"
+                        "请在电脑上验证身份…"
                     } else if self.bound {
-                        "手机已锁屏，等待触控 ID 验证"
+                        "手机已锁定，请验证身份"
                     } else {
-                        "首次使用需在手机上绑定 Mac 触控 ID"
+                        "首次使用，请在手机上确认绑定这台电脑"
                     };
                     self.emit(on_state, note);
                 }
@@ -1888,7 +1887,7 @@ impl TrustUiTracker {
                         self.bound = true;
                         self.auto_unlock_sent = false;
                         self.maybe_auto_unlock(channel);
-                        self.emit(on_state, "触控 ID 绑定成功");
+                        self.emit(on_state, "跨设备解锁已绑定");
                     } else if ev.code != 0 {
                         self.emit(on_state, &format!("绑定未完成 (code={})", ev.code));
                     }
@@ -1918,7 +1917,7 @@ impl TrustUiTracker {
         {
             self.auto_unlock_sent = true;
             self.authenticating = true;
-            println!("-> mirror requesting Mac Touch ID phone unlock");
+            println!("-> mirror requesting cross-device phone unlock");
             let req = DuoScreenTrust::auth_request(fresh_session_id(), true);
             if let Err(err) = send_control(channel, MSG_TRUST, &req.encode()) {
                 self.authenticating = false;
@@ -1970,6 +1969,16 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_auth_keeps_phone_locked_and_allows_retry() {
+        let mut tracker = TrustUiTracker::new(true);
+        tracker.apply_keyguard_lock(true);
+        tracker.authenticating = true;
+        assert_eq!(tracker.apply_auth_event(1), "解锁已取消或失败，请重试");
+        assert!(tracker.locked);
+        assert!(!tracker.authenticating);
+    }
+
+    #[test]
     fn auth_event_zero_keeps_locked_until_keyguard_unlocks_and_sets_unlock_ui_flag() {
         let mut tracker = TrustUiTracker::new(true);
         assert_eq!(tracker.apply_keyguard_lock(true), "手机已锁屏");
@@ -1979,7 +1988,7 @@ mod tests {
         let msg = tracker.apply_auth_event(0);
         assert!(tracker.locked);
         assert!(!tracker.authenticating);
-        assert_eq!(msg, "触控 ID 验证通过，正在解锁手机…");
+        assert_eq!(msg, "验证通过，正在解锁手机…");
 
         assert_eq!(tracker.apply_keyguard_lock(false), "");
         assert!(!tracker.locked);
