@@ -1548,6 +1548,7 @@ impl RootView {
         let percent = percent.min(max_percent);
         let volume = f32::from(u16::try_from(percent).unwrap_or(u16::MAX)) / 100.0;
         self.settings.mirror_default_volume = volume;
+        self.settings.mirror_layout.last_volume = None;
         self.mirror_default_volume
             .store(volume.to_bits(), Ordering::Relaxed);
         self.settings.save();
@@ -1722,18 +1723,11 @@ impl RootView {
 
     /// Opens the mirror window for a phone, or raises it when already open.
     ///
-    /// With `open_app_picker`, the window also opens the recent-apps drawer so
-    /// the device-card「独立应用」entry goes straight to choosing a phone app.
     /// The window owns the session: closing it tears the control channel down.
-    fn start_mirror(&mut self, peer: Peer, open_app_picker: bool, cx: &mut Context<Self>) {
+    fn start_mirror(&mut self, peer: Peer, cx: &mut Context<Self>) {
         if let Some((_, handle)) = self.mirror_windows.iter().find(|(did, _)| *did == peer.did)
             && handle
-                .update(cx, |view, window, cx| {
-                    window.activate_window();
-                    if open_app_picker {
-                        view.open_app_picker(cx);
-                    }
-                })
+                .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
             return;
@@ -1744,17 +1738,15 @@ impl RootView {
         };
         let hevc_available = self.check_hevc_and_warn(cx);
         self.pause_mesh_for_media();
-        let query_opts = options.clone();
-        let session = crate::mirror::MirrorSession::start(
-            options,
-            gpui::size(420, 880),
-            self.settings.mirror_default_volume,
-        );
+        let layout = self.settings.mirror_layout;
+        let initial_volume = layout.starting_volume(self.settings.mirror_default_volume);
+        let session =
+            crate::mirror::MirrorSession::start(options, gpui::size(420, 880), initial_volume);
         let title = format!("投屏 · {}", peer.name);
         let config = crate::mirror::view::MirrorWindowConfig {
             title: title.clone(),
             peer_name: peer.name.clone(),
-            initial_volume: self.settings.mirror_default_volume,
+            initial_volume,
             wheel_pixels_per_line: Arc::clone(&self.mirror_wheel_pixels_per_line),
             default_volume: Arc::clone(&self.mirror_default_volume),
             inbox_dir: self.settings.inbox_dir(),
@@ -1762,7 +1754,6 @@ impl RootView {
             display_scale: self.current_app_display_scale(),
             windows_hello_enabled: self.settings.windows_hello_unlock,
             hevc_available,
-            query_options: Some(query_opts),
             on_scale_changed: Some(Arc::new(|scale: AppDisplayScale| {
                 let mut s = Settings::load();
                 s.app_display_scale = scale.as_str().to_owned();
@@ -1770,24 +1761,8 @@ impl RootView {
             })),
             on_show_main: None,
         };
-        let bounds = cx.primary_display().map_or_else(
-            || {
-                gpui::Bounds::new(
-                    gpui::point(px(200.), px(200.)),
-                    gpui::size(px(420.), px(950.)),
-                )
-            },
-            |display| {
-                let display = display.bounds();
-                gpui::Bounds::new(
-                    gpui::point(
-                        display.origin.x + (display.size.width - px(420.)) / 2.,
-                        display.origin.y + (display.size.height - px(950.)) / 2.,
-                    ),
-                    gpui::size(px(420.), px(950.)),
-                )
-            },
-        );
+        let bounds = layout.opening_bounds(cx);
+        let root = cx.weak_entity();
         self.app_windows_opening += 1;
         let opened = cx.open_window(
             gpui::WindowOptions {
@@ -1802,8 +1777,22 @@ impl RootView {
                 }),
                 ..Default::default()
             },
-            |_window, cx| {
-                cx.new(|cx| crate::mirror::view::MirrorView::with_session(session, config, cx))
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut view =
+                        crate::mirror::view::MirrorView::with_session(session, config, cx);
+                    window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+                    view.remember_layout(layout, window, cx, move |layout, app| {
+                        if let Some(root) = root.upgrade() {
+                            root.update(app, |this, cx| {
+                                this.settings.mirror_layout = layout;
+                                this.settings.save();
+                                cx.notify();
+                            });
+                        }
+                    });
+                    view
+                })
             },
         );
         cx.spawn(async move |this, cx| match opened.await {
@@ -1814,9 +1803,6 @@ impl RootView {
                     this.mirror_windows.push((peer.did.clone(), handle));
                     this.had_media_window = true;
                     this.push_log(LogEntry::info(message));
-                    if open_app_picker {
-                        let _ = handle.update(cx, |view, _window, cx| view.open_app_picker(cx));
-                    }
                     cx.notify();
                 });
             }
@@ -2039,7 +2025,6 @@ impl RootView {
             display_scale: scale,
             windows_hello_enabled: self.settings.windows_hello_unlock,
             hevc_available,
-            query_options: None,
             on_scale_changed: Some(Arc::new(|next_scale: AppDisplayScale| {
                 let mut s = Settings::load();
                 s.app_display_scale = next_scale.as_str().to_owned();
@@ -3375,7 +3360,7 @@ impl RootView {
                     let mirror_peer = peer.clone();
                     let on_mirror = (!is_computer).then(|| {
                         Box::new(cx.listener(move |this, _, _window, cx| {
-                            this.start_mirror(mirror_peer.clone(), false, cx);
+                            this.start_mirror(mirror_peer.clone(), cx);
                         })) as ui::ClickHandler
                     });
                     let apps_peer = peer.clone();

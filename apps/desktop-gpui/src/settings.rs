@@ -4,6 +4,76 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Primary mirror placement and playback preferences in logical coordinates.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct MirrorLayout {
+    /// Last visible, non-maximised normal window (x, y, width, height).
+    pub bounds: Option<[f32; 4]>,
+    /// Whether the user collapsed the side rail.
+    pub rail_hidden: bool,
+    /// User-adjusted main window gain. Standalone applications retain their own levels.
+    pub last_volume: Option<f32>,
+}
+
+impl MirrorLayout {
+    pub(crate) fn starting_volume(&self, default: f32) -> f32 {
+        self.last_volume
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+            .clamp(0., 1.)
+    }
+
+    pub(crate) fn opening_bounds(self, cx: &gpui::App) -> gpui::Bounds<gpui::Pixels> {
+        let screens = cx.displays();
+        let target = self
+            .bounds
+            .and_then(|[x, y, w, h]| {
+                let centre = gpui::point(gpui::px(x + w / 2.), gpui::px(y + h / 2.));
+                screens
+                    .iter()
+                    .find(|display| display.bounds().contains(&centre))
+                    .cloned()
+            })
+            .or_else(|| cx.primary_display());
+        let visible = target
+            .map(|display| display.visible_bounds())
+            .unwrap_or_else(|| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    gpui::size(gpui::px(1280.), gpui::px(1024.)),
+                )
+            });
+        self.fit(visible)
+    }
+
+    fn fit(self, visible: gpui::Bounds<gpui::Pixels>) -> gpui::Bounds<gpui::Pixels> {
+        use gpui::{Bounds, point, px, size};
+        let left = f32::from(visible.left()) + 8.;
+        let top = f32::from(visible.top()) + 8.;
+        let max_w = (f32::from(visible.size.width) - 16.).max(320.);
+        let max_h = (f32::from(visible.size.height) - 52.).max(540.);
+        let saved = self
+            .bounds
+            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] >= 320. && r[3] >= 540.);
+        let [x, y, w, h] = saved.unwrap_or([
+            left + (max_w - 468.) / 2.,
+            top + (max_h - 950.) / 2.,
+            468.,
+            950.,
+        ]);
+        let w = w.min(max_w);
+        let h = h.min(max_h);
+        Bounds::new(
+            point(
+                px(x.clamp(left, left + (max_w - w))),
+                px(y.clamp(top, top + (max_h - h))),
+            ),
+            size(px(w), px(h)),
+        )
+    }
+}
+
 /// User preferences stored as JSON under the roaming app-data directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +127,8 @@ pub struct Settings {
     /// Default local audio playback volume for mirror windows (`0.0` muted .. `1.0`).
     #[serde(default = "default_mirror_volume")]
     pub mirror_default_volume: f32,
+    /// Last normal mirror layout, saved separately from the media session.
+    pub(crate) mirror_layout: MirrorLayout,
     /// User-selectable mouse-wheel travel in phone pixels per host scroll line.
     #[serde(default = "default_mirror_wheel_pixels_per_line")]
     pub mirror_wheel_pixels_per_line: u32,
@@ -118,6 +190,7 @@ impl Default for Settings {
             use_account: true,
             app_display_scale: default_app_display_scale(),
             mirror_default_volume: DEFAULT_MIRROR_VOLUME,
+            mirror_layout: MirrorLayout::default(),
             mirror_wheel_pixels_per_line: mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
             windows_hello_unlock: true,
             last_update_check_unix: None,
@@ -229,6 +302,34 @@ pub const fn default_listen_port() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_display_and_old_settings_restore_a_visible_normal_window() {
+        use gpui::{Bounds, point, px, size};
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.mirror_layout, MirrorLayout::default());
+        assert_eq!(s.mirror_layout.starting_volume(0.33), 0.33);
+        let legacy: Settings = serde_json::from_str(
+            r#"{"mirror_layout":{"auto_hide":true,"hide_nav":true,"last_volume":0.4}}"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_value(legacy.mirror_layout).unwrap();
+        assert!(saved.get("auto_hide").is_none() && saved.get("hide_nav").is_none());
+        assert_eq!(legacy.mirror_layout.starting_volume(1.), 0.4);
+        let area = Bounds::new(point(px(-1280.), px(0.)), size(px(1280.), px(720.)));
+        let layout = MirrorLayout {
+            bounds: Some([3000., 2000., 900., 1800.]),
+            rail_hidden: true,
+            last_volume: Some(0.04),
+        };
+        let result = layout.fit(area);
+        assert_eq!(layout.starting_volume(1.), 0.04);
+        assert!(area.contains(&result.origin));
+        assert!(result.bottom() < area.bottom());
+        assert!(result.right() < area.right());
+        let json = serde_json::to_string(&layout).unwrap();
+        assert_eq!(serde_json::from_str::<MirrorLayout>(&json).unwrap(), layout);
+    }
 
     #[test]
     fn mirror_volume_defaults_to_full_and_clamps() {

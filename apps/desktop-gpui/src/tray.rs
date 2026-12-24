@@ -345,15 +345,17 @@ pub fn show_shelf_window() {
     }
 }
 
-/// Resizes one of this process's GPUI windows to `content_width × content_height`
-/// logical pixels while keeping it centred on its old position and clamped to
-/// the monitor's work area. Used when a mirrored phone rotates between portrait
-/// and landscape: the window must grow sideways, not become a small landscape
-/// letterbox inside a tall portrait frame.
+fn fit_axis(origin: i32, extent: i32, start: i32, end: i32) -> i32 {
+    origin.clamp(start, (end - extent).max(start))
+}
+
+/// Centre a rotated phone or keep the video anchored when expanding the toolbar.
+/// Move only as far as needed to fit the monitor's work area.
 pub fn fit_own_window_content(
     window: &mut gpui::Window,
     content_width: f32,
     content_height: f32,
+    centre: bool,
 ) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Graphics::Gdi::{
@@ -405,12 +407,16 @@ pub fn fit_own_window_content(
             work = info.rcWork;
         }
 
-        let old_cx = (outer.left + outer.right) / 2;
-        let old_cy = (outer.top + outer.bottom) / 2;
-        let max_x = (work.right - target_w).max(work.left);
-        let max_y = (work.bottom - target_h).max(work.top);
-        let x = (old_cx - target_w / 2).clamp(work.left, max_x);
-        let y = (old_cy - target_h / 2).clamp(work.top, max_y);
+        let (left, top) = if centre {
+            (
+                (outer.left + outer.right - target_w) / 2,
+                (outer.top + outer.bottom - target_h) / 2,
+            )
+        } else {
+            (outer.left, outer.top)
+        };
+        let x = fit_axis(left, target_w, work.left, work.right);
+        let y = fit_axis(top, target_h, work.top, work.bottom);
         // Move only here; let GPUI's own `Window::resize` change the size. A
         // synchronous SetWindowPos resize re-enters GPUI's renderer resize
         // from inside the effect cycle and left the swap chain/UI at a stale
@@ -1090,6 +1096,22 @@ pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
     if pid != std::process::id() {
         return false;
     }
+    pin_hwnd(hwnd, topmost)
+}
+
+/// Pin the exact mirror window even if two phones share the same name.
+pub(crate) fn pin_mirror_window(window: &gpui::Window, topmost: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return false;
+    };
+    pin_hwnd(HWND(raw.hwnd.get() as *mut core::ffi::c_void), topmost)
+}
+
+fn pin_hwnd(hwnd: HWND, topmost: bool) -> bool {
     let insert_after = if topmost {
         HWND_TOPMOST
     } else {
@@ -1273,7 +1295,15 @@ fn to_wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::DragTracker;
+    use super::{DragTracker, fit_axis};
+
+    #[test]
+    fn toolbar_expansion_moves_only_overflow_on_either_monitor() {
+        assert_eq!(fit_axis(100, 468, 0, 1920), 100);
+        assert_eq!(fit_axis(1500, 468, 0, 1920), 1452);
+        assert_eq!(fit_axis(-630, 702, -1920, 0), -702);
+        assert_eq!(fit_axis(0, 702, 0, 640), 0);
+    }
 
     #[test]
     fn drag_requires_threshold_and_fires_once() {

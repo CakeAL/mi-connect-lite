@@ -2440,6 +2440,22 @@ fn status_bar_item(
 /// or selected control, which is the Fluent convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    /// Mirror lock control.
+    Lock,
+    /// Mirror panel control.
+    Panel,
+    /// Mirror muted control.
+    Muted,
+    /// Mirror speaker control.
+    Speaker,
+    /// Mirror pin control.
+    Pin,
+    /// Mirror recents control.
+    Recents,
+    /// Mirror home control.
+    Home,
+    /// Mirror back control.
+    Back,
     /// A tick, for checked boxes and success states.
     Checkmark,
     /// Power, for quitting.
@@ -2472,6 +2488,14 @@ impl Icon {
     #[must_use]
     pub const fn path(self, filled: bool) -> &'static str {
         match (self, filled) {
+            (Self::Lock, _) => "icons/mirror-lock.svg",
+            (Self::Panel, _) => "icons/mirror-panel.svg",
+            (Self::Muted, _) => "icons/mirror-muted.svg",
+            (Self::Speaker, _) => "icons/mirror-speaker.svg",
+            (Self::Pin, _) => "icons/mirror-pin.svg",
+            (Self::Recents, _) => "icons/mirror-recents.svg",
+            (Self::Home, _) => "icons/mirror-home.svg",
+            (Self::Back, _) => "icons/mirror-back.svg",
             (Self::Checkmark, false) => "icons/checkmark-regular.svg",
             (Self::Checkmark, true) => "icons/checkmark-filled.svg",
             (Self::Power, false) => "icons/power-regular.svg",
