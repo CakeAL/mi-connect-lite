@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
@@ -145,7 +145,7 @@ pub struct MirrorWindowConfig {
     /// Active display scale preset for standalone app windows.
     pub display_scale: AppDisplayScale,
     /// Whether Windows Hello biometric unlock is enabled in Settings.
-    pub windows_hello_enabled: bool,
+    pub windows_hello_enabled: Arc<AtomicBool>,
     /// Whether the Windows OEM HEVC Video Extension (or another HEVC MFT) is installed.
     pub hevc_available: bool,
     /// Optional callback invoked when the user changes display scale or default volume.
@@ -169,7 +169,7 @@ impl Default for MirrorWindowConfig {
             inbox_dir: crate::settings::Settings::default_inbox_dir(),
             is_app_window: false,
             display_scale: AppDisplayScale::default(),
-            windows_hello_enabled: true,
+            windows_hello_enabled: Arc::new(AtomicBool::new(true)),
             hevc_available: true,
             on_scale_changed: None,
             on_show_main: None,
@@ -182,6 +182,8 @@ impl Default for MirrorWindowConfig {
 pub enum SessionOwner {
     /// Primary phone screen mirror.
     Primary(MirrorSession),
+    #[cfg(all(test, feature = "headless-tests"))]
+    Detached,
     /// Standalone application or relay subscreen (optionally keeping a hidden primary session alive).
     Subscreen {
         /// Active subscreen session.
@@ -291,6 +293,7 @@ struct DragOutNotice {
 
 /// Owner handle and the last on-screen video rectangle in physical pixels.
 type OverlayRect = (isize, i32, i32, u32, u32);
+type Reconnect = Box<dyn Fn(&App, Size<u32>, f32) -> Option<(MirrorLink, SessionOwner)>>;
 
 /// The mirror window's root view.
 pub struct MirrorView {
@@ -299,6 +302,7 @@ pub struct MirrorView {
     link: MirrorLink,
     /// The session this window owns, if any; dropped with the window.
     owner: Option<SessionOwner>,
+    reconnect: Option<Reconnect>,
     phase: Phase,
     /// Phone video size as of the last render.
     video: Size<u32>,
@@ -467,6 +471,7 @@ impl MirrorView {
             focus_handle: cx.focus_handle(),
             link,
             owner: None,
+            reconnect: None,
             phase: Phase::Connecting,
             video: size(0, 0),
             last_auto_landscape: None,
@@ -619,11 +624,45 @@ impl MirrorView {
     pub fn with_session(
         session: MirrorSession,
         config: MirrorWindowConfig,
+        options: impl Fn(&App) -> Option<mc_daemon::native_mirror::MirrorOptions> + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::new_with_config(session.link(), config, cx);
         view.owner = Some(SessionOwner::Primary(session));
+        view.reconnect = Some(Box::new(move |app, fit, volume| {
+            let session = MirrorSession::start(options(app)?, fit, volume);
+            Some((session.link(), SessionOwner::Primary(session)))
+        }));
         view
+    }
+
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Stopped(_)) {
+            return;
+        }
+        let Some(start) = &self.reconnect else { return };
+        let Some((link, owner)) = start(cx, self.decoder_fit.get(), self.volume.gain()) else {
+            self.phase = Phase::Stopped("暂时无法连接，请确认手机在线后重试".to_owned());
+            cx.notify();
+            return;
+        };
+        // The popup belongs to the window. Only the new decoder may present to it.
+        let hwnd = self.link.overlay_hwnd.swap(0, Ordering::Relaxed);
+        self.owner = Some(owner);
+        link.overlay_hwnd.store(hwnd, Ordering::Relaxed);
+        self.link = link;
+        self.phase = Phase::Connecting;
+        self.video = size(0, 0);
+        self.painted_seq.set(0);
+        self.trust = TrustUiState::default();
+        self.trust_dismissed = false;
+        self.pressed = false;
+        self.wheel_release = None;
+        self.trackpad_scroll = None;
+        self.trackpad_pinch = None;
+        self.active_drag = None;
+        self.notice = None;
+        cx.notify();
     }
 
     /// Builds the view around a standalone application or app-relay subscreen.
@@ -687,7 +726,7 @@ impl MirrorView {
                         *request_id,
                         operation,
                         payload_hex,
-                        self.config.windows_hello_enabled,
+                        Arc::clone(&self.config.windows_hello_enabled),
                         Arc::clone(&self.link.send),
                     );
                 }
@@ -760,7 +799,7 @@ impl MirrorView {
 
     // The card is a sibling of the phone input area, so clicks stay local.
     fn unlock_card(&self, p: &ui::Palette, cx: &Context<Self>) -> gpui::AnyElement {
-        let enabled = self.config.windows_hello_enabled;
+        let enabled = self.config.windows_hello_enabled.load(Ordering::Relaxed);
         let busy = self.trust.authenticating;
         let bound = self.trust.bound;
         let detail = if !enabled {
@@ -833,7 +872,7 @@ impl MirrorView {
                 cx.listener(|this, _, _, cx| {
                     if !this.trust.locked
                         || this.trust.authenticating
-                        || !this.config.windows_hello_enabled
+                        || !this.config.windows_hello_enabled.load(Ordering::Relaxed)
                     {
                         return;
                     }
@@ -899,7 +938,9 @@ impl MirrorView {
     }
 
     fn send(&self, command: MirrorInputCommand) {
-        (self.link.send)(command);
+        if !matches!(self.phase, Phase::Stopped(_)) {
+            (self.link.send)(command);
+        }
     }
 
     /// Maps raw wheel lines to a touch drag that Android WebViews accept, but
@@ -1328,7 +1369,7 @@ impl MirrorView {
             inbox_dir: self.config.inbox_dir.clone(),
             is_app_window: true,
             display_scale: scale,
-            windows_hello_enabled: self.config.windows_hello_enabled,
+            windows_hello_enabled: Arc::clone(&self.config.windows_hello_enabled),
             hevc_available: self.config.hevc_available,
             on_scale_changed: self.config.on_scale_changed.clone(),
             on_show_main: self.config.on_show_main.clone(),
@@ -2130,7 +2171,8 @@ impl Render for MirrorView {
             .ok()
             .and_then(|guard| guard.as_ref().cloned());
         let has_frame = frame.is_some();
-        let frame_external = frame.as_ref().is_some_and(|frame| frame.image.is_none());
+        let stopped = matches!(self.phase, Phase::Stopped(_));
+        let frame_external = !stopped && frame.as_ref().is_some_and(|frame| frame.image.is_none());
         let video = self.video;
         let fit_cell = Rc::clone(&self.fit);
         let paint_fit_cell = Rc::clone(&self.fit);
@@ -2311,6 +2353,7 @@ impl Render for MirrorView {
             }
         }
 
+        let p = ui::palette(_window.appearance());
         let overlay: Option<gpui::AnyElement> = if self.shows_overlay(has_frame) {
             let phase = self.phase.clone();
             let title = match &phase {
@@ -2348,9 +2391,19 @@ impl Render for MirrorView {
                     }),
                 )));
             }
+            if stopped && self.reconnect.is_some() {
+                column = column.child(div().pt(px(8.)).child(ui::button(
+                    "mirror-reconnect",
+                    "重新连接",
+                    ui::ButtonVariant::Accent,
+                    p,
+                    cx.listener(|this, _, _, cx| this.reconnect(cx)),
+                )));
+            }
             Some(
                 div()
                     .debug_selector(|| "mirror-overlay".into())
+                    .when(stopped, |layer| layer.bg(rgba(0x101010FF)))
                     .absolute()
                     .top(px(0.))
                     .left(px(0.))
@@ -2416,7 +2469,6 @@ impl Render for MirrorView {
                     .into_any_element()
             });
 
-        let p = ui::palette(_window.appearance());
         let trust_bar = (self.trust.locked
             && !self.trust_dismissed
             && !matches!(self.phase, Phase::Stopped(_)))
@@ -3072,8 +3124,11 @@ mod tests {
             Some(MirrorInputCommand::TrustUnlock { unlock_ui: true })
         ));
         h.cx.update(|_, app| {
-            h.view
-                .update(app, |view, _| view.config.windows_hello_enabled = false);
+            h.view.update(app, |view, _| {
+                view.config
+                    .windows_hello_enabled
+                    .store(false, Ordering::Relaxed)
+            });
         });
         lock(&mut h, true, false);
         assert!(h.cx.debug_bounds("mirror-trust-card").is_some());
@@ -3306,6 +3361,66 @@ mod tests {
             phase(&h),
             Phase::Stopped("phone denied mirror permission".to_owned())
         );
+    }
+
+    #[test]
+    fn reconnect_replaces_the_stopped_link_once_and_keeps_the_canvas() {
+        let mut h = Harness::new();
+        h.streaming();
+        h.push_frame(1);
+        let fresh = MirrorLink::detached();
+        let replacement = fresh.clone();
+        let attempts = Rc::new(Cell::new(0));
+        let calls = attempts.clone();
+        let hello =
+            h.cx.read(|app| h.view.read(app).config.windows_hello_enabled.clone());
+        h.cx.update(|_, app| {
+            h.view.update(app, |view, _| {
+                view.apply_volume(0.4);
+                let fit = view.decoder_fit.get();
+                view.reconnect = Some(Box::new(move |_, target, gain| {
+                    assert_eq!(target, fit);
+                    assert!((gain - 0.4).abs() < 0.001);
+                    calls.set(calls.get() + 1);
+                    (calls.get() > 1).then(|| (replacement.clone(), SessionOwner::Detached))
+                }));
+            });
+        });
+        h.draw();
+        let canvas = h.cx.debug_bounds("mirror-dock");
+        assert!(h.cx.debug_bounds("mirror-reconnect").is_none());
+        let stop = || MirrorStateEvent::Stopped {
+            reason: "stopped".into(),
+        };
+        h.link.events.lock().unwrap().push(stop());
+        h.draw();
+        h.click("mirror-reconnect");
+        assert!(h.cx.debug_bounds("mirror-reconnect").is_some());
+        hello.store(false, Ordering::Relaxed);
+        h.click("mirror-reconnect");
+        assert!(h.cx.debug_bounds("mirror-reconnect").is_none());
+        assert_eq!(attempts.get(), 2);
+        assert!(
+            h.cx.read(|app| Arc::ptr_eq(&h.view.read(app).config.windows_hello_enabled, &hello))
+        );
+        assert!(h.commands().is_empty());
+        h.link.events.lock().unwrap().push(stop());
+        fresh
+            .events
+            .lock()
+            .unwrap()
+            .push(MirrorStateEvent::AwaitingPhoneConfirmation);
+        h.draw();
+        assert_eq!(
+            h.cx.read(|app| h.view.read(app).phase().clone()),
+            Phase::AwaitingPhone
+        );
+        h.link = fresh;
+        h.streaming();
+        h.push_frame(1);
+        h.draw();
+        assert!(h.cx.debug_bounds("mirror-overlay").is_none());
+        assert_eq!(canvas, h.cx.debug_bounds("mirror-dock"));
     }
 
     #[test]

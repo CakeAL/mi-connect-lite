@@ -537,6 +537,7 @@ pub struct RootView {
     app_windows_opening: usize,
     /// Local mirror-volume preference shared with all open mirror windows.
     mirror_default_volume: Arc<AtomicU32>,
+    windows_hello_enabled: Arc<AtomicBool>,
     /// Mouse-wheel travel in phone pixels per host line, shared live.
     mirror_wheel_pixels_per_line: Arc<AtomicU32>,
     /// Open phone camera windows by peer DID.
@@ -740,6 +741,7 @@ impl RootView {
         .detach();
 
         let mirror_default_volume = Arc::new(AtomicU32::new(volume.to_bits()));
+        let windows_hello_enabled = Arc::new(AtomicBool::new(settings.windows_hello_unlock));
         let view = Self {
             appearance,
             close_hovered: false,
@@ -784,6 +786,7 @@ impl RootView {
             pending_app_windows: Vec::new(),
             app_windows_opening: 0,
             mirror_default_volume,
+            windows_hello_enabled,
             mirror_wheel_pixels_per_line: wheel_atomic,
             camera_windows: Vec::new(),
             had_media_window: false,
@@ -1752,7 +1755,7 @@ impl RootView {
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: false,
             display_scale: self.current_app_display_scale(),
-            windows_hello_enabled: self.settings.windows_hello_unlock,
+            windows_hello_enabled: Arc::clone(&self.windows_hello_enabled),
             hevc_available,
             on_scale_changed: Some(Arc::new(|scale: AppDisplayScale| {
                 let mut s = Settings::load();
@@ -1763,6 +1766,8 @@ impl RootView {
         };
         let bounds = layout.opening_bounds(cx);
         let root = cx.weak_entity();
+        let retry_root = root.clone();
+        let retry_peer = peer.clone();
         self.app_windows_opening += 1;
         let opened = cx.open_window(
             gpui::WindowOptions {
@@ -1779,8 +1784,21 @@ impl RootView {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut view =
-                        crate::mirror::view::MirrorView::with_session(session, config, cx);
+                    let mut view = crate::mirror::view::MirrorView::with_session(
+                        session,
+                        config,
+                        move |app| {
+                            let root = retry_root.upgrade()?;
+                            let root = root.read(app);
+                            let peer = root
+                                .peers
+                                .iter()
+                                .find(|p| p.did == retry_peer.did)
+                                .unwrap_or(&retry_peer);
+                            root.build_mirror_options(peer)
+                        },
+                        cx,
+                    );
                     window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
                     view.remember_layout(layout, window, cx, move |layout, app| {
                         if let Some(root) = root.upgrade() {
@@ -1865,7 +1883,7 @@ impl RootView {
             return;
         };
         let volume = self.settings.mirror_default_volume;
-        let host = primary.start_app_host(self.settings.windows_hello_unlock);
+        let host = primary.start_app_host(Arc::clone(&self.windows_hello_enabled));
         let pending = PendingAppWindow {
             peer,
             package,
@@ -2023,7 +2041,7 @@ impl RootView {
             inbox_dir: self.settings.inbox_dir(),
             is_app_window: true,
             display_scale: scale,
-            windows_hello_enabled: self.settings.windows_hello_unlock,
+            windows_hello_enabled: Arc::clone(&self.windows_hello_enabled),
             hevc_available,
             on_scale_changed: Some(Arc::new(|next_scale: AppDisplayScale| {
                 let mut s = Settings::load();
@@ -2627,12 +2645,11 @@ impl RootView {
                     self.push_log(LogEntry::info(format!(
                         "收到设备 {peer_did} 的跨端解锁请求（{operation}）"
                     )));
-                    let require_hello = self.settings.windows_hello_unlock;
                     let outcome = crate::trust::handle_request(
                         &crate::trust::default_key_path(),
                         &operation,
                         &payload_hex,
-                        require_hello,
+                        self.settings.windows_hello_unlock,
                     );
                     let _ = self.service.submit_trust_response(
                         request_id,
@@ -4381,6 +4398,7 @@ impl RootView {
                             cx.listener(|this, _, _window, cx| {
                                 this.settings.windows_hello_unlock =
                                     !this.settings.windows_hello_unlock;
+                                this.windows_hello_enabled.store(this.settings.windows_hello_unlock, Ordering::Relaxed);
                                 this.settings.save();
                                 let pub_hex = this.settings.windows_hello_unlock.then(|| {
                                     crate::trust::load_public_key_hex(
