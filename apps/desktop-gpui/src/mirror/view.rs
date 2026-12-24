@@ -360,12 +360,10 @@ pub struct MirrorView {
     /// Whether the window is pinned always-on-top.
     pinned: bool,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
-    volume: f32,
+    volume: mc_mirror::audio::PlaybackVolume,
     /// Settings volume observed on the previous ticker pass; a change there
     /// (not a toolbar mute) is applied to this window.
     last_settings_volume: f32,
-    /// Last non-zero volume remembered when muting.
-    unmuted_volume: f32,
     /// Current lock/trust state from `Duo_Screen_Trust`.
     trust: TrustUiState,
     /// Active outgoing PC -> phone drag-over session.
@@ -412,11 +410,6 @@ impl MirrorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_volume = config.initial_volume.clamp(0.0, 1.0);
-        let unmuted_volume = if initial_volume > 0.01 {
-            initial_volume
-        } else {
-            0.8
-        };
         let package_input =
             cx.new(|cx| TextInput::new("mirror-pkg-input", "", "输入包名，如 com.tencent.mm", cx));
         cx.subscribe(
@@ -514,9 +507,8 @@ impl MirrorView {
             trackpad_pinch: None,
             trackpad_scroll_finished_early: false,
             pinned: false,
-            volume: initial_volume,
+            volume: mc_mirror::audio::PlaybackVolume::new(initial_volume),
             last_settings_volume: initial_volume,
-            unmuted_volume,
             trust: TrustUiState::default(),
             active_drag: None,
             notice: None,
@@ -901,32 +893,22 @@ impl MirrorView {
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        let next = if self.volume > 0.01 {
-            self.unmuted_volume = self.volume;
-            0.0
-        } else {
-            self.unmuted_volume.clamp(0.2, 1.0)
-        };
-        self.apply_volume(next);
+        self.volume.toggle_mute();
+        (self.link.set_volume)(self.volume.gain());
         cx.notify();
     }
 
-    /// Changes the local playback volume for this window and its audio worker.
     fn apply_volume(&mut self, volume: f32) {
-        let volume = volume.clamp(0.0, 1.0);
-        self.volume = volume;
-        if volume > 0.01 {
-            self.unmuted_volume = volume;
-        }
-        (self.link.set_volume)(volume);
+        self.volume.set(volume);
+        (self.link.set_volume)(self.volume.gain());
     }
 
     fn cycle_volume(&mut self, cx: &mut Context<Self>) {
-        let next = if self.volume < 0.01 {
+        let next = if self.volume.gain() == 0. {
             0.35
-        } else if self.volume < 0.5 {
+        } else if self.volume.gain() < 0.5 {
             0.70
-        } else if self.volume < 0.9 {
+        } else if self.volume.gain() < 0.9 {
             1.0
         } else {
             0.0
@@ -1232,7 +1214,7 @@ impl MirrorView {
         };
         let win_w = APP_WINDOW_WIDTH;
         let win_h = APP_WINDOW_HEIGHT;
-        let volume = self.volume;
+        let volume = self.volume.gain();
         let sub_config = MirrorWindowConfig {
             title: title.clone(),
             peer_name: self.config.peer_name.clone(),
@@ -2504,12 +2486,12 @@ impl Render for MirrorView {
                 cx.listener(move |this, _, _, cx| this.apply_display_scale(next_scale, cx)),
             ));
         }
-        let vol_label = if self.volume <= 0.01 {
+        let vol_label = if self.volume.gain() == 0. {
             "已静音".to_owned()
         } else {
             format!(
                 "音量 {}%",
-                crate::settings::mirror_volume_percent(self.volume)
+                crate::settings::mirror_volume_percent(self.volume.gain())
             )
         };
         dock_items.push(dock_btn(
@@ -2520,7 +2502,7 @@ impl Render for MirrorView {
         ));
         dock_items.push(dock_btn(
             "mirror-mute-btn",
-            if self.volume > 0.01 {
+            if self.volume.gain() > 0. {
                 "静音"
             } else {
                 "开声"
@@ -3862,7 +3844,7 @@ mod tests {
     fn mirror_audio_defaults_audible_and_settings_volume_applies_live() {
         let mut h = Harness::new();
         let view = h.view.clone();
-        let volume = |h: &mut Harness| h.cx.read(|app| view.read(app).volume);
+        let volume = |h: &mut Harness| h.cx.read(|app| view.read(app).volume.gain());
         let applied = |h: &Harness| h.volumes.lock().map(|q| q.clone()).unwrap_or_default();
 
         // A fresh window starts at full local volume instead of the old mute.
