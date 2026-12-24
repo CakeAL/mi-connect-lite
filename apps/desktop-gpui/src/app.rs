@@ -3204,10 +3204,10 @@ impl RootView {
             cx.notify();
         });
         let steps = [
-            "打开手机「设置 → 小米账号」",
+            "在手机设置中打开「小米账号」",
             "点右上角「扫一扫」",
             "扫描本窗口的二维码",
-            "手机点「确认登录」",
+            "在手机上点「确认登录」",
         ];
         let reveal = self.reveal_state();
         let root = div()
@@ -3225,8 +3225,8 @@ impl RootView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(10.))
-                    .pt(px(16.))
+                    .gap(px(12.))
+                    .pt(px(20.))
                     .px(px(ui::PAGE_PAD))
                     .child(
                         div()
@@ -3360,7 +3360,7 @@ impl RootView {
                     "empty-peers",
                     ui::Icon::Phone,
                     "未发现附近的小米设备",
-                    "请确保手机与本机在同一 Wi‑Fi 下且已亮屏，在手机上打开「小米互传」后点击「刷新」",
+                    "连接同一 Wi-Fi，点亮手机屏幕并打开「小米互传」，然后点击「刷新」。",
                     p,
                 )
             }
@@ -3439,7 +3439,7 @@ impl RootView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(8.))
                 .children(cards)
                 .into_any_element()
         };
@@ -3449,7 +3449,7 @@ impl RootView {
                 "empty-transfers",
                 ui::Icon::History,
                 "还没有传输记录",
-                "手机发来的文件和本机发出的文件都会显示在这里",
+                "这里会显示你发送和接收的文件。",
                 p,
             )
         } else {
@@ -3595,10 +3595,15 @@ impl RootView {
                 ),
                 peer_list,
                 manual_row,
-                div().h(px(8.)).into_any_element(),
+                ui::section_gap(),
                 ui::section_header("发送文件", send_actions),
                 ui::send_box(
                     &picked,
+                    match self.peers.len() {
+                        0 => "可以先选文件，找到设备后再发送",
+                        1 => "拖入后立即发送给上方设备，点击选择可先预览列表",
+                        _ => "选好文件后，点击上方设备发送",
+                    },
                     busy,
                     &send_hover,
                     &send_drag_over,
@@ -3617,7 +3622,7 @@ impl RootView {
                         )),
                     },
                 ),
-                div().h(px(8.)).into_any_element(),
+                ui::section_gap(),
                 ui::section_header(
                     "传输记录",
                     [ui::hyperlink_button(
@@ -3784,13 +3789,13 @@ impl RootView {
         let conn_status = if self.media_session_active() {
             "投屏期间由投屏通道自动同步剪贴板"
         } else if self.mesh_synced {
-            "已连接同账号手机（00150323 Mesh）"
+            "已连接同账号手机"
         } else if self.clipboard_connecting {
             "正在连接同账号手机…"
         } else if self.clipboard_user_disconnected {
-            "已手动断开（点击「连接」恢复）"
+            "已断开，点击「连接」恢复同步"
         } else {
-            "等待同账号手机自动连接（退避重试中）"
+            "正在等待同账号手机，将自动重试"
         };
         let conn_controls = div()
             .flex()
@@ -3885,25 +3890,16 @@ impl RootView {
                     }),
             )
             .into_any_element();
-        let note = div()
-            .text_size(px(ui::BODY.size))
-            .line_height(px(ui::BODY.line))
+        let note = ui::text(ui::CAPTION)
             .text_color(argb(p.text_secondary))
-            .child("密码管理器与标记为敏感的内容不会被同步；手机锁屏通知里的短信验证码只复制到本机，不会回传手机。")
+            .child("密码管理器和标记为敏感的内容不会同步。锁屏通知中的短信验证码只复制到本机。")
             .into_any_element();
-        let divider = || {
-            div()
-                .h(px(1.))
-                .w_full()
-                .bg(argb(p.divider))
-                .into_any_element()
-        };
         let logs: gpui::AnyElement = if self.clipboard_logs.is_empty() {
             ui::empty_state(
                 "empty-clipboard-logs",
                 ui::Icon::History,
-                "暂未收到或发出剪贴板更新",
-                "手机与本机同步的文本会显示在这里，最近保留 50 条",
+                "暂无同步记录",
+                "这里会显示手机和电脑之间最近 50 条文本同步记录。",
                 p,
             )
         } else {
@@ -3939,21 +3935,21 @@ impl RootView {
                         self.switch_row(
                             "clip-row",
                             (
-                                "与同账号设备双向同步剪贴板",
-                                "复制的内容会同步到已登录同一小米账号的手机，手机复制的内容也会回到本机",
+                                "双向同步剪贴板",
+                                "在手机或电脑上复制，在另一台设备上粘贴。两端需登录同一小米账号。",
                             ),
                             self.settings.clipboard,
                             p,
                             on_toggle,
                             cx,
                         ),
-                        divider(),
+                        ui::divider(p),
                         conn_controls,
-                        divider(),
+                        ui::divider(p),
                         note,
                     ],
                 ),
-                div().h(px(8.)).into_any_element(),
+                ui::section_gap(),
                 ui::section_header("剪贴板同步日志", []),
                 logs,
             ],
@@ -3987,6 +3983,15 @@ impl RootView {
                 ),
                 None => ui::button("login", "扫码登录", ui::ButtonVariant::Accent, p, login),
             });
+        let account_feature = |glyph, title: &str, detail: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(ui::icon(glyph, 20., p.accent_text, false))
+                .child(ui::label_pair(title, detail, p))
+                .into_any_element()
+        };
         let body: gpui::AnyElement = match &self.account_name {
             Some(name) => {
                 let initial = name
@@ -4025,18 +4030,9 @@ impl RootView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
+                                .child(ui::text(ui::SUBTITLE).text_ellipsis().child(name.clone()))
                                 .child(
-                                    div()
-                                        .text_size(px(ui::SUBTITLE.size))
-                                        .line_height(px(ui::SUBTITLE.line))
-                                        .font_weight(ui::SUBTITLE.weight)
-                                        .text_ellipsis()
-                                        .child(name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(ui::CAPTION.size))
-                                        .line_height(px(ui::CAPTION.line))
+                                    ui::text(ui::CAPTION)
                                         .text_color(argb(p.text_secondary))
                                         .child("已登录 · 凭据与设备证书保存在本机"),
                                 ),
@@ -4048,18 +4044,25 @@ impl RootView {
                 "card-account",
                 p,
                 [
-                    div()
-                        .text_size(px(ui::BODY.size))
-                        .line_height(px(ui::BODY.line))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("未登录小米账号")
+                    ui::text(ui::BODY_STRONG)
+                        .child("未登录 · 请使用与手机相同的小米账号")
                         .into_any_element(),
-                    div()
-                        .text_size(px(ui::CAPTION.size))
-                        .line_height(px(ui::CAPTION.line))
-                        .text_color(argb(p.text_secondary))
-                        .child("登录后可与同账号手机免确认互传，并同步跨设备剪贴板与锁屏通知。")
-                        .into_any_element(),
+                    ui::divider(p),
+                    account_feature(
+                        ui::Icon::ArrowUpload,
+                        "互传文件",
+                        "同账号设备间发送文件，无需逐次确认",
+                    ),
+                    account_feature(
+                        ui::Icon::DocumentText,
+                        "跨设备剪贴板",
+                        "在手机和电脑之间同步复制的内容",
+                    ),
+                    account_feature(
+                        ui::Icon::Phone,
+                        "锁屏通知",
+                        "在电脑上查看手机锁屏时收到的通知",
+                    ),
                 ],
             ),
         };
@@ -4129,26 +4132,14 @@ impl RootView {
         });
 
         let caption = |text: &str, colour| {
-            div()
-                .text_size(px(ui::CAPTION.size))
-                .line_height(px(ui::CAPTION.line))
+            ui::text(ui::CAPTION)
                 .text_color(argb(colour))
                 .child(text.to_owned())
                 .into_any_element()
         };
-        let heading = |text: &str| {
-            div()
-                .text_size(px(ui::BODY.size))
-                .line_height(px(ui::BODY.line))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(text.to_owned())
-                .into_any_element()
-        };
-        let divider = || {
-            div()
-                .h(px(1.))
-                .w_full()
-                .bg(argb(p.divider))
+        let field_label = |title: &str, detail: &str| {
+            ui::label_pair(title, detail, p)
+                .flex_none()
                 .into_any_element()
         };
         let notif_on = self.settings.notification_sync;
@@ -4161,10 +4152,9 @@ impl RootView {
                     "card-name",
                     p,
                     [
-                        heading("本机广播名称"),
-                        caption(
-                            "用于局域网广播与投屏虚拟屏标题（修改后立即重启服务生效）。",
-                            p.text_secondary,
+                        field_label(
+                            "本机广播名称",
+                            "用于局域网广播和投屏虚拟屏标题。保存后会立即重启服务。",
                         ),
                         div()
                             .flex()
@@ -4189,8 +4179,7 @@ impl RootView {
                     "card-inbox",
                     p,
                     [
-                        heading("接收目录"),
-                        caption("手机发来的文件会自动保存到这里。", p.text_secondary),
+                        field_label("接收目录", "手机发来的文件会自动保存到这里。"),
                         div()
                             .flex()
                             .flex_row()
@@ -4225,7 +4214,7 @@ impl RootView {
                             .into_any_element(),
                     ],
                 ),
-                div().h(px(4.)).into_any_element(),
+                ui::section_gap(),
                 ui::section_header("服务与通知", []),
                 ui::card(
                     "card-service",
@@ -4235,14 +4224,14 @@ impl RootView {
                             "launch-at-login",
                             (
                                 "登录时自动启动",
-                                "登录 Windows 时在后台启动 MiConnectLite（写入当前用户的启动项）",
+                                "将 MiConnectLite 添加到当前用户的 Windows 启动项，登录后在后台运行",
                             ),
                             self.settings.launch_at_login,
                             p,
                             toggle_launch,
                             cx,
                         ),
-                        divider(),
+                        ui::divider(p),
                         self.switch_row(
                             "autostart",
                             (
@@ -4258,12 +4247,12 @@ impl RootView {
                             }),
                             cx,
                         ),
-                        divider(),
+                        ui::divider(p),
                         self.switch_row(
                             "notif-sync",
                             (
                                 "同步手机锁屏通知",
-                                "同账号手机锁屏时收到的通知，以 Windows 通知显示（手机需确认授权）",
+                                "手机授权后，锁屏期间收到的通知会显示在 Windows 通知中心",
                             ),
                             notif_on,
                             p,
@@ -4323,12 +4312,12 @@ impl RootView {
                             .into_any_element()
                     }))
                     .chain([
-                        divider(),
+                        ui::divider(p),
                         self.switch_row(
                             "drop-shelf",
                             (
                                 "全局拖拽快传小窗",
-                                "从资源管理器拖起文件或文件夹时固定在右下角置顶弹出快传接收框",
+                                "从资源管理器拖动文件或文件夹时，在右下角显示置顶快传窗口",
                             ),
                             self.settings.drop_shelf_enabled,
                             p,
@@ -4343,12 +4332,12 @@ impl RootView {
                             }),
                             cx,
                         ),
-                        divider(),
+                        ui::divider(p),
                         self.switch_row(
                             "hide-panel-on-blur",
                             (
                                 "点击主面板外自动收起",
-                                "关闭后，切换到其他窗口或桌面时主面板保持显示，需手动关闭",
+                                "关闭此选项后，切换窗口时主面板会保持显示",
                             ),
                             self.settings.hide_panel_on_blur,
                             p,
@@ -4361,7 +4350,7 @@ impl RootView {
                             }),
                             cx,
                         ),
-                        divider(),
+                        ui::divider(p),
                         self.switch_row(
                             "use-account",
                             (
@@ -4381,7 +4370,7 @@ impl RootView {
                     ])
                     .collect::<Vec<_>>(),
                 ),
-                div().h(px(4.)).into_any_element(),
+                ui::section_gap(),
                 ui::section_header("投屏与安全", []),
                 ui::card(
                     "card-mirror-prefs",
@@ -4444,15 +4433,14 @@ impl RootView {
                                 }),
                             ))
                             .into_any_element(),
-                        divider(),
+                        ui::divider(p),
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
-                            .child(heading("妙享桌面滚轮速度"))
-                            .child(caption(
-                                "每个鼠标滚轮刻度在手机画面中移动的像素数（1–1024，默认 96；触控板不受影响）",
-                                p.text_secondary,
+                            .gap(px(8.))
+                            .child(field_label(
+                                "妙享桌面滚轮速度",
+                                "每格滚轮移动 1–1024 像素，默认 96。此设置不影响触控板。",
                             ))
                             .child(
                                 div()
@@ -4479,18 +4467,17 @@ impl RootView {
                                     )),
                             )
                             .into_any_element(),
-                        divider(),
+                        ui::divider(p),
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
-                            .child(heading("妙享桌面默认音量"))
-                            .child(caption(
+                            .gap(px(8.))
+                            .child(field_label(
+                                "妙享桌面默认音量",
                                 &format!(
-                                    "本机播放音量百分比，仅控制本机音量，不改变手机媒体音量（0–100，默认 {}）",
+                                    "仅调节电脑音量，不改变手机音量（0–100，默认 {}）",
                                     mirror_volume_percent(crate::settings::DEFAULT_MIRROR_VOLUME)
                                 ),
-                                p.text_secondary,
                             ))
                             .child(
                                 div()
@@ -4517,23 +4504,18 @@ impl RootView {
                                     )),
                             )
                             .into_any_element(),
-                        divider(),
+                        ui::divider(p),
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(heading("独立应用显示密度"))
-                                    .child(caption(
-                                        "打开手机独立应用窗口时的默认虚拟分辨率档位",
-                                        p.text_secondary,
-                                    )),
-                            )
+                            .child(ui::label_pair(
+                                "独立应用显示密度",
+                                "打开手机独立应用窗口时的默认虚拟分辨率档位",
+                                p,
+                            ))
                             .child(ui::button(
                                 "mirror-default-scale",
                                 match self.current_app_display_scale() {
@@ -4557,7 +4539,7 @@ impl RootView {
                                 }),
                             ))
                             .into_any_element(),
-                        divider(),
+                        ui::divider(p),
                         div()
                             .flex()
                             .flex_row()
@@ -4584,7 +4566,7 @@ impl RootView {
                             .into_any_element(),
                     ],
                 ),
-                div().h(px(4.)).into_any_element(),
+                ui::section_gap(),
                 ui::section_header("关于", []),
                 {
                     let (update_text, update_colour) = match &self.update_state {
@@ -4609,22 +4591,11 @@ impl RootView {
                             .items_center()
                             .gap(px(12.))
                             .child(ui::brand_logo("about-logo", 40.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(heading("MiConnectLite"))
-                                    .child(caption(
-                                        &format!(
-                                            "版本 {} · 非官方的跨平台互操作客户端",
-                                            env!("CARGO_PKG_VERSION")
-                                        ),
-                                        p.text_secondary,
-                                    )),
-                            )
+                            .child(ui::label_pair(
+                                "MiConnectLite",
+                                concat!("版本 ", env!("CARGO_PKG_VERSION"), " · 非官方的跨平台互操作客户端"),
+                                p,
+                            ))
                             .child(ui::hyperlink_button(
                                 SharedString::from("about-repo"),
                                 None,
@@ -5584,6 +5555,7 @@ mod headless {
             );
         }
 
+        assert!(close(right(panel.bounds("seg-3")), right(action)));
         let bar = panel.bounds("status-bar");
         assert!(
             close(height(bar), 36.0)
@@ -5639,6 +5611,18 @@ mod headless {
                 && close(bottom(indicator), bottom(tab)),
             "{indicator:?} in {tab:?}"
         );
+    }
+
+    #[test]
+    fn long_device_name_leaves_room_for_status_and_action() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| view.settings.device_name = "很长的设备名称".repeat(12));
+        assert_fixed_frame(&mut panel);
+        let name = panel.bounds("header-name");
+        let state = panel.bounds("header-state");
+        let action = panel.bounds("header-action");
+        assert!(width(name) > 0. && right(name) < left(state));
+        assert!(width(state) > 0. && right(state) < left(action));
     }
 
     #[test]
@@ -6098,7 +6082,15 @@ mod headless {
     #[test]
     fn scrollbar_matches_the_win11_geometry() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
-        // The share page at rest is taller than the panel, so it scrolls.
+        // Empty lists fit without scrolling. Populated lists must still scroll.
+        assert!(panel.find("scrollbar-share-scroll").is_none());
+        assert!(bottom(panel.bounds("empty-transfers")) <= STATUS_TOP);
+        panel.with(|view, _| {
+            view.peers = vec![
+                peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true),
+                peer("11AA22BB", "Xiaomi 15", "192.168.1.3", false),
+            ];
+        });
         let share = panel.bounds("scrollbar-share-scroll");
         assert!(
             close(right(share), ui::PANEL_W) && close(width(share), ui::SCROLLBAR_W),
@@ -6445,8 +6437,7 @@ mod headless {
         // Fifty rows overflow the fixed panel, so the page scrolls.
         assert!(panel.find("scrollbar-clipboard-scroll").is_some());
 
-        // A long preview is clamped to three caption lines: 16px row padding,
-        // a 20px summary, a 2px gap and 3 x 16px lines = 86px.
+        // Keep the three-line preview inside the original 86px row.
         panel.with(|view, _| {
             view.clipboard_logs.clear();
             view.push_clipboard_log(

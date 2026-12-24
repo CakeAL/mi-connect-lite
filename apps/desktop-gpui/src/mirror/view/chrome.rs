@@ -51,7 +51,12 @@ fn control(
 ) -> gpui::AnyElement {
     let tip = tip.into();
     let (fill, hover, pressed, ink) = if selected {
-        (p.accent, p.accent_hover, p.accent_pressed, p.on_accent)
+        (
+            p.accent_tint(0x20),
+            p.accent_tint(0x30),
+            p.accent_tint(0x40),
+            p.accent_text,
+        )
     } else {
         (0, p.subtle_hover, p.subtle_pressed, p.text)
     };
