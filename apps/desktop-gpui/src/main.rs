@@ -204,8 +204,7 @@ fn main() {
                     is_resizable: false,
                     show: false,
                     kind: WindowKind::PopUp,
-                    // The panel fades in over the desktop, so the window must
-                    // not clear to opaque white before the first painted frame.
+                    // Keep the native corners transparent during the slide.
                     window_background: WindowBackgroundAppearance::Transparent,
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from("MiConnectLite")),
@@ -215,6 +214,7 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    tray::bind_panel(window);
                     window.on_window_should_close(cx, |_window, cx| {
                         if tray::quit_requested() || QUITTING.load(Ordering::SeqCst) {
                             return true;
@@ -252,7 +252,6 @@ fn main() {
                 let _ = PANEL_HANDLE.set(panel);
 
                 if let Some(dir) = screenshot_dir {
-                    tray::bind_process_id();
                     screenshot::spawn(dir);
                     return;
                 }

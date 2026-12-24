@@ -36,15 +36,9 @@ pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static APP_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHELF_CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Process id of the shell, captured at startup so the tray callback can
-/// restrict its window search to this process.
-static MAIN_PID: OnceLock<u32> = OnceLock::new();
+/// The resident GPUI panel lives for the lifetime of this process.
+static PANEL_HWND: OnceLock<isize> = OnceLock::new();
 
-/// Window handle of the panel, stored as an isize because HWND is !Send.
-static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
-
-/// Window title of the GPUI panel window.
-const PANEL_TITLE: &str = "MiConnectLite";
 /// Base message id for tray callback events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 /// Internal watcher hook used to exercise the shelf in diagnostics.
@@ -246,7 +240,6 @@ pub fn take_shelf_close_request() -> bool {
 
 /// Starts the tray icon thread.
 pub fn start() -> Result<(), String> {
-    bind_process_id();
     let icon_path = write_icon_file()?;
     std::thread::Builder::new()
         .name("mcl-tray".to_owned())
@@ -255,11 +248,14 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
-/// Records this process id so `find_panel_hwnd` only matches our own window.
-///
-/// Called by `start`, and by the screenshot mode, which runs without a tray.
-pub fn bind_process_id() {
-    let _ = MAIN_PID.set(std::process::id());
+/// Bind the main window once, before the tray thread starts.
+pub fn bind_panel(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(raw) = handle.as_raw()
+    {
+        let _ = PANEL_HWND.set(raw.hwnd.get());
+    }
 }
 
 /// The shelf window belonging to this process, if it has been created yet.
@@ -586,19 +582,12 @@ pub fn take_show_request() -> bool {
 
 static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Requests the gpui main loop to dismiss the panel with its close
-/// animation. The tray thread cannot hide the window directly: the fade has
-/// to be rendered first, and only then is the Win32 window hidden.
-pub(crate) fn request_hide() {
-    HIDE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-}
+// Resolve the click on the UI thread, where a closing panel can be reopened.
+static TOGGLE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Consumes a pending hide request (polled from the gpui main loop).
-pub fn take_hide_request() -> bool {
-    HIDE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+pub(crate) fn take_toggle_request() -> bool {
+    TOGGLE_REQUESTED.swap(false, Ordering::SeqCst)
 }
-
-static HIDE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Consumes a pending system-wake notification delivered via `WM_POWERBROADCAST`.
 pub fn take_wake_request() -> bool {
@@ -638,7 +627,7 @@ pub fn take_click_point() -> Option<(i32, i32)> {
 
 /// Tray host window, stored once the icon is registered so other threads can
 /// raise balloon notifications through it.
-static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Action requested when the user clicks a synced phone notification toast.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -859,27 +848,14 @@ fn notify_balloon(title: &str, body: &str) {
 ///
 /// The click point is captured because the panel is anchored to the tray
 /// icon: the window centres horizontally on it and sits just above.
-fn toggle_panel() {
+pub(crate) fn toggle_panel() {
     let mut point = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut point);
     }
     CLICK_X.store(point.x, Ordering::SeqCst);
     CLICK_Y.store(point.y, Ordering::SeqCst);
-    let Some(hwnd) = find_panel_hwnd() else {
-        eprintln!("[tray] toggle: find_panel_hwnd = None");
-        return;
-    };
-    unsafe {
-        if IsWindowVisible(hwnd).as_bool() {
-            // Not hidden here: the view fades out first, then hides itself.
-            request_hide();
-            eprintln!("[tray] toggle: hide requested");
-        } else {
-            eprintln!("[tray] toggle: requesting show");
-            show_panel();
-        }
-    }
+    TOGGLE_REQUESTED.fetch_xor(true, Ordering::SeqCst);
 }
 
 /// Hides the panel window (used by the close interceptor).
@@ -1176,21 +1152,10 @@ unsafe fn show_menu(tray_hwnd: HWND) {
     }
 }
 
-/// The GPUI panel window handle, if it exists right now.
-///
-/// Re-enumerates on every call so a recreated window is always found.
+/// The exact same window is used by the tray thread and the GPUI poller.
 #[must_use]
 pub fn find_panel_hwnd() -> Option<HWND> {
-    PANEL_HWND.store(0, Ordering::SeqCst);
-    unsafe {
-        let _ = EnumWindows(Some(enumerate_panel), LPARAM(0));
-    }
-    let ptr = PANEL_HWND.load(Ordering::SeqCst);
-    if ptr == 0 {
-        None
-    } else {
-        Some(HWND(ptr as *mut core::ffi::c_void))
-    }
+    PANEL_HWND.get().map(|&ptr| HWND(ptr as *mut _))
 }
 
 /// Second-instance path: ask the *resident* instance to open its panel.
@@ -1225,56 +1190,14 @@ unsafe extern "system" fn enumerate_tray_host(hwnd: HWND, _lparam: LPARAM) -> BO
     BOOL(0)
 }
 
-/// Second-instance path: search all processes for the panel and raise it.
-pub fn show_panel_via_existing() {
-    SHOW_ANY.store(true, Ordering::SeqCst);
-    unsafe {
-        let _ = EnumWindows(Some(enumerate_panel), LPARAM(0));
-    }
-    SHOW_ANY.store(false, Ordering::SeqCst);
-}
-
-static SHOW_ANY: AtomicBool = AtomicBool::new(false);
-
-/// EnumWindows callback: match panel class + title (+ this process unless
-/// scanning for a second-instance raise).
-unsafe extern "system" fn enumerate_panel(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-    let mut pid = 0_u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if !SHOW_ANY.load(Ordering::SeqCst) {
-        let Some(target) = MAIN_PID.get() else {
-            return BOOL(1);
-        };
-        if pid != *target {
-            return BOOL(1);
-        }
-    }
-    // Do not match the Win32 window class: that internal name belongs to the
-    // UI framework and can change between versions. The title is ours and the
-    // PID check above keeps the match unique to this app.
-    let mut title = [0_u16; 128];
-    let title_len =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut title) };
-    let title = String::from_utf16_lossy(&title[..title_len.max(0) as usize]);
-    if title != PANEL_TITLE {
-        return BOOL(1);
-    }
-    let mut rect = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(hwnd, &mut rect);
-    }
-    if (rect.right - rect.left) < 100 {
-        return BOOL(1);
-    }
-    if SHOW_ANY.load(Ordering::SeqCst) {
+/// Show the resident panel after positioning it.
+pub fn show_panel_window() {
+    if let Some(hwnd) = find_panel_hwnd() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
-    } else {
-        PANEL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     }
-    BOOL(0)
 }
 
 /// Writes the embedded icon to the settings directory for LoadImage.

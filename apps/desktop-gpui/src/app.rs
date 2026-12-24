@@ -42,7 +42,7 @@ const LOG_GAP: f32 = 8.0;
 const LOG_MAX_H: f32 = 220.0;
 /// How many recent log entries the tooltip shows.
 const LOG_ROWS: usize = 8;
-/// The Win11 flyout motion: fade in while rising 12px from the tray.
+/// The Win11 flyout rises from the tray.
 const OPEN_ANIMATION: Duration = Duration::from_millis(200);
 const OPEN_SLIDE: f32 = 12.0;
 /// Dismissal is quicker and travels less.
@@ -489,10 +489,7 @@ pub struct RootView {
     close_hovered: bool,
     /// Bumped every time the panel is revealed, so the open animation replays.
     reveal_epoch: usize,
-    /// Whether the panel has been revealed since it was last hidden. While
-    /// false the root renders fully transparent, so the frame Windows shows
-    /// on the next `SW_SHOW` is blank and the open animation starts from
-    /// nothing instead of flashing stale content.
+    /// Whether the panel has been revealed since it was last hidden.
     revealed: bool,
     /// Whether the panel window was active since it was last shown. Focus-loss
     /// auto-hide ignores deactivation until the panel has actually been active
@@ -953,21 +950,23 @@ impl RootView {
                         cx.quit();
                         return;
                     }
-                    if crate::tray::take_show_request() {
+                    let toggle = crate::tray::take_toggle_request();
+                    if crate::tray::take_show_request()
+                        || (toggle && (!view.revealed || view.closing))
+                    {
                         // Position and size the window *before* it becomes
                         // visible: showing it first paints one frame at the
                         // creation position and then jumps (a visible flicker).
                         crate::tray::position_panel_near(crate::tray::take_click_point());
-                        crate::tray::show_panel_via_existing();
                         view.reveal();
+                        crate::tray::show_panel_window();
                         changed = true;
+                    } else if toggle {
+                        view.request_close(cx);
                     }
                     if crate::tray::take_shelf_close_request() {
                         view.dismiss_shelf(cx);
                         changed = true;
-                    }
-                    if crate::tray::take_hide_request() {
-                        view.request_close(cx);
                     }
                     if crate::tray::take_wake_request() {
                         view.handle_system_wake();
@@ -1098,11 +1097,12 @@ impl RootView {
         }
         self.closing = true;
         self.close_epoch = self.close_epoch.wrapping_add(1);
+        let epoch = self.close_epoch;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CLOSE_ANIMATION).await;
             let _ = this.update(cx, |view, cx| {
-                if view.closing {
+                if view.closing && view.close_epoch == epoch {
                     crate::tray::hide_panel();
                     view.closing = false;
                     view.revealed = false;
@@ -3281,7 +3281,7 @@ impl RootView {
                         cancel,
                     )),
             );
-        // The login page replaces the panel, so it fades with the window too.
+        // The login page replaces the panel and shares its slide.
         Self::animate_reveal(root, reveal)
     }
 
@@ -5274,35 +5274,26 @@ impl RootView {
         }
     }
 
-    /// Wraps the panel's root in the Win11 flyout motion.
-    ///
-    /// Hidden: fully transparent, so the frame Windows presents on the next
-    /// `SW_SHOW` is blank rather than stale content. Opening: fades in while
-    /// rising `OPEN_SLIDE`px from the tray over `OPEN_ANIMATION`. Closing:
-    /// fades out while sinking over `CLOSE_ANIMATION`, after which
-    /// `request_close` hides the window. Steady state is the finished open
-    /// animation — progress 1 means no offset and full opacity.
-    ///
-    /// The fade is real: the DirectX swap chain is composed with premultiplied
-    /// alpha, so an unpainted or transparent root shows the desktop through.
+    /// Windows can present the last frame before GPUI gets a redraw.
+    /// Keep the panel painted throughout the slide and hide only via SW_HIDE.
     fn animate_reveal(root: gpui::Div, reveal: RevealState) -> gpui::AnyElement {
         let root = root.relative();
         if !reveal.revealed {
-            return root.opacity(0.0).into_any_element();
+            return root.into_any_element();
         }
         if reveal.closing {
             return root
                 .with_animation(
                     ("panel-close", reveal.close_epoch),
                     Animation::new(CLOSE_ANIMATION).with_easing(gpui::ease_in_out),
-                    move |el, delta| el.opacity(1.0 - delta).top(px(delta * CLOSE_SLIDE)),
+                    move |el, delta| el.top(px(delta * CLOSE_SLIDE)),
                 )
                 .into_any_element();
         }
         root.with_animation(
             ("panel-open", reveal.reveal_epoch),
             Animation::new(OPEN_ANIMATION).with_easing(ease_out_quint()),
-            move |el, delta| el.opacity(delta).top(px((1.0 - delta) * OPEN_SLIDE)),
+            move |el, delta| el.top(px((1.0 - delta) * OPEN_SLIDE)),
         )
         .into_any_element()
     }
@@ -5937,16 +5928,29 @@ mod headless {
     #[test]
     fn tray_show_and_hide_requests_drive_the_reveal_state() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.cx.simulate_scale_factor_change(1.5);
+        panel.draw();
         assert!(panel.read(|view| !view.revealed && !view.closing));
-        // The login page and the panel both render blank while hidden.
+        let assert_painted = |panel: &mut Panel| {
+            panel.cx.update(|window, _| {
+                let size = window.viewport_size().scale(window.scale_factor());
+                assert!(window.painted_quads().iter().any(|q| {
+                    q.bounds.size == size
+                        && q.background
+                            .as_solid()
+                            .is_some_and(|color| color.is_opaque())
+                }));
+            });
+        };
+        assert_painted(&mut panel);
         assert_fixed_frame(&mut panel);
 
-        // Let the poller reach its first sleep before moving the test clock.
-        panel.cx.run_until_parked();
-        crate::tray::show_panel();
-        panel.cx.executor().advance_clock(POLL_INTERVAL);
-        panel.cx.run_until_parked();
-        panel.draw();
+        let click_tray = |panel: &mut Panel| {
+            crate::tray::toggle_panel();
+            advance(panel, POLL_INTERVAL.as_millis() as u64);
+            assert_painted(panel);
+        };
+        click_tray(&mut panel);
         assert!(
             panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 1),
             "a tray show request reveals the panel on the next poll tick"
@@ -5955,35 +5959,23 @@ mod headless {
         if !crate::tray::animations_enabled() {
             return; // the user turned Windows animations off: no close state
         }
-        panel.with(|view, cx| view.request_close(cx));
+        click_tray(&mut panel);
         assert!(panel.read(|view| view.closing && view.revealed));
 
-        // A tray click during the fade re-opens instead of hiding.
-        crate::tray::show_panel();
-        panel.cx.executor().advance_clock(POLL_INTERVAL);
-        panel.cx.run_until_parked();
-        panel.draw();
+        // A tray click during the slide reopens the panel.
+        click_tray(&mut panel);
         assert!(panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 2));
-        panel
-            .cx
-            .executor()
-            .advance_clock(CLOSE_ANIMATION + Duration::from_millis(50));
-        panel.cx.run_until_parked();
-        panel.draw();
-        assert!(
-            panel.read(|view| view.revealed && !view.closing),
-            "the pending hide from the cancelled close must not fire"
-        );
 
+        // Close again before the cancelled close timer expires.
         panel.with(|view, cx| view.request_close(cx));
+        advance(
+            &mut panel,
+            (CLOSE_ANIMATION - POLL_INTERVAL).as_millis() as u64 + 1,
+        );
         assert!(panel.read(|view| view.closing));
-        panel
-            .cx
-            .executor()
-            .advance_clock(CLOSE_ANIMATION + Duration::from_millis(50));
-        panel.cx.run_until_parked();
-        panel.draw();
+        advance(&mut panel, POLL_INTERVAL.as_millis() as u64);
         assert!(panel.read(|view| !view.revealed && !view.closing));
+        assert_painted(&mut panel);
         assert_fixed_frame(&mut panel);
     }
 
