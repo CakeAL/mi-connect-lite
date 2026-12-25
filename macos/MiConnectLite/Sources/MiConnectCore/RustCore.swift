@@ -607,6 +607,72 @@ public enum RustCore {
         }
     }
 
+    static func hasSensitivePasteboardType(_ types: [String]) -> Bool {
+        struct Request: Encodable {
+            let operation = "has_sensitive_type"
+            let types: [String]
+        }
+        return (try? clipboardPolicyRequest(Request(types: types))) ?? false
+    }
+
+    private static func updateRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_update_request($0), as: Output.self)
+        }
+    }
+
+    struct UpdateEvaluationResponse: Decodable, Sendable {
+        let state: String
+        let latestTag: String?
+        let latestVersion: String?
+        let releaseUrl: String?
+        let title: String?
+        let message: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case state
+            case latestTag = "latest_tag"
+            case latestVersion = "latest_version"
+            case releaseUrl = "release_url"
+            case title
+            case message
+        }
+    }
+
+    static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        struct Request: Encodable {
+            let operation = "compare"
+            let lhs: String
+            let rhs: String
+        }
+        let cmp: Int32 = (try? updateRequest(Request(lhs: lhs, rhs: rhs))) ?? 0
+        if cmp < 0 { return .orderedAscending }
+        if cmp > 0 { return .orderedDescending }
+        return .orderedSame
+    }
+
+    static func evaluateReleaseResponse(
+        status: Int,
+        body: String,
+        currentVersion: String
+    ) throws -> UpdateEvaluationResponse {
+        struct Request: Encodable {
+            let operation = "evaluate"
+            let status: UInt16
+            let body: String
+            let current_version: String
+        }
+        let clamped = UInt16(clamping: status)
+        return try updateRequest(Request(
+            status: clamped,
+            body: body,
+            current_version: currentVersion
+        ))
+    }
+
     private static func fileNotificationRequest<Input: Encodable, Output: Decodable>(
         _ request: Input
     ) throws -> Output {

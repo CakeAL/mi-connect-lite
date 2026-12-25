@@ -423,35 +423,40 @@ impl MirrorView {
                 cx.background_executor()
                     .timer(Duration::from_millis(TICK_MS))
                     .await;
-                let _ = this.update(cx, |view, cx| {
-                    let mut dirty = view.fold_events();
-                    if !view.sound_drag
-                        && view
-                            .sound_until
-                            .is_some_and(|end| cx.background_executor().now() >= end)
-                    {
-                        view.sound_until = None;
-                        dirty = true;
-                    }
-                    view.advance_wheel_release();
-                    if view.try_open_pending_subscreen(cx) {
-                        dirty = true;
-                    }
-                    if view.maybe_send_debounced_app_resize() {
-                        dirty = true;
-                    }
-                    if view
-                        .notice
-                        .as_ref()
-                        .is_some_and(|(_, exp)| Instant::now() >= *exp)
-                    {
-                        view.notice = None;
-                        dirty = true;
-                    }
-                    if dirty || view.new_frame_arrived() {
-                        cx.notify();
-                    }
-                });
+                if this
+                    .update(cx, |view, cx| {
+                        let mut dirty = view.fold_events();
+                        if !view.sound_drag
+                            && view
+                                .sound_until
+                                .is_some_and(|end| cx.background_executor().now() >= end)
+                        {
+                            view.sound_until = None;
+                            dirty = true;
+                        }
+                        view.advance_wheel_release();
+                        if view.try_open_pending_subscreen(cx) {
+                            dirty = true;
+                        }
+                        if view.maybe_send_debounced_app_resize() {
+                            dirty = true;
+                        }
+                        if view
+                            .notice
+                            .as_ref()
+                            .is_some_and(|(_, exp)| Instant::now() >= *exp)
+                        {
+                            view.notice = None;
+                            dirty = true;
+                        }
+                        if dirty || view.new_frame_arrived() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
                 if last_report.elapsed() >= Duration::from_secs(2) {
                     last_report = Instant::now();
                     if let Some(line) = super::diag::take_summary() {

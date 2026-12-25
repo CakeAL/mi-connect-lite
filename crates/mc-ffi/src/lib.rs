@@ -487,6 +487,9 @@ enum ClipboardPolicyRequest {
         conditions: mc_core::clipboard::AutoConnectConditions,
         now: f64,
     },
+    HasSensitiveType {
+        types: Vec<String>,
+    },
 }
 
 fn clipboard_policy_request_value(input: &str) -> Result<Value, String> {
@@ -508,6 +511,47 @@ fn clipboard_policy_request_value(input: &str) -> Result<Value, String> {
             &state,
             &conditions,
             now,
+        ))
+        .map_err(|e| e.to_string()),
+        ClipboardPolicyRequest::HasSensitiveType { types } => Ok(Value::Bool(
+            mc_core::clipboard::has_sensitive_pasteboard_type(&types),
+        )),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum UpdateRequest {
+    Compare {
+        lhs: String,
+        rhs: String,
+    },
+    Evaluate {
+        status: u16,
+        body: String,
+        current_version: String,
+    },
+}
+
+fn update_request_value(input: &str) -> Result<Value, String> {
+    let request: UpdateRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        UpdateRequest::Compare { lhs, rhs } => {
+            let cmp = match mc_core::update::compare_versions(&lhs, &rhs) {
+                std::cmp::Ordering::Less => -1_i32,
+                std::cmp::Ordering::Equal => 0_i32,
+                std::cmp::Ordering::Greater => 1_i32,
+            };
+            Ok(Value::from(cmp))
+        }
+        UpdateRequest::Evaluate {
+            status,
+            body,
+            current_version,
+        } => serde_json::to_value(mc_core::update::evaluate_release_response(
+            status,
+            &body,
+            &current_version,
         ))
         .map_err(|e| e.to_string()),
     }
@@ -1590,6 +1634,18 @@ mod capi {
         into_c_char(run_json(|| {
             // SAFETY: the caller supplies a valid C string for this call.
             super::device_identity_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Evaluates GitHub release responses and semantic version comparisons via `mc-core::update`.
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_update_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::update_request_value(unsafe { read_c_str(request, "request") }?)
         }))
     }
 

@@ -28,8 +28,8 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -218,14 +218,22 @@ pub enum Command {
     Stop,
 }
 
+/// Maximum queued commands waiting for the Media Foundation decoder worker.
+///
+/// Bounding the channel prevents unbounded RAM growth if decode stalls; non-keyframe
+/// pictures are dropped cleanly when full while keyframes and control commands wait.
+const DECODER_QUEUE_CAPACITY: usize = 32;
+
 /// A running decoder thread.
 pub struct Decoder {
-    tx: Sender<Command>,
+    tx: std::sync::mpsc::SyncSender<Command>,
     join: Option<JoinHandle<()>>,
     /// Number of Feed/FeedAt commands enqueued. The worker drops the expensive
     /// pixel conversion for an older picture when a newer access unit is
     /// already waiting, keeping latency bounded under full-resolution load.
     latest_feed: Arc<AtomicU64>,
+    /// Fast shutdown flag checked before decoding queued frames.
+    stop: Arc<AtomicBool>,
 }
 
 impl Decoder {
@@ -288,9 +296,11 @@ impl Decoder {
         overlay_hwnd: Option<Arc<AtomicIsize>>,
         video_size: Arc<Mutex<Size<u32>>>,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(DECODER_QUEUE_CAPACITY);
         let latest_feed = Arc::new(AtomicU64::new(0));
         let worker_latest = Arc::clone(&latest_feed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
         let join = std::thread::Builder::new()
             .name("mcl-mirror-decoder".to_owned())
             .spawn(move || {
@@ -300,6 +310,7 @@ impl Decoder {
                     fit,
                     rx,
                     latest_feed: worker_latest,
+                    stop: worker_stop,
                     on_frame,
                     on_error,
                     overlay_hwnd,
@@ -311,21 +322,40 @@ impl Decoder {
             tx,
             join: Some(join),
             latest_feed,
+            stop,
         }
     }
 
     /// Queues a command; `false` once the decoder has ended.
     pub fn send(&self, command: Command) -> bool {
-        if matches!(&command, Command::Feed(_) | Command::FeedAt(..)) {
-            self.latest_feed.fetch_add(1, Ordering::Relaxed);
+        let is_feed = matches!(&command, Command::Feed(_) | Command::FeedAt(..));
+        let droppable_non_keyframe = match &command {
+            Command::Feed(au) | Command::FeedAt(au, _) => !au.is_keyframe,
+            _ => false,
+        };
+        if droppable_non_keyframe {
+            match self.tx.try_send(command) {
+                Ok(()) => {
+                    self.latest_feed.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        } else {
+            let sent = self.tx.send(command).is_ok();
+            if sent && is_feed {
+                self.latest_feed.fetch_add(1, Ordering::Relaxed);
+            }
+            sent
         }
-        self.tx.send(command).is_ok()
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::Stop);
+        self.stop.store(true, Ordering::Release);
+        let _ = self.tx.try_send(Command::Stop);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -411,6 +441,7 @@ struct RunContext {
     fit: (u32, u32),
     rx: Receiver<Command>,
     latest_feed: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
     on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
     overlay_hwnd: Option<Arc<AtomicIsize>>,
@@ -425,6 +456,7 @@ fn run(context: RunContext) {
         mut fit,
         rx,
         latest_feed,
+        stop,
         on_frame,
         on_error,
         overlay_hwnd,
@@ -447,6 +479,9 @@ fn run(context: RunContext) {
         let mut last_emitted: Option<Instant> = None;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let (au, enqueued) = match command {
                 Command::FitWithin(w, h) => {
                     fit = (w, h);

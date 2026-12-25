@@ -28,6 +28,7 @@ pub struct ClipboardBridge<P> {
     pasteboard: P,
     next_seq: u64,
     last_digest: Option<[u8; 32]>,
+    last_seq_num: Option<u32>,
 }
 
 impl<P: Pasteboard> ClipboardBridge<P> {
@@ -47,6 +48,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         pasteboard: P,
         next_seq: u64,
     ) -> io::Result<Self> {
+        let seq_num = pasteboard.sequence_number();
         let initial = pasteboard
             .read_text()?
             .filter(|t| !t.is_empty())
@@ -56,6 +58,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             pasteboard,
             next_seq,
             last_digest: initial,
+            last_seq_num: seq_num,
         })
     }
 
@@ -64,6 +67,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     /// startup when RDP, a browser, or a clipboard manager holds `OpenClipboard`).
     #[must_use]
     pub fn new_best_effort(local_did: impl Into<String>, pasteboard: P) -> Self {
+        let seq_num = pasteboard.sequence_number();
         let initial = pasteboard
             .read_text()
             .ok()
@@ -75,6 +79,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             pasteboard,
             next_seq: fresh_sequence(),
             last_digest: initial,
+            last_seq_num: seq_num,
         }
     }
 
@@ -106,21 +111,30 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     }
 
     fn take_local_change(&mut self) -> io::Result<Option<(String, [u8; 32])>> {
+        let current_seq = self.pasteboard.sequence_number();
+        if current_seq.is_some() && current_seq == self.last_seq_num {
+            return Ok(None);
+        }
         let Some(text) = self.pasteboard.read_text()? else {
+            self.last_seq_num = current_seq;
             return Ok(None);
         };
         if text.is_empty() {
+            self.last_seq_num = current_seq;
             return Ok(None);
         }
         let digest = sha256(text.as_bytes());
         if self.last_digest == Some(digest) {
+            self.last_seq_num = current_seq;
             return Ok(None);
         }
         if self.pasteboard.is_sensitive() {
             self.last_digest = Some(digest);
+            self.last_seq_num = current_seq;
             return Ok(None);
         }
         self.last_digest = Some(digest);
+        self.last_seq_num = current_seq;
         Ok(Some((text, digest)))
     }
 
@@ -202,6 +216,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         }
         self.pasteboard.write_text_local_only(text)?;
         self.last_digest = Some(digest);
+        self.last_seq_num = self.pasteboard.sequence_number();
         Ok(true)
     }
 
@@ -216,6 +231,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         }
         self.pasteboard.write_text(text)?;
         self.last_digest = Some(digest);
+        self.last_seq_num = self.pasteboard.sequence_number();
         Ok(Some(text.to_owned()))
     }
 }
@@ -337,5 +353,31 @@ mod tests {
         );
         // Echo of remote text must be ignored.
         assert_eq!(external.push_local_text("from xiaomi"), None);
+    }
+
+    #[test]
+    fn unchanged_sequence_number_short_circuits_clipboard_reads() {
+        let pb = MemoryPasteboard::new();
+        pb.set(Some("initial"), false);
+        let mut bridge = ClipboardBridge::new_with_sequence("WIN12345", pb, 1).unwrap();
+        assert_eq!(bridge.pasteboard().read_count(), 1);
+
+        // 100 idle polls must perform ZERO pasteboard reads when seq is unchanged.
+        for _ in 0..100 {
+            assert_eq!(bridge.poll_local().unwrap(), None);
+        }
+        assert_eq!(bridge.pasteboard().read_count(), 1);
+
+        // Changing the clipboard bumps the sequence number and triggers exactly one read.
+        bridge.pasteboard().set(Some("updated"), false);
+        assert!(bridge.poll_local().unwrap().is_some());
+        assert_eq!(bridge.pasteboard().read_count(), 2);
+
+        // Remote writes update the stored sequence number so subsequent polls stay zero-read.
+        assert!(bridge.apply_remote_text("from phone").unwrap().is_some());
+        for _ in 0..20 {
+            assert_eq!(bridge.poll_local().unwrap(), None);
+        }
+        assert_eq!(bridge.pasteboard().read_count(), 2);
     }
 }

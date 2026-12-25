@@ -99,23 +99,28 @@ impl CameraView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(TICK_MS))
                     .await;
-                let _ = this.update(cx, |view, cx| {
-                    let changed = view.fold_events();
-                    let new_frame = view.new_frame_arrived();
-                    if new_frame && !view.first_frame_logged {
-                        view.first_frame_logged = true;
-                        camera_log(
-                            "INFO",
-                            &format!(
-                                "手机相机已收到首帧画面（{}×{}）",
-                                view.video.width, view.video.height
-                            ),
-                        );
-                    }
-                    if changed || new_frame {
-                        cx.notify();
-                    }
-                });
+                if this
+                    .update(cx, |view, cx| {
+                        let changed = view.fold_events();
+                        let new_frame = view.new_frame_arrived();
+                        if new_frame && !view.first_frame_logged {
+                            view.first_frame_logged = true;
+                            camera_log(
+                                "INFO",
+                                &format!(
+                                    "手机相机已收到首帧画面（{}×{}）",
+                                    view.video.width, view.video.height
+                                ),
+                            );
+                        }
+                        if changed || new_frame {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();

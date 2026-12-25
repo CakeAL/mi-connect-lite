@@ -122,6 +122,9 @@ impl AppPickerView {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let ready = watched.lock().ok().is_some_and(|guard| guard.is_some());
                 if !ready {
                     continue;

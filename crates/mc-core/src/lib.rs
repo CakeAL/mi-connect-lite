@@ -7,3 +7,4 @@ pub mod mirror;
 pub mod notification;
 pub mod paths;
 pub mod peers;
+pub mod update;
