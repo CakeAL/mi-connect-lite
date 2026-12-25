@@ -129,21 +129,12 @@ impl Render for DropShelfView {
                 .flex_col()
                 .items_center()
                 .gap(px(2.))
-                .child(ui::icon(
-                    ui::Icon::ArrowUpload,
-                    22.0,
-                    if self.drag_over {
-                        p.accent_text
-                    } else {
-                        p.text_secondary
-                    },
-                    false,
-                ))
+                .child(ui::icon(ui::Icon::ArrowUpload, 22.0, p.accent_text, false))
                 .child(text(
                     if self.drag_over {
                         "松开立即发送"
                     } else {
-                        "拖放文件到这里"
+                        "拖到这里，松开即发送"
                     },
                     14.0,
                     FontWeight::SEMIBOLD,
@@ -154,7 +145,7 @@ impl Render for DropShelfView {
                     }),
                 ))
                 .child(text(
-                    "支持多个文件或文件夹，松开后自动发送到附近设备",
+                    "支持多个文件或文件夹",
                     12.0,
                     FontWeight::NORMAL,
                     argb(p.text_secondary),
@@ -207,12 +198,6 @@ impl Render for DropShelfView {
                 FontWeight::SEMIBOLD,
                 argb(p.text),
             )))
-            .child(text(
-                "松开鼠标即可发送",
-                12.0,
-                FontWeight::NORMAL,
-                argb(p.text_tertiary),
-            ))
             .child(ui::icon_button(
                 SharedString::from("shelf-close"),
                 ui::Icon::Dismiss,
@@ -226,7 +211,7 @@ impl Render for DropShelfView {
         let border = if self.drag_over {
             p.accent
         } else {
-            p.control_strong_stroke
+            p.accent_tint(0x70)
         };
         let drop_area = div()
             .id("shelf-drop")
@@ -242,9 +227,9 @@ impl Render for DropShelfView {
             .border_dashed()
             .border_color(argb(border))
             .bg(argb(if self.drag_over {
-                p.control_hover
+                p.accent_tint(0x29)
             } else {
-                p.control_alt
+                p.accent_tint(0x0A)
             }))
             .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
@@ -273,12 +258,12 @@ impl Render for DropShelfView {
             .border_1()
             .border_color(argb(p.card_stroke))
             .child(header)
-            .child(text(
-                target,
-                12.0,
-                FontWeight::NORMAL,
-                argb(p.text_secondary),
-            ))
+            .child(
+                ui::text(ui::CAPTION)
+                    .text_color(argb(p.text_secondary))
+                    .text_ellipsis()
+                    .child(target),
+            )
             .child(drop_area)
     }
 }

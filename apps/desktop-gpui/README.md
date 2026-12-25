@@ -1,6 +1,6 @@
-# MiConnectLite 桌面壳（GPUI，Windows）
+# MiConnectLite Windows 开发说明
 
-纯 Rust 的 Windows 11 托盘应用，界面基于上游 `gpui 0.3` / `gpui_platform 0.3`。它在进程内直接驱动 `crates/*` 的共享协议栈：接收服务、扫码登录、剪贴板/通知、投屏与相机都在同一进程内运行，没有 WebView、XAML、子进程或命令行窗口。功能清单与平台差异见 [Windows 客户端文档](../../docs/windows-port.md)。
+Windows 11 客户端使用 Rust 和 GPUI 0.3，在同一进程内调用共享协议栈。界面由 GPUI 绘制，无需 WebView2 或 XAML。首次使用、文件发送、投屏和排错见 [Windows 使用指南](../../docs/windows-port.md)。
 
 ## 与 macOS 版的对应关系
 
@@ -18,32 +18,39 @@
 - `src/main.rs`：单实例互斥、`AppUserModelID`、托盘常驻；隐藏的 `RootView` 面板与快传小窗在这里创建。支持 `--screenshot <dir>` 离屏截图模式。
 - `src/app.rs`：`RootView` 状态、分页（互传 / 剪贴板 / 账号 / 设置）、服务事件轮询、通知/验证码展示与空闲工作集回收。
 - `src/service.rs`、`src/login.rs`：后台接收/发现线程与进程内 Passport 扫码登录。
-- `src/mirror/`、`src/camera/`：Media Foundation 解码与 D3D11 直出、覆盖窗口（`overlay.rs`）、音频、输入映射、独立应用选择器和诊断日志。
+- [投屏窗口](src/mirror/view.rs)管理会话、重连、输入和视频布局。[投屏控件](src/mirror/view/chrome.rs)绘制导航、工具栏、音量条和悬浮提示。[原生覆盖窗口](src/mirror/overlay.rs)负责 D3D11 视频与 GPUI 浮层的可见区域。
+- [独立应用选择器](src/mirror/picker.rs)和[手机相机](src/camera/view.rs)使用各自的窗口。主投屏窗口的布局和音量由 [`MirrorLayout`](src/settings.rs) 保存。
 - `src/tray.rs`、`src/drop_shelf.rs`、`src/ui.rs`、`src/input.rs`：Win32 托盘、托盘快传小窗、WinUI 3 / Fluent 2 自绘组件与 IME 文本输入。
 - `src/settings.rs`、`src/logger.rs`、`src/update.rs`、`src/autostart.rs`、`src/trust.rs`、`src/ble.rs`：设置持久化、2 MiB 轮转日志、更新检查、登录项、Windows Hello 与 BLE 扫描。
 
-## 界面规范（WinUI 3 / Fluent 2）
+## Fluent 界面约定
 
-尺寸、颜色与字阶取自 WinUI 3 theme resource，而非按观感调整：
+共用控件和浅深主题集中在 [`src/ui.rs`](src/ui.rs)。下表使用逻辑像素，GPUI 按屏幕 DPI 换算实际像素。
 
 | 元素 | 规格 |
 | --- | --- |
-| 字阶 | Caption 12/16 · Body 14/20 · BodyStrong 14/20 · Subtitle 20/28 SemiLight |
+| 主面板 | 420 × 680，左右留白 16，同组间距 8，组间距 16 |
+| 字号 / 行高 | 辅助文字 12/16，正文 14/20，设备主标题 16/22 半粗体，副标题 20/28 |
 | 页面标签页 | 48px 条 + 40px 项、14px 文字（选中 SemiBold）、16×3 强调色指示条 |
-| 按钮 / 卡片 | 按钮 32px 高、11px 左右内边距、4px 圆角；卡片 4px 圆角与 `CardStrokeColorDefault` 描边 |
+| 按钮 / 卡片 | 标准按钮高 32，左右内边距 11，圆角 4。卡片圆角 8，设置卡片内边距 16、内容间距 12 |
+| 投屏 | 底栏高 46，侧栏宽 48，导航按钮点击区域 40 × 40，其他工具按钮 36 × 36 |
 | InfoBar / 状态栏 | InfoBar 最小 48px 高；底部状态栏 36px、28px 条目、1×14 分隔线 |
 | 开关 | 40×20 轨道，滑块静止 12px / 悬停 14px / 按下 17×14（167ms），距活动边 3px |
 | 滚动条 | 右侧 12px 覆盖式栏，静止 8px 滑块（最小 30px），悬停展开、离开收缩、2s 无操作淡出 |
 
-所有颜色以 `0xAARRGGBB` 存储，经 `ui::argb()` 转为 GPUI 的 `0xRRGGBBAA`；`#RRGGBB` 字面量必须走 `ui::opaque()`。`rgb_literals_never_go_through_argb` 与 `text_stays_readable_on_every_background` 等无头测试锁定主题色与可读性回归。
+调色板使用 `0xAARRGGBB`，通过 `ui::argb()` 转为 GPUI 颜色。六位 RGB 字面量使用 `ui::opaque()`。主面板保持实色背景，收起时由 Win32 隐藏窗口，避免下一次打开时留下空框。
 
-品牌图标由 `scripts/generate-windows-icon.py` 生成：`assets/logo.png` 用于面板头部，`assets/icon.ico` 用于 exe 与托盘；其余界面图标为嵌入二进制的 SVG，单个 exe 即可运行。
+锁定卡片和悬浮提示不参与视频尺寸计算。D3D11 覆盖窗口按物理像素裁出浮层区域。调整这些控件时，需同时检查视频尺寸、点击命中和不同 DPI 下的遮挡关系。
+
+品牌图标由 [生成脚本](../../scripts/generate-windows-icon.py) 生成。`assets/logo.png` 用于面板头部，`assets/icon.ico` 用于 EXE 与托盘。其余界面图标为嵌入二进制的 SVG。
 
 ## 构建与运行
 
-依赖：Windows 11 x86_64、最新 stable Rust（MSVC 工具链）、CMake；Release 构建还需要 NASM（aws-lc-sys 汇编）。界面使用 `gpui 0.3` / `gpui_platform 0.3`。
+在 Windows 11 x86_64 上安装最新 stable Rust（MSVC 工具链）、Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载和 CMake。无需启动 Visual Studio。Release 构建还需要在 `PATH` 中提供 NASM。
 
-构建必须通过 `build.ps1`：它用 `vswhere` 初始化 MSVC 环境、把 Cargo 产物定向到 ASCII 路径 `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编（debug 走 C 回退，release 启用汇编），并在重新链接前结束正在运行的 `MiConnectLite`。
+以下命令均从**仓库根目录**执行。请使用 [`build.ps1`](build.ps1)，它通过 `vswhere` 定位 MSVC，设置 `C:\mcl-target` 作为输出目录，并为不同构建模式配置 `aws-lc-sys`。
+
+> 如果目标 EXE 正在运行，构建脚本会提示先从托盘退出。其他目录中的客户端可以继续运行。只想检查界面时可直接运行下方的无头测试。
 
 ```powershell
 # debug 构建（无需 NASM）
@@ -63,49 +70,47 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Clean
 
 ## 测试与门禁
 
-在仓库根目录运行全量门禁（主 workspace + 本壳独立 workspace）：
+Windows 客户端有独立的 Cargo 工作区。修改界面后，在已配置 MSVC 和 CMake 的 PowerShell 中运行以下命令。测试用 GPUI `TestAppContext` 绘制面板，验证浅深主题、布局和鼠标命中，不弹出真实窗口。
+
+```powershell
+Push-Location apps\desktop-gpui
+try {
+    cargo test --locked --features headless-tests
+} finally {
+    Pop-Location
+}
+```
+
+提交前运行 [`gate.ps1`](../../gate.ps1) 检查两个工作区的格式、Clippy 和测试，再单独构建 `mc-daemon`。主工作区有一项测试会写入 Windows 系统剪贴板，运行前请保存需要保留的内容。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File gate.ps1
+cargo build --release --locked -p mc-daemon
 ```
 
-它执行主 workspace 的 `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`，以及本目录的 `cargo fmt --all --check`、`cargo clippy --locked --all-targets --features headless-tests -- -D warnings`、`cargo test --locked --features headless-tests`。
+无头测试不验证真实桌面合成、手机授权或媒体互通。联网登录、性能探测和需要 HEVC 样本的用例默认跳过。
 
-2026-12-17 在 Windows 本机实测该门禁全部通过；壳测试 101 项中 97 项通过、4 项默认忽略（联网扫码 1 项，手动性能/HEVC 样本探测 3 项）。无头测试使用 GPUI `TestAppContext` 绘制真实 `RootView`，断言几何、主题与点击命中，不弹出真实窗口；测试进程把 `APPDATA` 指向临时目录，不会读写用户设置。
+## 文档截图
+
+更新文档截图时可使用离屏模式。它跳过单实例检查、托盘与接收服务，使用演示账号、设备和记录。面板标题和设置页仍会读取本机广播名称。下面的命令为截图进程指定通用机名和独立配置目录，避免带入个人设置。
 
 ```powershell
-cd apps\desktop-gpui
-cargo test --locked --features headless-tests
+powershell -NoProfile -Command {
+    $env:COMPUTERNAME = 'Windows-PC'
+    $env:APPDATA = (New-Item -ItemType Directory -Path "target\demo-$([guid]::NewGuid())" -ErrorAction Stop).FullName
+    $env:LOCALAPPDATA = $env:APPDATA
+    C:\mcl-target\release\MiConnectLite.exe --screenshot target\screenshots | Out-Null
+}
 ```
 
-离屏截图模式不激活窗口、跳过单实例检查、托盘与接收服务，可在常驻实例旁运行：
+逐张检查 `windows-{share,clipboard,account,settings}.png`，确认没有空白页、黑边或真实的机名、账号、目录和剪贴板内容，再替换根目录 `pic` 下对应的文件。
 
-```powershell
-C:\mcl-target\release\MiConnectLite.exe --screenshot pic
-```
+## 联网与运行数据
 
-会在 `pic` 目录生成 `windows-{share,clipboard,account,settings}.png`；README 中的 Windows 截图即由该模式生成。
+自动发现受阻时，先检查[防火墙规则的作用范围](../../docs/windows-port.md#常见问题)。如需运行[配置脚本](../../tools/windows/setup-firewall.ps1)，请在管理员 PowerShell 中执行 `powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1`。
 
-## 首次联网放行与运行数据
-
-以管理员身份运行一次：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
-```
-
-脚本放行 mDNS UDP 5353、接收服务的动态 UDP/TCP 端口，并将活动网络配置为专用网络（可能与现有组网策略冲突时请手动配置防火墙）。
-
-- 界面设置：`%APPDATA%\MiConnectLite\settings.json`
-- 账号凭据与设备身份：`%APPDATA%\mcl\account.json`、`%APPDATA%\mcl\identity.json`
-- CLI 配置与匿名设备密钥：`%APPDATA%\mcl\config.toml`、`%APPDATA%\mcl\device.key`
-- 历史设备缓存：`%APPDATA%\mcl\peers.json`
-- 通知订阅名单：`%APPDATA%\mcl\notification-apps.json`
-- Windows Hello 私钥：`%APPDATA%\mcl\trust_rsa.key`
-- 运行日志：`%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（2 MiB 轮转）
+界面设置、账号凭据、设备缓存和日志路径统一记录在[数据位置](../../docs/windows-port.md#数据位置)。提交问题报告时请移除个人信息，不要上传账号文件、设备私钥或原始日志。
 
 ## 发布工作流
 
-`.github/workflows/release.yml` 只负责标签发布：在推送 `v*` tag 或手动 `workflow_dispatch` 时运行，构建前校验标签（或手动输入的版本）与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 的版本一致。`build-windows` job 在 `windows-latest` 上只执行 Release 构建、exe 校验与打包，并尝试离屏截图冒烟，不再跑 fmt / clippy / 测试；产物为 `MiConnectLite-<version>-windows-x86_64.zip` 与 `.sha256`。只有 tag 触发时 `release` job 才会把三平台产物和 `SHA256SUMS.txt` 发布到 GitHub Release；发布说明统一维护在根目录 [CHANGELOG.md](../../CHANGELOG.md)，由 `taiki-e/create-gh-release-action` 按标签版本读取对应章节创建 Release，再上传校验后的产物；发布前会统一 Windows 校验文件的 CRLF、用 `sha256sum --check` 校验全部压缩包；手动触发仅保留工作流 artifact。
-
-完整检查只在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，GitHub Actions 不随每次推送自动跑测试套件。
+[Release 工作流](../../.github/workflows/release.yml)校验版本并构建、打包各平台产物。手动触发只上传工作流产物，推送 `v*` 标签才会发布 GitHub Release。发布说明来自 [CHANGELOG.md](../../CHANGELOG.md) 的对应版本章节。Windows 构建还会尝试离屏截图，完整测试仍需在本地运行。

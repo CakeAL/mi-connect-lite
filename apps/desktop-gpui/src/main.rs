@@ -44,6 +44,14 @@ impl gpui::AssetSource for Icons {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         // Paths come from `ui::Icon::path`, so the match is exhaustive.
         let bytes: &'static [u8] = match path {
+            "icons/mirror-lock.svg" => include_bytes!("../assets/icons/mirror-lock.svg"),
+            "icons/mirror-panel.svg" => include_bytes!("../assets/icons/mirror-panel.svg"),
+            "icons/mirror-muted.svg" => include_bytes!("../assets/icons/mirror-muted.svg"),
+            "icons/mirror-speaker.svg" => include_bytes!("../assets/icons/mirror-speaker.svg"),
+            "icons/mirror-pin.svg" => include_bytes!("../assets/icons/mirror-pin.svg"),
+            "icons/mirror-recents.svg" => include_bytes!("../assets/icons/mirror-recents.svg"),
+            "icons/mirror-home.svg" => include_bytes!("../assets/icons/mirror-home.svg"),
+            "icons/mirror-back.svg" => include_bytes!("../assets/icons/mirror-back.svg"),
             ui::BRAND_LOGO_PATH => include_bytes!("../assets/logo.png"),
             "icons/checkmark-regular.svg" => {
                 include_bytes!("../assets/icons/checkmark-regular.svg")
@@ -196,8 +204,7 @@ fn main() {
                     is_resizable: false,
                     show: false,
                     kind: WindowKind::PopUp,
-                    // The panel fades in over the desktop, so the window must
-                    // not clear to opaque white before the first painted frame.
+                    // Keep the native corners transparent during the slide.
                     window_background: WindowBackgroundAppearance::Transparent,
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from("MiConnectLite")),
@@ -207,6 +214,7 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    tray::bind_panel(window);
                     window.on_window_should_close(cx, |_window, cx| {
                         if tray::quit_requested() || QUITTING.load(Ordering::SeqCst) {
                             return true;
@@ -244,7 +252,6 @@ fn main() {
                 let _ = PANEL_HANDLE.set(panel);
 
                 if let Some(dir) = screenshot_dir {
-                    tray::bind_process_id();
                     screenshot::spawn(dir);
                     return;
                 }
@@ -317,6 +324,14 @@ mod asset_tests {
             "brand logo must be a valid PNG"
         );
         for glyph in [
+            Icon::Back,
+            Icon::Home,
+            Icon::Recents,
+            Icon::Pin,
+            Icon::Speaker,
+            Icon::Muted,
+            Icon::Panel,
+            Icon::Lock,
             Icon::Checkmark,
             Icon::Power,
             Icon::DocumentText,

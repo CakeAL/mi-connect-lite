@@ -77,9 +77,12 @@ if ($Release) {
 Set-Location $PSScriptRoot
 
 # --- Build ---
-# A running instance locks the exe; stop it before relinking.
-Get-Process MiConnectLite, mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 300
+# Only the target executable can block relinking. Leave other copies running.
+$dir = if ($Release) { "release" } else { "debug" }
+$installedExe = "C:\mcl-target\$dir\MiConnectLite.exe"
+if (Get-Process MiConnectLite -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installedExe }) {
+    throw "Please exit $installedExe from the tray before rebuilding."
+}
 $profileArg = if ($Release) { "--release" } else { "" }
 if ($Test) {
     cmd /c "cargo test --locked --features headless-tests $profileArg 2>&1" | Select-Object -Last 20
@@ -88,10 +91,8 @@ if ($Test) {
 cmd /c "cargo build --locked $profileArg 2>&1" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$dir = if ($Release) { "release" } else { "debug" }
 $projectArtifact = Join-Path $PSScriptRoot "target\$dir\MiConnectLite.exe"
 $installedDir = "C:\mcl-target\$dir"
-$installedExe = Join-Path $installedDir "MiConnectLite.exe"
 if ((Test-Path $projectArtifact) -and ((Resolve-Path $projectArtifact).Path -ne $installedExe)) {
     $installedHash = if (Test-Path $installedExe) { (Get-FileHash $installedExe -Algorithm SHA256).Hash } else { "" }
     $projectHash = (Get-FileHash $projectArtifact -Algorithm SHA256).Hash

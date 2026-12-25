@@ -111,7 +111,7 @@ fn current_timestamp() -> String {
             };
             // Win32 defines Bias as UTC = local + Bias, so UTC+8 is -480.
             let offset_minutes = -(tzi.Bias.saturating_add(active_bias));
-            return format_local_timestamp(
+            format_local_timestamp(
                 local.wYear,
                 local.wMonth,
                 local.wDay,
@@ -119,7 +119,7 @@ fn current_timestamp() -> String {
                 local.wMinute,
                 local.wSecond,
                 offset_minutes,
-            );
+            )
         }
     }
     #[cfg(not(windows))]

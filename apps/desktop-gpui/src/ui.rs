@@ -3,8 +3,7 @@
 //! One palette for both appearances, the Fluent 2 type ramp, and the small
 //! reusable control set (titlebar strip, buttons, navigation tabs, cards,
 //! InfoBar, status bar) so the panel and any future windows share exactly one
-//! implementation. Every metric is transcribed from WinUI 3's own theme
-//! resources; the source file is named next to each constant.
+//! implementation. The compact tray layout builds on WinUI 3 metrics.
 
 use std::time::Duration;
 
@@ -62,6 +61,12 @@ pub const BODY_STRONG: TextStyle = TextStyle {
     line: 20.0,
     weight: FontWeight::SEMIBOLD,
 };
+/// The device name and caption together fit the 40px logo height.
+const DEVICE_TITLE: TextStyle = TextStyle {
+    size: 16.0,
+    line: 22.0,
+    weight: FontWeight::SEMIBOLD,
+};
 /// `SubtitleTextBlockStyle`: 20/28 SemiLight.
 pub const SUBTITLE: TextStyle = TextStyle {
     size: 20.0,
@@ -70,19 +75,37 @@ pub const SUBTITLE: TextStyle = TextStyle {
 };
 
 /// An empty text run styled with one rung of the type ramp.
-fn text(style: TextStyle) -> gpui::Div {
+pub(crate) fn text(style: TextStyle) -> gpui::Div {
     div()
         .text_size(px(style.size))
         .line_height(px(style.line))
         .font_weight(style.weight)
 }
 
+/// Title and supporting text for a compact, flexible row.
+pub(crate) fn label_pair(title: &str, detail: &str, p: &Palette) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            text(BODY_STRONG)
+                .text_color(argb(p.text))
+                .child(title.to_owned()),
+        )
+        .child(
+            text(CAPTION)
+                .text_color(argb(p.text_secondary))
+                .child(detail.to_owned()),
+        )
+}
+
 /// One colour scheme for every surface the panel paints.
 ///
-/// Every value is a WinUI 3 theme resource, transcribed from
-/// `Common_themeresources_any.xaml` (`Light` and `Default` = Dark
-/// dictionaries) so the shell uses the same colours the real Win11 controls
-/// do. Colours are stored as `0xAARRGGBB` and rendered through `argb`,
+/// Based on WinUI 3 theme resources with lighter card outlines and distinct
+/// pointer states. Colours are stored as `0xAARRGGBB` and rendered through `argb`,
 /// because most of them are semi-transparent overlays on the window
 /// background.
 ///
@@ -180,13 +203,13 @@ const DARK: Palette = Palette {
     bg: 0xFF202020,
     bg_secondary: 0xFF1C1C1C,
     bg_tertiary: 0xFF282828,
-    layer: 0x4C3A3A3A,
+    layer: 0x0DFFFFFF,
     layer_alt: 0x0DFFFFFF,
-    card_stroke: 0x19000000,
+    card_stroke: 0x10000000,
     divider: 0x15FFFFFF,
     control: 0x0FFFFFFF,
-    control_hover: 0x15FFFFFF,
-    control_pressed: 0x08FFFFFF,
+    control_hover: 0x1AFFFFFF,
+    control_pressed: 0x23FFFFFF,
     control_disabled: 0x0BFFFFFF,
     control_alt: 0x19000000,
     control_alt_hover: 0x0BFFFFFF,
@@ -194,8 +217,8 @@ const DARK: Palette = Palette {
     control_stroke: 0x12FFFFFF,
     control_strong_stroke: 0x8BFFFFFF,
     control_strong_fill: 0x8BFFFFFF,
-    subtle_hover: 0x0FFFFFFF,
-    subtle_pressed: 0x0AFFFFFF,
+    subtle_hover: 0x12FFFFFF,
+    subtle_pressed: 0x1DFFFFFF,
     text: 0xFFFFFFFF,
     text_secondary: 0xC5FFFFFF,
     text_tertiary: 0x87FFFFFF,
@@ -224,13 +247,13 @@ const LIGHT: Palette = Palette {
     bg: 0xFFF3F3F3,
     bg_secondary: 0xFFEEEEEE,
     bg_tertiary: 0xFFF9F9F9,
-    layer: 0x80FFFFFF,
+    layer: 0xCCFFFFFF,
     layer_alt: 0xFFFFFFFF,
-    card_stroke: 0x0F000000,
+    card_stroke: 0x0A000000,
     divider: 0x0F000000,
     control: 0xB3FFFFFF,
-    control_hover: 0x80F9F9F9,
-    control_pressed: 0x4DF9F9F9,
+    control_hover: 0x0A000000,
+    control_pressed: 0x14000000,
     control_disabled: 0x4DF9F9F9,
     control_alt: 0x06000000,
     control_alt_hover: 0x0F000000,
@@ -238,8 +261,8 @@ const LIGHT: Palette = Palette {
     control_stroke: 0x0F000000,
     control_strong_stroke: 0x72000000,
     control_strong_fill: 0x72000000,
-    subtle_hover: 0x09000000,
-    subtle_pressed: 0x06000000,
+    subtle_hover: 0x0B000000,
+    subtle_pressed: 0x14000000,
     text: 0xE4000000,
     text_secondary: 0x9E000000,
     text_tertiary: 0x72000000,
@@ -263,6 +286,13 @@ const LIGHT: Palette = Palette {
     focus_inner: 0xB3FFFFFF,
 };
 
+impl Palette {
+    /// Accent fill at the requested opacity, shared by drag targets and badges.
+    pub(crate) const fn accent_tint(&self, alpha: u8) -> u32 {
+        (self.accent & 0x00FF_FFFF) | ((alpha as u32) << 24)
+    }
+}
+
 /// Picks the palette for the current window appearance.
 #[must_use]
 pub fn palette(appearance: WindowAppearance) -> &'static Palette {
@@ -282,8 +312,8 @@ pub const PANEL_W: f32 = 420.0;
 pub const PANEL_H: f32 = 680.0;
 /// Height of the bottom status bar.
 pub const STATUS_BAR_H: f32 = 36.0;
-/// Horizontal padding of the page content, matching Win11 Settings (14px).
-pub const PAGE_PAD: f32 = 14.0;
+/// Shared inset for the header, navigation, page content and footer.
+pub const PAGE_PAD: f32 = 16.0;
 
 /// Asset path for the embedded brand mark PNG.
 pub const BRAND_LOGO_PATH: &str = "brand/logo.png";
@@ -482,20 +512,20 @@ pub fn step_list(steps: &[&str], p: &Palette) -> gpui::AnyElement {
             div()
                 .flex()
                 .flex_row()
-                .items_start()
+                .items_center()
                 .gap(px(8.))
                 .child(
                     div()
-                        .w(px(16.))
-                        .h(px(16.))
+                        .size(px(20.))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(argb(p.accent))
+                        .bg(argb(p.accent_tint(0x18)))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(argb(p.on_accent))
-                        .text_size(px(10.))
+                        .text_color(argb(p.accent_text))
+                        .text_size(px(CAPTION.size))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .line_height(px(16.))
                         .child((i + 1).to_string()),
                 )
@@ -671,20 +701,7 @@ pub fn switch_row(
         .cursor_pointer()
         .on_hover(hover)
         .on_click(click)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(text(BODY).text_color(argb(p.text)).child(title.to_owned()))
-                .child(
-                    text(CAPTION)
-                        .text_color(argb(p.text_secondary))
-                        .child(subtitle.to_owned()),
-                ),
-        )
+        .child(label_pair(title, subtitle, p))
         .child(
             // No border on the track: the off-state hairline is an absolute
             // overlay so the track is exactly 40x20 and the knob's
@@ -797,9 +814,9 @@ pub fn button(
 /// Header card: brand, name + status, and the start/stop button.
 ///
 /// The macOS app puts the service identity at the very top of every tab; this
-/// is the same block in Fluent clothing: the brand mark, a `Subtitle` device
+/// is the same block in Fluent clothing: the brand mark, a device
 /// name with the live status, a `Caption` detail line, and a real `Button`
-/// (Critical while running, Accent while stopped) as the one action.
+/// (Standard while running, Accent while stopped) as the one action.
 pub fn status_header(
     title: &str,
     online: bool,
@@ -809,7 +826,7 @@ pub fn status_header(
     on_action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let (label, variant) = if running {
-        ("停止", ButtonVariant::Critical)
+        ("停止", ButtonVariant::Standard)
     } else {
         ("启动", ButtonVariant::Accent)
     };
@@ -832,24 +849,28 @@ pub fn status_header(
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .child(text(BODY_STRONG).text_ellipsis().child(title.to_owned()))
-                        .child(if online {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .flex_shrink_0()
-                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(argb(p.success)))
-                                .child(text(CAPTION).child("在线"))
-                                .into_any_element()
-                        } else {
+                        .child(
+                            text(DEVICE_TITLE)
+                                .debug_selector(|| "header-name".into())
+                                .min_w(px(0.))
+                                .text_ellipsis()
+                                .child(title.to_owned()),
+                        )
+                        .child(
                             text(CAPTION)
-                                .text_color(argb(p.text_secondary))
+                                .debug_selector(|| "header-state".into())
                                 .flex_shrink_0()
-                                .child("未运行")
-                                .into_any_element()
-                        }),
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_color(argb(p.text_secondary))
+                                .child(div().size(px(7.)).rounded_full().bg(argb(if online {
+                                    p.success
+                                } else {
+                                    p.control_strong_fill
+                                })))
+                                .child(if online { "在线" } else { "未运行" }),
+                        ),
                 )
                 .child(
                     text(CAPTION)
@@ -921,7 +942,9 @@ pub fn segmented(
             div()
                 .id(SharedString::from(format!("seg-{index}")))
                 .debug_selector(move || format!("seg-{index}"))
-                .w(px(nav_item_width()))
+                // Share fractional pixels across the strip at 125% and 150% DPI.
+                .flex_1()
+                .min_w(px(0.))
                 .h(px(NAV_ITEM_H))
                 .flex()
                 .items_center()
@@ -935,6 +958,11 @@ pub fn segmented(
                     div()
                         .text_size(px(BODY.size))
                         .line_height(px(BODY.line))
+                        .text_color(argb(if index == selected {
+                            p.accent_text
+                        } else {
+                            p.text_secondary
+                        }))
                         .font_weight(if index == selected {
                             FontWeight::SEMIBOLD
                         } else {
@@ -1028,17 +1056,20 @@ pub fn hyperlink_button(
     } else {
         p.text_disabled
     };
-    let icon_colour = if enabled {
-        p.accent_text
-    } else {
-        p.text_disabled
-    };
+    link_button(id, glyph, label, fg, p, on_click)
+}
+
+fn link_button(
+    id: SharedString,
+    glyph: Option<Icon>,
+    label: &str,
+    fg: u32,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
     let mut link = div()
         .id(id.clone())
-        .debug_selector({
-            let id = id.clone();
-            move || id.to_string()
-        })
+        .debug_selector(move || id.to_string())
         .h(px(28.))
         .flex()
         .flex_row()
@@ -1053,7 +1084,7 @@ pub fn hyperlink_button(
         .hover(move |style| style.bg(argb(p.subtle_hover)))
         .active(move |style| style.bg(argb(p.subtle_pressed)));
     if let Some(glyph) = glyph {
-        link = link.child(icon(glyph, 16.0, icon_colour, false));
+        link = link.child(icon(glyph, 16.0, fg, false));
     }
     link.child(text(BODY).text_color(argb(fg)).child(label.to_owned()))
         .into_any_element()
@@ -1243,21 +1274,19 @@ pub fn hover_fill(key: &str, flag: &HoverFlag, colour: u32, radius: f32) -> gpui
     fade_layer(key, flag, colour, None, radius)
 }
 
-/// A Win11 `InfoBadge`: a fully rounded 16px pill in a `SystemFillColor*`
+/// A Win11 `InfoBadge`: a fully rounded 20px pill in a `SystemFillColor*`
 /// background with matching 12px SemiBold text.
 pub fn info_badge(text_str: &str, bg: u32, fg: u32) -> gpui::AnyElement {
     div()
-        .h(px(16.))
-        .px(px(4.))
+        .h(px(20.))
+        .px(px(6.))
         .flex_shrink_0()
-        .rounded(px(8.))
+        .rounded(px(10.))
         .bg(argb(bg))
         .flex()
         .items_center()
         .child(
-            div()
-                .text_size(px(CAPTION.size))
-                .line_height(px(CAPTION.line))
+            text(CAPTION)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(argb(fg))
                 .child(text_str.to_owned()),
@@ -1294,16 +1323,14 @@ pub struct PeerCardInfo<'a> {
     pub on_camera: Option<ClickHandler>,
 }
 
-/// Win11 `Card` metrics (`Card.xaml`): the 4px `ControlCornerRadius` and the
-/// `CardStrokeColorDefault` hairline over `LayerFillColorDefault`.
-pub const CARD_RADIUS: f32 = 4.0;
+/// Cards and their interaction layers share a larger radius than buttons.
+pub const CARD_RADIUS: f32 = 8.0;
 
 /// One nearby-device card, clickable to send the picked files to it.
 ///
-/// A Win11 `Card` with Microsoft's phone icon, the advertised model name in
+/// A Win11 `Card` with a device icon, the advertised model name in
 /// `BodyStrong`, the address in `Caption`, and `InfoBadge`s for same-account
-/// and pinned peers. Secondary actions (`投屏`, `接力`, `相机`, `首选`) sit
-/// on a compact action row whose clicks stop propagation so they never also send.
+/// and pinned peers. Cast and send stay in the header above the secondary actions.
 pub fn peer_card(
     info: PeerCardInfo<'_>,
     p: &Palette,
@@ -1324,8 +1351,9 @@ pub fn peer_card(
         on_app_relay,
         on_camera,
     } = info;
-    let mut title = div().flex().flex_row().items_center().gap(px(6.)).child(
+    let mut title = div().flex().flex_row().items_center().gap(px(4.)).child(
         text(BODY_STRONG)
+            .min_w(px(0.))
             .text_ellipsis()
             .text_color(argb(p.text))
             .child(name.to_owned()),
@@ -1337,7 +1365,7 @@ pub fn peer_card(
         title = title.child(info_badge("电脑", p.control_hover, p.text_secondary));
     }
     if pinned {
-        title = title.child(info_badge("首选", p.attention_bg, p.accent_text));
+        title = title.child(info_badge("首选", p.accent_tint(0x18), p.accent_text));
     }
     let mut header = div()
         .w_full()
@@ -1345,7 +1373,26 @@ pub fn peer_card(
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .child(icon(Icon::Phone, 20.0, p.text, false))
+        .child(
+            div()
+                .size(px(36.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(CARD_RADIUS))
+                .bg(argb(p.accent_tint(0x16)))
+                .child(icon(
+                    if is_computer {
+                        Icon::Panel
+                    } else {
+                        Icon::Phone
+                    },
+                    20.,
+                    p.accent_text,
+                    false,
+                )),
+        )
         .child(
             div()
                 .flex_1()
@@ -1395,61 +1442,28 @@ pub fn peer_card(
         );
     }
 
-    let mut actions: Vec<gpui::AnyElement> = Vec::new();
-    if let Some(on_independent_apps) = on_independent_apps {
-        actions.push(hyperlink_button(
-            SharedString::from(format!("independent-{did}")),
-            None,
-            "独立应用",
-            true,
-            p,
-            on_independent_apps,
-        ));
-    }
-    if let Some(on_app_relay) = on_app_relay {
-        actions.push(hyperlink_button(
-            SharedString::from(format!("relay-{did}")),
-            None,
-            "接力",
-            true,
-            p,
-            on_app_relay,
-        ));
-    }
-    if let Some(on_camera) = on_camera {
-        actions.push(hyperlink_button(
-            SharedString::from(format!("camera-{did}")),
-            None,
-            "手机相机",
-            true,
-            p,
-            on_camera,
-        ));
-    }
-    if let Some(on_pin) = on_pin {
-        actions.push(hyperlink_button(
-            SharedString::from(format!("pin-{did}")),
-            None,
-            if pinned {
-                "取消首选"
-            } else {
-                "设为首选"
-            },
-            true,
-            p,
-            on_pin,
-        ));
-    }
+    let pin_label = if pinned {
+        "取消首选"
+    } else {
+        "设为首选"
+    };
+    let actions = [
+        ("independent", "独立应用", on_independent_apps),
+        ("relay", "接力", on_app_relay),
+        ("camera", "手机相机", on_camera),
+        ("pin", pin_label, on_pin),
+    ];
 
     let mut content = div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(8.))
         .px(px(12.))
-        .py(px(10.))
+        .pt(px(12.))
+        .pb(px(8.))
         .child(header);
-    if !actions.is_empty() {
+    if actions.iter().any(|(_, _, action)| action.is_some()) {
         content = content.child(
             div()
                 .w_full()
@@ -1461,7 +1475,16 @@ pub fn peer_card(
                 .flex_wrap()
                 .items_center()
                 .gap(px(4.))
-                .children(actions),
+                .children(actions.into_iter().filter_map(|(key, label, action)| {
+                    Some(link_button(
+                        SharedString::from(format!("{key}-{did}")),
+                        None,
+                        label,
+                        p.text_secondary,
+                        p,
+                        action?,
+                    ))
+                })),
         );
     }
     card.on_click(on_click).child(content).into_any_element()
@@ -1479,9 +1502,7 @@ fn ui_mirror_link(did: &str, p: &Palette, on_click: ClickHandler) -> gpui::AnyEl
     )
 }
 
-/// A Fluent empty state, the way Win11 Settings presents "nothing here yet":
-/// a 24px glyph in a 48px `ControlFillColorDefault` circle, a `BodyStrong`
-/// headline and a `Caption` explanation, all centred.
+/// Compact horizontal hint for an empty list.
 pub fn empty_state(
     key: &'static str,
     glyph: Icon,
@@ -1489,39 +1510,34 @@ pub fn empty_state(
     body: &str,
     p: &Palette,
 ) -> gpui::AnyElement {
+    // History is informational. Reserve the accented surface for device discovery.
+    let (height, surface, circle, ink) = if glyph == Icon::History {
+        (76., 0, p.layer, p.text_secondary)
+    } else {
+        (100., p.layer, p.accent_tint(0x16), p.accent_text)
+    };
     div()
         .debug_selector(move || key.into())
         .w_full()
+        .min_h(px(height))
+        .rounded(px(CARD_RADIUS))
+        .bg(argb(surface))
         .flex()
-        .flex_col()
         .items_center()
-        .py(px(20.))
-        .px(px(16.))
-        .gap(px(4.))
+        .p(px(16.))
+        .gap(px(12.))
         .child(
             div()
-                .w(px(48.))
-                .h(px(48.))
-                .mb(px(4.))
+                .size(px(40.))
+                .flex_shrink_0()
                 .rounded_full()
-                .bg(argb(p.control))
+                .bg(argb(circle))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(glyph, 24.0, p.text_secondary, false)),
+                .child(icon(glyph, 20., ink, false)),
         )
-        .child(
-            text(BODY_STRONG)
-                .text_color(argb(p.text))
-                .child(title.to_owned()),
-        )
-        .child(
-            text(CAPTION)
-                .text_color(argb(p.text_secondary))
-                .text_center()
-                .max_w(px(300.))
-                .child(body.to_owned()),
-        )
+        .child(label_pair(title, body, p).gap(px(4.)))
         .into_any_element()
 }
 
@@ -1850,7 +1866,7 @@ pub fn scroll_page(page: ScrollPage<'_>) -> gpui::AnyElement {
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.))
+                                .gap(px(8.))
                                 .pt(px(4.))
                                 .pb(px(PAGE_PAD))
                                 .px(px(PAGE_PAD))
@@ -1861,6 +1877,11 @@ pub fn scroll_page(page: ScrollPage<'_>) -> gpui::AnyElement {
         )
         .children(footer)
         .into_any_element()
+}
+
+/// An empty row doubles the page's 8px gap between adjacent groups.
+pub fn section_gap() -> gpui::AnyElement {
+    div().into_any_element()
 }
 
 /// Pointer movement while files are dragged from Explorer. gpui reports
@@ -1895,13 +1916,13 @@ pub struct SendBoxHandlers {
 /// drag reads as "more" than a hover.
 pub fn send_box(
     picked: &[String],
+    drop_hint: &'static str,
     busy: bool,
     hover: &HoverFlag,
     drag_over: &HoverFlag,
     p: &Palette,
     handlers: SendBoxHandlers,
 ) -> gpui::AnyElement {
-    let accent_tint = |alpha: u32| (p.accent & 0x00FF_FFFF) | (alpha << 24);
     let body: gpui::AnyElement = if busy {
         div()
             .flex()
@@ -1920,12 +1941,17 @@ pub fn send_box(
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(6.))
-            .child(icon(Icon::ArrowUpload, 20.0, p.text_secondary, false))
+            .gap(px(4.))
+            .child(icon(Icon::ArrowUpload, 20.0, p.accent_text, false))
             .child(
-                text(BODY)
+                text(BODY_STRONG)
+                    .text_color(argb(p.accent_text))
+                    .child("拖入文件或点击选择"),
+            )
+            .child(
+                text(CAPTION)
                     .text_color(argb(p.text_secondary))
-                    .child("拖拽文件到这里，或点击选择文件"),
+                    .child(drop_hint),
             )
             .into_any_element()
     } else {
@@ -1972,8 +1998,8 @@ pub fn send_box(
         .relative()
         .w_full()
         .min_h(px(84.))
-        .rounded(px(BTN_RADIUS))
-        .bg(argb(p.control_alt))
+        .rounded(px(CARD_RADIUS))
+        .bg(argb(p.accent_tint(0x0A)))
         .cursor_pointer()
         .on_hover(on_hover)
         .on_click(pick)
@@ -1991,24 +2017,24 @@ pub fn send_box(
                 .debug_selector(|| "send-box-outline".into())
                 .absolute()
                 .size_full()
-                .rounded(px(BTN_RADIUS))
+                .rounded(px(CARD_RADIUS))
                 .border_1()
                 .border_dashed()
-                .border_color(argb(p.control_strong_stroke)),
+                .border_color(argb(p.accent_tint(0x70))),
         )
         .child(fade_layer(
             "send-box-hover",
             hover,
-            accent_tint(0x12),
+            p.accent_tint(0x12),
             Some(p.accent),
-            BTN_RADIUS,
+            CARD_RADIUS,
         ))
         .child(fade_layer(
             "send-box-drag",
             drag_over,
-            accent_tint(0x29),
+            p.accent_tint(0x29),
             Some(p.accent),
-            BTN_RADIUS,
+            CARD_RADIUS,
         ))
         .child(
             div()
@@ -2022,6 +2048,33 @@ pub fn send_box(
                 .items_center()
                 .child(body),
         )
+        .into_any_element()
+}
+
+fn direction_icon(inbound: bool, p: &Palette) -> gpui::AnyElement {
+    let (circle_bg, glyph_fg, glyph) = if inbound {
+        (p.success_bg, p.success, Icon::ArrowDownload)
+    } else {
+        (p.accent_tint(0x18), p.accent_text, Icon::ArrowUpload)
+    };
+    div()
+        .size(px(28.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(argb(circle_bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(glyph, 16., glyph_fg, false))
+        .into_any_element()
+}
+
+/// Shared separator for groups of settings.
+pub(crate) fn divider(p: &Palette) -> gpui::AnyElement {
+    div()
+        .h(px(1.))
+        .w_full()
+        .bg(argb(p.divider))
         .into_any_element()
 }
 
@@ -2039,11 +2092,6 @@ pub fn transfer_row(
     reveal: Option<ClickHandler>,
     p: &Palette,
 ) -> gpui::AnyElement {
-    let (circle_bg, glyph_fg, glyph) = if inbound {
-        (p.success_bg, p.success, Icon::ArrowDownload)
-    } else {
-        (p.attention_bg, p.attention, Icon::ArrowUpload)
-    };
     let trailing = reveal.map(|handler| {
         icon_button(
             SharedString::from(format!("transfer-open-{row_key}")),
@@ -2057,24 +2105,15 @@ pub fn transfer_row(
     });
     div()
         .w_full()
+        .rounded(px(CARD_RADIUS))
+        .bg(argb(p.layer))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(12.))
         .px(px(12.))
         .py(px(8.))
-        .child(
-            div()
-                .w(px(28.))
-                .h(px(28.))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(argb(circle_bg))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(glyph, 16.0, glyph_fg, false)),
-        )
+        .child(direction_icon(inbound, p))
         .child(
             div()
                 .flex_1()
@@ -2095,8 +2134,8 @@ pub fn transfer_row(
 }
 
 /// One row of the clipboard sync log: a tinted direction badge, the sync
-/// summary in `BodyStrong`, and up to three lines of the synced text in
-/// `Caption` — the same summary + content preview the macOS page shows.
+/// summary in `Caption`, and up to three lines of the synced text in
+/// `Body` — the same summary + content preview the macOS page shows.
 /// `row_key` must be unique per row: it becomes the row's test selector suffix.
 pub fn clipboard_log_row(
     inbound: bool,
@@ -2105,33 +2144,19 @@ pub fn clipboard_log_row(
     row_key: &str,
     p: &Palette,
 ) -> gpui::AnyElement {
-    let (circle_bg, glyph_fg, glyph) = if inbound {
-        (p.success_bg, p.success, Icon::ArrowDownload)
-    } else {
-        (p.attention_bg, p.attention, Icon::ArrowUpload)
-    };
     let selector = format!("clip-log-{row_key}");
     div()
         .debug_selector(move || selector)
         .w_full()
+        .rounded(px(CARD_RADIUS))
+        .bg(argb(p.layer))
         .flex()
         .flex_row()
         .items_start()
         .gap(px(12.))
         .px(px(12.))
-        .py(px(8.))
-        .child(
-            div()
-                .w(px(28.))
-                .h(px(28.))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(argb(circle_bg))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(glyph, 16.0, glyph_fg, false)),
-        )
+        .py(px(7.))
+        .child(direction_icon(inbound, p))
         .child(
             div()
                 .flex_1()
@@ -2140,15 +2165,16 @@ pub fn clipboard_log_row(
                 .flex_col()
                 .gap(px(2.))
                 .child(
-                    text(BODY_STRONG)
+                    text(CAPTION)
                         .text_ellipsis()
-                        .text_color(argb(p.text))
+                        .text_color(argb(p.text_secondary))
                         .child(summary.to_owned()),
                 )
                 .child(
-                    text(CAPTION)
+                    text(BODY)
+                        .line_height(px(18.))
                         .line_clamp(3)
-                        .text_color(argb(p.text_secondary))
+                        .text_color(argb(p.text))
                         .child(detail.to_owned()),
                 ),
         )
@@ -2215,7 +2241,7 @@ pub fn card(
         .border_color(argb(p.card_stroke))
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(12.))
         .children(children)
         .into_any_element()
 }
@@ -2440,6 +2466,22 @@ fn status_bar_item(
 /// or selected control, which is the Fluent convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    /// Mirror lock control.
+    Lock,
+    /// Mirror panel control.
+    Panel,
+    /// Mirror muted control.
+    Muted,
+    /// Mirror speaker control.
+    Speaker,
+    /// Mirror pin control.
+    Pin,
+    /// Mirror recents control.
+    Recents,
+    /// Mirror home control.
+    Home,
+    /// Mirror back control.
+    Back,
     /// A tick, for checked boxes and success states.
     Checkmark,
     /// Power, for quitting.
@@ -2472,6 +2514,14 @@ impl Icon {
     #[must_use]
     pub const fn path(self, filled: bool) -> &'static str {
         match (self, filled) {
+            (Self::Lock, _) => "icons/mirror-lock.svg",
+            (Self::Panel, _) => "icons/mirror-panel.svg",
+            (Self::Muted, _) => "icons/mirror-muted.svg",
+            (Self::Speaker, _) => "icons/mirror-speaker.svg",
+            (Self::Pin, _) => "icons/mirror-pin.svg",
+            (Self::Recents, _) => "icons/mirror-recents.svg",
+            (Self::Home, _) => "icons/mirror-home.svg",
+            (Self::Back, _) => "icons/mirror-back.svg",
             (Self::Checkmark, false) => "icons/checkmark-regular.svg",
             (Self::Checkmark, true) => "icons/checkmark-filled.svg",
             (Self::Power, false) => "icons/power-regular.svg",
@@ -2763,6 +2813,10 @@ mod tests {
                 ("secondary text on a card", p.text_secondary, p.layer, p.bg),
                 ("label on an accent fill", p.on_accent, p.accent, p.bg),
                 ("accent text on background", p.accent_text, p.bg, p.bg),
+                ("empty list icon", p.accent_text, p.accent_tint(0x16), p.bg),
+                ("history icon", p.text_secondary, p.layer, p.bg),
+                ("send box text", p.accent_text, p.accent_tint(0x0A), p.bg),
+                ("selected badge", p.accent_text, p.accent_tint(0x18), p.bg),
                 ("text in a field", p.text, p.control, p.bg),
                 (
                     "InfoBar text on the success tint",

@@ -111,12 +111,11 @@ pub fn handle_request(
     path: &Path,
     operation: &str,
     payload_hex: &str,
-    require_hello: bool,
+    enabled: bool,
 ) -> TrustOutcome {
     match operation {
         "bind" => {
-            if require_hello && !verify_windows_hello("验证身份以绑定小米手机跨端解锁")
-            {
+            if !enabled || !verify_windows_hello("验证身份以绑定小米手机跨端解锁") {
                 return TrustOutcome {
                     ok: false,
                     data_hex: String::new(),
@@ -144,7 +143,7 @@ pub fn handle_request(
                     error_code: 1,
                 };
             };
-            if require_hello && !verify_windows_hello("使用 Windows Hello 解锁小米手机") {
+            if !enabled || !verify_windows_hello("使用 Windows Hello 解锁小米手机") {
                 return TrustOutcome {
                     ok: false,
                     data_hex: String::new(),
@@ -377,9 +376,12 @@ mod tests {
         let sig = sign_pkcs1_sha256(&path, b"challenge-prefix").expect("sign challenge");
         assert_eq!(sig.len(), 256, "RSA-2048 signature is 256 bytes");
 
-        let auth = handle_request(&path, "auth", "6368616c6c656e6765", false);
-        assert!(auth.ok);
-        assert_eq!(auth.data_hex.len(), 512);
+        // A disabled preference must reject even a request with an existing key.
+        for operation in ["bind", "auth"] {
+            let denied = handle_request(&path, operation, "6368616c6c656e6765", false);
+            assert!(!denied.ok && denied.data_hex.is_empty());
+            assert_eq!(denied.error_code, 2);
+        }
 
         reset_key(&path);
         assert!(load_public_key_pkcs1(&path).is_none());

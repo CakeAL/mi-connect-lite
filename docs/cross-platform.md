@@ -18,9 +18,9 @@
 | 剪贴板编解码与防回环 | `mc-clipboard::{codec,sync}`、`mc-proto::message_center` | `NSPasteboard` 读写；Swift `AppModel` 仍维护一份敏感格式过滤 | `mc-clipboard` Win32 后端与注册格式判断；预取文本摘要后写入共享状态 |
 | 投屏协议与会话 | `mc-mirror`、`mc-daemon::native_mirror`：控制通道、RTSP/RTP、TS 解封装、输入映射、生命周期与视口策略 | `MiConnectMirror` 辅助进程、VideoToolbox 解码与显示 | GPUI 窗口、Media Foundation 解码、D3D11 VideoProcessor 覆盖窗口直出，失败时回退 CPU |
 | 独立应用、接力、跨端拖拽 | `mc-core::mirror`、`mc-mirror::wire`、`mc-proto::channel`、`mc-daemon` 的握手、子屏/协同发流与拖拽状态 | `RecentAppsView`、`MirrorWindowController`、拖放与 `NSFilePromiseProvider` | `mirror/picker.rs`、GPUI 窗口、`synergy` 传流、资源管理器落盘与定位 |
-| 音频 | `mc-mirror` 的格式协商与时间戳等纯规则；`mc-daemon` 取流 | Core Audio 播放 | Media Foundation AAC-LC / S16LE PCM 解码 + `waveOut` |
+| 音频 | `mc-daemon` 取流，`mc-mirror::audio` 处理格式、缓冲和限幅。`PlaybackVolume` 保存静音前的非零音量 | Core Audio 播放 | Media Foundation 解码与 `waveOut` 播放。投屏窗口使用 `PlaybackVolume`，主窗口通过 `MirrorLayout` 保存上次音量 |
 | 手机相机 | `mc-core::camera`、`mc-daemon::native_camera`：关联、取流、裁切/旋转状态与本地 TS 服务 | AVFoundation 预览、OBS Virtual Camera 直推 | GPUI 预览、Media Foundation 解码、本地 HTTP MPEG-TS 流 |
-| 生物识别解锁 | `mc-identity::trust` 的挑战/绑定/签名状态机 | LocalAuthentication / 触控 ID | CNG RSA-2048 密钥 + `UserConsentVerifier` / Windows Hello |
+| 生物识别解锁 | `mc-identity::trust` 处理挑战、绑定和签名，`mc-daemon::native_mirror` 发出与平台无关的解锁状态 | LocalAuthentication / 触控 ID | GPUI 浮层引导绑定，CNG RSA-2048 密钥与 Windows Hello（`UserConsentVerifier`）完成验证 |
 | 更新检查 | **尚未共用**：`mc-core` 无 update 模块 | `UpdateChecker.swift` | `src/update.rs` |
 | 界面、托盘与通知 | 事件、状态和错误类型在共享 Rust crate | SwiftUI / AppKit、通知中心 | GPUI / Win32 托盘、WinRT Toast |
 | 设备身份与手机端展示 | `mc-proto::platform`、`mc-daemon::platform` 的平台字段与 `lyra_device_type()` | 本机名称与窗口展示 | 本机名称、托盘名称；手机端按类型映射文案与图标 |

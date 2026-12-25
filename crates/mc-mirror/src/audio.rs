@@ -5,6 +5,47 @@ const ADTS_SAMPLE_RATES: [u32; 13] = [
     7_350,
 ];
 
+/// Local playback gain. Muting never changes the phone's media volume.
+#[derive(Debug, Clone, Copy)]
+pub struct PlaybackVolume {
+    gain: f32,
+    audible: f32,
+}
+
+impl PlaybackVolume {
+    /// Start muted at zero or remember the initial audible gain for unmute.
+    #[must_use]
+    pub fn new(gain: f32) -> Self {
+        let mut value = Self {
+            gain: 0.0,
+            audible: 0.8,
+        };
+        value.set(gain);
+        value
+    }
+
+    /// The gain currently applied to samples.
+    #[must_use]
+    pub const fn gain(self) -> f32 {
+        self.gain
+    }
+
+    /// Update the gain without losing the last non-zero level at the left stop.
+    pub fn set(&mut self, gain: f32) {
+        if gain.is_finite() {
+            self.gain = gain.clamp(0.0, 1.0);
+            if self.gain > 0.0 {
+                self.audible = self.gain;
+            }
+        }
+    }
+
+    /// Silence playback or restore even a very quiet previous gain exactly.
+    pub fn toggle_mute(&mut self) {
+        self.gain = if self.gain > 0.0 { 0.0 } else { self.audible };
+    }
+}
+
 /// Target playback jitter buffer ceiling shared by host audio players (350 ms).
 ///
 /// Tighter caps (e.g. 150 ms) cause routine Wi-Fi bursts and callback latency
@@ -228,6 +269,22 @@ impl AdtsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_volume_restores_quiet_levels_and_limits_invalid_input() {
+        let mut v = PlaybackVolume::new(0.01);
+        v.toggle_mute();
+        assert_eq!(v.gain().to_bits(), 0.0_f32.to_bits());
+        v.toggle_mute();
+        assert_eq!(v.gain().to_bits(), 0.01_f32.to_bits());
+        v.set(0.07);
+        v.set(-0.1);
+        v.toggle_mute();
+        assert_eq!(v.gain().to_bits(), 0.07_f32.to_bits());
+        v.set(1.2);
+        v.set(f32::NAN);
+        assert_eq!(v.gain().to_bits(), 1.0_f32.to_bits());
+    }
 
     #[test]
     fn shared_queue_ceiling_scales_with_sample_rate() {

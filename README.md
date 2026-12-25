@@ -2,7 +2,9 @@
 
 > 非官方项目，与小米公司无隶属、合作、授权或背书关系。相关产品名称与商标归各自权利人所有。
 
-用 **Rust** 实现 HyperConnect / Lyra 跨平台互操作核心，macOS 客户端采用 **Rust + SwiftUI**，Windows 客户端采用 **Rust + GPUI**。**无需 Electron、不依赖官方「小米互联服务.app」，手机端也不用安装第三方伴侣 App**，直接与 HyperOS 的「小米互传」「妙享桌面」、跨设备剪贴板和通知能力互通。
+mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS 和 Windows 电脑与 HyperOS 手机互传文件、共享剪贴板、同步通知，并通过「妙享桌面」操作手机。手机无需安装伴侣 App，电脑无需运行 Electron 或官方「小米互联服务.app」。
+
+[下载](#下载) · [Windows 使用指南](docs/windows-port.md) · [macOS 功能清单](docs/macos-features.md) · [从源码构建](#平台与构建) · [更新日志](CHANGELOG.md)
 
 ![MiConnectLite 界面展示](pic/展示.jpg)
 
@@ -12,17 +14,18 @@
 - mDNS 自动发现与 BLE 辅助扫描；支持历史设备回退、手动地址和设备固定。
 - 小米账号扫码登录、云端设备证书与同账号免确认互认；也可关闭账号模式，改由手机确认接收。
 - 双向文件互传：手机 → 电脑自动接收；电脑 → 手机主动发送，支持多文件、文件夹、自定义接收目录和传输历史。
-- 支持面板拖拽发送；macOS 另有***屏幕顶部全局拖拽发送框***，Windows 在面板隐藏时通过托盘快传小窗拖拽发送。
+- 可将文件拖入面板发送。macOS 提供屏幕顶部拖拽发送框，Windows 在主面板隐藏时提供托盘快传小窗。
 
 **剪贴板与通知**
 - 跨设备剪贴板实时双向同步（当前为短文本，≤ 3072 字节）：自动重连、敏感内容过滤、防回环与同步日志。
-- 手机锁屏通知同步，可***自定义订阅***应用名单；***短信验证码自动复制到电脑剪贴板***。
+- 可自定义锁屏通知的应用订阅名单，短信验证码可自动复制到电脑剪贴板。
 - 点击通知可直接打开对应应用的独立窗口。
 
 **妙享桌面（投屏）**
-- 主屏投屏与***独立应用窗口***；支持最近应用列表、应用接力、窗口置顶和投屏音量调节。
-- 鼠标（***右键可以返回***） / 滚轮、***触控板多指手势***、键盘操作和底部导航键。
-- 独立应用窗口支持拖边缩放与***平板模式显示***。
+- 可以投放整个手机屏幕，也可以在独立窗口打开最近使用的应用。支持应用接力、窗口置顶和投屏音量调节。
+- 支持鼠标点击、右键返回、滚轮、触控板手势、键盘输入和底部导航。独立应用窗口支持拖边缩放与平板模式显示。
+- 可以把文件和图片拖入投屏或独立应用窗口。手机锁定时，macOS 支持触控 ID 解锁，Windows 支持 Windows Hello 解锁。
+- Windows 主投屏窗口的导航键在底部，音量和置顶在右侧。详见[投屏操作指南](docs/windows-port.md#投屏操作)。
 
 <details>
 <summary>独立窗口平板模式</summary>
@@ -31,17 +34,14 @@
 
 </details>
 
-- ***跨端文件拖拽***：文件、图片可直接拖入主屏或独立窗口投放。
-- 跨端生物识别解锁：macOS 支持 `MiTrustService` 跨端触控 ID 解锁，Windows 支持 Windows Hello 解锁。
-
 **手机相机**
 - 前置 / 后置镜头实时预览、切换、镜像、旋转与 16:9 / 9:16 裁切。
-- macOS 支持***直推 OBS Virtual Camera***，两端均提供本地 HTTP MPEG-TS 流供 OBS 等软件拉取。
+- macOS 支持直推 OBS Virtual Camera，两端均提供本地 HTTP MPEG-TS 流供 OBS 等软件拉取。
 
 <details>
-<summary>手机相机推流obs</summary>
+<summary>手机相机推流到 OBS</summary>
 
-![MiConnectLite 手机相机推流obs](pic/手机相机推流obs.jpeg)
+![MiConnectLite 手机相机推流到 OBS](pic/手机相机推流obs.jpeg)
 
 </details>
 
@@ -62,7 +62,7 @@
 > macOS 版对比官方「小米互联服务.app」（Apple Silicon 本机实测）：体积 **12.4 MB** 对 617.2 MB，空闲常驻内存 **约 22 MB** 对约 600 MB。体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用。Windows 数据来自本机 x86_64 Release 构建；内存为未打开投屏时进程工作集（`WorkingSet64`），包含共享页面，会随连接、面板与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
 
 <details>
-<summary>Windows 11 界面截图</summary>
+<summary>Windows 11 界面截图（演示数据）</summary>
 
 | 互传 | 设置 |
 | --- | --- |
@@ -74,7 +74,9 @@
 
 ## 下载
 
-**[下载最新 Release](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
+**[下载最新稳定版](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
+
+本文介绍当前源码。稳定版可能尚未包含[未发布的改动](CHANGELOG.md#unreleased)。如需提前体验，可按下方步骤构建。
 
 | 系统 | 架构 | Release 资产 |
 | --- | --- | --- |
@@ -103,22 +105,24 @@ open target/macos/MiConnectLite.app
 
 **Windows 11**
 
+安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载即可，无需安装完整 IDE。确认 CMake 和 NASM 可用，在仓库根目录运行以下命令。如果正在运行构建目录中的目标程序，请先完成文件传输并从托盘退出。
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 ```
 
-产物为 `C:\mcl-target\release\MiConnectLite.exe`。调试构建、无头测试与排错见 [Windows 壳 README](apps/desktop-gpui/README.md)，首次运行可参考 [防火墙放行脚本](tools/windows/setup-firewall.ps1)。
+运行 `C:\mcl-target\release\MiConnectLite.exe`，点击任务栏通知区域的图标打开面板。首次连接见 [Windows 使用指南](docs/windows-port.md#首次使用)，调试和无头测试见 [Windows 开发说明](apps/desktop-gpui/README.md)。
 
-**GitHub Actions**：
+**验证与发布**
 
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明统一取自 [CHANGELOG.md](CHANGELOG.md) 中对应版本的章节（由 `taiki-e/create-gh-release-action` 解析）。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
-- 格式化、Clippy、Rust / Swift / Windows 无头测试与结构门禁保留在本地 `gate.ps1` / `scripts/check-structure.sh`，不随每次推送或标签发布自动运行。
+- [Windows 本地检查](apps/desktop-gpui/README.md#测试与门禁)覆盖 Rust 主工作区和 GPUI 客户端。另行运行[结构检查脚本](scripts/check-structure.sh)核对 Clippy 豁免数量和两份 FFI 头文件。Swift 测试需要在 Mac 上运行。
+- [Release 工作流](.github/workflows/release.yml)在推送 `v*` 标签时构建并发布三个平台的压缩包，发布说明来自 [CHANGELOG.md](CHANGELOG.md)。手动触发只上传工作流产物。完整测试在本地执行。
 
 ## 文档
 
 - [更新日志（CHANGELOG）](CHANGELOG.md) — 每个版本的发布说明与下载链接
 - [macOS 功能清单](docs/macos-features.md) — 功能、交互入口、底层模块与验证状态
-- [Windows 客户端](docs/windows-port.md) — 功能、平台差异与依赖
+- [Windows 客户端](docs/windows-port.md) — 首次使用、投屏操作、平台差异与排错
 - [Windows 壳 README](apps/desktop-gpui/README.md) — 架构、构建、测试与截图
 - [跨平台职责](docs/cross-platform.md)
 - [小米互传设备卡片：名称、图标与设备类型](docs/mishare-device-identity.md)
