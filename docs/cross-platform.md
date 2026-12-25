@@ -22,8 +22,8 @@
 | 手机相机 | `mc-core::camera`、`mc-daemon::native_camera`：关联、取流、裁切/旋转状态与本地 TS 服务 | AVFoundation 预览、OBS Virtual Camera 直推 | GPUI 预览、Media Foundation 解码、本地 HTTP MPEG-TS 流 |
 | 生物识别解锁 | `mc-identity::trust` 处理挑战、绑定和签名，`mc-daemon::native_mirror` 发出与平台无关的解锁状态 | LocalAuthentication / 触控 ID | GPUI 浮层引导绑定，CNG RSA-2048 密钥与 Windows Hello（`UserConsentVerifier`）完成验证 |
 | 更新检查 | **尚未共用**：`mc-core` 无 update 模块 | `UpdateChecker.swift` | `src/update.rs` |
-| 界面、托盘与通知 | 事件、状态和错误类型在共享 Rust crate | SwiftUI / AppKit、通知中心 | GPUI / Win32 托盘、WinRT Toast |
-| 设备身份与手机端展示 | `mc-proto::platform`、`mc-daemon::platform` 的平台字段与 `lyra_device_type()` | 本机名称与窗口展示 | 本机名称、托盘名称；手机端按类型映射文案与图标 |
+| 界面、托盘与通知 | `mc-core::file_notification` 负责批量文件接收通知防抖合并、原位更新标识与定位目标计算；事件、状态和错误类型在共享 Rust crate | SwiftUI / AppKit、通知中心（同 ID 原位替换、点击唤起访达多选定位） | GPUI / Win32 托盘、WinRT Toast（Tag/Group 原位替换、点击调用 `SHOpenFolderAndSelectItems` 多选定位） |
+| 设备身份与手机端展示 | `mc-proto::platform` 维护 7 种可选计算机 `lyraDeviceType`、默认档位（Windows 默认 `4` 小米笔记本，macOS 默认 `14` MacBook）与型号映射；`mc-identity::cloud_cert` 支持按类型签发 `Cert3` | 设置页设备标识符选择器、本机名称与窗口展示 | 设置页设备标识符按钮组、本机名称与托盘展示 |
 
 ## 当前边界说明
 
@@ -35,9 +35,9 @@
 
 ## 设备身份
 
-手机「小米互传」同账号卡片上的「我的 MacBook」不是广播名称：HyperOS 的 `MiShareDeviceView` 用 `global_my` 模板加 `getDeviceModelName()` 本地生成；`device_type=14` 被判定为 `isMacBook()`，图标为 `ic_device_mac`。广播名称只影响广播名/投屏虚拟屏标题，不改变该卡片。
+手机「小米互传」同账号卡片上的「我的 小米笔记本 / MacBook」不是广播名称：HyperOS 的 `MiShareDeviceView` 用 `global_my` 模板加 `getDeviceModelName()` 本地生成，广播名称只影响局域网广播名/投屏虚拟屏标题。
 
-当前 macOS 与 Windows 统一使用 `mc_proto::platform::lyra_device_type() == 14`（`TYPE_COMPUTER`）；Windows 的 hardware / model / OS 字段仍保留 Windows 标识。唯一例外是通知同步：开启时接收通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`，关闭后恢复 14。妙享桌面期间接收端 Mesh 会暂停，投屏主链路作为唯一 `00150323` 注册；cast 通道通过 `MSG_CLIPBOARD` / `ProtoClipboard` 双向传输剪贴板，不再额外建立第二条剪贴板 Mesh。最后一个媒体窗口关闭并等投屏主链路退出后，才重建接收端 Mesh。相机仍按分时暂停。壳启动默认保留稳定 DID，仅在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时自动重签。21（OtherPc）试验因本客户端适配问题已回退，完整记录与证据边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+当前 `mc_proto::platform` 开放 7 种计算机 `lyraDeviceType` 供用户在 Windows 与 macOS 设置页自由选择：**Windows / Linux 默认 `4`（`TYPE_PC`，小米笔记本）**，**macOS 默认 `14`（`TYPE_COMPUTER`，MacBook）**，同时可选 `21`（Windows 笔记本 / `OtherPc`）以及 `13`（iMac）、`15`（Mac Studio）、`16`（Mac Mini）、`17`（Mac Pro）。已登录账号时切换设备标识符会自动重签对应类型的 `Cert3` 并重启服务，确保 mDNS、`Hello`、`TrustedDeviceInfo` 与跨设备相机 `distributedHardware` 保持一致。开启通知同步时，接收通知的 Mesh 帧仍使用 `TYPE_PAD (2)` + `NotificationTrans`；妙享桌面期间接收端 Mesh 暂停，关闭最后一个媒体窗口后再重建。完整映射与验证边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ## 验证方式
 

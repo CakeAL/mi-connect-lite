@@ -83,6 +83,7 @@ mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS �
 | macOS 14+ | Apple Silicon（arm64） | `MiConnectLite-<version>-macos-arm64.zip` |
 | macOS 14+ | Intel（x86_64） | `MiConnectLite-<version>-macos-x86_64.zip` |
 | Windows 11 | x86_64 | `MiConnectLite-<version>-windows-x86_64.zip` |
+| Windows 11 | ARM64（arm64，实验构建） | `MiConnectLite-<version>-windows-arm64.zip` |
 
 macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。Release 同时提供 `SHA256SUMS.txt`，用于校验全部压缩包。
 
@@ -91,7 +92,7 @@ macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。R
 | 平台 | 客户端 | 要求 |
 | --- | --- | --- |
 | macOS 14+（Apple Silicon / Intel） | Rust + SwiftUI 原生菜单栏应用 | Liquid Glass 需 macOS 26+；Apple Silicon 发布构建使用 macOS 27 / Xcode 27，Intel 使用 macOS 26 / Xcode 26 |
-| Windows 11（x86_64） | Rust + GPUI 原生托盘应用，位于 `apps/desktop-gpui` | 最新 stable Rust（MSVC 工具链）、CMake，Release 构建另需 NASM |
+| Windows 11（x86_64 / ARM64） | Rust + GPUI 原生托盘应用，位于 `apps/desktop-gpui` | 最新 stable Rust（MSVC 工具链）、CMake；x86_64 Release 另需 NASM，ARM64 构建另需 Clang/LLVM（`clang` / `clang-cl`） |
 | 命令行 `mcl` | 与两个客户端共用 Rust 核心 | 最新 stable Rust，支持 `--locked` 构建 |
 
 **macOS**

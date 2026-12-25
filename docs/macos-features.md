@@ -37,7 +37,7 @@
 | 面板内拖拽发送区 | 「互传」页虚线拖拽框 | `mc-daemon::native_send` | `FileDropTargetView` | 无 | **已实现**：支持直接拖入多个文件或目录 |
 | 全局拖拽顶部悬浮接收框 | 任意位置拖起文件自动弹出；右键菜单手动呼出 | — | `DragMonitor`、`DropShelfController` | 可在「设置」开关 | **已实现**：无需先点击菜单栏即可将文件拖到屏幕顶部直接发送 |
 | 默认免 TCC 接收目录与自定义 | 「设置 → 接收目录 → 更改…」 | `mc-daemon::config` | `AppModel.isMacOSTCCProtectedPath` | 改到 `~/Downloads` 需 TCC 授权 | **已实现**：默认 `~/MiConnect` 避免后台写入反复弹窗请求「下载」文件夹权限 |
-| 传输历史、访达定位与结果通知 | 「互传 → 传输记录」；系统通知 | `NativeEvent::FileReceived` / `FileReceiveFailed` | `PopoverRootView`、`NotificationHelper` | 通知权限（可选） | **已实现**：保留最近 50 条记录，支持一键「打开接收目录」「在访达中显示」及开关传输通知 |
+| 传输历史、访达定位与合并通知 | 「互传 → 传输记录」；系统通知 | `mc-core::file_notification`、`mc-ffi`、`NativeEvent::FileReceived` | `PopoverRootView`、`NotificationHelper`、`PhoneNotificationDelegate` | 通知权限（可选） | **已实现（单测通过，待真机多文件通知点击验收）**：保留最近 50 条记录；连续接收多个文件自动合并为单条通知并同 ID 原位静音更新，点击通知直接唤起访达打开文件夹并选中已接收文件 |
 
 ---
 
@@ -79,7 +79,7 @@
 | 投屏音频播放与本机默认音量 | 「设置 → 妙享桌面 → 默认音量」；投屏窗口扬声器按钮 | `mc-mirror`、`mc-ffi` | `MirrorAudioPlayer`、`MirrorVolumePreference` | 无 | **真机实测 + 单测**：支持 AAC-LC / S16LE PCM 播放，默认静音，仅调节 Mac 端音量不改变手机媒体音量 |
 | 窗口置顶（Pin） | 投屏窗口标题栏图钉按钮 | — | `MirrorWindowController` | 无 | **已实现**：切换窗口浮置顶层 |
 
-> 手机端互传卡片的「我的 MacBook」名称与苹果电脑图标由 `device_type=14` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。macOS 与 Windows 当前都上报 `14`（通知同步帧除外），完整规则见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+> 手机端互传卡片的机型名称与图标由 `lyraDeviceType` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。macOS 默认上报 `14`（MacBook），Windows 默认上报 `4`（小米笔记本），两端均可在「设置 → 手机端设备标识符」中自由切换全部 7 种计算机类型（已登录时自动重签证书）。完整规则见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ---
 
@@ -128,5 +128,5 @@
 1. **锁屏通知细节**：锁屏/熄屏判断由 HyperOS 决定（熄屏未上锁也可能推送）；点击通知打开独立应用窗口暂不定位到具体聊天会话；每台手机同时支持一个独立应用窗口，投屏期间共享 Mesh 连接会暂停、结束后自动重连。
 2. **独立应用子屏兼容**：部分手机系统状态或第三方应用可能不响应子屏创建或自由缩放，取决于 HyperOS 与应用本身的分屏支持；在 Xiaomi 16 上实测 `RequestAppScreen`（`type=62`）仅提供内置横屏（`3048×2032`）与竖屏（`1352×2032`）两档，且手机忽略 `density` 字段，因此同方向缩放统一通过 `ProtoScreenAction::Resize`（`type=12`）按 16 像素对齐的虚拟分辨率档位调节（实测稳定输出至 `3840×2560` HEVC）。手机版 QQ/小红书/微信等应用是否开启双栏或多列平板布局仍取决于应用自身在手机 ROM 上的适配策略。
 3. **系统级虚拟相机扩展**：独立 macOS CoreMediaIO Camera Extension 需要 Apple 付费开发者签名（临时签名在开启 SIP 时无法加载），当前通过 OBS Virtual Camera 直推与本地回环 HTTP MPEG-TS 流实现免签名桥接。
-4. **手机端机型名称与图标不可自定义**：同账号互传卡片的主标题由 HyperOS 按 `lyraDeviceType` 本地映射（本机 `14` → 「我的 MacBook」），图标同样由手机端选择内置资源；广播名称、账号昵称和设置项都不会改变它。Windows 当前同样上报 `14`，因此也显示苹果电脑图标，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+4. **手机端机型文案仍受 `lyraDeviceType` 枚举限制**：同账号互传卡片前缀固定为「我的」，后面机型文案与图标由手机端按 `lyraDeviceType` 枚举映射；目前可在「设置 → 手机端设备标识符」中在 7 种计算机类型间切换（macOS 默认 `14` MacBook，Windows 默认 `4` 小米笔记本），但不支持输入任意自定义文字或上传图标，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 5. **平台差异**：跨平台共用规则按 [跨平台职责表](cross-platform.md) 放在 Rust。macOS 支持 OBS Virtual Camera 直推与全局三指手势；Windows 提供本地 HTTP MPEG-TS 供 OBS 拉流，并以 Precision Touchpad 手势和 `Alt+方向键` 交互。Windows 的 HEVC 投屏/手机相机依赖系统 HEVC 解码器，托盘快传小窗只响应资源管理器或桌面拖拽。详见 [Windows 客户端](windows-port.md)。

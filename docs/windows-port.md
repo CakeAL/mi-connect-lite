@@ -46,7 +46,7 @@ MiConnectLite 在 Windows 11 x86_64 上以托盘应用运行。以下操作对�
 
 - 客户端通过 mDNS 和 WinRT BLE `FC66` 被动扫描发现设备，也会尝试单播探测 `peers.json` 中的历史设备。可以将常用设备设为首选，或输入 `IP:端口` 直连。
 - 面板内嵌入小米 Passport 扫码登录、云端设备证书签发与同账号互认；`mcl login` / `cert-enroll` 等 CLI 共用同一 Rust 核心。
-- 手机 → Windows 自动接收；Windows → 手机主动发送多文件或文件夹（递归展开并跳过隐藏文件与系统元数据）。支持自定义接收目录、传输记录和资源管理器 `/select` 精确定位。
+- 手机 → Windows 自动接收；Windows → 手机主动发送多文件或文件夹（递归展开并跳过隐藏文件与系统元数据）。支持自定义接收目录、传输记录与资源管理器定位；连续接收多个文件时通过共享 `mc-core::file_notification` 合并为单条 WinRT Toast（同批次原位静音更新），点击通知直接打开对应文件夹并选中已接收文件（`SHOpenFolderAndSelectItems`）。
 
 **剪贴板与通知**
 
@@ -71,9 +71,11 @@ MiConnectLite 在 Windows 11 x86_64 上以托盘应用运行。以下操作对�
 
 ## 设备身份
 
-Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`（`TYPE_COMPUTER`）。Windows 的 hardware / model / OS 字段仍为 `Windows`、`Windows PC` 等平台信息，但手机「小米互传」卡片按 `device_type` 在本地选择标题与图标，因此仍会显示「我的 MacBook」及苹果电脑图标；无法通过广播名称自定义。只有通知同步使用的 Mesh 帧是例外，使用 `TYPE_PAD (2)` + `NotificationTrans`。妙享桌面期间接收端 Mesh 暂停，投屏主链路的唯一 `00150323` 负责设备注册，剪贴板通过 cast 通道的 `ProtoClipboard` 双向同步；关闭最后一个媒体窗口后再重建接收端 Mesh。相机仍按分时暂停。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+Windows 默认使用 `lyraDeviceType = 4`（`TYPE_PC`，手机同账号卡片显示「我的 小米笔记本」），并支持在「设置 → 常规 → 手机端设备标识符」中自由切换全部 7 种计算机类型：`小米笔记本 (4)`、`Windows 笔记本 (21)`、`MacBook (14)`、`iMac (13)`、`Mac Studio (15)`、`Mac Mini (16)`、`Mac Pro (17)`。
 
-壳启动默认保留已签发的稳定 DID；自动重签只在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时执行。需要重新签发证书时，请重新登录或运行 `mcl cert-enroll --force`。
+已登录小米账号时切换设备标识符，程序会在后台自动使用现有登录会话重签对应类型的云端证书（`Cert3 CN`）并重启服务，无需重新扫码。通知同步开启时，接收通知的 Mesh 帧仍使用 `TYPE_PAD (2)` + `NotificationTrans`；妙享桌面期间接收端 Mesh 暂停，关闭最后一个媒体窗口后再重建。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+
+壳启动默认保留已签发的稳定 DID（旧版 `14` 证书在未手动切换前保持不变，避免无提示变更 DID）；如需切换到新的设备标识符，直接在设置页点击目标选项，或重新登录 / 运行 `mcl cert-enroll --force`。
 
 ## 与 macOS 的平台差异
 
@@ -92,7 +94,7 @@ Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`
 | 现象 | 检查步骤 |
 | --- | --- |
 | 搜不到设备 | 检查接收服务、手机亮屏状态和局域网连接，再点击「刷新」。已知对端地址时可填入 `IP:端口` 并点击「直连」 |
-| 手机显示「我的 MacBook」 | 这是手机按设备类型生成的名称。修改本机广播名称不会改变它，详见[设备身份](#设备身份) |
+| 手机显示旧机型或想切换图标 | 在「设置 → 常规 → 手机端设备标识符」中选择目标类型（Windows 默认「小米笔记本 (4)」，也可切「Windows 笔记本 (21)」或 Mac 系列），详见[设备身份](#设备身份) |
 | 没有「独立应用」或「手机相机」 | 在「账号」页检查登录状态，并确认设备卡片显示「同账号」 |
 | 投屏或相机提示缺少 HEVC | 按窗口提示前往 Microsoft Store 安装解码器，然后重试 |
 | 切换窗口时面板消失 | 在「设置 → 服务与通知」中关闭「点击主面板外自动收起」 |
