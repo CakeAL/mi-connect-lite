@@ -128,6 +128,104 @@ impl DiscoveredPeer {
     }
 }
 
+/// Returns `true` when `error` indicates the peer address is unreachable at
+/// the OS/routing layer (e.g. `Host is down` / `No route to host`) rather
+/// than a transient sleep timeout.
+#[must_use]
+pub fn is_hard_unreachable_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("host is down")
+        || lower.contains("os error 64")
+        || lower.contains("os error 10064")
+        || lower.contains("no route to host")
+        || lower.contains("os error 65")
+        || lower.contains("os error 10065")
+        || lower.contains("network is unreachable")
+        || lower.contains("os error 51")
+        || lower.contains("os error 10051")
+        || lower.contains("connection refused")
+}
+
+/// Computes probed `ip:port` targets that should be evicted from both live
+/// snapshots and persisted caches.
+///
+/// A failed probe target is evicted when:
+/// * its failure is a hard OS unreachable error (`Host is down`, `No route to
+///   host`, etc.), indicating the old DHCP address is gone; or
+/// * the cached peer at that address was freshly observed during this round
+///   (`fresh_discovered`, i.e. mDNS + responding probes) at a different
+///   `ip:port`, proving the device moved to a new address or port.
+///
+/// Targets that answered the probe (`responded`) are never evicted, and a
+/// plain timeout with no live replacement keeps the cached entry as a future
+/// probe fallback when the phone wakes back up on the same IP.
+#[must_use]
+pub fn evictable_probe_targets(
+    targets: &[String],
+    responded: &[DiscoveredPeer],
+    failures: &[String],
+    fresh_discovered: &[DiscoveredPeer],
+    cached: &[DiscoveredPeer],
+) -> Vec<String> {
+    let responded_addrs: HashSet<String> = responded.iter().map(DiscoveredPeer::address).collect();
+    let mut out = Vec::new();
+    for target in targets {
+        let trimmed = target.trim();
+        if trimmed.is_empty() || responded_addrs.contains(trimmed) {
+            continue;
+        }
+        let hard_unreachable = failures
+            .iter()
+            .any(|msg| msg.contains(trimmed) && is_hard_unreachable_error(msg));
+        let moved_elsewhere = cached
+            .iter()
+            .find(|peer| peer.address() == trimmed)
+            .is_some_and(|old| {
+                fresh_discovered.iter().any(|live| {
+                    live.did.eq_ignore_ascii_case(&old.did) && live.address() != trimmed
+                })
+            });
+        if (hard_unreachable || moved_elsewhere) && !out.iter().any(|existing| existing == trimmed)
+        {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Removes every peer whose `ip:port` appears in `unreachable_addrs`.
+/// Returns the number of removed entries.
+pub fn prune_unreachable_endpoints(
+    peers: &mut Vec<DiscoveredPeer>,
+    unreachable_addrs: &[String],
+) -> usize {
+    if unreachable_addrs.is_empty() {
+        return 0;
+    }
+    let drop_set: HashSet<&str> = unreachable_addrs
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+        .collect();
+    let before = peers.len();
+    peers.retain(|peer| !drop_set.contains(peer.address().as_str()));
+    before - peers.len()
+}
+
+/// Removes every peer for `did` whose IP differs from `observed_ip`.
+/// Returns the number of removed entries.
+pub fn prune_stale_did_ip(peers: &mut Vec<DiscoveredPeer>, did: &str, observed_ip: &str) -> usize {
+    let did = did.trim();
+    let observed_ip = observed_ip.trim();
+    if did.is_empty() || observed_ip.is_empty() {
+        return 0;
+    }
+    let before = peers.len();
+    peers.retain(|peer| !peer.did.eq_ignore_ascii_case(did) || peer.ip == observed_ip);
+    before - peers.len()
+}
+
 /// Merges observations, keeping one usable entry per DID.
 ///
 /// A verified (manual or connected) endpoint outranks ordinary discovery and
@@ -220,6 +318,38 @@ impl PeerSnapshot {
             self.peers.push(peer);
         }
         sort_peers(&mut self.peers);
+    }
+
+    /// Drops any live peer whose `ip:port` is in `unreachable_addrs`.
+    pub fn forget_endpoints(&mut self, unreachable_addrs: &[String]) -> usize {
+        if unreachable_addrs.is_empty() {
+            return 0;
+        }
+        let removed_dids: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|peer| {
+                unreachable_addrs
+                    .iter()
+                    .any(|addr| addr.trim() == peer.address())
+            })
+            .map(|peer| peer.did.clone())
+            .collect();
+        let removed = prune_unreachable_endpoints(&mut self.peers, unreachable_addrs);
+        for did in removed_dids {
+            self.last_seen.remove(&did);
+        }
+        removed
+    }
+
+    /// Drops any live peer for `did` whose IP differs from `observed_ip`.
+    pub fn forget_did_if_ip_differs(&mut self, did: &str, observed_ip: &str) -> usize {
+        let removed = prune_stale_did_ip(&mut self.peers, did, observed_ip);
+        if removed > 0 {
+            self.last_seen
+                .retain(|key, _| !key.eq_ignore_ascii_case(did.trim()));
+        }
+        removed
     }
 }
 
@@ -594,5 +724,62 @@ mod tests {
         );
         assert_eq!(plan.targets, ["192.0.2.1:2", "192.0.2.1:1", "192.0.2.1:6"]);
         assert!(plan.has_fallback);
+    }
+
+    #[test]
+    fn evictable_probe_targets_drops_dhcp_moved_and_hard_unreachable_endpoints() {
+        let mut old_connected = peer("9160C327", 47_759);
+        old_connected.ip = "192.168.0.107".into();
+        old_connected.source = PeerSource::Connected;
+
+        let mut live_mdns = peer("9160C327", 51_234);
+        live_mdns.ip = "192.168.0.106".into();
+
+        let evicted = evictable_probe_targets(
+            &["192.168.0.107:47759".into()],
+            &[],
+            &["probe 192.168.0.107:47759: timed out".into()],
+            std::slice::from_ref(&live_mdns),
+            std::slice::from_ref(&old_connected),
+        );
+        assert_eq!(evicted, ["192.168.0.107:47759"]);
+
+        let evicted_down = evictable_probe_targets(
+            &["192.168.0.107:47759".into()],
+            &[],
+            &["probe 192.168.0.107:47759: Host is down (os error 64)".into()],
+            &[],
+            std::slice::from_ref(&old_connected),
+        );
+        assert_eq!(evicted_down, ["192.168.0.107:47759"]);
+
+        let kept = evictable_probe_targets(
+            &["192.168.0.107:47759".into()],
+            &[],
+            &["probe 192.168.0.107:47759: timed out".into()],
+            &[],
+            std::slice::from_ref(&old_connected),
+        );
+        assert_eq!(kept, Vec::<String>::new());
+
+        let mut alive_verified = peer("9160C327", 37_977);
+        alive_verified.source = PeerSource::Connected;
+        let kept_alive = evictable_probe_targets(
+            &["192.0.2.1:37977".into()],
+            std::slice::from_ref(&alive_verified),
+            &[],
+            &[peer("9160C327", 384), alive_verified.clone()],
+            std::slice::from_ref(&alive_verified),
+        );
+        assert_eq!(kept_alive, Vec::<String>::new());
+
+        let mut snapshot = PeerSnapshot::default();
+        snapshot.refresh(vec![old_connected], 0.0, None);
+        assert_eq!(
+            snapshot.forget_did_if_ip_differs("9160C327", "192.168.0.106"),
+            1
+        );
+        snapshot.refresh(vec![live_mdns.clone()], 1.0, None);
+        assert_eq!(snapshot.peers, [live_mdns]);
     }
 }

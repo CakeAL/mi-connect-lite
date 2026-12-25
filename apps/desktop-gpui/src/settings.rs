@@ -125,6 +125,13 @@ pub struct Settings {
     /// switches back to anonymous `00 40 0e` discovery).
     #[serde(default = "default_true")]
     pub use_account: bool,
+    /// Whether all Xiaomi devices on the LAN can discover and send to this PC.
+    ///
+    /// Defaults to `false` (same-account only): suppresses multicast mDNS
+    /// announcements, replies unicast only to verified same-account peer IPs,
+    /// and rejects unsolicited connections from non-same-account peers.
+    #[serde(default)]
+    pub discoverable_by_everyone: bool,
     /// Preferred standalone app display scale (`native` / `tablet` / `compact` / `high_res`).
     #[serde(default = "default_app_display_scale")]
     pub app_display_scale: String,
@@ -197,6 +204,7 @@ impl Default for Settings {
             hide_panel_on_blur: true,
             pinned_did: None,
             use_account: true,
+            discoverable_by_everyone: false,
             app_display_scale: default_app_display_scale(),
             mirror_default_volume: DEFAULT_MIRROR_VOLUME,
             mirror_layout: MirrorLayout::default(),
@@ -397,6 +405,16 @@ mod tests {
         assert!(legacy.hide_panel_on_blur);
         let pinned: Settings = serde_json::from_str(r#"{"hide_panel_on_blur":false}"#).unwrap();
         assert!(!pinned.hide_panel_on_blur);
+    }
+
+    #[test]
+    fn discoverable_by_everyone_defaults_off_and_preserves_explicit_choice() {
+        assert!(!Settings::default().discoverable_by_everyone);
+        let legacy: Settings = serde_json::from_str(r#"{"device_name":"old"}"#).unwrap();
+        assert!(!legacy.discoverable_by_everyone);
+        let everyone: Settings =
+            serde_json::from_str(r#"{"discoverable_by_everyone":true}"#).unwrap();
+        assert!(everyone.discoverable_by_everyone);
     }
 
     #[test]

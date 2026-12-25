@@ -147,6 +147,45 @@ public enum RememberedPeerStore {
         saveFile(merged, to: fileURL)
     }
 
+    /// Removes dead `ip:port` endpoints from both `UserDefaults` and `peers.json`
+    /// without re-merging them back in (e.g. after a phone moves to a new DHCP IP).
+    public static func forgetEndpoints(
+        _ unreachableAddresses: [String],
+        in defaults: UserDefaults = .standard,
+        key: String = defaultKey,
+        fileURL: URL = sharedCacheURL
+    ) {
+        let dropSet = Set(unreachableAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        guard !dropSet.isEmpty else { return }
+        let current = loadCombined(from: defaults, key: key, fileURL: fileURL)
+        let filtered = current.filter { !dropSet.contains($0.socketAddress) }
+        if filtered.count != current.count {
+            save(filtered, to: defaults, key: key)
+            saveFile(filtered, to: fileURL)
+        }
+    }
+
+    /// Removes any cached entry for `did` whose IP differs from `observedIP`.
+    public static func forgetStaleIP(
+        did: String,
+        observedIP: String,
+        in defaults: UserDefaults = .standard,
+        key: String = defaultKey,
+        fileURL: URL = sharedCacheURL
+    ) {
+        let trimmedDid = did.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIP = observedIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDid.isEmpty, !trimmedIP.isEmpty else { return }
+        let current = loadCombined(from: defaults, key: key, fileURL: fileURL)
+        let filtered = current.filter {
+            $0.did.caseInsensitiveCompare(trimmedDid) != .orderedSame || $0.ip == trimmedIP
+        }
+        if filtered.count != current.count {
+            save(filtered, to: defaults, key: key)
+            saveFile(filtered, to: fileURL)
+        }
+    }
+
     public static func merge(
         existing: [DiscoveredPeer],
         fresh: [DiscoveredPeer],
@@ -226,6 +265,9 @@ public final class AppModel: ObservableObject {
     }
     @Published public var useAccount: Bool {
         didSet { UserDefaults.standard.set(useAccount, forKey: Keys.useAccount) }
+    }
+    @Published public var discoverableByEveryone: Bool {
+        didSet { UserDefaults.standard.set(discoverableByEveryone, forKey: Keys.discoverableByEveryone) }
     }
     @Published public var dragAutoPopupEnabled: Bool {
         didSet {
@@ -350,6 +392,7 @@ public final class AppModel: ObservableObject {
         static let autoAccept = "mcl.autoAccept"
         static let clipboardEnabled = "mcl.clipboardEnabled"
         static let useAccount = "mcl.useAccount"
+        static let discoverableByEveryone = "mcl.discoverableByEveryone"
         static let dragAutoPopupEnabled = "mcl.dragAutoPopupEnabled"
         static let notificationsEnabled = "mcl.notificationsEnabled"
         static let lastUpdateCheck = "mcl.lastUpdateCheck"
@@ -411,6 +454,7 @@ public final class AppModel: ObservableObject {
         self.autoAccept = defaults.object(forKey: Keys.autoAccept) as? Bool ?? true
         self.clipboardEnabled = defaults.object(forKey: Keys.clipboardEnabled) as? Bool ?? true
         self.useAccount = defaults.object(forKey: Keys.useAccount) as? Bool ?? true
+        self.discoverableByEveryone = defaults.object(forKey: Keys.discoverableByEveryone) as? Bool ?? false
         self.dragAutoPopupEnabled = defaults.object(forKey: Keys.dragAutoPopupEnabled) as? Bool ?? true
         self.notificationsEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
@@ -547,6 +591,7 @@ public final class AppModel: ObservableObject {
             clipboardEnabled: clipboardEnabled,
             externalClipboard: true,
             useAccount: useAccount,
+            discoverableByEveryone: discoverableByEveryone,
             port: 0,
             deviceType: deviceType
         )
@@ -578,6 +623,9 @@ public final class AppModel: ObservableObject {
                     self.lastObservedServiceError = nil
                     self.touchIdAvailable = cap.touchIdAvailable
                     self.hasLocalTrustKey = cap.hasStoredKey
+                    for peer in self.peers where peer.sameAccount {
+                        handle.allowPeerIp(peer.ip)
+                    }
                     self.maybeAutoConnectClipboard()
                 case let .failure(error):
                     self.serviceStatus = nil
@@ -658,13 +706,17 @@ public final class AppModel: ObservableObject {
             }
 
             var probedPeers: [DiscoveredPeer] = []
+            var evictedTargets: [String] = []
             do {
                 let batch = try RustCore.probePeers(
                     targets: plan.targets,
                     deviceName: localName,
-                    timeoutMs: 1500
+                    timeoutMs: 1500,
+                    discovered: mdnsPeers,
+                    cached: fallbackCandidates
                 )
                 probedPeers = batch.peers
+                evictedTargets = batch.evictedTargets
                 for failure in batch.failures {
                     logSwiftFailure("probe", failure)
                 }
@@ -684,6 +736,17 @@ public final class AppModel: ObservableObject {
 
             await MainActor.run {
                 self.isDiscovering = false
+                if !evictedTargets.isEmpty {
+                    let dropSet = Set(evictedTargets)
+                    let droppedDids = self.peers
+                        .filter { dropSet.contains($0.socketAddress) }
+                        .map(\.did)
+                    self.peers.removeAll { dropSet.contains($0.socketAddress) }
+                    for did in droppedDids {
+                        self.peerLastSeen.removeValue(forKey: did)
+                    }
+                    RememberedPeerStore.forgetEndpoints(evictedTargets)
+                }
                 switch finalResult {
                 case let .success(found):
                     self.peers = mergeDiscoveredPeers(
@@ -693,6 +756,9 @@ public final class AppModel: ObservableObject {
                         ttl: mergeTtl
                     )
                     RememberedPeerStore.saveCombined(self.peers)
+                    for peer in self.peers where peer.sameAccount {
+                        self.service?.allowPeerIp(peer.ip)
+                    }
                     if let pinned = self.pinnedPeerAddress,
                        !self.peers.contains(where: { $0.socketAddress == pinned || $0.did == pinned })
                     {
@@ -1838,24 +1904,45 @@ public final class AppModel: ObservableObject {
         guard !did.isEmpty else { return }
         let parts = socketAddress.split(separator: ":", maxSplits: 1)
         let observedIP = parts.count == 2 ? String(parts[0]) : nil
+        if sameAccount, let observedIP, !observedIP.isEmpty {
+            service?.allowPeerIp(observedIP)
+        }
         // `PeerConnected` from an inbound phone-initiated Hello carries the
         // phone's ephemeral UDP source port, NOT its Lyra mDNS listening port.
-        // Never overwrite a discovered listening port (or persist an unverified
-        // inbound port) with `socketAddress`; trigger discovery instead when we
-        // do not yet have a dialable endpoint or the peer's IP changed.
-        if let existing = peers.first(where: { $0.did == did })
-            ?? RememberedPeerStore.loadCombined().first(where: { $0.did == did })
+        // Never overwrite a discovered listening port with `socketAddress`.
+        // Conversely, if the phone is now connecting from a DIFFERENT IP than
+        // our cached entry, the cached IP is stale (DHCP changed) — evict it
+        // immediately instead of re-inserting a dead address into `self.peers`.
+        if let observedIP, !observedIP.isEmpty {
+            let hasStaleLive = peers.contains {
+                $0.did.caseInsensitiveCompare(did) == .orderedSame && $0.ip != observedIP
+            }
+            if hasStaleLive {
+                peers.removeAll {
+                    $0.did.caseInsensitiveCompare(did) == .orderedSame && $0.ip != observedIP
+                }
+                peerLastSeen.removeValue(forKey: did)
+            }
+            RememberedPeerStore.forgetStaleIP(did: did, observedIP: observedIP)
+        }
+        if let existing = peers.first(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame })
+            ?? RememberedPeerStore.loadCombined().first(where: {
+                $0.did.caseInsensitiveCompare(did) == .orderedSame
+            })
         {
+            if let observedIP, !observedIP.isEmpty, observedIP != existing.ip {
+                if !isMediaOpen {
+                    refreshPeers(timeoutMs: 1500)
+                }
+                return
+            }
             peerLastSeen[did] = Date()
-            if !peers.contains(where: { $0.did == did }) {
+            if !peers.contains(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame }) {
                 peers = mergeDiscoveredPeers(
                     existing: peers,
                     lastSeen: &peerLastSeen,
                     discovered: [existing]
                 )
-            }
-            if let observedIP, !observedIP.isEmpty, observedIP != existing.ip, !isMediaOpen {
-                refreshPeers(timeoutMs: 1500)
             }
             maybeAutoConnectClipboard()
             return

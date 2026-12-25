@@ -186,6 +186,8 @@ struct ServiceConfigRequest {
     #[serde(default = "default_true")]
     use_account: bool,
     #[serde(default)]
+    discoverable_by_everyone: bool,
+    #[serde(default)]
     port: u16,
     #[serde(default)]
     device_type: Option<u8>,
@@ -397,6 +399,10 @@ enum PeerRequest {
         targets: Vec<String>,
         device_name: String,
         timeout_ms: u32,
+        #[serde(default)]
+        discovered: Vec<mc_core::peers::DiscoveredPeer>,
+        #[serde(default)]
+        cached: Vec<mc_core::peers::DiscoveredPeer>,
     },
     /// Probes one manually entered `IP:port` and marks a response as `manual`
     /// so later discovery rounds cannot displace it.
@@ -453,7 +459,9 @@ fn peer_request_value(input: &str) -> Result<Value, String> {
             targets,
             device_name,
             timeout_ms,
-        } => probe_peers_value(&targets, &device_name, timeout_ms)?,
+            discovered,
+            cached,
+        } => probe_peers_value(&targets, &device_name, timeout_ms, &discovered, &cached)?,
         PeerRequest::ProbeManual {
             target,
             device_name,
@@ -701,21 +709,50 @@ fn probe_peers_value(
     targets: &[String],
     device_name: &str,
     timeout_ms: u32,
+    discovered: &[mc_core::peers::DiscoveredPeer],
+    cached_hint: &[mc_core::peers::DiscoveredPeer],
 ) -> Result<Value, String> {
     if targets.is_empty() {
-        return Ok(json!({"peers": [], "failures": []}));
+        return Ok(json!({"peers": [], "failures": [], "evicted_targets": []}));
     }
     let (did, bundle) = resolve_local_identity(true)?;
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
     let (peers, mut failures) =
         mc_daemon::native_send::probe_peers_batch(did, device_name, targets, local_hash, timeout);
+
+    let cache_path = default_peer_cache_path();
+    let mut disk_cached = load_cached_peers(&cache_path);
+    let combined_cached = if cached_hint.is_empty() {
+        disk_cached.clone()
+    } else {
+        mc_core::peers::remembered(disk_cached.clone(), cached_hint.to_vec(), None)
+    };
+    let mut fresh_all = discovered.to_vec();
+    fresh_all.extend(peers.iter().cloned());
+    let evicted_targets = mc_core::peers::evictable_probe_targets(
+        targets,
+        &peers,
+        &failures,
+        &fresh_all,
+        &combined_cached,
+    );
+    if !evicted_targets.is_empty()
+        && mc_core::peers::prune_unreachable_endpoints(&mut disk_cached, &evicted_targets) > 0
+        && let Err(error) = write_cached_peers(&cache_path, &disk_cached)
+    {
+        failures.push(format!("prune peer cache: {error}"));
+    }
     if !peers.is_empty()
-        && let Err(error) = save_cached_peers(&default_peer_cache_path(), &peers)
+        && let Err(error) = save_cached_peers(&cache_path, &peers)
     {
         failures.push(format!("save peer cache: {error}"));
     }
-    Ok(json!({"peers": peers, "failures": failures}))
+    Ok(json!({
+        "peers": peers,
+        "failures": failures,
+        "evicted_targets": evicted_targets,
+    }))
 }
 
 fn probe_cached_peer_fallback(
@@ -1004,6 +1041,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 clipboard: cfg.clipboard_enabled,
                 external_clipboard: cfg.external_clipboard,
                 notification_sync: cfg.notification_sync && bundle_clone.is_some(),
+                discoverable_by_everyone: cfg.discoverable_by_everyone,
                 identity_bundle: bundle_clone,
             };
             let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, &seq_worker, ev);
@@ -1760,6 +1798,38 @@ mod capi {
         unsafe { handle.as_ref() }.is_some_and(|handle| {
             super::send_command(handle, super::ServiceCommand::ReloadNotificationConfig).is_ok()
         })
+    }
+
+    /// Adds a verified same-account peer IP (or `ip:port`) to the running
+    /// receiver's unicast mDNS allowlist when `discoverable_by_everyone` is off.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live service handle, and `peer_ip` must be a
+    /// valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_allow_peer_ip(
+        handle: *const McServiceHandle,
+        peer_ip: *const c_char,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        // SAFETY: caller passes a valid NUL-terminated C string.
+        let Ok(raw) = (unsafe { read_c_str(peer_ip, "peer_ip") }) else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        let ip = trimmed.parse::<std::net::IpAddr>().ok().or_else(|| {
+            trimmed
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| addr.ip())
+        });
+        let Some(ip) = ip else {
+            return false;
+        };
+        super::send_command(handle, super::ServiceCommand::AllowPeerIp(ip)).is_ok()
     }
 
     /// Stops any active outbound clipboard worker thread.
@@ -3073,7 +3143,7 @@ mod tests {
                 .to_string()
             )
             .unwrap(),
-            json!({"peers": [], "failures": []})
+            json!({"peers": [], "failures": [], "evicted_targets": []})
         );
     }
 

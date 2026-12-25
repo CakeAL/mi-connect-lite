@@ -2325,14 +2325,15 @@ impl RootView {
             self.push_log(LogEntry::warn("接收服务已在测试中停用，未启动"));
             return;
         }
-        match self.service.start(
-            &self.settings.device_name,
-            self.settings.inbox_dir(),
-            self.settings.clipboard,
-            self.settings.listen_port,
-            self.settings.notification_sync,
-            self.settings.use_account,
-        ) {
+        match self.service.start(crate::service::ServiceStartConfig {
+            name: &self.settings.device_name,
+            inbox: self.settings.inbox_dir(),
+            clipboard: self.settings.clipboard,
+            port: self.settings.listen_port,
+            notification_sync: self.settings.notification_sync,
+            use_account: self.settings.use_account,
+            discoverable_by_everyone: self.settings.discoverable_by_everyone,
+        }) {
             Ok(true) => {
                 self.push_log(LogEntry::info("正在启动互传接收服务…"));
                 self.clipboard_retry
@@ -2451,6 +2452,13 @@ impl RootView {
                     self.status = Status::Running(port);
                     self.did = did;
                     self.account_hash = account_hash;
+                    for peer in &self.peers {
+                        if peer.same_account
+                            && let Ok(ip) = peer.ip.parse::<std::net::IpAddr>()
+                        {
+                            let _ = self.service.allow_peer_ip(ip);
+                        }
+                    }
                     // The identity is registered by now, so the device list
                     // can fill itself in without waiting for a click.
                     if self.service.discover() {
@@ -2496,13 +2504,36 @@ impl RootView {
                     );
                 }
                 ServiceEvent::PeerConnected {
-                    did, same_account, ..
+                    did,
+                    addr,
+                    same_account,
                 } => {
-                    // The peer accepted a connection at the currently
-                    // displayed endpoint for this DID. Remember it as
-                    // connected so a later discovery refresh cannot replace
-                    // that endpoint solely by DID.
-                    if let Some(peer) = self
+                    let observed_ip = addr
+                        .parse::<std::net::SocketAddr>()
+                        .ok()
+                        .map(|socket| socket.ip());
+                    if same_account && let Some(ip) = observed_ip {
+                        let _ = self.service.allow_peer_ip(ip);
+                    }
+                    let observed_ip_str = observed_ip.map(|ip| ip.to_string());
+                    let ip_changed = observed_ip_str.as_deref().is_some_and(|ip| {
+                        self.peers
+                            .iter()
+                            .any(|peer| peer.did.eq_ignore_ascii_case(&did) && peer.ip != ip)
+                    });
+                    if let Some(ip) = observed_ip_str.as_deref() {
+                        self.service.forget_stale_did_ip(&did, ip);
+                    }
+                    if ip_changed {
+                        if let Some(ip) = observed_ip_str.as_deref() {
+                            self.peers.retain(|peer| {
+                                !peer.did.eq_ignore_ascii_case(&did) || peer.ip == ip
+                            });
+                        }
+                        if self.service.discover() {
+                            self.discovering = true;
+                        }
+                    } else if let Some(peer) = self
                         .peers
                         .iter_mut()
                         .find(|peer| peer.did.eq_ignore_ascii_case(&did))
@@ -2563,7 +2594,16 @@ impl RootView {
                         .apply(ClipboardRetryEvent::ConnectFailed, self.now_secs());
                     self.push_log(LogEntry::warn(format!("剪贴板连接失败：{error}")));
                 }
-                ServiceEvent::PeersDiscovered { peers } => {
+                ServiceEvent::PeersDiscovered {
+                    peers,
+                    evicted_targets,
+                } => {
+                    if !evicted_targets.is_empty() {
+                        self.peers.retain(|peer| {
+                            let addr = format!("{}:{}", peer.ip, peer.port);
+                            !evicted_targets.iter().any(|dead| dead.trim() == addr)
+                        });
+                    }
                     // Keep manually confirmed / connected endpoints for this
                     // DID even when a background mDNS round returns a stale or
                     // misparsed address for it.
@@ -2585,6 +2625,13 @@ impl RootView {
                     } else {
                         mc_core::peers::overlay_verified_peers(peers, &self.peers)
                     };
+                    for peer in &peers {
+                        if peer.same_account
+                            && let Ok(ip) = peer.ip.parse::<std::net::IpAddr>()
+                        {
+                            let _ = self.service.allow_peer_ip(ip);
+                        }
+                    }
                     let count = peers.len();
                     self.peers = peers;
                     self.sort_peers_with_pin();
@@ -4264,51 +4311,170 @@ impl RootView {
             ));
         }
 
+        let discoverable_by_everyone = self.settings.discoverable_by_everyone;
+        let show_privacy_account_hint = !discoverable_by_everyone
+            && (!self.settings.use_account || self.account_name.is_none());
+
+        let mut identity_card_items: Vec<gpui::AnyElement> = vec![
+            field_label(
+                "本机名称",
+                "用于局域网广播和投屏虚拟屏标题，保存后会重启服务。",
+            ),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(self.device_name_input.clone()),
+                )
+                .child(ui::button(
+                    "save-device-name",
+                    "保存",
+                    ui::ButtonVariant::Standard,
+                    p,
+                    cx.listener(|this, _, _window, cx| {
+                        let val = this.device_name_input.read(cx).text().to_owned();
+                        this.apply_device_name(val, cx);
+                    }),
+                ))
+                .into_any_element(),
+            ui::divider(p),
+            field_label(
+                "手机端设备标识",
+                "决定手机「小米互传」卡片的机型名称与图标（已登录时自动重签证书）。",
+            ),
+            device_type_buttons.into_any_element(),
+            caption(&preview_caption, p.text_secondary),
+            ui::divider(p),
+            self.switch_row(
+                "discoverable-everyone",
+                (
+                    "允许所有人发现",
+                    if discoverable_by_everyone {
+                        "已开启：同一局域网内所有小米手机都能在互传列表中看到本机"
+                    } else {
+                        "已关闭（仅自己可见）：不向全网组播，仅单播回复同账号手机并拦截陌生设备"
+                    },
+                ),
+                discoverable_by_everyone,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.discoverable_by_everyone =
+                        !this.settings.discoverable_by_everyone;
+                    this.settings.save();
+                    this.restart_service();
+                    cx.notify();
+                }),
+                cx,
+            ),
+        ];
+        if show_privacy_account_hint {
+            identity_card_items.push(
+                div()
+                    .p(px(8.))
+                    .rounded(px(4.))
+                    .bg(argb(p.caution_bg))
+                    .child(caption(
+                        "当前未启用或未登录小米账号，需登录账号或开启「允许所有人发现」才能被手机搜到。",
+                        p.caution,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        identity_card_items.extend([
+            ui::divider(p),
+            self.switch_row(
+                "use-account",
+                (
+                    "使用小米账号证书",
+                    "同账号设备互传免确认，并支持投屏、相机与通知同步",
+                ),
+                self.settings.use_account,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.use_account = !this.settings.use_account;
+                    this.settings.save();
+                    this.restart_service();
+                    cx.notify();
+                }),
+                cx,
+            ),
+        ]);
+
+        let mut notif_card_items: Vec<gpui::AnyElement> = vec![self.switch_row(
+            "notif-sync",
+            (
+                "同步手机锁屏通知",
+                "手机授权后，锁屏期间收到的通知会显示在 Windows 通知中心",
+            ),
+            notif_on,
+            p,
+            toggle_notif,
+            cx,
+        )];
+        if notif_on {
+            notif_card_items.push(caption(&self.notification_sync.summary(), p.text_secondary));
+            notif_card_items.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("notif-open-config"),
+                        Some(ui::Icon::FolderOpen),
+                        "编辑订阅名单 (JSON)",
+                        true,
+                        p,
+                        open_config,
+                    ))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("notif-reload"),
+                        Some(ui::Icon::ArrowClockwise),
+                        "重新加载名单",
+                        true,
+                        p,
+                        reload_config,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if let Some(warn) = self.notif_permission.warning() {
+            notif_card_items.push(
+                div()
+                    .p(px(8.))
+                    .rounded(px(4.))
+                    .bg(argb(p.caution_bg))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(caption(warn, p.caution))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("open-win-notif-settings"),
+                        None,
+                        "打开 Windows 通知设置",
+                        true,
+                        p,
+                        cx.listener(|_, _, _, _| {
+                            Self::open_external("ms-settings:notifications");
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+
         self.scroll_page(
             "settings-scroll",
             vec![
-                ui::section_header("常规", []),
+                ui::section_header("设备与隐私", []),
+                ui::card("card-identity", p, identity_card_items),
+                ui::section_gap(),
+                ui::section_header("文件传输", []),
                 ui::card(
-                    "card-name",
-                    p,
-                    [
-                        field_label(
-                            "本机广播名称",
-                            "用于局域网广播和投屏虚拟屏标题。保存后会立即重启服务。",
-                        ),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w(px(0.)).child(self.device_name_input.clone()))
-                            .child(ui::button(
-                                "save-device-name",
-                                "保存",
-                                ui::ButtonVariant::Standard,
-                                p,
-                                cx.listener(|this, _, _window, cx| {
-                                    let val = this.device_name_input.read(cx).text().to_owned();
-                                    this.apply_device_name(val, cx);
-                                }),
-                            ))
-                            .into_any_element(),
-                    ],
-                ),
-                ui::card(
-                    "card-device-type",
-                    p,
-                    [
-                        field_label(
-                            "手机端设备标识符",
-                            "决定手机「小米互传」卡片的机型名称与图标（默认 Windows 笔记本）。切换后若已登录小米账号会自动重签证书并重启服务。",
-                        ),
-                        device_type_buttons.into_any_element(),
-                        caption(&preview_caption, p.text_secondary),
-                    ],
-                ),
-                ui::card(
-                    "card-inbox",
+                    "card-transfer",
                     p,
                     [
                         field_label("接收目录", "手机发来的文件会自动保存到这里。"),
@@ -4344,106 +4510,6 @@ impl RootView {
                                 open_inbox,
                             ))
                             .into_any_element(),
-                    ],
-                ),
-                ui::section_gap(),
-                ui::section_header("服务与通知", []),
-                ui::card(
-                    "card-service",
-                    p,
-                    [
-                        self.switch_row(
-                            "launch-at-login",
-                            (
-                                "登录时自动启动",
-                                "将 MiConnectLite 添加到当前用户的 Windows 启动项，登录后在后台运行",
-                            ),
-                            self.settings.launch_at_login,
-                            p,
-                            toggle_launch,
-                            cx,
-                        ),
-                        ui::divider(p),
-                        self.switch_row(
-                            "autostart",
-                            (
-                                "启动时自动开启接收服务",
-                                "MiConnectLite 启动后立即广播并接收，不必再点「启动」",
-                            ),
-                            self.settings.autostart_service,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.autostart_service = !this.settings.autostart_service;
-                                this.settings.save();
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                        ui::divider(p),
-                        self.switch_row(
-                            "notif-sync",
-                            (
-                                "同步手机锁屏通知",
-                                "手机授权后，锁屏期间收到的通知会显示在 Windows 通知中心",
-                            ),
-                            notif_on,
-                            p,
-                            toggle_notif,
-                            cx,
-                        ),
-                        caption(
-                            &self.notification_sync.summary(),
-                            if notif_on {
-                                p.text_secondary
-                            } else {
-                                p.text_tertiary
-                            },
-                        ),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(4.))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("notif-open-config"),
-                                Some(ui::Icon::FolderOpen),
-                                "打开订阅名单 (JSON)",
-                                true,
-                                p,
-                                open_config,
-                            ))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("notif-reload"),
-                                Some(ui::Icon::ArrowClockwise),
-                                "重新加载名单",
-                                true,
-                                p,
-                                reload_config,
-                            ))
-                            .into_any_element(),
-                    ]
-                    .into_iter()
-                    .chain(self.notif_permission.warning().map(|warn| {
-                        div()
-                            .p(px(8.))
-                            .rounded(px(4.))
-                            .bg(argb(p.caution_bg))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(caption(warn, p.caution))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("open-win-notif-settings"),
-                                None,
-                                "打开 Windows 通知设置",
-                                true,
-                                p,
-                                cx.listener(|_, _, _, _| {
-                                    Self::open_external("ms-settings:notifications");
-                                }),
-                            ))
-                            .into_any_element()
-                    }))
-                    .chain([
                         ui::divider(p),
                         self.switch_row(
                             "drop-shelf",
@@ -4464,46 +4530,13 @@ impl RootView {
                             }),
                             cx,
                         ),
-                        ui::divider(p),
-                        self.switch_row(
-                            "hide-panel-on-blur",
-                            (
-                                "点击主面板外自动收起",
-                                "关闭此选项后，切换窗口时主面板会保持显示",
-                            ),
-                            self.settings.hide_panel_on_blur,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.hide_panel_on_blur =
-                                    !this.settings.hide_panel_on_blur;
-                                this.auto_close_at = None;
-                                this.settings.save();
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                        ui::divider(p),
-                        self.switch_row(
-                            "use-account",
-                            (
-                                "使用小米账号证书",
-                                "关闭后降级为无账号广播（手机端需手动确认接收文件）",
-                            ),
-                            self.settings.use_account,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.use_account = !this.settings.use_account;
-                                this.settings.save();
-                                this.restart_service();
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                    ])
-                    .collect::<Vec<_>>(),
+                    ],
                 ),
                 ui::section_gap(),
-                ui::section_header("投屏与安全", []),
+                ui::section_header("通知与同步", []),
+                ui::card("card-notifications", p, notif_card_items),
+                ui::section_gap(),
+                ui::section_header("妙享桌面与安全", []),
                 ui::card(
                     "card-mirror-prefs",
                     p,
@@ -4669,6 +4702,59 @@ impl RootView {
                                 }),
                             ))
                             .into_any_element(),
+                    ],
+                ),
+                ui::section_gap(),
+                ui::section_header("通用与关于", []),
+                ui::card(
+                    "card-service",
+                    p,
+                    [
+                        self.switch_row(
+                            "launch-at-login",
+                            (
+                                "登录时自动启动",
+                                "将 MiConnectLite 添加到当前用户的 Windows 启动项，登录后在后台运行",
+                            ),
+                            self.settings.launch_at_login,
+                            p,
+                            toggle_launch,
+                            cx,
+                        ),
+                        ui::divider(p),
+                        self.switch_row(
+                            "autostart",
+                            (
+                                "启动时自动开启接收服务",
+                                "MiConnectLite 启动后立即广播并接收，不必再点「启动」",
+                            ),
+                            self.settings.autostart_service,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.autostart_service = !this.settings.autostart_service;
+                                this.settings.save();
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
+                        ui::divider(p),
+                        self.switch_row(
+                            "hide-panel-on-blur",
+                            (
+                                "点击主面板外自动收起",
+                                "关闭此选项后，切换窗口时主面板会保持显示",
+                            ),
+                            self.settings.hide_panel_on_blur,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                this.settings.hide_panel_on_blur =
+                                    !this.settings.hide_panel_on_blur;
+                                this.auto_close_at = None;
+                                this.settings.save();
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
                         ui::divider(p),
                         div()
                             .flex()
@@ -4696,8 +4782,6 @@ impl RootView {
                             .into_any_element(),
                     ],
                 ),
-                ui::section_gap(),
-                ui::section_header("关于", []),
                 {
                     let (update_text, update_colour) = match &self.update_state {
                         UpdateState::Idle => {
@@ -6957,6 +7041,22 @@ mod headless {
         );
     }
 
+    fn scroll_settings_into_view(panel: &mut Panel, id: &'static str) {
+        let page = panel.bounds(page_selector(Tab::Settings));
+        for _ in 0..40 {
+            let bounds = panel.bounds(id);
+            if top(bounds) >= top(page) && bottom(bounds) <= bottom(page) {
+                return;
+            }
+            let delta = if bottom(bounds) > bottom(page) {
+                -6.0
+            } else {
+                6.0
+            };
+            panel.scroll(page_selector(Tab::Settings), delta);
+        }
+    }
+
     #[test]
     fn settings_cards_hold_switches_at_their_right_edge() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
@@ -6968,9 +7068,10 @@ mod headless {
         });
         panel.open_tab(Tab::Settings);
         for key in [
-            "card-name",
-            "card-device-type",
-            "card-inbox",
+            "card-identity",
+            "card-transfer",
+            "card-notifications",
+            "card-mirror-prefs",
             "card-service",
             "card-about",
         ] {
@@ -6980,29 +7081,41 @@ mod headless {
                 "{key} {card:?}"
             );
         }
-        for track in [
-            "launch-at-login-track",
-            "autostart-track",
-            "notif-sync-track",
+        for (card_key, track_key) in [
+            ("card-identity", "discoverable-everyone-track"),
+            ("card-identity", "use-account-track"),
+            ("card-transfer", "drop-shelf-track"),
+            ("card-notifications", "notif-sync-track"),
+            ("card-mirror-prefs", "windows-hello-unlock-track"),
+            ("card-service", "launch-at-login-track"),
+            ("card-service", "autostart-track"),
+            ("card-service", "hide-panel-on-blur-track"),
         ] {
-            let card = panel.bounds("card-service");
-            let track = panel.bounds(track);
+            let card = panel.bounds(card_key);
+            let track = panel.bounds(track_key);
             assert!(
                 close(width(track), 40.0) && close(height(track), 20.0),
-                "{track:?}"
+                "{track_key} {track:?}"
             );
             assert!(
                 // 16px padding inside the card's 1px border.
                 close(right(track), right(card) - 17.0),
-                "{track:?} in {card:?}"
+                "{track_key} {track:?} in {card_key} {card:?}"
             );
         }
-        // The service card sits below the fold: scroll the page to reach its
-        // notification switch, as a user would.
+        // Default privacy mode is same-account only; toggling flips & persists.
+        assert!(panel.read(|view| !view.settings.discoverable_by_everyone));
+        scroll_settings_into_view(&mut panel, "discoverable-everyone-track");
+        panel.click("discoverable-everyone-track");
+        assert!(panel.read(|view| view.settings.discoverable_by_everyone));
+        panel.click("discoverable-everyone-track");
+        assert!(panel.read(|view| !view.settings.discoverable_by_everyone));
+
+        // The notification and service cards sit below the fold: scroll the
+        // page to reach each switch, as a user would.
         let page = panel.bounds(page_selector(Tab::Settings));
         assert!(close(bottom(page), STATUS_TOP), "{page:?}");
-        assert!(top(panel.bounds("notif-sync-track")) > bottom(page));
-        panel.scroll(page_selector(Tab::Settings), -16.0);
+        scroll_settings_into_view(&mut panel, "notif-sync-track");
         let track = panel.bounds("notif-sync-track");
         assert!(
             top(track) >= top(page) && bottom(track) <= bottom(page),
@@ -7024,14 +7137,16 @@ mod headless {
             enabled,
             "clicking the switch must turn sync on; log: {log_tail:?}"
         );
+        assert!(panel.find("notif-open-config").is_some());
         panel.click("notif-sync-track");
         assert!(panel.read(|view| !view.settings.notification_sync));
-        panel.click("autostart-track");
-        assert!(panel.read(|view| !view.settings.autostart_service));
         assert!(
             panel.read(|view| view.notification_sync.state == "disabled"),
             "the sync state follows the switch"
         );
+        scroll_settings_into_view(&mut panel, "autostart-track");
+        panel.click("autostart-track");
+        assert!(panel.read(|view| !view.settings.autostart_service));
     }
 
     #[test]
@@ -7057,7 +7172,7 @@ mod headless {
     fn mirror_volume_accepts_custom_percent_in_settings() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.open_tab(Tab::Settings);
-        panel.scroll(page_selector(Tab::Settings), -100.0);
+        scroll_settings_into_view(&mut panel, "save-mirror-volume");
 
         // Defaults: 100% local volume and 96 phone pixels per wheel line.
         assert_eq!(

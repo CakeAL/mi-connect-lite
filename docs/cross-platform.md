@@ -23,6 +23,7 @@
 | 生物识别解锁 | `mc-identity::trust` 处理挑战、绑定和签名，`mc-daemon::native_mirror` 发出与平台无关的解锁状态 | LocalAuthentication / 触控 ID | GPUI 浮层引导绑定，CNG RSA-2048 密钥与 Windows Hello（`UserConsentVerifier`）完成验证 |
 | 更新检查 | **尚未共用**：`mc-core` 无 update 模块 | `UpdateChecker.swift` | `src/update.rs` |
 | 界面、托盘与通知 | `mc-core::file_notification` 负责批量文件接收通知防抖合并、原位更新标识与定位目标计算；事件、状态和错误类型在共享 Rust crate | SwiftUI / AppKit、通知中心（同 ID 原位替换、点击唤起访达多选定位） | GPUI / Win32 托盘、WinRT Toast（Tag/Group 原位替换、点击调用 `SHOpenFolderAndSelectItems` 多选定位） |
+| 发现隐私控制 | `mc-discovery::Responder`（`Visibility::SameAccountOnly` / `Everyone`）与 `mc-daemon::receive_probe`：默认关闭全网组播、仅单播回复同账号白名单并拦截非同账号入站 `Hello` | 「设置 → 设备与隐私 → 允许所有人发现」开关（默认关闭） | 同左，共用 `mc-daemon` / `mc-discovery` 规则 |
 | 设备身份与手机端展示 | `mc-proto::platform` 维护 6 种纯局域网可选计算机 `lyraDeviceType`、默认档位（Windows 默认 `21` Windows 笔记本，macOS 默认 `14` MacBook）与型号映射；`mc-identity::cloud_cert` 支持按类型签发 `Cert3` | 设置页设备标识符选择器、本机名称与窗口展示 | 设置页设备标识符按钮组、本机名称与托盘展示 |
 
 ## 当前边界说明

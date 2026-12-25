@@ -307,6 +307,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
     public let clipboardEnabled: Bool
     public let externalClipboard: Bool
     public let useAccount: Bool
+    public let discoverableByEveryone: Bool
     public let port: UInt16
     public let deviceType: UInt8?
 
@@ -318,6 +319,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         clipboardEnabled: Bool = true,
         externalClipboard: Bool = true,
         useAccount: Bool = true,
+        discoverableByEveryone: Bool = false,
         port: UInt16 = 0,
         deviceType: UInt8? = nil
     ) {
@@ -328,6 +330,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         self.clipboardEnabled = clipboardEnabled
         self.externalClipboard = externalClipboard
         self.useAccount = useAccount
+        self.discoverableByEveryone = discoverableByEveryone
         self.port = port
         self.deviceType = deviceType
     }
@@ -340,6 +343,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         case clipboardEnabled = "clipboard_enabled"
         case externalClipboard = "external_clipboard"
         case useAccount = "use_account"
+        case discoverableByEveryone = "discoverable_by_everyone"
         case port
         case deviceType = "device_type"
     }
@@ -562,6 +566,20 @@ public enum RustCore {
     struct PeerProbeBatch: Decodable, Sendable {
         let peers: [DiscoveredPeer]
         let failures: [String]
+        let evictedTargets: [String]
+
+        private enum CodingKeys: String, CodingKey {
+            case peers
+            case failures
+            case evictedTargets = "evicted_targets"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            peers = try c.decode([DiscoveredPeer].self, forKey: .peers)
+            failures = try c.decode([String].self, forKey: .failures)
+            evictedTargets = try c.decodeIfPresent([String].self, forKey: .evictedTargets) ?? []
+        }
     }
 
     /// The response of the one-target `probe_manual` daemon operation.
@@ -795,16 +813,26 @@ public enum RustCore {
     }
 
     static func probePeers(
-        targets: [String], deviceName: String, timeoutMs: UInt32 = 1500
+        targets: [String],
+        deviceName: String,
+        timeoutMs: UInt32 = 1500,
+        discovered: [DiscoveredPeer] = [],
+        cached: [DiscoveredPeer] = []
     ) throws -> PeerProbeBatch {
         struct Request: Encodable {
             let operation = "probe"
             let targets: [String]
             let device_name: String
             let timeout_ms: UInt32
+            let discovered: [DiscoveredPeer]
+            let cached: [DiscoveredPeer]
         }
         return try peerRequest(Request(
-            targets: targets, device_name: deviceName, timeout_ms: timeoutMs
+            targets: targets,
+            device_name: deviceName,
+            timeout_ms: timeoutMs,
+            discovered: discovered,
+            cached: cached
         ))
     }
 
@@ -1057,6 +1085,15 @@ public final class ManagedNativeService: @unchecked Sendable {
     public func reloadNotificationConfig() -> Bool {
         withHandleOptional(default: false) { ptr in
             mc_service_reload_notification_config(ptr)
+        }
+    }
+
+    @discardableResult
+    public func allowPeerIp(_ peerIP: String) -> Bool {
+        withHandleOptional(default: false) { ptr in
+            peerIP.withCString { cStr in
+                mc_service_allow_peer_ip(ptr, cStr)
+            }
         }
     }
 

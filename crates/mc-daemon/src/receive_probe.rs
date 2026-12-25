@@ -28,7 +28,7 @@ use mc_core::notification::{
     encode_subscribe_request, encode_unsubscribe_request, is_package_allowed,
     is_valid_package_name, load_or_init_config, stale_subscribed_packages,
 };
-use mc_discovery::responder::Responder;
+use mc_discovery::responder::{Responder, Visibility};
 use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
 use mc_identity::account_pair::AccountPairResponder;
 use mc_identity::cloud_cert::IdentityCertBundle;
@@ -242,6 +242,12 @@ pub struct ReceiveOptions<'a> {
     /// Whether to advertise `com.milink.service:NotificationTrans` and subscribe
     /// to lock-screen phone notifications over `00150323` `notifi_trans`.
     pub notification_sync: bool,
+    /// Whether any Xiaomi device on the LAN can discover this computer via
+    /// multicast mDNS and send anonymous file offers. When `false` (default),
+    /// multicast announcements are disabled, mDNS replies are sent unicast only
+    /// to verified same-account peer IPs, and non-same-account inbound `Hello`
+    /// frames are ignored.
+    pub discoverable_by_everyone: bool,
     /// Optional Xiaomi-signed certificate bundle enabling `00 41 0e` advertising
     /// and same-account `AccountPairHandshake` (`trust_level = 10`).
     pub identity_bundle: Option<IdentityCertBundle>,
@@ -288,6 +294,10 @@ pub enum ServiceCommand {
     /// Updates the destination directory used for incoming file transfers
     /// without restarting the receiver or dropping active peers.
     SetInboxDir(PathBuf),
+    /// Adds a verified same-account peer IP to the mDNS responder's unicast
+    /// allowlist (used when `discoverable_by_everyone` is disabled so peers
+    /// found via active mDNS/BLE scans can discover this host).
+    AllowPeerIp(std::net::IpAddr),
 }
 
 /// Default path to the user-editable JSON notification subscription list
@@ -461,6 +471,16 @@ pub fn run_with_stop_and_commands(
     let port = socket.local_addr()?.port();
     let record = build_receiver_txt_record(&options, port)?;
     let mut responder = Responder::with_timeout(options.identity, record, MDNS_POLL_TIMEOUT)?;
+    responder.set_visibility(if options.discoverable_by_everyone {
+        Visibility::Everyone
+    } else {
+        Visibility::SameAccountOnly {
+            account_hash: options
+                .identity_bundle
+                .as_ref()
+                .map(IdentityCertBundle::uid_hash_bytes),
+        }
+    });
     if let Err(error) = responder.announce() {
         eprintln!("<- mDNS initial announce warning: {error}");
     }
@@ -471,11 +491,17 @@ pub fn run_with_stop_and_commands(
         .identity_bundle
         .as_ref()
         .map_or("off", |b| b.uid_hash_hex.as_str());
+    let visibility_label = if options.discoverable_by_everyone {
+        "everyone"
+    } else {
+        "same-account-only"
+    };
     println!(
-        "Advertising {:?} ({}, account {}); listening on UDP {port} for {peer} (inbox {}, clipboard {})",
+        "Advertising {:?} ({}, account {}, visibility {}); listening on UDP {port} for {peer} (inbox {}, clipboard {})",
         options.name,
         options.identity,
         account_label,
+        visibility_label,
         options.inbox_dir.display(),
         if options.clipboard {
             if options.external_clipboard {
@@ -551,6 +577,7 @@ fn with_effective_name<'a>(options: &'a ReceiveOptions<'_>, name: &'a str) -> Re
         clipboard: options.clipboard,
         external_clipboard: options.external_clipboard,
         notification_sync: options.notification_sync,
+        discoverable_by_everyone: options.discoverable_by_everyone,
         identity_bundle: options.identity_bundle.clone(),
     }
 }
@@ -906,6 +933,9 @@ fn process_command<P: Pasteboard>(
                 }
             }
         }
+        ServiceCommand::AllowPeerIp(_) => {
+            // Handled directly on the mDNS Responder in the main loop.
+        }
     }
 }
 
@@ -1129,6 +1159,19 @@ fn run_receiver<P: Pasteboard>(
         let now = super::link_tick(started);
         if let Some(rx) = commands {
             while let Ok(cmd) = rx.try_recv() {
+                match &cmd {
+                    ServiceCommand::ConnectMesh(peer) => {
+                        if let Some(resp) = responder.as_deref_mut() {
+                            resp.allow_peer_ip(peer.ip());
+                        }
+                    }
+                    ServiceCommand::AllowPeerIp(ip) => {
+                        if let Some(resp) = responder.as_deref_mut() {
+                            resp.allow_peer_ip(*ip);
+                        }
+                    }
+                    _ => {}
+                }
                 process_command(
                     cmd,
                     socket,
@@ -1417,6 +1460,22 @@ fn run_receiver<P: Pasteboard>(
         let now = super::link_tick(started);
 
         if let Some((mut endpoint, hello)) = incoming_hello(datagram, now) {
+            let same_account = options.identity_bundle.as_ref().is_some_and(|bundle| {
+                hello
+                    .device
+                    .account_hash
+                    .eq_ignore_ascii_case(&bundle.uid_hash_hex)
+            });
+            if !options.discoverable_by_everyone && !same_account {
+                println!(
+                    "<- ignored non-same-account hello from {from} (id {}, account {}, visibility same-account-only)",
+                    hello.device.device_id, hello.device.account_hash
+                );
+                continue;
+            }
+            if same_account && let Some(resp) = responder.as_deref_mut() {
+                resp.allow_peer_ip(from.ip());
+            }
             summary.greeted += 1;
             println!(
                 "<- phone initiated hello from {from} (id {}, account {})",
@@ -1426,12 +1485,6 @@ fn run_receiver<P: Pasteboard>(
                 .identity_bundle
                 .as_ref()
                 .map_or("0000", |b| b.uid_hash_hex.as_str());
-            let same_account = options.identity_bundle.as_ref().is_some_and(|bundle| {
-                hello
-                    .device
-                    .account_hash
-                    .eq_ignore_ascii_case(&bundle.uid_hash_hex)
-            });
             if let Some(cb) = on_event {
                 cb(crate::NativeEvent::PeerConnected {
                     peer_did: hello.device.device_id.clone(),
@@ -5533,6 +5586,7 @@ mod tests {
             clipboard: false,
             external_clipboard: false,
             notification_sync: false,
+            discoverable_by_everyone: true,
             identity_bundle: None,
         };
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -6621,6 +6675,7 @@ mod tests {
                 clipboard: true,
                 external_clipboard: true,
                 notification_sync: false,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(mac_bundle),
             };
             let mut bridge =
@@ -7012,6 +7067,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: true,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(mac_bundle),
             };
 
@@ -7609,14 +7665,14 @@ mod tests {
             clipboard: false,
             external_clipboard: false,
             notification_sync: false,
+            discoverable_by_everyone: true,
             identity_bundle: None,
         };
         let key = generate_transfer_key().unwrap();
         let server = ExpressDataServer::start("127.0.0.1:0", &key, initial.clone()).unwrap();
         let ch_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         ch_sock.set_nonblocking(true).unwrap();
-        let mut links = HashMap::new();
-        links.insert(
+        let mut links = HashMap::from([(
             peer_addr,
             Link {
                 endpoint: Endpoint::new(),
@@ -7659,7 +7715,7 @@ mod tests {
                 mesh: None,
                 mesh_disconnected: false,
             },
-        );
+        )]);
         let mut active_inbox = initial;
         let mut trust_state = TrustRuntimeState::new("0F1E2D3C".to_owned(), String::new());
         let mut notif_state = NotificationRuntimeState::new(false, root.join("notif.json"));
@@ -7701,5 +7757,54 @@ mod tests {
             &events[0],
             crate::NativeEvent::DiagnosticLog { message } if message == "clipboard read busy"
         ));
+    }
+
+    #[test]
+    fn same_account_only_rejects_unsolicited_stranger_hello() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client_ep = Endpoint::new();
+        let hello = HelloRole::Initiator.build(
+            DidShort::parse("12345678").unwrap(),
+            "Stranger Phone",
+            "BEEF",
+        );
+        for d in client_ep.send_datagrams(&hello.to_bytes(), 1).unwrap() {
+            client_sock.send_to(&d, server_addr).unwrap();
+        }
+
+        let options = ReceiveOptions {
+            template: None,
+            identity: DidShort::parse("0F1E2D3C").unwrap(),
+            name: "Private Mac",
+            phone: None,
+            port: 0,
+            duration: Some(Duration::from_millis(120)),
+            offer_mode: OfferMode::ReceiveFiles,
+            inbox_dir: std::env::temp_dir(),
+            auto_accept: true,
+            clipboard: false,
+            external_clipboard: false,
+            notification_sync: false,
+            discoverable_by_everyone: false,
+            identity_bundle: None,
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let summary = run_udp_loop_with_clipboard_and_events::<NoopPasteboard>(
+            &server_sock,
+            None,
+            &options,
+            None,
+            &stop,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.greeted, 0);
     }
 }

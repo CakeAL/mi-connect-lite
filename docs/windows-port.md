@@ -45,6 +45,7 @@ MiConnectLite 在 Windows 11 x86_64 上以托盘应用运行。以下操作对�
 **发现、账号与互传**
 
 - 客户端通过 mDNS 和 WinRT BLE `FC66` 被动扫描发现设备，也会尝试单播探测 `peers.json` 中的历史设备。可以将常用设备设为首选，或输入 `IP:端口` 直连。
+- 「设置 → 设备与隐私 → 允许所有人发现」**默认关闭（仅自己可见）**：不向局域网组播宣告，仅单播回复已验证的同账号手机并拦截陌生设备连接；需要给他人传文件时可随时打开。设置页按「设备与隐私 / 文件传输 / 通知与同步 / 妙享桌面与安全 / 通用与关于」五个区块组织。
 - 面板内嵌入小米 Passport 扫码登录、云端设备证书签发与同账号互认；`mcl login` / `cert-enroll` 等 CLI 共用同一 Rust 核心。
 - 手机 → Windows 自动接收；Windows → 手机主动发送多文件或文件夹（递归展开并跳过隐藏文件与系统元数据）。支持自定义接收目录、传输记录与资源管理器定位；连续接收多个文件时通过共享 `mc-core::file_notification` 合并为单条 WinRT Toast（同批次原位静音更新），点击通知直接打开对应文件夹并选中已接收文件（`SHOpenFolderAndSelectItems`）。
 
@@ -71,7 +72,7 @@ MiConnectLite 在 Windows 11 x86_64 上以托盘应用运行。以下操作对�
 
 ## 设备身份
 
-Windows 默认使用 `lyraDeviceType = 21`（`TYPE_OTHER_PC`，手机同账号卡片显示「我的 笔记本」+ Windows 图标，纯局域网双向互传已在真机验证正常），并支持在「设置 → 常规 → 手机端设备标识符」中自由切换 6 种纯局域网可用的计算机类型：`Windows 笔记本 (21)`、`MacBook (14)`、`iMac (13)`、`Mac Studio (15)`、`Mac Mini (16)`、`Mac Pro (17)`。`小米笔记本 (4)` 因 HyperOS 在纯局域网下要求并发 Wi-Fi Direct P2P（会返回 `36018` 并报「设备正忙」）已暂从可选项移除，详因与 Windows 原生 WinRT Wi-Fi Direct P2P 可行性见 [Wi-Fi Direct P2P 研究](wifi-direct-p2p.md)。
+Windows 默认使用 `lyraDeviceType = 21`（`TYPE_OTHER_PC`，手机同账号卡片显示「我的 笔记本」+ Windows 图标，纯局域网双向互传已在真机验证正常），并支持在「设置 → 设备与隐私 → 手机端设备标识」中自由切换 6 种纯局域网可用的计算机类型：`Windows 笔记本 (21)`、`MacBook (14)`、`iMac (13)`、`Mac Studio (15)`、`Mac Mini (16)`、`Mac Pro (17)`。`小米笔记本 (4)` 因 HyperOS 在纯局域网下要求并发 Wi-Fi Direct P2P（会返回 `36018` 并报「设备正忙」）已暂从可选项移除，详因与 Windows 原生 WinRT Wi-Fi Direct P2P 可行性见 [Wi-Fi Direct P2P 研究](wifi-direct-p2p.md)。
 
 已登录小米账号时切换设备标识符，程序会在后台自动使用现有登录会话重签对应类型的云端证书（`Cert3 CN`）并重启服务，无需重新扫码。通知同步开启时，接收通知的 Mesh 帧仍使用 `TYPE_PAD (2)` + `NotificationTrans`；妙享桌面期间接收端 Mesh 暂停，关闭最后一个媒体窗口后再重建。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 

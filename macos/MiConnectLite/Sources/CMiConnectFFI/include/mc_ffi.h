@@ -194,6 +194,9 @@ bool mc_service_set_notification_sync(const McServiceHandle *handle, bool enable
 /** Reloads `notification-apps.json` and updates active subscriptions. Returns false if unavailable. */
 bool mc_service_reload_notification_config(const McServiceHandle *handle);
 
+/** Adds a verified same-account peer IP (or `ip:port`) to the unicast mDNS allowlist. */
+bool mc_service_allow_peer_ip(const McServiceHandle *handle, const char *peer_ip);
+
 /**
  * Pushes locally observed UTF-8 clipboard text into the running service without
  * spawning `pbpaste` / `osascript` subprocesses. Returns `{"ok": true}` or `{"error": "..."}`.

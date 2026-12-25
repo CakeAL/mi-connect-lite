@@ -2934,6 +2934,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: true,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -3021,6 +3022,7 @@ mod tests {
                 clipboard: true,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: true,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -3165,6 +3167,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -3274,6 +3277,7 @@ mod tests {
                 clipboard: true,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -3367,6 +3371,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: true,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()

@@ -2141,6 +2141,7 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         clipboard,
         external_clipboard: false,
         notification_sync: false,
+        discoverable_by_everyone: true,
         identity_bundle: None,
     })
 }
@@ -2184,6 +2185,8 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let auto_accept = !args.iter().any(|arg| arg == "--no-auto-accept");
     let clipboard = !args.iter().any(|arg| arg == "--no-clipboard");
     let notification_sync = args.iter().any(|arg| arg == "--notify");
+    let discoverable_by_everyone =
+        args.iter().any(|arg| arg == "--everyone") || config.discovery.discoverable_by_everyone;
     if notification_sync && identity_bundle.is_none() {
         return Err("通知同步需要先登录小米账号并签发证书".into());
     }
@@ -2203,6 +2206,7 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         clipboard,
         external_clipboard: false,
         notification_sync,
+        discoverable_by_everyone,
         identity_bundle,
     };
     if let Some(target) = connect_peer {

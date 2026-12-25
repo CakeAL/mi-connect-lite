@@ -49,6 +49,8 @@ pub enum ServiceEvent {
     PeerConnected {
         /// Peer short device id.
         did: String,
+        /// Peer source `ip:port` observed on the primary link.
+        addr: String,
         /// Whether the peer shares the signed-in Xiaomi account.
         same_account: bool,
     },
@@ -71,6 +73,10 @@ pub enum ServiceEvent {
     PeersDiscovered {
         /// Nearby devices, same-account peers first.
         peers: Vec<Discovered>,
+        /// Previously cached `ip:port` endpoints proven unreachable or
+        /// superseded in this round, so the UI drops stale `Connected`/`Manual`
+        /// entries before overlaying.
+        evicted_targets: Vec<String>,
     },
     /// Result of probing a user-supplied `IP:port` address directly.
     ManualPeerProbed {
@@ -272,6 +278,24 @@ fn peer_is_local(ip: &str, local_ips: &[IpAddr]) -> bool {
         .is_ok_and(|address| address.is_loopback() || local_ips.contains(&address))
 }
 
+/// Parameters required to start the in-process native Lyra receiver.
+pub struct ServiceStartConfig<'a> {
+    /// Device display name advertised to nearby Xiaomi peers.
+    pub name: &'a str,
+    /// Directory where received files are saved.
+    pub inbox: PathBuf,
+    /// Whether the cross-device clipboard channel is enabled.
+    pub clipboard: bool,
+    /// UDP port to bind (`0` selects an ephemeral port).
+    pub port: u16,
+    /// Whether lock-screen phone notification sync is enabled.
+    pub notification_sync: bool,
+    /// Whether to load the enrolled Xiaomi account certificate bundle.
+    pub use_account: bool,
+    /// Whether all Xiaomi devices on the LAN may discover this PC (`false` = same-account only).
+    pub discoverable_by_everyone: bool,
+}
+
 impl Service {
     /// Builds a stopped service handle.
     #[must_use]
@@ -339,15 +363,16 @@ impl Service {
     ///
     /// Returns `Ok(true)` when a new worker was spawned, `Ok(false)` when one
     /// is already running, or an error when the identity or thread setup fails.
-    pub fn start(
-        &mut self,
-        name: &str,
-        inbox: PathBuf,
-        clipboard: bool,
-        port: u16,
-        notification_sync: bool,
-        use_account: bool,
-    ) -> Result<bool, String> {
+    pub fn start(&mut self, config: ServiceStartConfig<'_>) -> Result<bool, String> {
+        let ServiceStartConfig {
+            name,
+            inbox,
+            clipboard,
+            port,
+            notification_sync,
+            use_account,
+            discoverable_by_everyone,
+        } = config;
         self.reap_finished_worker();
         if self.is_running() {
             return Ok(false);
@@ -416,6 +441,7 @@ impl Service {
                     clipboard,
                     external_clipboard: false,
                     notification_sync,
+                    discoverable_by_everyone,
                     identity_bundle: bundle,
                 };
                 let sink = Arc::clone(&events);
@@ -499,6 +525,25 @@ impl Service {
     /// (unsubscribing removed packages, subscribing new ones).
     pub fn reload_notification_config(&self) -> bool {
         self.send_command(ServiceCommand::ReloadNotificationConfig)
+    }
+
+    /// Adds a verified same-account peer IP to the running receiver's mDNS
+    /// unicast allowlist (used when `discoverable_by_everyone` is disabled).
+    pub fn allow_peer_ip(&self, ip: IpAddr) -> bool {
+        self.send_command(ServiceCommand::AllowPeerIp(ip))
+    }
+
+    /// Evicts any cached or live endpoint for `did` whose IP differs from
+    /// `observed_ip` (e.g. after a phone moved to a new DHCP IP).
+    pub fn forget_stale_did_ip(&self, did: &str, observed_ip: &str) {
+        if let Ok(mut guard) = self.peer_snapshot.lock() {
+            guard.forget_did_if_ip_differs(did, observed_ip);
+        }
+        let cache_path = native_send::default_peer_cache_path();
+        let mut cached = native_send::load_cached_peers(&cache_path);
+        if mc_core::peers::prune_stale_did_ip(&mut cached, did, observed_ip) > 0 {
+            let _ = native_send::write_cached_peers(&cache_path, &cached);
+        }
     }
 
     /// Returns a lightweight handle that outlives a receiver restart and
@@ -658,15 +703,33 @@ impl Service {
                 let plan = plan_probes(&mdns_peers, ble_hints, &cached, Some(&local_did), non_zero);
 
                 let mut fresh: Vec<DiscoveredPeer> = mdns_peers;
+                let mut evicted_targets: Vec<String> = Vec::new();
                 if !plan.targets.is_empty() {
-                    let (probed, _failures) = native_send::probe_peers_batch(
+                    let (probed, failures) = native_send::probe_peers_batch(
                         identity,
                         &device_name,
                         &plan.targets,
                         non_zero,
                         Duration::from_millis(1800),
                     );
-                    fresh.extend(probed);
+                    fresh.extend(probed.iter().cloned());
+                    evicted_targets = mc_core::peers::evictable_probe_targets(
+                        &plan.targets,
+                        &probed,
+                        &failures,
+                        &fresh,
+                        &cached,
+                    );
+                    if !evicted_targets.is_empty() {
+                        let mut updated_cache = cached;
+                        if mc_core::peers::prune_unreachable_endpoints(
+                            &mut updated_cache,
+                            &evicted_targets,
+                        ) > 0
+                        {
+                            let _ = native_send::write_cached_peers(&cache_path, &updated_cache);
+                        }
+                    }
                 }
 
                 if !fresh.is_empty() {
@@ -674,6 +737,9 @@ impl Service {
                 }
 
                 let mut merged = if let Ok(mut guard) = snapshot.lock() {
+                    if !evicted_targets.is_empty() {
+                        guard.forget_endpoints(&evicted_targets);
+                    }
                     let ttl = if strict { Some(0.0) } else { None };
                     guard.refresh(fresh, started_at.elapsed().as_secs_f64(), ttl);
                     guard
@@ -701,7 +767,10 @@ impl Service {
                 queue_event(
                     &events,
                     None,
-                    ServiceEvent::PeersDiscovered { peers: discovered },
+                    ServiceEvent::PeersDiscovered {
+                        peers: discovered,
+                        evicted_targets,
+                    },
                 );
                 busy.store(false, Ordering::SeqCst);
             });
@@ -932,10 +1001,11 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         },
         NativeEvent::PeerConnected {
             peer_did,
+            peer_addr,
             same_account,
-            ..
         } => ServiceEvent::PeerConnected {
             did: peer_did,
+            addr: peer_addr,
             same_account,
         },
         NativeEvent::PeerDisconnected { peer_did } => {

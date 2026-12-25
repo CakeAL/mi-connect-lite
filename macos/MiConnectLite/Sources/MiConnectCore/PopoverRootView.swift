@@ -698,167 +698,242 @@ public struct PopoverRootView: View {
     private var settingsTab: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("本机广播名称")
-                        .font(.system(size: 12, weight: .semibold))
-                    HStack(spacing: 8) {
-                        TextField("设备名称", text: $appModel.deviceName)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11))
-                        Button("应用并重启") {
-                            appModel.restartService()
-                        }
-                        .miGlassControlButton()
-                        .controlSize(.small)
-                    }
-                }
-
-                Divider().opacity(0.45)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("手机端设备标识符")
-                        .font(.system(size: 12, weight: .semibold))
-                    Picker("设备标识符", selection: Binding(
-                        get: { appModel.deviceType },
-                        set: { appModel.selectDeviceType($0) }
-                    )) {
-                        ForEach(appModel.deviceIdentityOptions) { option in
-                            Text(option.label).tag(option.deviceType)
-                        }
-                    }
-                    .labelsHidden()
-                    .disabled(appModel.isUpdatingDeviceType)
-                    Text("手机端预计显示：\(appModel.deviceIdentityPreview(for: appModel.deviceType))。切换后若已登录小米账号会自动重签证书并重启服务。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider().opacity(0.45)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("接收目录")
-                        .font(.system(size: 12, weight: .semibold))
-                    HStack {
-                        Text(appModel.inboxDir)
-                            .font(.system(size: 11))
+                settingsCard(title: "设备与隐私", systemImage: "desktopcomputer") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("本机名称")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Button("更改…") {
-                            chooseInboxDirectory()
+                        HStack(spacing: 8) {
+                            TextField("设备名称", text: $appModel.deviceName)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11))
+                            Button("应用") {
+                                appModel.restartService()
+                            }
+                            .miGlassControlButton()
+                            .controlSize(.small)
                         }
-                        .miGlassControlButton()
-                        .controlSize(.small)
                     }
-                    Text("默认使用 ~/MiConnect（无需反复请求“下载”文件夹权限）；如需保存到“下载”目录可手动更改。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+
+                    Divider().opacity(0.35)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("手机端设备标识")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Picker("设备标识符", selection: Binding(
+                            get: { appModel.deviceType },
+                            set: { appModel.selectDeviceType($0) }
+                        )) {
+                            ForEach(appModel.deviceIdentityOptions) { option in
+                                Text(option.label).tag(option.deviceType)
+                            }
+                        }
+                        .labelsHidden()
+                        .disabled(appModel.isUpdatingDeviceType)
+                        Text("预计显示：\(appModel.deviceIdentityPreview(for: appModel.deviceType))（已登录时自动重签证书）")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Divider().opacity(0.35)
+
+                    settingsToggleRow(
+                        title: "允许所有人发现",
+                        detail: appModel.discoverableByEveryone
+                            ? "已开启：同一局域网内所有小米手机都能在互传列表中看到本机。"
+                            : "已关闭（仅自己可见）：不向全网组播，仅单播回复同账号手机并拦截陌生设备连接。",
+                        isOn: Binding(
+                            get: { appModel.discoverableByEveryone },
+                            set: {
+                                appModel.discoverableByEveryone = $0
+                                appModel.restartService()
+                            }
+                        )
+                    )
+                    if !appModel.discoverableByEveryone && (!appModel.useAccount || appModel.accountStatus?.loggedIn != true) {
+                        Text("当前未启用或未登录小米账号，需登录账号或开启“允许所有人发现”才能被手机搜到。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    }
+
+                    Divider().opacity(0.35)
+
+                    settingsToggleRow(
+                        title: "使用小米账号证书",
+                        detail: "同账号设备互传免确认，并支持投屏、相机与通知同步",
+                        isOn: Binding(
+                            get: { appModel.useAccount },
+                            set: {
+                                appModel.useAccount = $0
+                                appModel.restartService()
+                            }
+                        )
+                    )
                 }
 
-                Divider().opacity(0.45)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("自动接收手机发来的文件", isOn: Binding(
-                        get: { appModel.autoAccept },
-                        set: {
-                            appModel.autoAccept = $0
-                            appModel.restartService()
-                        }
-                    ))
-                    Toggle("使用已登录的小米账号证书（同账号免确认）", isOn: Binding(
-                        get: { appModel.useAccount },
-                        set: {
-                            appModel.useAccount = $0
-                            appModel.restartService()
-                        }
-                    ))
-                    Toggle("拖拽文件时自动弹出顶部接收框", isOn: $appModel.dragAutoPopupEnabled)
-                    Toggle("发送传输与更新通知", isOn: $appModel.notificationsEnabled)
-                    Toggle("同步手机锁屏通知", isOn: Binding(
-                        get: { appModel.notificationSync },
-                        set: { appModel.setNotificationSync($0) }
-                    ))
-                    .disabled(appModel.isServiceTransitioning)
-                    if appModel.notificationSync {
-                        Text(appModel.useAccount ? appModel.notificationStatus : "请启用小米账号并登录")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if let warning = appModel.notificationWarning {
-                            Text(warning).font(.caption).foregroundStyle(.orange)
-                        }
+                settingsCard(title: "文件传输", systemImage: "arrow.down.doc") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("接收目录")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
-                            Button("编辑订阅名单 (JSON)") {
-                                appModel.openNotificationConfigFile()
+                            Text(appModel.inboxDir)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("更改…") {
+                                chooseInboxDirectory()
                             }
                             .miGlassControlButton()
                             .controlSize(.small)
-                            Button("重新加载名单") {
-                                appModel.reloadNotificationConfig()
-                            }
-                            .miGlassControlButton()
-                            .controlSize(.small)
-                            .disabled(appModel.isServiceTransitioning)
                         }
-                        Text("默认订阅微信、QQ、飞书、外卖、打车、快递与短信等常用应用，可自由编辑 JSON 名单。手机锁屏时推送，短信验证码自动复制到剪贴板，点击通知可打开对应独立窗口。")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text("默认使用 ~/MiConnect（避开系统“下载”文件夹权限弹窗）")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
                     }
-                    Toggle("登录时自动启动", isOn: Binding(
-                        get: { appModel.startsAtLogin },
-                        set: { appModel.setStartsAtLogin($0) }
-                    ))
-                    .disabled(!appModel.canStartAtLogin)
+
+                    Divider().opacity(0.35)
+
+                    settingsToggleRow(
+                        title: "自动接收手机发来的文件",
+                        detail: "无需逐次点击确认，直接保存到接收目录",
+                        isOn: Binding(
+                            get: { appModel.autoAccept },
+                            set: {
+                                appModel.autoAccept = $0
+                                appModel.restartService()
+                            }
+                        )
+                    )
+
+                    Divider().opacity(0.35)
+
+                    settingsToggleRow(
+                        title: "拖拽文件自动弹出顶部接收框",
+                        detail: "在访达中拖拽文件时自动呼出快传拖放栏",
+                        isOn: $appModel.dragAutoPopupEnabled
+                    )
+                }
+
+                settingsCard(title: "通知与同步", systemImage: "bell.badge") {
+                    settingsToggleRow(
+                        title: "发送传输与更新通知",
+                        detail: "收发文件完成（批量自动合并）与新版本提醒",
+                        isOn: $appModel.notificationsEnabled
+                    )
+
+                    Divider().opacity(0.35)
+
+                    settingsToggleRow(
+                        title: "同步手机锁屏通知",
+                        detail: "锁屏期间推送手机应用通知，短信验证码自动复制",
+                        isOn: Binding(
+                            get: { appModel.notificationSync },
+                            set: { appModel.setNotificationSync($0) }
+                        ),
+                        disabled: appModel.isServiceTransitioning
+                    )
+                    if appModel.notificationSync {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(appModel.useAccount ? appModel.notificationStatus : "请启用小米账号并登录")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            if let warning = appModel.notificationWarning {
+                                Text(warning)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.orange)
+                            }
+                            HStack(spacing: 8) {
+                                Button("编辑订阅名单 (JSON)") {
+                                    appModel.openNotificationConfigFile()
+                                }
+                                .miGlassControlButton()
+                                .controlSize(.small)
+                                Button("重新加载名单") {
+                                    appModel.reloadNotificationConfig()
+                                }
+                                .miGlassControlButton()
+                                .controlSize(.small)
+                                .disabled(appModel.isServiceTransitioning)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+
+                settingsCard(title: "妙享桌面与安全", systemImage: "iphone.and.arrow.forward") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 12) {
+                            Text("默认音量")
+                                .font(.system(size: 12))
+                                .fixedSize()
+                            Slider(value: Binding(
+                                get: { desktopVolume },
+                                set: { desktopVolume = $0.rounded() }
+                            ), in: 0...100)
+                            .accessibilityLabel("默认音量")
+                            .accessibilityValue("\(Int(desktopVolume))%")
+                            Text(desktopVolume == 0 ? "静音" : "\(Int(desktopVolume))%")
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                        Text("仅用于新打开的妙享桌面，不改变手机音量")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Divider().opacity(0.35)
+
+                    settingsToggleRow(
+                        title: "接管三指手势",
+                        detail: "在投屏窗口内用三指滑动返回桌面/切换应用",
+                        isOn: $appModel.mirrorGestureTakeoverEnabled
+                    )
+                    if appModel.mirrorGestureTakeoverEnabled {
+                        Button("系统手势授权…") {
+                            appModel.openMirrorGesturePermissionSettings()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                    }
+
+                    Divider().opacity(0.35)
+
+                    trustUnlockSettingsSection
+                }
+
+                settingsCard(title: "通用与关于", systemImage: "gearshape") {
+                    settingsToggleRow(
+                        title: "登录时自动启动",
+                        detail: "开机登录后自动驻留菜单栏",
+                        isOn: Binding(
+                            get: { appModel.startsAtLogin },
+                            set: { appModel.setStartsAtLogin($0) }
+                        ),
+                        disabled: !appModel.canStartAtLogin
+                    )
                     if appModel.loginItemNeedsApproval {
                         Button("前往系统设置允许登录时启动") {
                             appModel.openLoginItemSettings()
                         }
                         .buttonStyle(.link)
+                        .font(.system(size: 11))
                     }
                     if let error = appModel.loginItemError {
                         Text(error)
                             .font(.system(size: 10))
                             .foregroundStyle(.orange)
                     }
+
+                    Divider().opacity(0.35)
+
+                    aboutSection
                 }
-                .font(.system(size: 12))
-
-                Divider().opacity(0.45)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("妙享桌面")
-                        .fontWeight(.semibold)
-                    HStack(spacing: 14) {
-                        Text("默认音量")
-                            .fixedSize()
-                        Slider(value: Binding(
-                            get: { desktopVolume },
-                            set: { desktopVolume = $0.rounded() }
-                        ), in: 0...100)
-                        .accessibilityLabel("默认音量")
-                        .accessibilityValue("\(Int(desktopVolume))%")
-                        Text(desktopVolume == 0 ? "静音" : "\(Int(desktopVolume))%")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 36, alignment: .trailing)
-                    }
-                    .padding(.vertical, 3)
-                    .help("仅用于新打开的妙享桌面，不改变手机音量")
-                    Toggle("接管三指手势", isOn: $appModel.mirrorGestureTakeoverEnabled)
-                    if appModel.mirrorGestureTakeoverEnabled {
-                        Button("系统手势授权…") {
-                            appModel.openMirrorGesturePermissionSettings()
-                        }
-                        .buttonStyle(.link)
-                    }
-                }
-                .font(.system(size: 12))
-
-                Divider().opacity(0.45)
-
-                trustUnlockSettingsSection
-
-                Divider().opacity(0.45)
-
-                aboutSection
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -870,6 +945,57 @@ public struct PopoverRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             appModel.refreshLoginItemStatus()
             appModel.syncTrustCapability()
+        }
+    }
+
+    private func settingsCard<Content: View>(
+        title: String,
+        systemImage: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 2)
+
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.primary.opacity(0.045))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private func settingsToggleRow(
+        title: String,
+        detail: String,
+        isOn: Binding<Bool>,
+        disabled: Bool = false
+    ) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12))
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(disabled)
         }
     }
 
@@ -918,9 +1044,6 @@ public struct PopoverRootView: View {
 
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("关于")
-                .font(.system(size: 12, weight: .semibold))
-
             HStack(spacing: 10) {
                 AppBrandIconView(size: 26)
                 VStack(alignment: .leading, spacing: 2) {

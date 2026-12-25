@@ -17,6 +17,7 @@
 | 功能项 | 界面入口 / 触发方式 | Rust 核心 | macOS 端实现 | 权限 / 前提 | 当前状态与说明 |
 | --- | --- | --- | --- | --- | --- |
 | mDNS 局域网广播与发现 | 后台自动运行；「互传 → 刷新」 | `mc-discovery`、`mc-proto::discovery` | `AppModel.refreshPeers` | 本地网络权限 | **真机实测**：`_lyra-mdns._udp` 多网卡广播与发现，兼容无账号 `00 40 0e` 与同账号 `00 41 0e` |
+| 仅自己可见（允许所有人发现开关） | 「设置 → 设备与隐私 → 允许所有人发现」（默认关闭） | `mc-discovery::Responder`（`SameAccountOnly`）、`mc-daemon::receive_probe` | `AppModel.discoverableByEveryone` / `PopoverRootView` | 同账号登录（关闭时） | **已实现（单测通过，待真机验收）**：默认不向全网组播，被动学习同账号手机 IP 并仅单播回复，拦截陌生设备连接；开启后允许全网小米手机发现 |
 | 蓝牙 BLE 被动辅助发现 | 随设备刷新自动触发 | `mc-ble`、`mc-core::peers` | `BlePeerScanner`（CoreBluetooth） | 蓝牙权限 | **真机实测**：被动解析小米 `FC66` 广播提取局域网 IP/端口（不建立蓝牙连接） |
 | 历史设备缓存与单播回退探测 | 自动缓存并在刷新时回退探测 | `mc-core::peers`、`mc-daemon::native_send` | `RememberedPeerStore` | 同局域网 | **已实现**：缓存至 `~/.config/mcl/peers.json`；启动时不直接显示旧缓存，只有手动确认或连接成功的端点跨启动保留为探测候选，弱多播环境下通过 UDP/KCP Hello 恢复 |
 | 设备固定选择（Pin）与手动地址直连 | 「互传」点击设备卡片；「剪贴板」手动地址栏 | `mc-daemon::receive_probe` | `AppModel` / `PopoverRootView` | 无 | **已实现**：可固定首选手机，或填写 `IP:端口` 直连剪贴板/投屏 |
