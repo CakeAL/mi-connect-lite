@@ -31,3 +31,24 @@ pub const CRATE: &str = "mc-identity";
 
 /// One-line description of the responsibility this crate owns.
 pub const ROLE: &str = "Manages standalone account credentials, derives the local device id, enrolls cloud certificates and drives the authentication handshake.";
+
+/// Installs `ring` as the process-wide `rustls` crypto provider once and
+/// returns a `ureq` agent config builder backed by that provider, avoiding
+/// pulling in a second (`aws-lc-sys`) TLS crypto library.
+pub(crate) fn http_agent_builder(
+    user_agent: &str,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // rustls 0.23.49 has no non-deprecated ring-only constructor (see dm::client).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build();
+    ureq::Agent::config_builder()
+        .user_agent(user_agent)
+        .tls_config(tls)
+}

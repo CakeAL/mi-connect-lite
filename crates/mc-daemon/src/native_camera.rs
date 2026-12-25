@@ -1332,9 +1332,36 @@ fn find_lens<'a>(specs: &'a [LensSpec], selected: &Lens<'_>) -> Option<&'a LensS
     }
 }
 
+fn await_probe_video_codec(
+    hw: &mut Camera,
+    cam: &mut Camera,
+    endpoint: StreamEndpoint,
+) -> Result<VideoCodec> {
+    let (frame_tx, frame_rx) = mpsc::channel::<VideoCodec>();
+    let mut wfd = ActiveWfd::spawn(endpoint, None, move |au| {
+        let _ = frame_tx.send(au.codec);
+    });
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut got_codec = None;
+    while Instant::now() < deadline {
+        hw.pump()?;
+        cam.pump()?;
+        let _ = cam.drain_notifications();
+        if let Ok(codec) = frame_rx.try_recv() {
+            got_codec = Some(codec);
+            break;
+        }
+        if wfd.is_done() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wfd.stop_and_join();
+    got_codec.ok_or_else(|| "已连接相机视频流但超时未收到视频帧".into())
+}
+
 /// Query camera versions and capabilities or test a lens through the native
 /// association, configuration, and WFD RTSP video frame flow.
-#[allow(clippy::too_many_lines)]
 pub fn probe(
     identity: DidShort,
     name: &str,
@@ -1405,27 +1432,7 @@ pub fn probe(
             association =
                 associate_and_open(&mut hw, &mut cam, identity, &info, &id, spec.camera_id)?;
             let endpoint = cam.configure(&spec, peer.ip(), &mut hw)?;
-            let (frame_tx, frame_rx) = mpsc::channel::<VideoCodec>();
-            let mut wfd = ActiveWfd::spawn(endpoint, None, move |au| {
-                let _ = frame_tx.send(au.codec);
-            });
-            let deadline = Instant::now() + Duration::from_secs(6);
-            let mut got_codec = None;
-            while Instant::now() < deadline {
-                hw.pump()?;
-                cam.pump()?;
-                let _ = cam.drain_notifications();
-                if let Ok(codec) = frame_rx.try_recv() {
-                    got_codec = Some(codec);
-                    break;
-                }
-                if wfd.is_done() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            wfd.stop_and_join();
-            let codec = got_codec.ok_or("已连接相机视频流但超时未收到视频帧")?;
+            let codec = await_probe_video_codec(&mut hw, &mut cam, endpoint)?;
             stream_info = Some((endpoint, codec));
             Ok(())
         })();

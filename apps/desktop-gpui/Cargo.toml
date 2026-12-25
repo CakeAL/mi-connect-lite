@@ -89,3 +89,8 @@ opt-level = 2
 # opt-level 2 in that mode. Keep the video pipeline optimised.
 [profile.dev.package.aws-lc-sys]
 opt-level = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -15,13 +15,13 @@
 | BLE 辅助发现 | `mc-ble` 解析 `FC66` 线索与候选规则 | CoreBluetooth 扫描 | WinRT `BluetoothLEAdvertisementWatcher` 扫描 |
 | 设备合并与缓存 | `mc-core::peers`、`mc-daemon::native_send::probe_peers_batch`；`peers.json` 读写 | 上报扫描结果、设备 Pin 与列表交互 | 同左，直接调用 Rust API |
 | 剪贴板连接策略 | `mc-core::clipboard`：自动连接、退避、手动控制与媒体互斥 | 经 FFI 上报状态、执行手动操作 | 直接调用，进程内上报状态 |
-| 剪贴板编解码与防回环 | `mc-clipboard::{codec,sync}`、`mc-proto::message_center` | `NSPasteboard` 读写；Swift `AppModel` 仍维护一份敏感格式过滤 | `mc-clipboard` Win32 后端与注册格式判断；预取文本摘要后写入共享状态 |
+| 剪贴板编解码与防回环 | `mc-clipboard::{codec,sync}`、`mc-core::clipboard`、`mc-proto::message_center`（含敏感类型名单与 Windows 序列号短路） | `NSPasteboard` 读写；敏感类型判断委托 `mc-core::clipboard` | `mc-clipboard` Win32 后端（`GetClipboardSequenceNumber` 短路）与注册格式判断 |
 | 投屏协议与会话 | `mc-mirror`、`mc-daemon::native_mirror`：控制通道、RTSP/RTP、TS 解封装、输入映射、生命周期与视口策略 | `MiConnectMirror` 辅助进程、VideoToolbox 解码与显示 | GPUI 窗口、Media Foundation 解码、D3D11 VideoProcessor 覆盖窗口直出，失败时回退 CPU |
 | 独立应用、接力、跨端拖拽 | `mc-core::mirror`、`mc-mirror::wire`、`mc-proto::channel`、`mc-daemon` 的握手、子屏/协同发流与拖拽状态 | `RecentAppsView`、`MirrorWindowController`、拖放与 `NSFilePromiseProvider` | `mirror/picker.rs`、GPUI 窗口、`synergy` 传流、资源管理器落盘与定位 |
 | 音频 | `mc-daemon` 取流，`mc-mirror::audio` 处理格式、缓冲和限幅。`PlaybackVolume` 保存静音前的非零音量 | Core Audio 播放 | Media Foundation 解码与 `waveOut` 播放。投屏窗口使用 `PlaybackVolume`，主窗口通过 `MirrorLayout` 保存上次音量 |
 | 手机相机 | `mc-core::camera`、`mc-daemon::native_camera`：关联、取流、裁切/旋转状态与本地 TS 服务 | AVFoundation 预览、OBS Virtual Camera 直推 | GPUI 预览、Media Foundation 解码、本地 HTTP MPEG-TS 流 |
 | 生物识别解锁 | `mc-identity::trust` 处理挑战、绑定和签名，`mc-daemon::native_mirror` 发出与平台无关的解锁状态 | LocalAuthentication / 触控 ID | GPUI 浮层引导绑定，CNG RSA-2048 密钥与 Windows Hello（`UserConsentVerifier`）完成验证 |
-| 更新检查 | **尚未共用**：`mc-core` 无 update 模块 | `UpdateChecker.swift` | `src/update.rs` |
+| 更新检查 | `mc-core::update` 统一版本比较、Release JSON 解析、安全链接校验与状态映射 | `UpdateChecker.swift` 负责网络请求并委托 `mc-ffi` | `src/update.rs` 负责网络请求并直接调用 `mc-core::update` |
 | 界面、托盘与通知 | `mc-core::file_notification` 负责批量文件接收通知防抖合并、原位更新标识与定位目标计算；事件、状态和错误类型在共享 Rust crate | SwiftUI / AppKit、通知中心（同 ID 原位替换、点击唤起访达多选定位） | GPUI / Win32 托盘、WinRT Toast（Tag/Group 原位替换、点击调用 `SHOpenFolderAndSelectItems` 多选定位） |
 | 发现隐私控制 | `mc-discovery::Responder`（`Visibility::SameAccountOnly` / `Everyone`）与 `mc-daemon::receive_probe`：默认关闭全网组播、仅单播回复同账号白名单并拦截非同账号入站 `Hello` | 「设置 → 设备与隐私 → 允许所有人发现」开关（默认关闭） | 同左，共用 `mc-daemon` / `mc-discovery` 规则 |
 | 设备身份与手机端展示 | `mc-proto::platform` 维护 6 种纯局域网可选计算机 `lyraDeviceType`、默认档位（Windows 默认 `21` Windows 笔记本，macOS 默认 `14` MacBook）与型号映射；`mc-identity::cloud_cert` 支持按类型签发 `Cert3` | 设置页设备标识符选择器、本机名称与窗口展示 | 设置页设备标识符按钮组、本机名称与托盘展示 |
@@ -30,9 +30,9 @@
 
 - **跨平台界限**：`mc-core` 汇总跨平台业务规则，不依赖 Swift、Windows SDK 或 `mc-ffi`。平台通过 C ABI（macOS）或直接 Rust API（Windows）输入事件并消费结果。`mc-ffi` 只负责参数转换、句柄和内存所有权；修改 C ABI 时必须同步两份 `mc_ffi.h`、调用端与回归测试。
 - **文件与账号**：并发探测执行、文件夹递归展开、`peers.json` 规范化与原子写入已在 Rust；账号证书签发与同账号 `AccountPair` 发起方状态机也已统一。macOS 壳仍负责胶水式流程编排。
-- **剪贴板**：连接策略与退避已下沉到 `mc-core::clipboard`；内容敏感过滤仍有两份实现（Rust 后端与 Swift `AppModel`），待按 [重构现状](refactoring-plan.md) 合并。当前共享编解码支持内联短文本；超长文本与图片的按需拉取尚未完善。
-- **媒体**：共享 Rust 负责 TS 解封装、协议与视口/裁切/输入映射。macOS 保留 VideoToolbox/Core Audio 与 Swift 参数集解析；Windows 主投屏已经使用 GPU 零拷贝直出，手机相机预览仍经 `RenderImage` CPU 回读。Windows 解码器内的 HEVC 参数集颜色解析与 macOS `MirrorVideoParser` 的 AVCC 组装尚未统一到共享 crate。
-- **更新检查**：macOS 与 Windows 各自实现响应映射、版本比较与提醒状态，行为尚存在差异；计划下沉为 `mc-core::update`，尚未实施。
+- **剪贴板**：连接策略、退避与敏感类型过滤已统一下沉到 `mc-core::clipboard`，Windows 侧已接入 `GetClipboardSequenceNumber` O(1) 序列号短路。当前共享编解码支持内联短文本；超长文本与图片的按需拉取尚未完善。
+- **媒体**：共享 Rust 负责 TS 解封装、协议与视口/裁切/输入映射。macOS 保留 VideoToolbox/Core Audio 与 Swift 参数集解析；Windows 主投屏已经使用 GPU 零拷贝直出并限制解码队列上界，手机相机预览仍经 `RenderImage` CPU 回读。Windows 解码器内的 HEVC 参数集颜色解析与 macOS `MirrorVideoParser` 的 AVCC 组装尚未统一到共享 crate。
+- **更新检查**：版本比较、Release JSON 解析、链接安全校验与 HTTP 错误映射已统一下沉到 `mc-core::update`，两端仅保留各自网络请求与界面状态展示。
 
 ## 设备身份
 

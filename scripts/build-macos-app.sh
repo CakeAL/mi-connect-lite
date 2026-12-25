@@ -120,6 +120,7 @@ APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 STALE_BUNDLE="${ROOT_DIR}/target/macos/MiConnectBar.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
+FRAMEWORKS_DIR="${CONTENTS_DIR}/Frameworks"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 export MACOSX_DEPLOYMENT_TARGET="14.0"
@@ -128,14 +129,16 @@ export MACOSX_DEPLOYMENT_TARGET="14.0"
 cp "${ROOT_DIR}/crates/mc-ffi/include/mc_ffi.h" \
    "${ROOT_DIR}/macos/MiConnectLite/Sources/CMiConnectFFI/include/mc_ffi.h"
 
-echo "==> Building Rust static library (mc-ffi ${BUILD_CONFIGURATION}, ${RUST_TARGET})..."
+echo "==> Building Rust shared library (mc-ffi ${BUILD_CONFIGURATION}, ${RUST_TARGET})..."
 cargo build --profile "${CARGO_PROFILE}" --locked --target "${RUST_TARGET}" -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
 
 RUST_LIB_DIR="${ROOT_DIR}/target/${RUST_TARGET}/${BUILD_CONFIGURATION}"
-if [[ ! -f "${RUST_LIB_DIR}/libmc_ffi.a" ]]; then
-    echo "error: built static library not found at ${RUST_LIB_DIR}/libmc_ffi.a" >&2
+RUST_DYLIB="${RUST_LIB_DIR}/libmc_ffi.dylib"
+if [[ ! -f "${RUST_DYLIB}" ]]; then
+    echo "error: built shared library not found at ${RUST_DYLIB}" >&2
     exit 1
 fi
+install_name_tool -id "@rpath/libmc_ffi.dylib" "${RUST_DYLIB}"
 
 echo "==> Building Swift menu bar app (${APP_NAME} ${BUILD_CONFIGURATION}, arch=${TARGET_ARCH})..."
 # Swift Build in Xcode 27 records the deployment target as the linked SDK.
@@ -157,13 +160,18 @@ fi
 
 echo "==> Assembling ${APP_BUNDLE} (version=${APP_VERSION}, bundle_id=${BUNDLE_ID})..."
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+mkdir -p "${MACOS_DIR}" "${FRAMEWORKS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
 cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
+cp "${RUST_DYLIB}" "${FRAMEWORKS_DIR}/libmc_ffi.dylib"
+for executable in "${APP_NAME}" MiConnectMirror; do
+    install_name_tool -delete_rpath "${RUST_LIB_DIR}" "${MACOS_DIR}/${executable}" 2>/dev/null || true
+done
 if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then
     rm -rf "${STALE_BUNDLE}"
     strip -x "${MACOS_DIR}/${APP_NAME}" || true
     strip -x "${MACOS_DIR}/MiConnectMirror" || true
+    strip -x "${FRAMEWORKS_DIR}/libmc_ffi.dylib" || true
 fi
 
 echo "==> Compiling application icon assets..."

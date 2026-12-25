@@ -220,7 +220,81 @@ const KEY_AGREE_CIPHER_SUITE: u64 = 32;
 /// KDF suite bit for signed-out `KeyAgreeHandshake` (`field_4 = 2`).
 const KEY_AGREE_KDF_SUITE: u64 = 2;
 
-#[allow(clippy::too_many_lines)]
+fn parse_account_pair_frame(
+    auth: &[pb::DecodedField],
+) -> (
+    Option<FileAuthRequest>,
+    Option<FileAuthResponse>,
+    Option<AccountPairMessage>,
+) {
+    let Some(frame) = pb::bytes(auth, 6).and_then(|b| pb::decode(b).ok()) else {
+        return (None, None, None);
+    };
+    match pb::varint(&frame, 1) {
+        Some(1) => {
+            let pair = pb::bytes(&frame, 2)
+                .and_then(|b| pb::decode(b).ok())
+                .and_then(|cn| {
+                    pb::bytes(&cn, 1).and_then(|b| {
+                        decode_cipher_suite_key_material(
+                            b,
+                            ACCOUNT_PAIR_CIPHER_SUITE,
+                            ACCOUNT_PAIR_KDF_SUITE,
+                        )
+                    })
+                })
+                .map(AccountPairMessage::ClientNotify);
+            (Some(FileAuthRequest::Status), None, pair)
+        }
+        Some(2) => {
+            let pair = pb::bytes(&frame, 3)
+                .and_then(|b| pb::decode(b).ok())
+                .and_then(|sn| {
+                    let key = pb::bytes(&sn, 1).and_then(|b| {
+                        decode_cipher_suite_key_material(
+                            b,
+                            ACCOUNT_PAIR_CIPHER_SUITE,
+                            ACCOUNT_PAIR_KDF_SUITE,
+                        )
+                    })?;
+                    let encrypted_cred = pb::bytes(&sn, 2)?.to_vec();
+                    Some(AccountPairMessage::ServerNotify {
+                        key,
+                        encrypted_cred,
+                    })
+                });
+            (None, None, pair)
+        }
+        Some(3) => {
+            let pair = pb::bytes(&frame, 4)
+                .and_then(|b| pb::decode(b).ok())
+                .and_then(|cf| {
+                    let encrypted_cred = pb::bytes(&cf, 1)?.to_vec();
+                    let private_data = pb::bytes(&cf, 2).map_or_default(<[u8]>::to_vec);
+                    Some(AccountPairMessage::ClientFinished {
+                        encrypted_cred,
+                        private_data,
+                    })
+                });
+            (None, None, pair)
+        }
+        Some(4) => {
+            let pair = pb::bytes(&frame, 5)
+                .and_then(|b| pb::decode(b).ok())
+                .and_then(|sf| {
+                    let session_proof = pb::bytes(&sf, 1)?.to_vec();
+                    let private_data = pb::bytes(&sf, 2).map_or_default(<[u8]>::to_vec);
+                    Some(AccountPairMessage::ServerFinished {
+                        session_proof,
+                        private_data,
+                    })
+                });
+            (None, None, pair)
+        }
+        _ => (None, None, None),
+    }
+}
+
 fn parse_file_auth(
     bytes: &[u8],
 ) -> (
@@ -241,74 +315,7 @@ fn parse_file_auth(
         return (None, None, None);
     };
     match (a1, a2) {
-        (2 | 6, 4) => {
-            let Some(frame) = pb::bytes(&auth, 6).and_then(|b| pb::decode(b).ok()) else {
-                return (None, None, None);
-            };
-            match pb::varint(&frame, 1) {
-                Some(1) => {
-                    let pair = pb::bytes(&frame, 2)
-                        .and_then(|b| pb::decode(b).ok())
-                        .and_then(|cn| {
-                            pb::bytes(&cn, 1).and_then(|b| {
-                                decode_cipher_suite_key_material(
-                                    b,
-                                    ACCOUNT_PAIR_CIPHER_SUITE,
-                                    ACCOUNT_PAIR_KDF_SUITE,
-                                )
-                            })
-                        })
-                        .map(AccountPairMessage::ClientNotify);
-                    (Some(FileAuthRequest::Status), None, pair)
-                }
-                Some(2) => {
-                    let pair = pb::bytes(&frame, 3)
-                        .and_then(|b| pb::decode(b).ok())
-                        .and_then(|sn| {
-                            let key = pb::bytes(&sn, 1).and_then(|b| {
-                                decode_cipher_suite_key_material(
-                                    b,
-                                    ACCOUNT_PAIR_CIPHER_SUITE,
-                                    ACCOUNT_PAIR_KDF_SUITE,
-                                )
-                            })?;
-                            let encrypted_cred = pb::bytes(&sn, 2)?.to_vec();
-                            Some(AccountPairMessage::ServerNotify {
-                                key,
-                                encrypted_cred,
-                            })
-                        });
-                    (None, None, pair)
-                }
-                Some(3) => {
-                    let pair = pb::bytes(&frame, 4)
-                        .and_then(|b| pb::decode(b).ok())
-                        .and_then(|cf| {
-                            let encrypted_cred = pb::bytes(&cf, 1)?.to_vec();
-                            let private_data = pb::bytes(&cf, 2).map_or_default(<[u8]>::to_vec);
-                            Some(AccountPairMessage::ClientFinished {
-                                encrypted_cred,
-                                private_data,
-                            })
-                        });
-                    (None, None, pair)
-                }
-                Some(4) => {
-                    let pair = pb::bytes(&frame, 5)
-                        .and_then(|b| pb::decode(b).ok())
-                        .and_then(|sf| {
-                            let session_proof = pb::bytes(&sf, 1)?.to_vec();
-                            let private_data = pb::bytes(&sf, 2).map_or_default(<[u8]>::to_vec);
-                            Some(AccountPairMessage::ServerFinished {
-                                session_proof,
-                                private_data,
-                            })
-                        });
-                    (None, None, pair)
-                }
-                _ => (None, None, None),
-            }
-        }
+        (2 | 6, 4) => parse_account_pair_frame(&auth),
         (2 | 6, 1) => {
             let code = pb::bytes(&auth, 3)
                 .and_then(|b| pb::decode(b).ok())

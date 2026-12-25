@@ -494,8 +494,7 @@ pub fn post_miot_json(
         session.service_token, session.c_user_id
     );
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(CLOUD_USER_AGENT)
+    let agent: ureq::Agent = crate::http_agent_builder(CLOUD_USER_AGENT)
         .http_status_as_error(false)
         .build()
         .into();
