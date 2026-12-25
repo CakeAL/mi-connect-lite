@@ -289,11 +289,13 @@ impl NotificationSync {
 /// A direct standalone-app launch waiting for its private primary mirror
 /// session to stream and for the phone keyguard to clear.
 struct PendingAppWindow {
+    launch_id: u64,
     peer: Peer,
     package: String,
     app_label: String,
     primary: crate::mirror::MirrorSession,
     opener: crate::mirror::SubscreenOpener,
+    send: Arc<dyn Fn(mc_daemon::native_mirror::MirrorInputCommand) + Send + Sync>,
     host: Arc<Mutex<crate::mirror::AppHostStatus>>,
     viewport: AppViewport,
     scale: AppDisplayScale,
@@ -302,6 +304,10 @@ struct PendingAppWindow {
     hevc_available: bool,
     started_at: Instant,
     last_status_notice: Option<String>,
+    cancelled: Arc<AtomicBool>,
+    prompt_state: Arc<Mutex<crate::mirror::launch_prompt::LaunchPromptState>>,
+    prompt_window: Option<gpui::WindowHandle<crate::mirror::launch_prompt::AppLaunchPromptView>>,
+    prompt_opening: bool,
 }
 
 impl PendingAppWindow {
@@ -1957,17 +1963,38 @@ impl RootView {
         let scale = self.current_app_display_scale();
         let viewport = initial_app_viewport(scale);
         let primary = crate::mirror::MirrorSession::start(options, gpui::size(420, 880), 0.0);
-        let Some(opener) = primary.link().open_subscreen.clone() else {
+        let link = primary.link();
+        let Some(opener) = link.open_subscreen.clone() else {
             return;
         };
+        let send = Arc::clone(&link.send);
         let volume = self.settings.mirror_default_volume;
         let host = primary.start_app_host(Arc::clone(&self.windows_hello_enabled));
+        static NEXT_LAUNCH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let launch_id = NEXT_LAUNCH_ID.fetch_add(1, Ordering::Relaxed);
+        let label_preview = if app_label.is_empty() {
+            "应用接力".to_owned()
+        } else {
+            app_label.clone()
+        };
+        let prompt_state = Arc::new(Mutex::new(
+            crate::mirror::launch_prompt::LaunchPromptState {
+                kind: crate::mirror::launch_prompt::LaunchPromptKind::WaitingUnlock,
+                title: format!("正在打开 {label_preview}"),
+                subtitle: peer.name.clone(),
+                detail: "等待手机解锁…".to_owned(),
+                can_trust_action: false,
+                bound: false,
+            },
+        ));
         let pending = PendingAppWindow {
+            launch_id,
             peer,
             package,
             app_label,
             primary,
             opener,
+            send,
             host,
             viewport,
             scale,
@@ -1976,6 +2003,10 @@ impl RootView {
             hevc_available,
             started_at: Instant::now(),
             last_status_notice: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            prompt_state,
+            prompt_window: None,
+            prompt_opening: false,
         };
         self.push_log(LogEntry::info(format!(
             "正在打开 {} 独立应用窗口，等待手机投屏就绪…",
@@ -1983,6 +2014,170 @@ impl RootView {
         )));
         self.pending_app_windows.push(pending);
         cx.notify();
+    }
+
+    /// Shows or updates the centered main-screen prompt for a pending app launch.
+    fn show_pending_launch_prompt(
+        &mut self,
+        index: usize,
+        state: crate::mirror::launch_prompt::LaunchPromptState,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_app_windows.get_mut(index) else {
+            return;
+        };
+        if let Ok(mut guard) = pending.prompt_state.lock() {
+            *guard = state;
+        }
+        if let Some(handle) = pending.prompt_window.as_ref()
+            && handle
+                .update(cx, |view, window, cx| {
+                    view.sync_from_shared();
+                    window.activate_window();
+                    cx.notify();
+                })
+                .is_ok()
+        {
+            return;
+        }
+        pending.prompt_window = None;
+        if pending.prompt_opening {
+            return;
+        }
+        pending.prompt_opening = true;
+        let launch_id = pending.launch_id;
+        let shared = Arc::clone(&pending.prompt_state);
+        let send = Arc::clone(&pending.send);
+        let host = Arc::clone(&pending.host);
+        let cancelled = Arc::clone(&pending.cancelled);
+        let hello_enabled = Arc::clone(&self.windows_hello_enabled);
+        let title = format!("MiConnectLite · {}", pending.label());
+        let bounds = crate::mirror::launch_prompt::centered_bounds(cx);
+        let on_trust: std::rc::Rc<dyn Fn(bool)> = std::rc::Rc::new(move |bound| {
+            if !hello_enabled.load(Ordering::Relaxed) {
+                return;
+            }
+            send(if bound {
+                mc_daemon::native_mirror::MirrorInputCommand::TrustUnlock { unlock_ui: true }
+            } else {
+                mc_daemon::native_mirror::MirrorInputCommand::TrustBind { unlock_ui: true }
+            });
+            if let Ok(mut guard) = host.lock() {
+                guard.authenticating = true;
+            }
+        });
+        let on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |_app| {
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                is_resizable: false,
+                focus: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_window, cx| {
+                cx.new(|_cx| {
+                    crate::mirror::launch_prompt::AppLaunchPromptView::new(
+                        shared,
+                        Some(on_trust),
+                        Some(on_cancel),
+                    )
+                })
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = opened.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(pending) = this
+                        .pending_app_windows
+                        .iter_mut()
+                        .find(|p| p.launch_id == launch_id)
+                    {
+                        pending.prompt_opening = false;
+                        pending.prompt_window = Some(handle);
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.sync_from_shared();
+                            window.activate_window();
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Surfaces a standalone-app launch failure prominently on the main screen
+    /// (updating any existing launch prompt or opening a centered error prompt)
+    /// and posts a Windows toast fallback so it cannot be missed if the tray
+    /// panel is closed.
+    fn show_launch_failure_prompt(
+        &mut self,
+        pending: PendingAppWindow,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let label = pending.label();
+        let title = format!("无法打开 {label}");
+        self.banner = Some(Banner::error(format!("{title}：{reason}")));
+        self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+        crate::tray::notify_phone_app(&title, reason, None);
+
+        let error_state = crate::mirror::launch_prompt::LaunchPromptState {
+            kind: crate::mirror::launch_prompt::LaunchPromptKind::Error,
+            title: title.clone(),
+            subtitle: pending.peer.name.clone(),
+            detail: reason.to_owned(),
+            can_trust_action: false,
+            bound: false,
+        };
+        if let Some(handle) = pending.prompt_window.as_ref()
+            && handle
+                .update(cx, |view, window, cx| {
+                    view.set_state(error_state.clone());
+                    window.activate_window();
+                    cx.notify();
+                })
+                .is_ok()
+        {
+            return;
+        }
+        let shared = Arc::new(Mutex::new(error_state));
+        let bounds = crate::mirror::launch_prompt::centered_bounds(cx);
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                is_resizable: false,
+                focus: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(format!("MiConnectLite · {title}").into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_window, cx| {
+                cx.new(|_cx| {
+                    crate::mirror::launch_prompt::AppLaunchPromptView::new(shared, None, None)
+                })
+            },
+        );
+        cx.spawn(async move |_this, cx| {
+            if let Ok(handle) = opened.await {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+        })
+        .detach();
     }
 
     /// Advances queued direct app-window launches once their private primary
@@ -1995,6 +2190,18 @@ impl RootView {
         let mut changed = false;
         let mut index = 0;
         while index < self.pending_app_windows.len() {
+            if self.pending_app_windows[index]
+                .cancelled
+                .load(Ordering::Relaxed)
+            {
+                let pending = self.pending_app_windows.remove(index);
+                if let Some(handle) = pending.prompt_window.as_ref() {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                self.push_log(LogEntry::info(format!("已取消打开 {}", pending.label())));
+                changed = true;
+                continue;
+            }
             let status = self.pending_app_windows[index]
                 .host
                 .lock()
@@ -2002,16 +2209,15 @@ impl RootView {
                 .unwrap_or_default();
             if let Some(reason) = status.stopped.clone() {
                 let pending = self.pending_app_windows.remove(index);
-                self.banner = Some(Banner::error(format!(
-                    "无法打开 {}：{reason}",
-                    pending.label()
-                )));
-                self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+                self.show_launch_failure_prompt(pending, &reason, cx);
                 changed = true;
                 continue;
             }
             if status.ready() {
                 let pending = self.pending_app_windows.remove(index);
+                if let Some(handle) = pending.prompt_window.as_ref() {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
                 if pending.last_status_notice.is_some()
                     && self
                         .banner
@@ -2038,12 +2244,18 @@ impl RootView {
             }
             if status.authenticating || status.locked {
                 let label = self.pending_app_windows[index].label();
+                let peer_name = self.pending_app_windows[index].peer.name.clone();
+                let hello_enabled = self.windows_hello_enabled.load(Ordering::Relaxed);
                 let notice = if status.authenticating {
                     format!("正在等待 Windows Hello 解锁确认以打开 {label}…")
                 } else if !status.message.is_empty() && status.message != "手机已锁屏" {
                     format!(
                         "手机处于锁屏状态（{}），解锁后将自动打开 {label}",
                         status.message
+                    )
+                } else if hello_enabled && !status.bound {
+                    format!(
+                        "手机处于锁屏状态，请解锁手机或点击下方按钮在手机上完成跨端解锁绑定后打开 {label}"
                     )
                 } else {
                     format!("手机处于锁屏状态，请先解锁手机后继续打开 {label}")
@@ -2061,7 +2273,25 @@ impl RootView {
                         action: None,
                         expires: None,
                     });
-                    self.push_log(LogEntry::info(notice));
+                    self.push_log(LogEntry::info(notice.clone()));
+                    self.show_pending_launch_prompt(
+                        index,
+                        crate::mirror::launch_prompt::LaunchPromptState {
+                            kind: if status.authenticating {
+                                crate::mirror::launch_prompt::LaunchPromptKind::Authenticating
+                            } else {
+                                crate::mirror::launch_prompt::LaunchPromptKind::WaitingUnlock
+                            },
+                            title: format!("正在打开 {label}"),
+                            subtitle: peer_name,
+                            detail: notice,
+                            can_trust_action: hello_enabled
+                                && status.locked
+                                && !status.authenticating,
+                            bound: status.bound,
+                        },
+                        cx,
+                    );
                     changed = true;
                 }
             }
@@ -2076,11 +2306,7 @@ impl RootView {
                 } else {
                     "等待手机投屏就绪超时，请确认手机已允许投屏并保持解锁"
                 };
-                self.banner = Some(Banner::error(format!(
-                    "无法打开 {}：{reason}",
-                    pending.label()
-                )));
-                self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+                self.show_launch_failure_prompt(pending, reason, cx);
                 changed = true;
                 continue;
             }

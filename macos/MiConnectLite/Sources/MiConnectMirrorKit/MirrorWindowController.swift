@@ -879,6 +879,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var picker: NSWindow?
     private var connectionPanel: NSPanel?
     private let connectionLabel = NSTextField(labelWithString: "正在连接手机…")
+    private lazy var connectionTrustButton: NSButton = {
+        let button = NSButton(title: "使用触控 ID 解锁", target: self, action: #selector(triggerTrustAction))
+        button.bezelStyle = .rounded
+        button.controlSize = .regular
+        button.keyEquivalent = "\r"
+        button.isHidden = true
+        return button
+    }()
     private var userSized = false
     private var requestedLandscape = false
     private var appliedInitialDisplayScale = false
@@ -1474,6 +1482,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             }
             if locked || authenticating {
                 updateTrustStatusPill(message: message.isEmpty ? nil : message)
+                if applicationOnly && pendingAction != nil {
+                    showConnectionPanelIfNeeded()
+                }
             } else if !message.isEmpty {
                 updateTrustStatusPill(message: message)
                 if isStreaming {
@@ -1659,9 +1670,19 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         }
         if let actionTitle {
             trustActionButton.title = actionTitle
+            connectionTrustButton.title = actionTitle
         }
         trustActionButton.isHidden = !showTrustAction
         trustActionButton.isEnabled = !trustAuthenticating
+        connectionTrustButton.isHidden = !showTrustAction
+        connectionTrustButton.isEnabled = !trustAuthenticating
+        if let connectionPanel {
+            connectionPanel.level = (trustLocked || trustAuthenticating) ? .floating : .normal
+            if showTrustAction {
+                NSApp.activate(ignoringOtherApps: true)
+                connectionPanel.makeKeyAndOrderFront(nil)
+            }
+        }
         statusPill.isHidden = hidden
     }
 
@@ -1880,24 +1901,39 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func showConnectionPanelIfNeeded() {
-        guard applicationOnly, pendingAction != nil, !isClosing, connectionPanel == nil else { return }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 92),
+        guard applicationOnly, pendingAction != nil, !isClosing else { return }
+        if let existing = connectionPanel {
+            existing.level = (trustLocked || trustAuthenticating) ? .floating : .normal
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 124),
                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         panel.title = peerLabel
+        panel.level = (trustLocked || trustAuthenticating) ? .floating : .normal
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.startAnimation(nil)
-        connectionLabel.maximumNumberOfLines = 2
+        connectionLabel.maximumNumberOfLines = 3
         connectionLabel.lineBreakMode = .byWordWrapping
-        let stack = NSStackView(views: [spinner, connectionLabel])
+        connectionLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        let row = NSStackView(views: [spinner, connectionLabel])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        let stack = NSStackView(views: [row, connectionTrustButton])
+        stack.orientation = .vertical
+        stack.alignment = .trailing
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
         panel.contentView = stack
         panel.center()
         connectionPanel = panel
+        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }
 

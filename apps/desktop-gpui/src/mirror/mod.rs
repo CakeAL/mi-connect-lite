@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod decoder;
 pub(crate) mod diag;
+pub mod launch_prompt;
 pub(crate) mod overlay;
 pub mod picker;
 pub mod view;
@@ -62,6 +63,8 @@ pub struct AppHostStatus {
     pub streaming: bool,
     /// Phone keyguard is still showing.
     pub locked: bool,
+    /// Whether this PC already has a bound cross-device unlock key on the phone.
+    pub bound: bool,
     /// Windows Hello / phone unlock is in progress.
     pub authenticating: bool,
     /// Latest human-readable lock/trust message from the phone.
@@ -94,11 +97,13 @@ fn fold_app_host_events(
             MirrorStateEvent::Streaming { .. } => status.streaming = true,
             MirrorStateEvent::TrustStatus {
                 locked,
+                bound,
                 authenticating,
                 message,
                 ..
             } => {
                 status.locked = locked;
+                status.bound = bound;
                 status.authenticating = authenticating;
                 status.message = message;
             }
