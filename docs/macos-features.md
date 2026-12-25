@@ -79,7 +79,7 @@
 | 投屏音频播放与本机默认音量 | 「设置 → 妙享桌面 → 默认音量」；投屏窗口扬声器按钮 | `mc-mirror`、`mc-ffi` | `MirrorAudioPlayer`、`MirrorVolumePreference` | 无 | **真机实测 + 单测**：支持 AAC-LC / S16LE PCM 播放，默认静音，仅调节 Mac 端音量不改变手机媒体音量 |
 | 窗口置顶（Pin） | 投屏窗口标题栏图钉按钮 | — | `MirrorWindowController` | 无 | **已实现**：切换窗口浮置顶层 |
 
-> 手机端互传卡片的机型名称与图标由 `lyraDeviceType` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。macOS 默认上报 `14`（MacBook），Windows 默认上报 `4`（小米笔记本），两端均可在「设置 → 手机端设备标识符」中自由切换全部 7 种计算机类型（已登录时自动重签证书）。完整规则见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+> 手机端互传卡片的机型名称与图标由 `lyraDeviceType` 在手机本地映射得到，**不随「设置 → 本机广播名称」变化**。macOS 默认上报 `14`（MacBook），Windows 默认上报 `21`（Windows 笔记本 / `OtherPc`），两端均可在「设置 → 手机端设备标识符」中自由切换 6 种纯局域网可用的计算机类型（已登录时自动重签证书；`4` 小米笔记本因纯局域网会触发 `36018` P2P 冲突已暂从可选项移除，见 [Wi-Fi Direct P2P 研究](wifi-direct-p2p.md)）。完整规则见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ---
 
@@ -128,5 +128,5 @@
 1. **锁屏通知细节**：锁屏/熄屏判断由 HyperOS 决定（熄屏未上锁也可能推送）；点击通知打开独立应用窗口暂不定位到具体聊天会话；每台手机同时支持一个独立应用窗口，投屏期间共享 Mesh 连接会暂停、结束后自动重连。
 2. **独立应用子屏兼容**：部分手机系统状态或第三方应用可能不响应子屏创建或自由缩放，取决于 HyperOS 与应用本身的分屏支持；在 Xiaomi 16 上实测 `RequestAppScreen`（`type=62`）仅提供内置横屏（`3048×2032`）与竖屏（`1352×2032`）两档，且手机忽略 `density` 字段，因此同方向缩放统一通过 `ProtoScreenAction::Resize`（`type=12`）按 16 像素对齐的虚拟分辨率档位调节（实测稳定输出至 `3840×2560` HEVC）。手机版 QQ/小红书/微信等应用是否开启双栏或多列平板布局仍取决于应用自身在手机 ROM 上的适配策略。
 3. **系统级虚拟相机扩展**：独立 macOS CoreMediaIO Camera Extension 需要 Apple 付费开发者签名（临时签名在开启 SIP 时无法加载），当前通过 OBS Virtual Camera 直推与本地回环 HTTP MPEG-TS 流实现免签名桥接。
-4. **手机端机型文案仍受 `lyraDeviceType` 枚举限制**：同账号互传卡片前缀固定为「我的」，后面机型文案与图标由手机端按 `lyraDeviceType` 枚举映射；目前可在「设置 → 手机端设备标识符」中在 7 种计算机类型间切换（macOS 默认 `14` MacBook，Windows 默认 `4` 小米笔记本），但不支持输入任意自定义文字或上传图标，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+4. **手机端机型文案仍受 `lyraDeviceType` 枚举限制**：同账号互传卡片前缀固定为「我的」，后面机型文案与图标由手机端按 `lyraDeviceType` 枚举映射；目前可在「设置 → 手机端设备标识符」中在 6 种纯局域网计算机类型间切换（macOS 默认 `14` MacBook，Windows 默认 `21` Windows 笔记本），但不支持输入任意自定义文字或上传图标，详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 5. **平台差异**：跨平台共用规则按 [跨平台职责表](cross-platform.md) 放在 Rust。macOS 支持 OBS Virtual Camera 直推与全局三指手势；Windows 提供本地 HTTP MPEG-TS 供 OBS 拉流，并以 Precision Touchpad 手势和 `Alt+方向键` 交互。Windows 的 HEVC 投屏/手机相机依赖系统 HEVC 解码器，托盘快传小窗只响应资源管理器或桌面拖拽。详见 [Windows 客户端](windows-port.md)。

@@ -23,7 +23,7 @@
 | 生物识别解锁 | `mc-identity::trust` 处理挑战、绑定和签名，`mc-daemon::native_mirror` 发出与平台无关的解锁状态 | LocalAuthentication / 触控 ID | GPUI 浮层引导绑定，CNG RSA-2048 密钥与 Windows Hello（`UserConsentVerifier`）完成验证 |
 | 更新检查 | **尚未共用**：`mc-core` 无 update 模块 | `UpdateChecker.swift` | `src/update.rs` |
 | 界面、托盘与通知 | `mc-core::file_notification` 负责批量文件接收通知防抖合并、原位更新标识与定位目标计算；事件、状态和错误类型在共享 Rust crate | SwiftUI / AppKit、通知中心（同 ID 原位替换、点击唤起访达多选定位） | GPUI / Win32 托盘、WinRT Toast（Tag/Group 原位替换、点击调用 `SHOpenFolderAndSelectItems` 多选定位） |
-| 设备身份与手机端展示 | `mc-proto::platform` 维护 7 种可选计算机 `lyraDeviceType`、默认档位（Windows 默认 `4` 小米笔记本，macOS 默认 `14` MacBook）与型号映射；`mc-identity::cloud_cert` 支持按类型签发 `Cert3` | 设置页设备标识符选择器、本机名称与窗口展示 | 设置页设备标识符按钮组、本机名称与托盘展示 |
+| 设备身份与手机端展示 | `mc-proto::platform` 维护 6 种纯局域网可选计算机 `lyraDeviceType`、默认档位（Windows 默认 `21` Windows 笔记本，macOS 默认 `14` MacBook）与型号映射；`mc-identity::cloud_cert` 支持按类型签发 `Cert3` | 设置页设备标识符选择器、本机名称与窗口展示 | 设置页设备标识符按钮组、本机名称与托盘展示 |
 
 ## 当前边界说明
 
@@ -37,7 +37,7 @@
 
 手机「小米互传」同账号卡片上的「我的 小米笔记本 / MacBook」不是广播名称：HyperOS 的 `MiShareDeviceView` 用 `global_my` 模板加 `getDeviceModelName()` 本地生成，广播名称只影响局域网广播名/投屏虚拟屏标题。
 
-当前 `mc_proto::platform` 开放 7 种计算机 `lyraDeviceType` 供用户在 Windows 与 macOS 设置页自由选择：**Windows / Linux 默认 `4`（`TYPE_PC`，小米笔记本）**，**macOS 默认 `14`（`TYPE_COMPUTER`，MacBook）**，同时可选 `21`（Windows 笔记本 / `OtherPc`）以及 `13`（iMac）、`15`（Mac Studio）、`16`（Mac Mini）、`17`（Mac Pro）。已登录账号时切换设备标识符会自动重签对应类型的 `Cert3` 并重启服务，确保 mDNS、`Hello`、`TrustedDeviceInfo` 与跨设备相机 `distributedHardware` 保持一致。开启通知同步时，接收通知的 Mesh 帧仍使用 `TYPE_PAD (2)` + `NotificationTrans`；妙享桌面期间接收端 Mesh 暂停，关闭最后一个媒体窗口后再重建。完整映射与验证边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+当前 `mc_proto::platform` 开放 6 种纯局域网可用的计算机 `lyraDeviceType` 供用户在 Windows 与 macOS 设置页自由选择：**Windows / Linux 默认 `21`（`TYPE_OTHER_PC`，Windows 笔记本 / `ic_windows_pc`，纯局域网双向互传已实测正常）**，**macOS 默认 `14`（`TYPE_COMPUTER`，MacBook）**，同时可选 `13`（iMac）、`15`（Mac Studio）、`16`（Mac Mini）、`17`（Mac Pro）；`4`（小米笔记本 / `TYPE_PC`）因纯局域网下手机发电脑会触发 HyperOS `36018` P2P 冲突已暂从可选项移除（详见 [Wi-Fi Direct P2P 研究](wifi-direct-p2p.md)）。已登录账号时切换设备标识符会自动重签对应类型的 `Cert3` 并重启服务，确保 mDNS、`Hello`、`TrustedDeviceInfo` 与跨设备相机 `distributedHardware` 保持一致。开启通知同步时，接收通知的 Mesh 帧仍使用 `TYPE_PAD (2)` + `NotificationTrans`；妙享桌面期间接收端 Mesh 暂停，关闭最后一个媒体窗口后再重建。完整映射与验证边界见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 ## 验证方式
 
