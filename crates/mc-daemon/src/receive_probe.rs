@@ -3987,13 +3987,13 @@ impl Link {
                 self.keepalive_enabled = false;
             }
             println!(
-                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT): cleared 00150323 mesh on {}",
-                self.remote
+                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT, reason={:?}): cleared 00150323 mesh on {}",
+                frame.close_reason, self.remote
             );
         } else {
             println!(
-                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT, seq={}, dest={}): ignored non-mesh disconnect on {}",
-                frame.sequence, frame.dest_sequence, self.remote
+                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT, seq={}, dest={}, reason={:?}): ignored non-mesh disconnect on {}",
+                frame.sequence, frame.dest_sequence, frame.close_reason, self.remote
             );
         }
     }
@@ -4042,6 +4042,18 @@ impl Link {
         }
         if let Some(body) = &frame.protected_body {
             println!("<- kind 17 protected body, {} bytes", body.len());
+        } else if frame.category == 5 && !frame.services.is_empty() {
+            let meta: Vec<(u64, u64, usize)> = frame
+                .services
+                .iter()
+                .map(|s| (s.medium, s.capability, s.cache.len()))
+                .collect();
+            println!(
+                "<- kind 17 category={} seq={} services={:?} meta={meta:?}",
+                frame.category,
+                frame.sequence,
+                frame.names()
+            );
         } else {
             println!(
                 "<- kind 17 category={} services={:?}",
@@ -4219,32 +4231,88 @@ impl Link {
                     responder,
                 },
                 _,
-                Some(AccountPairMessage::ClientFinished { encrypted_cred, .. }),
+                Some(AccountPairMessage::ClientFinished {
+                    encrypted_cred,
+                    private_data,
+                }),
             ) if expected == transaction && frame.category == 6 => {
                 match responder.finish_client_finished(encrypted_cred) {
                     Ok((session_proof, key, peer_did)) => {
                         println!(
-                            "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
+                            "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did}, private_data={} B)",
+                            private_data.len()
                         );
-                        (
-                            OfferStage::Protected {
-                                account_peer: DidShort::parse(&self.peer_did).ok(),
+                        let finished = announce::build_account_server_finished_with_seq(
+                            &session_proof,
+                            transaction,
+                            local_seq,
+                            u64::from(peer_seq),
+                        );
+                        send(
+                            socket,
+                            self.remote,
+                            self.endpoint.send_datagrams(&finished, now)?,
+                        )?;
+                        println!("-> account pair server finished ({} bytes)", finished.len());
+
+                        let mut resolved_service = service;
+                        let mut response_sent = false;
+                        let mut port_request = None;
+                        if !private_data.is_empty()
+                            && matches!(mode, OfferMode::ConfirmLink | OfferMode::ReceiveFiles)
+                            && let ProtectedFrame::Request(request, req_service) =
+                                inspect_protected(&key, private_data, false)
+                        {
+                            resolved_service = req_service;
+                            port_request = inspect_port_request(&request.private_data);
+                            let response = key.seal(&logical::connection_response(0, &[]))?;
+                            let reply = announce::wrap_protected_with_seq(
                                 transaction,
-                                local_seq,
-                                peer_seq,
-                                service,
-                                key: Box::new(key),
-                                response_sent: false,
-                                port_request: None,
-                            },
-                            "account pair server finished",
-                            announce::build_account_server_finished_with_seq(
-                                &session_proof,
-                                transaction,
+                                &response,
                                 local_seq,
                                 u64::from(peer_seq),
-                            ),
-                        )
+                            );
+                            send(
+                                socket,
+                                self.remote,
+                                self.endpoint.send_datagrams(&reply, now)?,
+                            )?;
+                            response_sent = true;
+                            println!(
+                                "-> protected logical connection response for inline QuickConnect ({} bytes, local_seq={local_seq}, peer_seq={peer_seq})",
+                                reply.len()
+                            );
+                            if resolved_service == ServiceKind::Mesh {
+                                self.mesh = Some(MeshChannel {
+                                    app_query: None,
+                                    subscription: Subscription::default(),
+                                    notifications_denied: false,
+                                    reactive_unsub_sent: HashSet::new(),
+                                    tx: transaction,
+                                    local_seq,
+                                    peer_seq,
+                                    mc_seq: 1,
+                                    key: Box::new(key),
+                                    account_peer: DidShort::parse(&self.peer_did).ok(),
+                                    synced: false,
+                                    pending_sync: None,
+                                });
+                                self.offer = OfferStage::Idle;
+                                return Ok(());
+                            }
+                        }
+
+                        self.offer = OfferStage::Protected {
+                            account_peer: DidShort::parse(&self.peer_did).ok(),
+                            transaction,
+                            local_seq,
+                            peer_seq,
+                            service: resolved_service,
+                            key: Box::new(key),
+                            response_sent,
+                            port_request,
+                        };
+                        return Ok(());
                     }
                     Err(error) => {
                         eprintln!("<- account pair verification failed: {error}");
@@ -7524,8 +7592,7 @@ mod tests {
             std::process::id(),
             crate::now_millis()
         ));
-        let initial = root.join("initial");
-        let updated = root.join("updated");
+        let (initial, updated) = (root.join("initial"), root.join("updated"));
         std::fs::create_dir_all(&initial).unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer_addr = socket.local_addr().unwrap();

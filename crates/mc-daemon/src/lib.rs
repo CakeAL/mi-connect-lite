@@ -230,6 +230,24 @@ impl HelloRole {
         };
         let now = now_millis();
         let name = crate::platform::effective_device_name(name);
+        // `TYPE_PC (4)` triggers Wi-Fi Direct P2P negotiation on HyperOS MiShare
+        // (`reason = 36018 MISHARE_P2P_CONFLICT`) when `wifi_proto` (field 10) is
+        // advertised without a real P2P link. Report LAN-only mediums (`128 | 256`)
+        // and omit `wifi_proto` for `TYPE_PC` so phone-to-PC transfers stay on LAN.
+        let device_extras = if device_type == u64::from(mc_proto::discovery::TYPE_PC) {
+            vec![
+                (9, Field::Varint(128 | 256)),
+                (12, Field::Bytes(vec![0x08, 0x01])),
+                (13, Field::Varint(256)),
+            ]
+        } else {
+            vec![
+                (9, Field::Varint(262_274)),
+                (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                (12, Field::Bytes(vec![0x08, 0x01])),
+                (13, Field::Varint(256)),
+            ]
+        };
         Hello {
             message_id: now & u64::from(u32::MAX),
             role,
@@ -247,12 +265,7 @@ impl HelloRole {
                 // capture — which is how a Windows host showed up as a MacBook.
                 hardware: mc_proto::hello::platform_hardware().to_owned(),
                 sdk_version: mc_proto::hello::platform_sdk_version().to_owned(),
-                extras: vec![
-                    (9, Field::Varint(262_274)),
-                    (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
-                    (12, Field::Bytes(vec![0x08, 0x01])),
-                    (13, Field::Varint(256)),
-                ],
+                extras: device_extras,
             },
             advert: Vec::new(),
             extras: vec![
@@ -424,8 +437,8 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 hello.device.device_type,
-                u64::from(mc_proto::discovery::TYPE_PC),
-                "Windows defaults to Xiaomi PC (4)"
+                u64::from(mc_proto::discovery::TYPE_OTHER_PC),
+                "Windows defaults to OtherPc (21) for LAN-only MiShare"
             );
             assert_eq!(hello.device.hardware, "Windows");
             assert_eq!(hello.device.sdk_version, "windows");
@@ -461,10 +474,10 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 hello.device.device_type,
-                u64::from(mc_proto::discovery::TYPE_PC),
-                "Windows defaults to Xiaomi PC (4)"
+                u64::from(mc_proto::discovery::TYPE_OTHER_PC),
+                "Windows defaults to OtherPc (21) for LAN-only MiShare"
             );
-            assert_eq!(parsed.device_type, mc_proto::discovery::TYPE_PC);
+            assert_eq!(parsed.device_type, mc_proto::discovery::TYPE_OTHER_PC);
             let expected = crate::platform::effective_device_name("");
             assert_ne!(expected, "");
             assert_eq!(hello.device.name, expected);

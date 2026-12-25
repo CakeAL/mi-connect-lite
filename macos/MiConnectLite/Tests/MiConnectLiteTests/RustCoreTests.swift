@@ -929,5 +929,35 @@ func rustCoreFileNotificationBatcherCoalescesAndRevealsTargets() throws {
 func rustCoreDeviceIdentityCatalogIncludesAllComputerOptions() throws {
     let catalog = try RustCore.deviceIdentityCatalog()
     #expect(catalog.defaultDeviceType == 14)
-    #expect(catalog.options.map(\.deviceType) == [4, 21, 14, 13, 15, 16, 17])
+    #expect(catalog.options.map(\.deviceType) == [21, 14, 13, 15, 16, 17])
+}
+
+@Test
+func managedNativeServiceStopWaitsForInFlightClipboardConnect() async throws {
+    let inbox = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mcl-stop-race-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: inbox) }
+
+    let service = try ManagedNativeService(
+        config: ServiceConfig(
+            deviceName: "RaceTestMac",
+            inboxDir: inbox.path,
+            autoAccept: true,
+            notificationSync: false,
+            clipboardEnabled: true,
+            externalClipboard: true,
+            useAccount: false,
+            port: 0,
+            deviceType: 14
+        )
+    )
+
+    let connectTask = Task.detached {
+        try? service.connectClipboard(peerAddress: "127.0.0.1:9")
+    }
+    try await Task.sleep(for: .milliseconds(80))
+    service.stop()
+    _ = await connectTask.value
+    #expect(service.eventSequence() == 0)
 }

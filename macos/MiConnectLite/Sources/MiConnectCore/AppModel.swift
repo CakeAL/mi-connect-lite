@@ -552,6 +552,7 @@ public final class AppModel: ObservableObject {
         )
         let oldService = service
         service = nil
+        isConnectingClipboard = false
 
         Task.detached {
             oldService?.stop()
@@ -890,6 +891,7 @@ public final class AppModel: ObservableObject {
         Task.detached {
             let result = Result { try service.connectClipboard(peerAddress: targetAddr) }
             await MainActor.run {
+                guard self.service === service else { return }
                 self.isConnectingClipboard = false
                 switch result {
                 case let .success(status):
@@ -941,6 +943,7 @@ public final class AppModel: ObservableObject {
         Task.detached {
             let result = Result { try service.disconnectClipboard() }
             await MainActor.run {
+                guard self.service === service else { return }
                 if case let .success(status) = result {
                     self.serviceStatus = status
                 }

@@ -1648,9 +1648,16 @@ fn encode_trusted_device_info(
     {
         dev.bytes(15, &group_info);
     }
-    dev.varint(16, 1) // screen_state = 1 (on)
-        .varint(18, 16383)
-        .text(19, "cn")
+    dev.varint(16, 1); // screen_state = 1 (on)
+    if bundle_device_type == mc_proto::discovery::TYPE_PC {
+        // Advertise LAN-only mediums (MEDIUM_LAN | MEDIUM_LAN1 = 384, no MEDIUM_P2P)
+        // in `NetworkDevice.supported_medium` (field 21) so HyperOS MiShare does not
+        // abort with `reason = 36018` (`MISHARE_P2P_CONFLICT`) when sending to `PC (4)`.
+        dev.varint(21, 128 | 256);
+    } else {
+        dev.varint(18, 16383);
+    }
+    dev.text(19, "cn")
         .text(20, model_name)
         .text(23, &bundle.did_short)
         .text(24, model_name)
@@ -3437,10 +3444,10 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 mc_proto::pb::varint(&fields, 2),
-                Some(u64::from(mc_proto::discovery::TYPE_PC)),
-                "Windows defaults to Xiaomi PC (4)"
+                Some(u64::from(mc_proto::discovery::TYPE_OTHER_PC)),
+                "Windows defaults to OtherPc (21) for LAN-only MiShare"
             );
-            assert_eq!(model_20, "Xiaomi Book");
+            assert_eq!(model_20, "Windows PC");
             assert_eq!(os, "Windows");
             for field in [1, 20, 24, 34, 37] {
                 let text = mc_proto::pb::text(&fields, field).unwrap_or_default();

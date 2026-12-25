@@ -928,8 +928,10 @@ public enum RustCore {
 }
 
 public final class ManagedNativeService: @unchecked Sendable {
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var handle: OpaquePointer?
+    private var activeCalls: Int = 0
+    private var isStopping = false
 
     public init(config: ServiceConfig) throws {
         let data = try JSONEncoder().encode(config)
@@ -953,81 +955,129 @@ public final class ManagedNativeService: @unchecked Sendable {
         stop()
     }
 
+    private func withHandle<T>(
+        stoppedMessage: String = "后台服务未运行",
+        _ body: (OpaquePointer) throws -> T
+    ) throws -> T {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            throw RustCoreError.remote(stoppedMessage)
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return try body(ptr)
+    }
+
+    private func withHandleOptional<T>(
+        default defaultValue: T,
+        _ body: (OpaquePointer) -> T
+    ) -> T {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            return defaultValue
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return body(ptr)
+    }
+
     public func eventSequence() -> UInt64 {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return 0 }
-        return mc_service_event_seq(ptr)
+        withHandleOptional(default: 0) { ptr in
+            mc_service_event_seq(ptr)
+        }
     }
 
     public func status() throws -> ServiceStatus {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务已停止")
+        try withHandle(stoppedMessage: "后台服务已停止") { ptr in
+            try RustCore.decodeResult(mc_service_status(ptr), as: ServiceStatus.self)
         }
-        return try RustCore.decodeResult(mc_service_status(ptr), as: ServiceStatus.self)
     }
 
     public func pollEvents() throws -> [NativeEvent] {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
             return []
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
         }
         return try RustCore.decodeResult(mc_service_poll_events(ptr), as: [NativeEvent].self)
     }
 
     public func connectClipboard(peerAddress: String) throws -> ServiceStatus {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务未运行")
-        }
-        return try peerAddress.withCString { cStr in
-            try RustCore.decodeResult(mc_service_connect_clipboard(ptr, cStr), as: ServiceStatus.self)
+        try withHandle { ptr in
+            try peerAddress.withCString { cStr in
+                try RustCore.decodeResult(mc_service_connect_clipboard(ptr, cStr), as: ServiceStatus.self)
+            }
         }
     }
 
     public func disconnectClipboard() throws -> ServiceStatus {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务未运行")
+        try withHandle { ptr in
+            try RustCore.decodeResult(mc_service_disconnect_clipboard(ptr), as: ServiceStatus.self)
         }
-        return try RustCore.decodeResult(mc_service_disconnect_clipboard(ptr), as: ServiceStatus.self)
     }
 
     public func setNotificationSync(_ enabled: Bool) -> Bool {
-        lock.withLock {
-            guard let handle else { return false }
-            return mc_service_set_notification_sync(handle, enabled)
+        withHandleOptional(default: false) { ptr in
+            mc_service_set_notification_sync(ptr, enabled)
         }
     }
 
     @discardableResult
     public func reloadNotificationConfig() -> Bool {
-        lock.withLock {
-            guard let handle else { return false }
-            return mc_service_reload_notification_config(handle)
+        withHandleOptional(default: false) { ptr in
+            mc_service_reload_notification_config(ptr)
         }
     }
 
     public func pushClipboardText(_ text: String) throws {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务未运行")
-        }
-        _ = try text.withCString { cStr in
-            try RustCore.decodeResult(mc_service_push_clipboard_text(ptr, cStr), as: Bool.self)
+        try withHandle { ptr in
+            _ = try text.withCString { cStr in
+                try RustCore.decodeResult(mc_service_push_clipboard_text(ptr, cStr), as: Bool.self)
+            }
         }
     }
 
     @discardableResult
     public func updateTrustCapability(rsaPubPKCS1Hex: String?, touchIdAvailable: Bool) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        if let rsaPubPKCS1Hex {
-            return rsaPubPKCS1Hex.withCString { cStr in
-                mc_service_update_trust_capability(ptr, cStr, touchIdAvailable)
+        withHandleOptional(default: false) { ptr in
+            if let rsaPubPKCS1Hex {
+                return rsaPubPKCS1Hex.withCString { cStr in
+                    mc_service_update_trust_capability(ptr, cStr, touchIdAvailable)
+                }
             }
+            return mc_service_update_trust_capability(ptr, nil, touchIdAvailable)
         }
-        return mc_service_update_trust_capability(ptr, nil, touchIdAvailable)
     }
 
     @discardableResult
@@ -1037,19 +1087,39 @@ public final class ManagedNativeService: @unchecked Sendable {
         dataHex: String,
         errorCode: Int32
     ) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        return dataHex.withCString { cStr in
-            mc_service_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+        withHandleOptional(default: false) { ptr in
+            dataHex.withCString { cStr in
+                mc_service_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+            }
         }
     }
 
     public func stop() {
-        let taken: OpaquePointer? = lock.withLock {
-            let current = handle
-            handle = nil
-            return current
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            return
         }
+        isStopping = true
+        let hasActiveCalls = activeCalls > 0
+        condition.unlock()
+
+        if hasActiveCalls {
+            // Wake any in-flight `mc_service_connect_clipboard` wait loop before
+            // draining active callers; `ptr` remains live until `activeCalls == 0`.
+            if let res = mc_service_disconnect_clipboard(ptr) {
+                mc_string_free(res)
+            }
+        }
+
+        condition.lock()
+        while activeCalls > 0 {
+            condition.wait()
+        }
+        let taken = handle
+        handle = nil
+        condition.unlock()
+
         if let taken {
             mc_service_stop(taken)
         }
@@ -1493,9 +1563,11 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         }
     }
 
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var handle: OpaquePointer?
     private var retainedBox: UnsafeMutableRawPointer?
+    private var activeCalls: Int = 0
+    private var isStopping = false
 
     public enum Display {
         case main(MirrorStartOptions)
@@ -1558,10 +1630,10 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             case .main:
                 return mc_mirror_start_with_audio(cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
             case .application(let parent, _, let viewport):
-                return parent.lock.withLock {
+                return parent.withHandle(default: nil) { parentHandle in
                     if let viewport {
                         return mc_mirror_open_window_with_config(
-                            parent.handle,
+                            parentHandle,
                             cStr,
                             viewport.width,
                             viewport.height,
@@ -1573,7 +1645,7 @@ public final class ManagedMirrorSession: @unchecked Sendable {
                             &errPtr
                         )
                     }
-                    return mc_mirror_open_window(parent.handle, cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
+                    return mc_mirror_open_window(parentHandle, cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
                 }
             }
         }
@@ -1593,50 +1665,68 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         stop()
     }
 
+    private func withHandle<T>(default defaultValue: T, _ body: (OpaquePointer) -> T) -> T {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            return defaultValue
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return body(ptr)
+    }
+
     public func sendMouse(action: MirrorMouseAction, x: Int32, y: Int32, scrollDelta: Int32 = 0) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        _ = mc_mirror_send_mouse(ptr, action.rawValue, x, y, scrollDelta)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_send_mouse(ptr, action.rawValue, x, y, scrollDelta)
+        }
     }
 
     public func sendTouch(action: MirrorTouchAction, x: Int32, y: Int32) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        _ = mc_mirror_send_touch(ptr, action.rawValue, x, y)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_send_touch(ptr, action.rawValue, x, y)
+        }
     }
 
     public func sendTouchFrame(action: UInt32, points: [MirrorTouchPoint]) {
         let coords = points.map { McMirrorTouchPoint(x: $0.x, y: $0.y, pointer_id: $0.id) }
-        lock.withLock {
-            guard let handle else { return }
+        withHandle(default: ()) { ptr in
             _ = coords.withUnsafeBufferPointer {
-                mc_mirror_send_touch_frame(handle, action, $0.baseAddress, $0.count)
+                mc_mirror_send_touch_frame(ptr, action, $0.baseAddress, $0.count)
             }
         }
     }
 
     public func resizeApplication(width: UInt32, height: UInt32, density: UInt32 = 0) {
-        lock.withLock {
-            guard let handle else { return }
-            _ = mc_mirror_resize_window_with_density(handle, width, height, density)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_resize_window_with_density(ptr, width, height, density)
         }
     }
 
     public func sendCommand(_ command: MirrorCommandType, down: Bool) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        _ = mc_mirror_send_command(ptr, command.rawValue, down)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_send_command(ptr, command.rawValue, down)
+        }
     }
 
     public func sendKey(code: Int32, meta: Int32, down: Bool, text: String? = nil) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        if let text {
-            text.withCString { cStr in
-                _ = mc_mirror_send_key(ptr, code, meta, down, cStr)
+        withHandle(default: ()) { ptr in
+            if let text {
+                text.withCString { cStr in
+                    _ = mc_mirror_send_key(ptr, code, meta, down, cStr)
+                }
+            } else {
+                _ = mc_mirror_send_key(ptr, code, meta, down, nil)
             }
-        } else {
-            _ = mc_mirror_send_key(ptr, code, meta, down, nil)
         }
     }
 
@@ -1649,30 +1739,30 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         files: [MirrorDragFile] = [],
         text: String? = nil
     ) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        if files.isEmpty && (text?.isEmpty ?? true) {
-            return mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, nil) == 0
-        }
-        struct DragPayload: Encodable {
-            let files: [MirrorDragFile]
-            let text: String?
-        }
-        guard let data = try? JSONEncoder().encode(DragPayload(files: files, text: text)),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return false
-        }
-        return json.withCString { cStr in
-            mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, cStr) == 0
+        withHandle(default: false) { ptr in
+            if files.isEmpty && (text?.isEmpty ?? true) {
+                return mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, nil) == 0
+            }
+            struct DragPayload: Encodable {
+                let files: [MirrorDragFile]
+                let text: String?
+            }
+            guard let data = try? JSONEncoder().encode(DragPayload(files: files, text: text)),
+                  let json = String(data: data, encoding: .utf8)
+            else {
+                return false
+            }
+            return json.withCString { cStr in
+                mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, cStr) == 0
+            }
         }
     }
 
     public func sendTrustAction(bind: Bool, unlockUI: Bool = true) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        let action: UInt32 = bind ? 1 : 2
-        _ = mc_mirror_send_trust_action(ptr, action, unlockUI)
+        withHandle(default: ()) { ptr in
+            let action: UInt32 = bind ? 1 : 2
+            _ = mc_mirror_send_trust_action(ptr, action, unlockUI)
+        }
     }
 
     @discardableResult
@@ -1682,36 +1772,44 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         dataHex: String,
         errorCode: Int32
     ) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        return dataHex.withCString { cStr in
-            mc_mirror_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+        withHandle(default: false) { ptr in
+            dataHex.withCString { cStr in
+                mc_mirror_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+            }
         }
     }
 
     @discardableResult
     public func updateTrustCapability(rsaPubPKCS1Hex: String?, touchIdAvailable: Bool) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        if let rsaPubPKCS1Hex {
-            return rsaPubPKCS1Hex.withCString { cStr in
-                mc_mirror_update_trust_capability(ptr, cStr, touchIdAvailable)
+        withHandle(default: false) { ptr in
+            if let rsaPubPKCS1Hex {
+                return rsaPubPKCS1Hex.withCString { cStr in
+                    mc_mirror_update_trust_capability(ptr, cStr, touchIdAvailable)
+                }
             }
+            return mc_mirror_update_trust_capability(ptr, nil, touchIdAvailable)
         }
-        return mc_mirror_update_trust_capability(ptr, nil, touchIdAvailable)
     }
 
     public func stop() {
-        let taken: (OpaquePointer?, UnsafeMutableRawPointer?) = lock.withLock {
-            let pair = (handle, retainedBox)
-            handle = nil
-            retainedBox = nil
-            return pair
+        condition.lock()
+        guard !isStopping, handle != nil || retainedBox != nil else {
+            condition.unlock()
+            return
         }
-        if let handlePtr = taken.0 {
+        isStopping = true
+        while activeCalls > 0 {
+            condition.wait()
+        }
+        let pair = (handle, retainedBox)
+        handle = nil
+        retainedBox = nil
+        condition.unlock()
+
+        if let handlePtr = pair.0 {
             mc_mirror_stop(handlePtr)
         }
-        if let boxPtr = taken.1 {
+        if let boxPtr = pair.1 {
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
         }
     }

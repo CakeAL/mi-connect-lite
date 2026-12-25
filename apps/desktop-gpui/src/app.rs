@@ -4301,7 +4301,7 @@ impl RootView {
                     [
                         field_label(
                             "手机端设备标识符",
-                            "决定手机「小米互传」卡片的机型名称与图标（默认小米笔记本）。切换后若已登录小米账号会自动重签证书并重启服务。",
+                            "决定手机「小米互传」卡片的机型名称与图标（默认 Windows 笔记本）。切换后若已登录小米账号会自动重签证书并重启服务。",
                         ),
                         device_type_buttons.into_any_element(),
                         caption(&preview_caption, p.text_secondary),

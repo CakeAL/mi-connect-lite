@@ -3004,7 +3004,7 @@ mod tests {
             .iter()
             .filter_map(|opt| opt["deviceType"].as_u64())
             .collect();
-        assert_eq!(types, vec![4, 21, 14, 13, 15, 16, 17]);
+        assert_eq!(types, vec![21, 14, 13, 15, 16, 17]);
     }
 
     fn queued_clipboard_event(sequence: u64) -> NativeEvent {

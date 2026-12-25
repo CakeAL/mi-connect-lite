@@ -71,6 +71,8 @@ pub struct Service {
     pub key: Option<ServiceKey>,
     /// Field 6 — bytes with no known structure.
     pub payload: Vec<u8>,
+    /// Field 8 — optional `QuickConnect` cached logical payload.
+    pub cache: Vec<u8>,
 }
 
 /// The key block that travels with a service.
@@ -361,6 +363,8 @@ pub struct Announcement {
     pub sequence: u64,
     /// Field 2 of the inner wrapper (receiver's logical connection net ID, 0 if unset).
     pub dest_sequence: u64,
+    /// Optional `LogicalClose.reason` (field 1 of inner field 5) when `category == 4`.
+    pub close_reason: Option<u64>,
     /// Services carried by this message.
     pub services: Vec<Service>,
     /// A recognized file-offer authentication request.
@@ -439,6 +443,7 @@ impl Service {
                     service.key = Some(key);
                 }
                 6 => service.payload = as_bytes(&field.value),
+                8 => service.cache = as_bytes(&field.value),
                 _ => {}
             }
         }
@@ -494,6 +499,11 @@ impl Announcement {
                         for entry in &group {
                             match entry.number {
                                 1 => announcement.category = as_varint(&entry.value),
+                                5 => {
+                                    if let Ok(close) = pb::decode(&as_bytes(&entry.value)) {
+                                        announcement.close_reason = pb::varint(&close, 1);
+                                    }
+                                }
                                 6 => {
                                     announcement
                                         .services
@@ -1435,7 +1445,15 @@ mod tests {
         let parsed = Announcement::parse(&build_disconnect(tx)).unwrap();
         assert_eq!(parsed.sent_at, tx);
         assert_eq!(parsed.category, 4);
+        assert_eq!(parsed.close_reason, None);
         assert!(parsed.protected_body.is_none());
+
+        let mut close = pb::Encoder::new();
+        close.varint(1, 15_001);
+        let mut five = pb::Encoder::new();
+        five.varint(1, 4).bytes(5, &close.into_vec());
+        let with_reason = Announcement::parse(&wrap(tx, &five.into_vec())).unwrap();
+        assert_eq!(with_reason.close_reason, Some(15_001));
     }
 
     #[test]

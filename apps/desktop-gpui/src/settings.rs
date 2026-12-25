@@ -85,7 +85,7 @@ pub struct Settings {
     /// Name advertised over mDNS and shown in Xiaomi Share.
     pub device_name: String,
     /// Selected Lyra computer `device_type` advertised to Xiaomi phones
-    /// (`4` Xiaomi PC by default on Windows; `21` OtherPc; `13..=17` Mac models).
+    /// (`21` OtherPc by default on Windows; `13..=17` Mac models).
     #[serde(default = "default_device_type")]
     pub device_type: u8,
     /// Whether the cross-device clipboard channel is served.
