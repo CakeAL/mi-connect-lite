@@ -405,6 +405,44 @@ pub fn run_with_stop(
     run_with_stop_and_commands(options, stop, None, on_event)
 }
 
+fn build_receiver_txt_record(
+    options: &ReceiveOptions<'_>,
+    port: u16,
+) -> Result<mc_proto::discovery::TxtRecord, Box<dyn std::error::Error>> {
+    if let Some(template) = options.template {
+        return Ok(super::computer_txt(
+            template,
+            options.identity,
+            options.name,
+            Some(port),
+        )?);
+    }
+    if let Some(bundle) = &options.identity_bundle {
+        let advert = ComputerAdvert::with_account(
+            options.identity,
+            bundle.uid_hash_bytes(),
+            options.name,
+            port,
+        );
+        let device_type = u8::try_from(bundle.device_type)
+            .ok()
+            .filter(|&dt| mc_proto::discovery::is_computer_device_type(dt))
+            .unwrap_or_else(mc_proto::platform::lyra_device_type);
+        return Ok(super::computer_record_with_device_type(
+            &advert,
+            options.identity,
+            options.name,
+            device_type,
+        ));
+    }
+    let advert = ComputerAdvert::without_account(options.identity, options.name, port);
+    Ok(super::computer_record(
+        &advert,
+        options.identity,
+        options.name,
+    ))
+}
+
 /// Runs the independent native Lyra receiver with an explicit stop flag, optional control
 /// command receiver, and optional event callback.
 pub fn run_with_stop_and_commands(
@@ -421,20 +459,7 @@ pub fn run_with_stop_and_commands(
     let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
     socket.set_read_timeout(Some(IDLE_POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
-    let record = if let Some(template) = options.template {
-        super::computer_txt(template, options.identity, options.name, Some(port))?
-    } else if let Some(bundle) = &options.identity_bundle {
-        let advert = ComputerAdvert::with_account(
-            options.identity,
-            bundle.uid_hash_bytes(),
-            options.name,
-            port,
-        );
-        super::computer_record(&advert, options.identity, options.name)
-    } else {
-        let advert = ComputerAdvert::without_account(options.identity, options.name, port);
-        super::computer_record(&advert, options.identity, options.name)
-    };
+    let record = build_receiver_txt_record(&options, port)?;
     let mut responder = Responder::with_timeout(options.identity, record, MDNS_POLL_TIMEOUT)?;
     if let Err(error) = responder.announce() {
         eprintln!("<- mDNS initial announce warning: {error}");
@@ -6481,7 +6506,7 @@ mod tests {
                 did_long: did.to_text(),
                 did_short: did.short().to_text(),
                 uni_did: "reuse-test-unidid".to_owned(),
-                device_type: 14,
+                device_type: u32::from(mc_proto::platform::default_lyra_device_type()),
                 private_key_hex,
                 cert2_pem: cert_pem.clone(),
                 cert3_pem: cert_pem,
@@ -6864,7 +6889,7 @@ mod tests {
                 did_long: did.to_text(),
                 did_short: did.short().to_text(),
                 uni_did: "notif-test-unidid".to_owned(),
-                device_type: 14,
+                device_type: u32::from(mc_proto::platform::default_lyra_device_type()),
                 private_key_hex,
                 cert2_pem: cert_pem.clone(),
                 cert3_pem: cert_pem,

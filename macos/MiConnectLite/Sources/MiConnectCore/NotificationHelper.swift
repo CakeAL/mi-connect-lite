@@ -1,7 +1,18 @@
+import AppKit
 import Foundation
 import UserNotifications
 
+public enum NotificationRevealTarget: Equatable, Sendable {
+    case selectFiles([URL])
+    case openFolder(URL)
+}
+
 public enum NotificationHelper {
+    private static let fileReceiveThreadId = "mcl.file-receive"
+    static let fileReceivePathsKey = "fileReceivePaths"
+    static let fileReceiveFallbackDirKey = "fileReceiveFallbackDir"
+    static let fileReceiveSilentKey = "fileReceiveSilent"
+
     private static var isAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
     }
@@ -24,14 +35,63 @@ public enum NotificationHelper {
         )
         UNUserNotificationCenter.current().add(request)
     }
+
+    public static func postFileReceived(_ notification: RustCore.FileReceiveNotification) {
+        guard isAppBundle else { return }
+        let content = UNMutableNotificationContent()
+        content.title = notification.title
+        content.body = notification.body
+        content.sound = notification.isUpdate ? nil : .default
+        content.threadIdentifier = fileReceiveThreadId
+        content.userInfo = [
+            fileReceivePathsKey: notification.paths,
+            fileReceiveFallbackDirKey: notification.fallbackDir,
+            fileReceiveSilentKey: notification.isUpdate,
+        ]
+        let request = UNNotificationRequest(
+            identifier: notification.notificationId,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    public static func resolveRevealTarget(
+        paths: [String],
+        fallbackDir: String,
+        defaultInboxDir: String,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> NotificationRevealTarget? {
+        let existing = paths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && fileExists($0) }
+            .map { URL(fileURLWithPath: $0) }
+        if !existing.isEmpty {
+            return .selectFiles(existing)
+        }
+        let trimmedFallback = fallbackDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFallback.isEmpty, fileExists(trimmedFallback) {
+            return .openFolder(URL(fileURLWithPath: trimmedFallback))
+        }
+        let trimmedInbox = defaultInboxDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInbox.isEmpty {
+            return .openFolder(URL(fileURLWithPath: trimmedInbox))
+        }
+        return nil
+    }
 }
 
 @MainActor
 final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     private var open: ((PhoneApplication) -> Void)?
+    private var revealFiles: (([String], String) -> Void)?
 
-    func install(open: @escaping (PhoneApplication) -> Void) {
+    func install(
+        open: @escaping (PhoneApplication) -> Void,
+        revealFiles: @escaping ([String], String) -> Void
+    ) {
         self.open = open
+        self.revealFiles = revealFiles
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         UNUserNotificationCenter.current().delegate = self
     }
@@ -75,8 +135,15 @@ final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler(notification.request.content.userInfo["phoneApplication"] != nil
-            ? [.banner, .list, .sound] : [])
+        let userInfo = notification.request.content.userInfo
+        if userInfo["phoneApplication"] != nil {
+            completionHandler([.banner, .list, .sound])
+        } else if userInfo[NotificationHelper.fileReceivePathsKey] != nil {
+            let silent = userInfo[NotificationHelper.fileReceiveSilentKey] as? Bool ?? false
+            completionHandler(silent ? [.banner, .list] : [.banner, .list, .sound])
+        } else {
+            completionHandler([])
+        }
     }
 
     nonisolated func userNotificationCenter(
@@ -84,10 +151,17 @@ final class PhoneNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         defer { completionHandler() }
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              let data = response.notification.request.content.userInfo["phoneApplication"] as? Data,
-              let target = try? JSONDecoder().decode(PhoneApplication.self, from: data),
-              !target.package.isEmpty else { return }
-        Task { @MainActor [weak self] in self?.open?(target) }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let userInfo = response.notification.request.content.userInfo
+        if let data = userInfo["phoneApplication"] as? Data,
+           let target = try? JSONDecoder().decode(PhoneApplication.self, from: data),
+           !target.package.isEmpty {
+            Task { @MainActor [weak self] in self?.open?(target) }
+            return
+        }
+        if let paths = userInfo[NotificationHelper.fileReceivePathsKey] as? [String] {
+            let fallbackDir = userInfo[NotificationHelper.fileReceiveFallbackDirKey] as? String ?? ""
+            Task { @MainActor [weak self] in self?.revealFiles?(paths, fallbackDir) }
+        }
     }
 }

@@ -84,6 +84,10 @@ pub struct Settings {
     pub settings_revision: u32,
     /// Name advertised over mDNS and shown in Xiaomi Share.
     pub device_name: String,
+    /// Selected Lyra computer `device_type` advertised to Xiaomi phones
+    /// (`4` Xiaomi PC by default on Windows; `21` OtherPc; `13..=17` Mac models).
+    #[serde(default = "default_device_type")]
+    pub device_type: u8,
     /// Whether the cross-device clipboard channel is served.
     pub clipboard: bool,
     /// Whether the receiver starts with the shell.
@@ -144,6 +148,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_device_type() -> u8 {
+    mc_proto::platform::default_lyra_device_type()
+}
+
 const fn default_mirror_volume() -> f32 {
     DEFAULT_MIRROR_VOLUME
 }
@@ -178,6 +186,7 @@ impl Default for Settings {
             settings_revision: SETTINGS_REVISION,
             device_name: mc_daemon::platform::host_name()
                 .unwrap_or_else(|| "MiConnectLite-Windows".to_owned()),
+            device_type: default_device_type(),
             clipboard: true,
             autostart_service: true,
             launch_at_login: false,
@@ -220,7 +229,14 @@ impl Settings {
             // mute choices at 0% are not mistaken for the old silent default.
             settings.save();
         }
+        settings.device_type = mc_proto::platform::set_lyra_device_type(settings.device_type);
         settings
+    }
+
+    /// Validated `lyraDeviceType` selected in Settings.
+    #[must_use]
+    pub const fn effective_device_type(&self) -> u8 {
+        mc_proto::platform::normalize_lyra_device_type(self.device_type)
     }
 
     /// Writes the settings back to disk, ignoring failures.

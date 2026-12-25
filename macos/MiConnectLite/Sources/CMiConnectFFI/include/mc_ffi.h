@@ -123,6 +123,12 @@ char *mc_peer_request(const char *request);
 /* Clipboard retry/auto-connect policies: operation = apply or auto_connect. Free the JSON with mc_string_free. */
 char *mc_clipboard_policy_request(const char *request);
 
+/* Coalesced file-receive notification batcher: operation = push or poll. Free the JSON with mc_string_free. */
+char *mc_file_notification_request(const char *request);
+
+/* Selectable Lyra device identity options/set/enroll. Free the JSON with mc_string_free. */
+char *mc_device_identity_request(const char *request);
+
 /**
  * Probes a remembered `ip:port` directly via UDP/KCP `Hello` within `timeout_ms`.
  * Returns `{"ok": { did, name, ip, port, uid_hash_hex, same_account }}`

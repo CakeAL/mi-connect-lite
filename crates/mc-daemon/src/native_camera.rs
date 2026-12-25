@@ -44,13 +44,24 @@ fn hardware_query_retry_delay(retries: u32) -> Duration {
     }
 }
 
-fn hardware_packet(did: DidShort, action: u64, info: Option<&[u8]>, seq: u32) -> Vec<u8> {
+fn hardware_packet(
+    did: DidShort,
+    device_type: u64,
+    action: u64,
+    info: Option<&[u8]>,
+    seq: u32,
+) -> Vec<u8> {
     let mut request = Encoder::new();
     request.varint(1, 1_000_030_001).varint(2, action);
     if matches!(action, ASSOCIATE | REASSOCIATE) {
         request.varint(3, 1);
     }
-    request.varint(4, 14).text(5, "HardwareService");
+    let effective_type = if device_type == 0 {
+        u64::from(mc_proto::platform::lyra_device_type())
+    } else {
+        device_type
+    };
+    request.varint(4, effective_type).text(5, "HardwareService");
     if let Some(info) = info {
         request.varint(6, 1).bytes(7, info);
     }
@@ -456,7 +467,13 @@ impl Camera {
             self.ensure_active()?;
         }
         self.id += 1;
-        let request = hardware_packet(did, action, info, self.id);
+        let request = hardware_packet(
+            did,
+            u64::from(self.bundle.device_type),
+            action,
+            info,
+            self.id,
+        );
         self.channel.send_express(&request)?;
         let mut last_sent = Instant::now();
         let mut query_retries = 0_u32;
@@ -1618,20 +1635,24 @@ mod tests {
 
     #[test]
     fn only_queries_use_request_envelopes() {
-        for action in [QUERY, ASSOCIATE, REASSOCIATE, RELEASE] {
-            let bytes = hardware_packet(
-                DidShort::from_bytes([1, 2, 3, 4]),
-                action,
-                (action != QUERY).then_some(b"cam"),
-                1,
-            );
-            let packet = pb::decode(&bytes).unwrap();
-            assert_eq!(pb::text(&packet, 2).unwrap(), "01020304");
-            assert_eq!(pb::varint(&packet, 6), (action == QUERY).then_some(1));
-            assert_eq!(pb::varint(&packet, 5), (action == QUERY).then_some(1));
-            let command = pb::decode(pb::bytes(&packet, 8).unwrap()).unwrap();
-            assert_eq!(pb::varint(&command, 2), Some(action));
-            assert_eq!(pb::bytes(&command, 7).is_some(), action != QUERY);
+        for device_type in [4_u64, 14, 21] {
+            for action in [QUERY, ASSOCIATE, REASSOCIATE, RELEASE] {
+                let bytes = hardware_packet(
+                    DidShort::from_bytes([1, 2, 3, 4]),
+                    device_type,
+                    action,
+                    (action != QUERY).then_some(b"cam"),
+                    1,
+                );
+                let packet = pb::decode(&bytes).unwrap();
+                assert_eq!(pb::text(&packet, 2).unwrap(), "01020304");
+                assert_eq!(pb::varint(&packet, 6), (action == QUERY).then_some(1));
+                assert_eq!(pb::varint(&packet, 5), (action == QUERY).then_some(1));
+                let command = pb::decode(pb::bytes(&packet, 8).unwrap()).unwrap();
+                assert_eq!(pb::varint(&command, 2), Some(action));
+                assert_eq!(pb::varint(&command, 4), Some(device_type));
+                assert_eq!(pb::bytes(&command, 7).is_some(), action != QUERY);
+            }
         }
     }
 

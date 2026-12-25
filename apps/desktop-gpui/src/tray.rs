@@ -4,16 +4,21 @@
 //! raises the GPUI panel window, right click opens a small menu with an
 //! exit entry that asks the GPUI loop to shut down gracefully.
 
+use std::collections::VecDeque;
+use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ILCreateFromPathW, ILFindLastID, ILFree, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICONDATAW, SHOpenFolderAndSelectItems, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
@@ -629,26 +634,60 @@ pub fn take_click_point() -> Option<(i32, i32)> {
 /// raise balloon notifications through it.
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Action requested when the user clicks a synced phone notification toast.
+/// Action requested when the user clicks a Windows toast notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToastActivation {
-    /// Target phone short DID when known.
-    pub peer_did: String,
-    /// Target phone socket address (`ip:port`) when known.
-    pub peer_addr: String,
-    /// Source Android package name (e.g. `com.tencent.mm`).
-    pub package_name: String,
-    /// Human-readable app name (e.g. `微信`).
-    pub app_name: String,
+pub enum ToastActivation {
+    /// Open a synced phone application in a standalone mirror window.
+    OpenPhoneApp {
+        /// Target phone short DID when known.
+        peer_did: String,
+        /// Target phone socket address (`ip:port`) when known.
+        peer_addr: String,
+        /// Source Android package name (e.g. `com.tencent.mm`).
+        package_name: String,
+        /// Human-readable app name (e.g. `微信`).
+        app_name: String,
+    },
+    /// Open Windows Explorer and select the received file(s).
+    RevealFiles {
+        /// Received file paths to select inside their containing folder.
+        paths: Vec<PathBuf>,
+        /// Containing directory fallback if the files were moved or removed.
+        fallback_dir: PathBuf,
+    },
 }
 
 static TOAST_ACTIVATIONS: OnceLock<std::sync::Mutex<Vec<ToastActivation>>> = OnceLock::new();
+type RetainedToast = (
+    Option<String>,
+    windows::UI::Notifications::ToastNotification,
+);
+
+/// Keeps recent interactive `WinRT` `ToastNotification` COM objects alive so
+/// clicks from Windows 11 Notification Center still fire `Activated`.
+static ACTIVE_TOASTS: OnceLock<std::sync::Mutex<VecDeque<RetainedToast>>> = OnceLock::new();
+
+const MAX_RETAINED_TOASTS: usize = 16;
 
 fn toast_activations() -> &'static std::sync::Mutex<Vec<ToastActivation>> {
     TOAST_ACTIVATIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Drains any pending phone-notification toast clicks.
+fn retain_toast(tag: Option<&str>, toast: windows::UI::Notifications::ToastNotification) {
+    let queue = ACTIVE_TOASTS.get_or_init(|| std::sync::Mutex::new(VecDeque::new()));
+    let Ok(mut guard) = queue.lock() else {
+        return;
+    };
+    if let Some(tag) = tag {
+        guard.retain(|(existing, _)| existing.as_deref() != Some(tag));
+    }
+    while guard.len() >= MAX_RETAINED_TOASTS {
+        guard.pop_front();
+    }
+    guard.push_back((tag.map(str::to_owned), toast));
+}
+
+/// Drains any pending Windows toast notification clicks.
 #[must_use]
 pub fn take_toast_activations() -> Vec<ToastActivation> {
     toast_activations()
@@ -754,40 +793,84 @@ pub fn register_app_identity() {
     }
 }
 
-/// Shows a Windows 11 toast notification for an arriving file.
-///
-/// Uses the WinRT toast API rather than the legacy `NIF_INFO` balloon: the
-/// balloon is silently swallowed into the notification centre on Windows 11,
-/// while a WinRT toast pops immediately. Requires an `AppUserModelID` on the
-/// process (set in `main`), otherwise Windows drops the toast.
-pub fn notify(title: &str, body: &str) {
-    notify_with_activation(title, body, None);
-}
-
 /// Shows a Windows 11 toast notification that opens a phone app window when clicked.
 pub fn notify_phone_app(title: &str, body: &str, activation: Option<ToastActivation>) {
-    notify_with_activation(title, body, activation);
+    notify_with_options(
+        title,
+        body,
+        ToastOptions {
+            tag: None,
+            group: None,
+            silent: false,
+            activation,
+        },
+    );
 }
 
-fn notify_with_activation(title: &str, body: &str, activation: Option<ToastActivation>) {
+/// Shows or updates a coalesced Windows 11 toast notification for received files.
+///
+/// Reuses `notification.notification_id` as the `WinRT` Toast `Tag` under the
+/// shared `mcl-rx` group so slow multi-file batches replace the existing toast
+/// in place instead of stacking duplicates, and clicking the toast opens
+/// Explorer with the received file(s) selected.
+pub fn notify_received_files(notification: &mc_core::file_notification::FileReceiveNotification) {
+    let paths = notification.paths.iter().map(PathBuf::from).collect();
+    let fallback_dir = PathBuf::from(&notification.fallback_dir);
+    notify_with_options(
+        &notification.title,
+        &notification.body,
+        ToastOptions {
+            tag: Some(&notification.notification_id),
+            group: Some(mc_core::file_notification::NOTIFICATION_GROUP),
+            silent: notification.is_update,
+            activation: Some(ToastActivation::RevealFiles {
+                paths,
+                fallback_dir,
+            }),
+        },
+    );
+}
+
+struct ToastOptions<'a> {
+    tag: Option<&'a str>,
+    group: Option<&'a str>,
+    silent: bool,
+    activation: Option<ToastActivation>,
+}
+
+fn build_toast_xml(title: &str, body: &str, silent: bool) -> String {
+    let audio = if silent {
+        "<audio silent=\"true\"/>"
+    } else {
+        ""
+    };
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{audio}</toast>",
+        escape_xml(title),
+        escape_xml(body),
+    )
+}
+
+fn notify_with_options(title: &str, body: &str, options: ToastOptions<'_>) {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::core::{HSTRING, IInspectable};
 
-    let xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\">\
-         <text>{}</text><text>{}</text></binding></visual></toast>",
-        escape_xml(title),
-        escape_xml(body)
-    );
-    let xml = xml.replace("\\\n", "").replace("  ", "");
+    let xml = build_toast_xml(title, body, options.silent);
 
     let result = (|| -> windows::core::Result<()> {
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(xml.as_str()))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
-        if let Some(target) = activation {
+        if let Some(tag) = options.tag {
+            let _ = toast.SetTag(&HSTRING::from(tag));
+        }
+        if let Some(group) = options.group {
+            let _ = toast.SetGroup(&HSTRING::from(group));
+        }
+        let interactive = options.activation.is_some();
+        if let Some(target) = options.activation {
             let handler =
                 TypedEventHandler::<ToastNotification, IInspectable>::new(move |_sender, _args| {
                     if let Ok(mut queue) = toast_activations().lock() {
@@ -801,6 +884,9 @@ fn notify_with_activation(title: &str, body: &str, activation: Option<ToastActiv
             crate::APP_USER_MODEL_ID,
         ))?;
         notifier.Show(&toast)?;
+        if interactive {
+            retain_toast(options.tag, toast);
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -1046,14 +1132,87 @@ pub fn pick_folders(title: &str) -> Option<Vec<std::path::PathBuf>> {
 /// Opens Windows Explorer with `path` selected, falling back to opening `fallback_dir`
 /// if the exact file no longer exists on disk.
 pub fn reveal_in_explorer(path: &std::path::Path, fallback_dir: &std::path::Path) {
-    if path.exists() {
-        let arg = format!("/select,{}", path.display());
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
-    } else {
-        let _ = std::fs::create_dir_all(fallback_dir);
+    reveal_files_in_explorer(&[path.to_path_buf()], fallback_dir);
+}
+
+/// Opens Windows Explorer with all existing `paths` selected inside their
+/// containing folder, falling back to opening `fallback_dir` if none exist.
+pub fn reveal_files_in_explorer(paths: &[PathBuf], fallback_dir: &std::path::Path) {
+    let existing: Vec<PathBuf> = paths.iter().filter(|path| path.exists()).cloned().collect();
+    let fallback = fallback_dir.to_path_buf();
+    if existing.is_empty() {
+        let _ = std::fs::create_dir_all(&fallback);
         let _ = std::process::Command::new("explorer")
-            .arg(fallback_dir)
+            .arg(&fallback)
             .spawn();
+        return;
+    }
+
+    // Run Shell COM selection on a short-lived STA thread so we never touch
+    // GPUI's main-thread COM apartment or block the UI loop.
+    let _ = std::thread::Builder::new()
+        .name("mcl-reveal-explorer".to_owned())
+        .spawn(move || {
+            if !try_open_folder_and_select_items(&existing) {
+                let raw = format!("/select,\"{}\"", existing[0].display());
+                let _ = std::process::Command::new("explorer").raw_arg(raw).spawn();
+            }
+        });
+}
+
+fn try_open_folder_and_select_items(paths: &[PathBuf]) -> bool {
+    let Some(first) = paths.first() else {
+        return false;
+    };
+    let Some(parent) = first.parent() else {
+        return false;
+    };
+    let same_parent: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|path| path.parent() == Some(parent))
+        .collect();
+    if same_parent.is_empty() {
+        return false;
+    }
+
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let parent_wide = to_wide(&parent.to_string_lossy());
+        let folder_pidl = ILCreateFromPathW(PCWSTR(parent_wide.as_ptr()));
+        let mut owned_item_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(same_parent.len());
+        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(same_parent.len());
+
+        let ok = if folder_pidl.is_null() {
+            false
+        } else {
+            for path in same_parent {
+                let wide = to_wide(&path.to_string_lossy());
+                let full_pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                if !full_pidl.is_null() {
+                    let child = ILFindLastID(full_pidl.cast_const());
+                    if !child.is_null() {
+                        child_pidls.push(child.cast_const());
+                    }
+                    owned_item_pidls.push(full_pidl);
+                }
+            }
+            if child_pidls.is_empty() {
+                false
+            } else {
+                SHOpenFolderAndSelectItems(folder_pidl.cast_const(), Some(&child_pidls), 0).is_ok()
+            }
+        };
+
+        for pidl in owned_item_pidls {
+            ILFree(Some(pidl.cast_const()));
+        }
+        if !folder_pidl.is_null() {
+            ILFree(Some(folder_pidl.cast_const()));
+        }
+        if com_init.is_ok() {
+            CoUninitialize();
+        }
+        ok
     }
 }
 
@@ -1218,7 +1377,17 @@ fn to_wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DragTracker, fit_axis};
+    use super::{DragTracker, build_toast_xml, fit_axis};
+
+    #[test]
+    fn toast_xml_escapes_entities_and_marks_silent_updates() {
+        let initial = build_toast_xml("已接收文件", "a & b  <1>.txt（1.0 KB）", false);
+        assert!(initial.contains("a &amp; b  &lt;1&gt;.txt"));
+        assert!(!initial.contains("<audio"));
+
+        let updated = build_toast_xml("已接收 3 个文件", "a.jpg 等 3 个文件", true);
+        assert!(updated.contains("<audio silent=\"true\"/>"));
+    }
 
     #[test]
     fn toolbar_expansion_moves_only_overflow_on_either_monitor() {

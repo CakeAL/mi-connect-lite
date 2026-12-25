@@ -176,7 +176,10 @@ impl Discovered {
     /// Whether this peer advertises itself as a computer rather than a phone or tablet.
     #[must_use]
     pub const fn is_computer(&self) -> bool {
-        matches!(self.device_type, Some(14 | 21))
+        match self.device_type {
+            Some(dt) => mc_core::peers::is_computer_device_type(dt),
+            None => false,
+        }
     }
 }
 

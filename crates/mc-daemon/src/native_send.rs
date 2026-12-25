@@ -572,7 +572,13 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
                 .eq_ignore_ascii_case(&b.uid_hash_hex)
         })
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
-    let trust_level = if uid_feature.is_some() {
+    let is_pc_identity = options.identity_bundle.as_ref().is_some_and(|b| {
+        matches!(
+            b.device_type,
+            4 | 21 // TYPE_PC / TYPE_OTHER_PC use TRUST_MISHARE (48) on HyperOS
+        )
+    });
+    let trust_level = if uid_feature.is_some() && !is_pc_identity {
         announce::TRUST_LEVEL_SAME_ACCOUNT
     } else {
         announce::TRUST_LEVEL_EVERY_ONE
@@ -1619,11 +1625,16 @@ fn encode_trusted_device_info(
     let mut full_did = format!("{:0<64}", bundle.did_short);
     full_did.truncate(64);
 
+    let bundle_device_type = u8::try_from(bundle.device_type)
+        .ok()
+        .filter(|&dt| mc_proto::discovery::is_computer_device_type(dt))
+        .unwrap_or_else(mc_proto::platform::lyra_device_type);
     let device_type = if notification_sync {
         u64::from(mc_proto::discovery::TYPE_PAD)
     } else {
-        u64::from(mc_proto::platform::lyra_device_type())
+        u64::from(bundle_device_type)
     };
+    let model_name = mc_proto::platform::model_name_for_device_type(bundle_device_type);
 
     let mut dev = mc_proto::pb::Encoder::new();
     dev.text(1, &local_name)
@@ -1640,9 +1651,9 @@ fn encode_trusted_device_info(
     dev.varint(16, 1) // screen_state = 1 (on)
         .varint(18, 16383)
         .text(19, "cn")
-        .text(20, mc_proto::platform::model_name())
+        .text(20, model_name)
         .text(23, &bundle.did_short)
-        .text(24, mc_proto::platform::model_name())
+        .text(24, model_name)
         .varint(26, 1)
         .varint(27, 1)
         .varint(28, 1)
@@ -2130,7 +2141,7 @@ fn sync_computer_device_info_on_primary(
     primary.send(&packet)?;
     println!(
         "-> mirror pre-cast 00150323 sent SyncFrame (device_type={}, peer_seq={peer_seq_byte}, {} bytes)",
-        mc_proto::platform::lyra_device_type(),
+        bundle.device_type,
         sync.len()
     );
     let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
@@ -3394,7 +3405,7 @@ mod tests {
             did_long: "AAAAAAAA".to_owned(),
             did_short: "0F1E2D3C".to_owned(),
             uni_did: "test-unidid".to_owned(),
-            device_type: 14,
+            device_type: u32::from(mc_proto::platform::default_lyra_device_type()),
             private_key_hex: "00".to_owned(),
             cert2_pem: String::new(),
             cert3_pem: String::new(),
@@ -3421,15 +3432,15 @@ mod tests {
         assert_eq!(model_20, model_24);
         assert_eq!(
             mc_proto::pb::varint(&fields, 2),
-            Some(u64::from(mc_proto::platform::lyra_device_type()))
+            Some(u64::from(bundle.device_type))
         );
         if cfg!(windows) {
             assert_eq!(
                 mc_proto::pb::varint(&fields, 2),
-                Some(14),
-                "computer-compatible main identity on every platform"
+                Some(u64::from(mc_proto::discovery::TYPE_PC)),
+                "Windows defaults to Xiaomi PC (4)"
             );
-            assert_eq!(model_20, "Windows PC");
+            assert_eq!(model_20, "Xiaomi Book");
             assert_eq!(os, "Windows");
             for field in [1, 20, 24, 34, 37] {
                 let text = mc_proto::pb::text(&fields, field).unwrap_or_default();

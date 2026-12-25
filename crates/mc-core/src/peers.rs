@@ -47,10 +47,36 @@ impl PeerSource {
     }
 }
 
-/// Lyra device type for a computer (`TYPE_COMPUTER` in `mc-proto`).
+/// Lyra device type for a Xiaomi PC (`TYPE_PC` in `mc-proto`).
+const DEVICE_TYPE_PC: u8 = 4;
+/// Lyra device type for an `iMac` (`TYPE_IMAC` in `mc-proto`).
+const DEVICE_TYPE_IMAC: u8 = 13;
+/// Lyra device type for a `MacBook` (`TYPE_COMPUTER` in `mc-proto`).
 const DEVICE_TYPE_COMPUTER: u8 = 14;
+/// Lyra device type for a `Mac Studio` (`TYPE_MAC_STUDIO` in `mc-proto`).
+const DEVICE_TYPE_MAC_STUDIO: u8 = 15;
+/// Lyra device type for a `Mac Mini` (`TYPE_MAC_MINI` in `mc-proto`).
+const DEVICE_TYPE_MAC_MINI: u8 = 16;
+/// Lyra device type for a `Mac Pro` (`TYPE_MAC_PRO` in `mc-proto`).
+const DEVICE_TYPE_MAC_PRO: u8 = 17;
 /// Lyra device type for another PC (`TYPE_OTHER_PC` in `mc-proto`).
 const DEVICE_TYPE_OTHER_PC: u8 = 21;
+
+/// Returns whether a Lyra device type identifies a computer peer rather than a
+/// phone or tablet.
+#[must_use]
+pub const fn is_computer_device_type(device_type: u8) -> bool {
+    matches!(
+        device_type,
+        DEVICE_TYPE_PC
+            | DEVICE_TYPE_IMAC
+            | DEVICE_TYPE_COMPUTER
+            | DEVICE_TYPE_MAC_STUDIO
+            | DEVICE_TYPE_MAC_MINI
+            | DEVICE_TYPE_MAC_PRO
+            | DEVICE_TYPE_OTHER_PC
+    )
+}
 
 /// A nearby Lyra device discovered via `_lyra-mdns._udp`, BLE `FC66`, or direct probe.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -79,14 +105,14 @@ pub struct DiscoveredPeer {
 }
 
 impl DiscoveredPeer {
-    /// Whether this peer advertises itself as a computer (`14` or `21`) rather
-    /// than a phone or tablet.
+    /// Whether this peer advertises itself as a computer (`4`, `13..=17`, or `21`)
+    /// rather than a phone or tablet.
     #[must_use]
     pub const fn is_computer(&self) -> bool {
-        matches!(
-            self.device_type,
-            Some(DEVICE_TYPE_COMPUTER | DEVICE_TYPE_OTHER_PC)
-        )
+        match self.device_type {
+            Some(dt) => is_computer_device_type(dt),
+            None => false,
+        }
     }
 
     fn key(&self) -> String {

@@ -26,6 +26,7 @@ use mc_daemon::receive_probe::{
 use mc_identity::account::{AccountMaterial, StoredAccount};
 use mc_identity::cloud_cert::{
     CloudSession, DEFAULT_CLOUD_ORIGIN, IdentityCertBundle, enroll_device_certs,
+    enroll_device_certs_with_type,
 };
 use mc_identity::passport::{
     PASSPORT_ORIGIN, QrLoginSession, generate_passport_device_id, poll_qr_login, start_qr_login,
@@ -140,6 +141,7 @@ struct AccountStatusDto {
     user_id_masked: Option<String>,
     uid_hash_hex: String,
     cert_enrolled: bool,
+    device_type: Option<u32>,
     did_short: Option<String>,
     did_long: Option<String>,
     account_path: String,
@@ -185,6 +187,8 @@ struct ServiceConfigRequest {
     use_account: bool,
     #[serde(default)]
     port: u16,
+    #[serde(default)]
+    device_type: Option<u8>,
 }
 
 fn default_device_name() -> String {
@@ -230,15 +234,21 @@ fn account_status_value() -> Result<Value, String> {
         Err(_) => (false, "none".to_owned(), None, "0000".to_owned()),
     };
 
-    let (cert_enrolled, did_short, did_long) = match IdentityCertBundle::load(&cert_path) {
-        Ok(bundle) => {
-            if uid_hash == "0000" {
-                uid_hash.clone_from(&bundle.uid_hash_hex);
+    let (cert_enrolled, device_type, did_short, did_long) =
+        match IdentityCertBundle::load(&cert_path) {
+            Ok(bundle) => {
+                if uid_hash == "0000" {
+                    uid_hash.clone_from(&bundle.uid_hash_hex);
+                }
+                (
+                    true,
+                    Some(bundle.device_type),
+                    Some(bundle.did_short),
+                    Some(bundle.did_long),
+                )
             }
-            (true, Some(bundle.did_short), Some(bundle.did_long))
-        }
-        Err(_) => (false, None, None),
-    };
+            Err(_) => (false, None, None, None),
+        };
 
     let dto = AccountStatusDto {
         logged_in,
@@ -246,6 +256,7 @@ fn account_status_value() -> Result<Value, String> {
         user_id_masked,
         uid_hash_hex: uid_hash,
         cert_enrolled,
+        device_type,
         did_short,
         did_long,
         account_path: account_path.display().to_string(),
@@ -293,13 +304,15 @@ fn qr_login_poll_value(session_json: &str, auto_enroll: bool) -> Result<Value, S
 
     if auto_enroll {
         let cert_path = IdentityCertBundle::default_path();
-        let existing_same_user =
-            IdentityCertBundle::load(&cert_path).is_ok_and(|b| b.user_id == stored.user_id);
-        if !existing_same_user {
+        let expected_type = u32::from(mc_proto::platform::lyra_device_type());
+        let existing_matches = IdentityCertBundle::load(&cert_path)
+            .is_ok_and(|b| b.user_id == stored.user_id && b.device_type == expected_type);
+        if !existing_matches {
             let cloud_session =
                 CloudSession::from_stored_account(&account_path).map_err(|e| e.to_string())?;
-            let bundle = enroll_device_certs(DEFAULT_CLOUD_ORIGIN, &cloud_session)
-                .map_err(|e| e.to_string())?;
+            let bundle =
+                enroll_device_certs_with_type(DEFAULT_CLOUD_ORIGIN, &cloud_session, expected_type)
+                    .map_err(|e| e.to_string())?;
             bundle.save(&cert_path).map_err(|e| e.to_string())?;
         }
     }
@@ -489,6 +502,137 @@ fn clipboard_policy_request_value(input: &str) -> Result<Value, String> {
             now,
         ))
         .map_err(|e| e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum FileNotificationRequest {
+    Push {
+        state: mc_core::file_notification::FileReceiveNotificationState,
+        item: mc_core::file_notification::ReceivedFileItem,
+        now: f64,
+    },
+    Poll {
+        state: mc_core::file_notification::FileReceiveNotificationState,
+        now: f64,
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileNotificationResponse {
+    state: mc_core::file_notification::FileReceiveNotificationState,
+    notification: Option<mc_core::file_notification::FileReceiveNotification>,
+    next_flush_delay_secs: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum DeviceIdentityRequest {
+    Options,
+    Set {
+        #[serde(rename = "deviceType")]
+        device_type: u8,
+    },
+    Enroll {
+        #[serde(rename = "deviceType")]
+        device_type: u8,
+        #[serde(default)]
+        force: bool,
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceIdentityOptionDto {
+    device_type: u8,
+    slug: &'static str,
+    label: &'static str,
+    phone_card_preview: &'static str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceIdentityCatalogDto {
+    default_device_type: u8,
+    active_device_type: u8,
+    options: Vec<DeviceIdentityOptionDto>,
+}
+
+fn device_identity_request_value(input: &str) -> Result<Value, String> {
+    let request: DeviceIdentityRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        DeviceIdentityRequest::Options => {
+            let options = mc_proto::platform::COMPUTER_DEVICE_IDENTITIES
+                .iter()
+                .map(|opt| DeviceIdentityOptionDto {
+                    device_type: opt.device_type,
+                    slug: opt.slug,
+                    label: opt.label,
+                    phone_card_preview: opt.phone_card_preview,
+                })
+                .collect();
+            serde_json::to_value(DeviceIdentityCatalogDto {
+                default_device_type: mc_proto::platform::default_lyra_device_type(),
+                active_device_type: mc_proto::platform::lyra_device_type(),
+                options,
+            })
+            .map_err(|e| e.to_string())
+        }
+        DeviceIdentityRequest::Set { device_type } => {
+            let effective = mc_proto::platform::set_lyra_device_type(device_type);
+            Ok(json!({ "activeDeviceType": effective }))
+        }
+        DeviceIdentityRequest::Enroll { device_type, force } => {
+            let effective = mc_proto::platform::set_lyra_device_type(device_type);
+            let target_type = u32::from(effective);
+            let cert_path = IdentityCertBundle::default_path();
+            if cert_path.exists()
+                && !force
+                && let Ok(bundle) = IdentityCertBundle::load(&cert_path)
+                && bundle.device_type == target_type
+            {
+                return account_status_value();
+            }
+            let session = CloudSession::from_stored_account(&StoredAccount::default_path())
+                .map_err(|e| e.to_string())?;
+            let bundle = enroll_device_certs_with_type(DEFAULT_CLOUD_ORIGIN, &session, target_type)
+                .map_err(|e| e.to_string())?;
+            bundle.save(&cert_path).map_err(|e| e.to_string())?;
+            account_status_value()
+        }
+    }
+}
+
+fn file_notification_request_value(input: &str) -> Result<Value, String> {
+    let request: FileNotificationRequest =
+        serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        FileNotificationRequest::Push {
+            mut state,
+            item,
+            now,
+        } => {
+            state.push(item, now);
+            let next_flush_delay_secs = state.next_flush_delay_secs(now);
+            serde_json::to_value(FileNotificationResponse {
+                state,
+                notification: None,
+                next_flush_delay_secs,
+            })
+            .map_err(|e| e.to_string())
+        }
+        FileNotificationRequest::Poll { mut state, now } => {
+            let notification = state.poll(now);
+            let next_flush_delay_secs = state.next_flush_delay_secs(now);
+            serde_json::to_value(FileNotificationResponse {
+                state,
+                notification,
+                next_flush_delay_secs,
+            })
+            .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -798,6 +942,9 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
     } else {
         serde_json::from_str(config_json).map_err(|e| format!("invalid service config: {e}"))?
     };
+    if let Some(device_type) = cfg.device_type {
+        let _ = mc_proto::platform::set_lyra_device_type(device_type);
+    }
 
     let (identity, identity_bundle) = resolve_local_identity(cfg.use_account)?;
     let default_cfg = Config::load(&Config::default_path()).map_err(|e| e.to_string())?;
@@ -1381,6 +1528,30 @@ mod capi {
         into_c_char(run_json(|| {
             // SAFETY: the caller supplies a valid C string for this call.
             super::clipboard_policy_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Runs the shared file-receive notification coalescing batcher (`push` or `poll`).
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_file_notification_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::file_notification_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Queries or updates the active `lyraDeviceType` identifier (`options`, `set`, or `enroll`).
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_device_identity_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::device_identity_request_value(unsafe { read_c_str(request, "request") }?)
         }))
     }
 
@@ -2750,6 +2921,90 @@ mod tests {
             clipboard_policy_request_value(&request_now_allowed.to_string()).unwrap(),
             json!(true)
         );
+    }
+
+    #[test]
+    fn file_notification_request_coalesces_burst_and_resolves_targets() {
+        let pushed_first = file_notification_request_value(
+            &json!({
+                "operation": "push",
+                "state": {},
+                "item": {
+                    "path": "/Users/test/Downloads/a.jpg",
+                    "filename": "a.jpg",
+                    "bytes": 1024
+                },
+                "now": 100.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(pushed_first["notification"].is_null());
+        assert!(pushed_first["nextFlushDelaySecs"].as_f64().unwrap() > 1.0);
+
+        let pushed_second = file_notification_request_value(
+            &json!({
+                "operation": "push",
+                "state": pushed_first["state"],
+                "item": {
+                    "path": "/Users/test/Downloads/b.jpg",
+                    "filename": "b.jpg",
+                    "bytes": 2048
+                },
+                "now": 100.4
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let early_poll = file_notification_request_value(
+            &json!({
+                "operation": "poll",
+                "state": pushed_second["state"],
+                "now": 101.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(early_poll["notification"].is_null());
+
+        let flushed = file_notification_request_value(
+            &json!({
+                "operation": "poll",
+                "state": early_poll["state"],
+                "now": 101.7
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let notif = &flushed["notification"];
+        assert_eq!(notif["notificationId"], "mcl-rx-1");
+        assert_eq!(notif["title"], "已接收 2 个文件");
+        assert_eq!(notif["body"], "a.jpg、b.jpg（共 3.0 KB）");
+        assert_eq!(notif["primaryPath"], "/Users/test/Downloads/a.jpg");
+        assert_eq!(notif["fallbackDir"], "/Users/test/Downloads");
+        assert_eq!(
+            notif["paths"],
+            json!(["/Users/test/Downloads/a.jpg", "/Users/test/Downloads/b.jpg"])
+        );
+        assert_eq!(notif["isUpdate"], false);
+        assert!(flushed["nextFlushDelaySecs"].is_null());
+    }
+
+    #[test]
+    fn device_identity_request_lists_all_options() {
+        let catalog =
+            device_identity_request_value(&json!({ "operation": "options" }).to_string()).unwrap();
+        assert_eq!(
+            catalog["defaultDeviceType"].as_u64(),
+            Some(u64::from(mc_proto::platform::default_lyra_device_type()))
+        );
+        let options = catalog["options"].as_array().unwrap();
+        let types: Vec<u64> = options
+            .iter()
+            .filter_map(|opt| opt["deviceType"].as_u64())
+            .collect();
+        assert_eq!(types, vec![4, 21, 14, 13, 15, 16, 17]);
     }
 
     fn queued_clipboard_event(sequence: u64) -> NativeEvent {

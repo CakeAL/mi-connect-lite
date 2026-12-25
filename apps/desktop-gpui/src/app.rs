@@ -18,6 +18,7 @@ use mc_core::clipboard::{
     AccountPrerequisites, AutoConnectConditions, ClipboardRetryEvent, ClipboardRetryState,
     ConnectionAttempt, ConnectionDemand, ServiceLinkState, should_auto_connect,
 };
+use mc_core::file_notification::{FileReceiveNotificationState, ReceivedFileItem};
 use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport};
 
 use crate::input::{TextInput, TextInputEvent};
@@ -550,7 +551,9 @@ pub struct RootView {
     media_notifications_suspended: bool,
     /// Shared clipboard retry / backoff state machine (`mc-core::clipboard`).
     clipboard_retry: ClipboardRetryState,
-    /// Monotonic clock epoch used by [`clipboard_retry`].
+    /// Shared inbound file-receive notification coalescer (`mc-core::file_notification`).
+    file_notifications: FileReceiveNotificationState,
+    /// Monotonic clock epoch used by [`clipboard_retry`] and [`file_notifications`].
     clock_origin: Instant,
     /// Whether a clipboard mesh connect attempt is currently in flight.
     clipboard_connecting: bool,
@@ -790,6 +793,7 @@ impl RootView {
             media_mesh_paused: false,
             media_notifications_suspended: false,
             clipboard_retry: ClipboardRetryState::default(),
+            file_notifications: FileReceiveNotificationState::default(),
             clock_origin: Instant::now(),
             clipboard_connecting: false,
             clipboard_connect_started: None,
@@ -937,9 +941,27 @@ impl RootView {
                     changed |= view.advance_app_launches(cx);
                     changed |= view.reconcile_media_windows(cx);
                     changed |= view.tick_scrollbars(cx);
+                    if let Some(notif) = view.file_notifications.poll(view.now_secs()) {
+                        crate::tray::notify_received_files(&notif);
+                    }
                     for activation in crate::tray::take_toast_activations() {
-                        view.open_app_from_notification(activation, cx);
-                        changed = true;
+                        match activation {
+                            crate::tray::ToastActivation::OpenPhoneApp { .. } => {
+                                view.open_app_from_notification(activation, cx);
+                                changed = true;
+                            }
+                            crate::tray::ToastActivation::RevealFiles {
+                                paths,
+                                fallback_dir,
+                            } => {
+                                let fallback = if fallback_dir.as_os_str().is_empty() {
+                                    view.settings.inbox_dir()
+                                } else {
+                                    fallback_dir
+                                };
+                                crate::tray::reveal_files_in_explorer(&paths, &fallback);
+                            }
+                        }
                     }
                     if let Some(tab) = crate::screenshot::take_tab_request() {
                         view.stage_screenshot(tab, cx);
@@ -1187,6 +1209,54 @@ impl RootView {
             format!("本机广播名称已改为「{trimmed}」，正在重启服务…"),
         ));
         self.restart_service();
+        cx.notify();
+    }
+
+    /// Updates the selected `lyraDeviceType`, re-enrolling `Cert3` in the
+    /// background when signed in so `Cert3` CN, mDNS, Hello, and Mesh stay aligned.
+    fn apply_device_type(&mut self, device_type: u8, cx: &mut Context<Self>) {
+        let effective = mc_proto::platform::set_lyra_device_type(device_type);
+        if effective == self.settings.effective_device_type() {
+            return;
+        }
+        self.settings.device_type = effective;
+        self.settings.save();
+        let label =
+            mc_proto::platform::device_identity_option(effective).map_or("设备", |opt| opt.label);
+        self.push_log(LogEntry::info(format!("已选择设备标识符：{label}")));
+
+        let needs_reenroll = self.account_name.is_some()
+            && mc_identity::account::StoredAccount::load(
+                &mc_identity::account::StoredAccount::default_path(),
+            )
+            .is_ok()
+            && mc_identity::cloud_cert::IdentityCertBundle::load(
+                &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
+            )
+            .ok()
+            .map(|b| b.device_type)
+                != Some(u32::from(effective));
+
+        if needs_reenroll {
+            self.login_in_flight = true;
+            self.login_generation = self.login_generation.wrapping_add(1);
+            self.banner = Some(Banner::transient(
+                "正在更新设备标识符",
+                format!("正在为「{label}」签发云端设备证书，完成后将自动重启服务…"),
+            ));
+            login::enroll_identity_for_device_type(
+                effective,
+                Arc::clone(&self.login_events),
+                self.login_generation,
+                Arc::new(|| {}),
+            );
+        } else {
+            self.banner = Some(Banner::transient(
+                "设备标识符已切换",
+                format!("已切换为「{label}」，正在重启服务…"),
+            ));
+            self.restart_service();
+        }
         cx.notify();
     }
 
@@ -2118,20 +2188,27 @@ impl RootView {
         activation: crate::tray::ToastActivation,
         cx: &mut Context<Self>,
     ) {
-        if activation.package_name.is_empty() {
+        let crate::tray::ToastActivation::OpenPhoneApp {
+            peer_did,
+            peer_addr,
+            package_name,
+            app_name,
+        } = activation
+        else {
+            return;
+        };
+        if package_name.is_empty() {
             return;
         }
         let target_peer = self
             .peers
             .iter()
-            .find(|p| {
-                !activation.peer_did.is_empty() && p.did.eq_ignore_ascii_case(&activation.peer_did)
-            })
+            .find(|p| !peer_did.is_empty() && p.did.eq_ignore_ascii_case(&peer_did))
             .cloned()
             .or_else(|| {
-                let addr = activation.peer_addr.parse::<std::net::SocketAddr>().ok()?;
+                let addr = peer_addr.parse::<std::net::SocketAddr>().ok()?;
                 Some(Peer {
-                    did: activation.peer_did.clone(),
+                    did: peer_did.clone(),
                     name: "小米手机".to_owned(),
                     ip: addr.ip().to_string(),
                     port: addr.port(),
@@ -2147,7 +2224,7 @@ impl RootView {
                     .cloned()
             });
         if let Some(peer) = target_peer {
-            self.start_app_window(peer, activation.package_name, activation.app_name, cx);
+            self.start_app_window(peer, package_name, app_name, cx);
         } else {
             self.push_log(LogEntry::warn("点击通知打开应用失败：未找到目标同账号手机"));
         }
@@ -2397,7 +2474,7 @@ impl RootView {
                             name: name.clone(),
                             size: size.clone(),
                             peer: None,
-                            path: Some(path),
+                            path: Some(path.clone()),
                         },
                     );
                     self.transfers.truncate(50);
@@ -2406,9 +2483,17 @@ impl RootView {
                         "已接收文件",
                         format!("{name} · {size}，已保存到接收目录"),
                     ));
-                    // Windows notification so a transfer is visible even when
-                    // the panel is hidden in the tray.
-                    crate::tray::notify("已接收文件", &format!("{name} · {}", format_bytes(bytes)));
+                    // Coalesce burst arrivals via the shared Rust batcher so a
+                    // multi-file transfer posts one interactive Windows toast
+                    // instead of flooding Notification Center.
+                    self.file_notifications.push(
+                        ReceivedFileItem {
+                            path: path.to_string_lossy().into_owned(),
+                            filename: name,
+                            bytes,
+                        },
+                        self.now_secs(),
+                    );
                 }
                 ServiceEvent::PeerConnected {
                     did, same_account, ..
@@ -2623,13 +2708,14 @@ impl RootView {
                             format!("验证码 {code} 已复制到剪贴板"),
                         ));
                     }
-                    let activation =
-                        (!package_name.is_empty()).then(|| crate::tray::ToastActivation {
+                    let activation = (!package_name.is_empty()).then(|| {
+                        crate::tray::ToastActivation::OpenPhoneApp {
                             peer_did,
                             peer_addr,
                             package_name,
                             app_name: app_name.clone(),
-                        });
+                        }
+                    });
                     crate::tray::notify_phone_app(&toast_title, &toast_body, activation);
                     self.push_log(LogEntry::info(format!(
                         "手机通知：{app_name} {title}{}",
@@ -2760,18 +2846,24 @@ impl RootView {
                 LoginEvent::IdentityMigrated { user, did } => {
                     self.login_in_flight = false;
                     self.account_name = Some(user.clone());
+                    let label = mc_proto::platform::device_identity_option(
+                        self.settings.effective_device_type(),
+                    )
+                    .map_or("新设备类型", |opt| opt.label);
                     self.log.push(LogEntry::success(format!(
-                        "已将旧版 MacBook 设备证书迁移为 Windows 电脑身份：{user}，设备号 {did}"
+                        "设备证书已签发为「{label}」：{user}，设备号 {did}"
                     )));
                     self.banner = Some(Banner::transient(
                         "设备身份已更新",
-                        format!("{user}，设备号 {did}，正在重启服务…"),
+                        format!("已切换为「{label}」（设备号 {did}），正在重启服务…"),
                     ));
                     self.restart_service();
                 }
                 LoginEvent::MigrationFailed(error) => {
+                    self.login_in_flight = false;
+                    self.banner = Some(Banner::error(format!("更新设备证书失败：{error}")));
                     self.log.push(LogEntry::warn(format!(
-                        "自动更新旧版设备身份失败：{error}；可在登录页重新登录"
+                        "更新设备标识符证书失败：{error}；可稍后重试或在登录页重新登录"
                     )));
                 }
                 LoginEvent::Failed(error) => {
@@ -4147,6 +4239,30 @@ impl RootView {
                 .into_any_element()
         };
         let notif_on = self.settings.notification_sync;
+        let selected_device_type = self.settings.effective_device_type();
+        let selected_identity = mc_proto::platform::device_identity_option(selected_device_type);
+        let preview_caption = selected_identity.map_or_else(
+            || format!("当前类型：{selected_device_type}"),
+            |opt| format!("手机端预计显示：{}", opt.phone_card_preview),
+        );
+        let mut device_type_buttons = div().flex().flex_row().flex_wrap().gap(px(6.));
+        for opt in mc_proto::platform::COMPUTER_DEVICE_IDENTITIES {
+            let dt = opt.device_type;
+            let variant = if dt == selected_device_type {
+                ui::ButtonVariant::Accent
+            } else {
+                ui::ButtonVariant::Standard
+            };
+            device_type_buttons = device_type_buttons.child(ui::button(
+                opt.slug,
+                opt.label,
+                variant,
+                p,
+                cx.listener(move |this, _, _window, cx| {
+                    this.apply_device_type(dt, cx);
+                }),
+            ));
+        }
 
         self.scroll_page(
             "settings-scroll",
@@ -4177,6 +4293,18 @@ impl RootView {
                                 }),
                             ))
                             .into_any_element(),
+                    ],
+                ),
+                ui::card(
+                    "card-device-type",
+                    p,
+                    [
+                        field_label(
+                            "手机端设备标识符",
+                            "决定手机「小米互传」卡片的机型名称与图标（默认小米笔记本）。切换后若已登录小米账号会自动重签证书并重启服务。",
+                        ),
+                        device_type_buttons.into_any_element(),
+                        caption(&preview_caption, p.text_secondary),
                     ],
                 ),
                 ui::card(
@@ -6839,7 +6967,13 @@ mod headless {
             view.settings.inbox_dir = Some("C:\\a".to_owned());
         });
         panel.open_tab(Tab::Settings);
-        for key in ["card-name", "card-inbox", "card-service", "card-about"] {
+        for key in [
+            "card-name",
+            "card-device-type",
+            "card-inbox",
+            "card-service",
+            "card-about",
+        ] {
             let card = panel.bounds(key);
             assert!(
                 close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
@@ -6868,7 +7002,7 @@ mod headless {
         let page = panel.bounds(page_selector(Tab::Settings));
         assert!(close(bottom(page), STATUS_TOP), "{page:?}");
         assert!(top(panel.bounds("notif-sync-track")) > bottom(page));
-        panel.scroll(page_selector(Tab::Settings), -5.0);
+        panel.scroll(page_selector(Tab::Settings), -16.0);
         let track = panel.bounds("notif-sync-track");
         assert!(
             top(track) >= top(page) && bottom(track) <= bottom(page),

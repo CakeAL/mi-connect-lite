@@ -586,7 +586,12 @@ public struct PopoverRootView: View {
                         infoRow("小米账号", uid)
                     }
                     infoRow("UID Hash", acct.uidHashHex)
-                    infoRow("云端证书", acct.certEnrolled ? "已签发（Cert2/Cert3）" : "未签发")
+                    infoRow(
+                        "云端证书",
+                        acct.certEnrolled
+                            ? "已签发（\(acct.deviceType.flatMap { UInt8(exactly: $0) }.map { appModel.deviceIdentityLabel(for: $0) } ?? "Cert2/Cert3")）"
+                            : "未签发"
+                    )
                     if let did = acct.didShort {
                         infoRow("设备 DID", did)
                     }
@@ -706,6 +711,26 @@ public struct PopoverRootView: View {
                         .miGlassControlButton()
                         .controlSize(.small)
                     }
+                }
+
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("手机端设备标识符")
+                        .font(.system(size: 12, weight: .semibold))
+                    Picker("设备标识符", selection: Binding(
+                        get: { appModel.deviceType },
+                        set: { appModel.selectDeviceType($0) }
+                    )) {
+                        ForEach(appModel.deviceIdentityOptions) { option in
+                            Text(option.label).tag(option.deviceType)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(appModel.isUpdatingDeviceType)
+                    Text("手机端预计显示：\(appModel.deviceIdentityPreview(for: appModel.deviceType))。切换后若已登录小米账号会自动重签证书并重启服务。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
                 }
 
                 Divider().opacity(0.45)

@@ -179,14 +179,44 @@ pub const PHONE_MAGIC: [u8; 3] = [0x02, 0x41, 0x01];
 /// Devices of this type describe themselves as tablets (`TYPE_PAD`).
 pub const TYPE_PAD: u8 = 2;
 
-/// Devices of this type describe themselves as computers.
+/// Devices of this type describe themselves as Xiaomi PCs (`PC`, `vendorId = 34`).
+pub const TYPE_PC: u8 = 4;
+
+/// Devices of this type describe themselves as `iMac` (`isIMac()`).
+pub const TYPE_IMAC: u8 = 13;
+
+/// Devices of this type describe themselves as `MacBook` (`isMacBook()`).
 pub const TYPE_COMPUTER: u8 = 14;
+
+/// Devices of this type describe themselves as `Mac Studio` (`isMacStudio()`).
+pub const TYPE_MAC_STUDIO: u8 = 15;
+
+/// Devices of this type describe themselves as `Mac Mini` (`isMacMini()`).
+pub const TYPE_MAC_MINI: u8 = 16;
+
+/// Devices of this type describe themselves as `Mac Pro` (`isMacPro()`).
+pub const TYPE_MAC_PRO: u8 = 17;
 
 /// Devices of this type describe themselves as other PCs (`isOtherPc()`).
 ///
-/// The phone renders this type with its built-in `ic_windows_pc` icon, so
-/// Windows builds advertise it instead of [`TYPE_COMPUTER`] (`MacBook`).
+/// The phone renders this type with its built-in `ic_windows_pc` icon.
 pub const TYPE_OTHER_PC: u8 = 21;
+
+/// Returns whether `device_type` is one of the supported computer Lyra device types
+/// (`4` Xiaomi PC, `13..=17` Mac models, or `21` Other PC).
+#[must_use]
+pub const fn is_computer_device_type(device_type: u8) -> bool {
+    matches!(
+        device_type,
+        TYPE_PC
+            | TYPE_IMAC
+            | TYPE_COMPUTER
+            | TYPE_MAC_STUDIO
+            | TYPE_MAC_MINI
+            | TYPE_MAC_PRO
+            | TYPE_OTHER_PC
+    )
+}
 
 /// A computer's advert, which has a different header from a phone's.
 ///
@@ -289,14 +319,14 @@ impl ComputerAdvert {
     }
 
     /// Parses a computer advert (`00 40 <type>` or `00 41 <type>`), where
-    /// `<type>` is either [`TYPE_COMPUTER`] or [`TYPE_OTHER_PC`].
+    /// `<type>` satisfies [`is_computer_device_type`].
     pub fn parse(bytes: &[u8]) -> Result<Self, ComputerAdvertError> {
         let (Some(&version), Some(&flag), Some(&device_type)) =
             (bytes.first(), bytes.get(1), bytes.get(2))
         else {
             return Err(ComputerAdvertError::NotComputer);
         };
-        if version != 0x00 || !matches!(device_type, TYPE_COMPUTER | TYPE_OTHER_PC) {
+        if version != 0x00 || !is_computer_device_type(device_type) {
             return Err(ComputerAdvertError::NotComputer);
         }
         let (head_len, account_hash) = match flag {
@@ -520,10 +550,7 @@ impl Advert {
         else {
             return Ok(PHONE_HEAD_LEN);
         };
-        if version == 0x00
-            && matches!(device_type, TYPE_COMPUTER | TYPE_OTHER_PC)
-            && matches!(flag, 0x40 | 0x41)
-        {
+        if version == 0x00 && is_computer_device_type(device_type) && matches!(flag, 0x40 | 0x41) {
             // What follows the device id (and optional account hash) is a
             // TLV list whose first observed record is `00 08 d9 25 37 01 03
             // 00 02`: a normal 9-byte record, not an extra reserved pair.
@@ -638,8 +665,8 @@ impl Advert {
         tlv_model_name(&self.raw[start..])
     }
 
-    /// Device type reported by a computer advert (`14` for `TYPE_COMPUTER`,
-    /// `21` for `TYPE_OTHER_PC`), or `None` for phone adverts.
+    /// Device type reported by a computer advert (`4` for `TYPE_PC`, `13..=17`
+    /// for Mac types, `21` for `TYPE_OTHER_PC`), or `None` for phone adverts.
     #[must_use]
     pub fn computer_device_type(&self) -> Option<u8> {
         let (Some(&version), Some(&flag), Some(&device_type)) =
@@ -647,10 +674,7 @@ impl Advert {
         else {
             return None;
         };
-        if version == 0x00
-            && matches!(flag, 0x40 | 0x41)
-            && matches!(device_type, TYPE_COMPUTER | TYPE_OTHER_PC)
-        {
+        if version == 0x00 && matches!(flag, 0x40 | 0x41) && is_computer_device_type(device_type) {
             Some(device_type)
         } else {
             None

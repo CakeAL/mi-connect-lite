@@ -290,14 +290,26 @@ pub fn computer_txt(
 
 /// Builds a TXT record from a [`ComputerAdvert`], device ID, and advertised name.
 ///
-/// The advert is stamped with this build's platform device type
+/// The advert is stamped with the active `lyraDeviceType`
 /// ([`mc_proto::platform::lyra_device_type`]) so a captured template or cloned
-/// advert cannot make a Windows host advertise the macOS type again.
+/// advert cannot drift from the configured identity.
 #[must_use]
 pub fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> TxtRecord {
+    computer_record_with_device_type(computer, did, name, mc_proto::platform::lyra_device_type())
+}
+
+/// Builds a TXT record stamped with an explicit `device_type` (for example the
+/// enrolled `Cert3` device type in same-account mode).
+#[must_use]
+pub fn computer_record_with_device_type(
+    computer: &ComputerAdvert,
+    did: DidShort,
+    name: &str,
+    device_type: u8,
+) -> TxtRecord {
     let name = crate::platform::effective_device_name(name);
     let mut computer = computer.clone();
-    computer.device_type = mc_proto::platform::lyra_device_type();
+    computer.device_type = mc_proto::platform::normalize_lyra_device_type(device_type);
     let mut record = TxtRecord {
         appdata_base64: Some(computer.to_base64(did, &name)),
         medium_type: Some(MEDIUM_TYPE_OBSERVED),
@@ -410,13 +422,21 @@ mod tests {
         assert_eq!(parsed.device.name, "MiConnectLite-Windows");
         assert_eq!(parsed.device.device_type, hello.device.device_type);
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 14, "compatible computer type");
+            assert_eq!(
+                hello.device.device_type,
+                u64::from(mc_proto::discovery::TYPE_PC),
+                "Windows defaults to Xiaomi PC (4)"
+            );
             assert_eq!(hello.device.hardware, "Windows");
             assert_eq!(hello.device.sdk_version, "windows");
             let raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
             assert!(!raw.contains("MacBook"));
             assert!(!raw.contains("macOS"));
         } else if cfg!(target_os = "macos") {
+            assert_eq!(
+                hello.device.device_type,
+                u64::from(mc_proto::discovery::TYPE_COMPUTER)
+            );
             assert_eq!(hello.device.hardware, "Mac");
             assert_eq!(hello.device.sdk_version, "macos");
         }
@@ -439,8 +459,12 @@ mod tests {
         );
         assert_eq!(parsed.device_type, mc_proto::platform::lyra_device_type());
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 14, "compatible computer type");
-            assert_eq!(parsed.device_type, 14);
+            assert_eq!(
+                hello.device.device_type,
+                u64::from(mc_proto::discovery::TYPE_PC),
+                "Windows defaults to Xiaomi PC (4)"
+            );
+            assert_eq!(parsed.device_type, mc_proto::discovery::TYPE_PC);
             let expected = crate::platform::effective_device_name("");
             assert_ne!(expected, "");
             assert_eq!(hello.device.name, expected);
@@ -461,7 +485,7 @@ mod tests {
     #[test]
     fn hello_matches_the_enrolled_certificate_type() {
         let did = DidShort::parse("0F1E2D3C").expect("literal did");
-        for device_type in [14, 21] {
+        for device_type in [4, 13, 14, 15, 16, 17, 21] {
             let bundle = mc_identity::cloud_cert::IdentityCertBundle {
                 user_id: "2400000000".to_owned(),
                 uid_hash_hex: "A1B2".to_owned(),

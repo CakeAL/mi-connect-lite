@@ -32,6 +32,7 @@ public struct AccountStatus: Codable, Sendable, Equatable {
     public let userIdMasked: String?
     public let uidHashHex: String
     public let certEnrolled: Bool
+    public let deviceType: UInt32?
     public let didShort: String?
     public let didLong: String?
     public let accountPath: String
@@ -43,6 +44,7 @@ public struct AccountStatus: Codable, Sendable, Equatable {
         case userIdMasked = "user_id_masked"
         case uidHashHex = "uid_hash_hex"
         case certEnrolled = "cert_enrolled"
+        case deviceType = "device_type"
         case didShort = "did_short"
         case didLong = "did_long"
         case accountPath = "account_path"
@@ -306,6 +308,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
     public let externalClipboard: Bool
     public let useAccount: Bool
     public let port: UInt16
+    public let deviceType: UInt8?
 
     public init(
         deviceName: String,
@@ -315,7 +318,8 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         clipboardEnabled: Bool = true,
         externalClipboard: Bool = true,
         useAccount: Bool = true,
-        port: UInt16 = 0
+        port: UInt16 = 0,
+        deviceType: UInt8? = nil
     ) {
         self.deviceName = deviceName
         self.inboxDir = inboxDir
@@ -325,6 +329,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         self.externalClipboard = externalClipboard
         self.useAccount = useAccount
         self.port = port
+        self.deviceType = deviceType
     }
 
     enum CodingKeys: String, CodingKey {
@@ -336,6 +341,7 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         case externalClipboard = "external_clipboard"
         case useAccount = "use_account"
         case port
+        case deviceType = "device_type"
     }
 }
 
@@ -581,6 +587,139 @@ public enum RustCore {
         return try json.withCString {
             try decodeResult(mc_clipboard_policy_request($0), as: Output.self)
         }
+    }
+
+    private static func fileNotificationRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_file_notification_request($0), as: Output.self)
+        }
+    }
+
+    public struct ReceivedFileItem: Codable, Equatable, Sendable {
+        public let path: String
+        public let filename: String
+        public let bytes: UInt64
+
+        public init(path: String, filename: String, bytes: UInt64) {
+            self.path = path
+            self.filename = filename
+            self.bytes = bytes
+        }
+    }
+
+    public struct FileReceiveNotification: Codable, Equatable, Sendable {
+        public let notificationId: String
+        public let title: String
+        public let body: String
+        public let paths: [String]
+        public let primaryPath: String
+        public let fallbackDir: String
+        public let fileCount: Int
+        public let totalBytes: UInt64
+        public let isUpdate: Bool
+    }
+
+    public struct FileReceiveNotificationState: Codable, Equatable, Sendable {
+        public var batchSeq: UInt64 = 0
+        public var activeBatchId: UInt64?
+        public var files: [ReceivedFileItem] = []
+        public var hasUnflushed: Bool = false
+        public var emittedForBatch: Bool = false
+        public var firstUnflushedAt: Double?
+        public var lastReceivedAt: Double?
+
+        public init() {}
+    }
+
+    public struct FileNotificationStep: Decodable, Equatable, Sendable {
+        public let state: FileReceiveNotificationState
+        public let notification: FileReceiveNotification?
+        public let nextFlushDelaySecs: Double?
+    }
+
+    public static func pushFileReceiveNotification(
+        state: FileReceiveNotificationState,
+        item: ReceivedFileItem,
+        now: Double
+    ) throws -> FileNotificationStep {
+        struct Request: Encodable {
+            let operation = "push"
+            let state: FileReceiveNotificationState
+            let item: ReceivedFileItem
+            let now: Double
+        }
+        return try fileNotificationRequest(Request(state: state, item: item, now: now))
+    }
+
+    public static func pollFileReceiveNotification(
+        state: FileReceiveNotificationState,
+        now: Double
+    ) throws -> FileNotificationStep {
+        struct Request: Encodable {
+            let operation = "poll"
+            let state: FileReceiveNotificationState
+            let now: Double
+        }
+        return try fileNotificationRequest(Request(state: state, now: now))
+    }
+
+    public struct DeviceIdentityOption: Codable, Equatable, Hashable, Identifiable, Sendable {
+        public let deviceType: UInt8
+        public let slug: String
+        public let label: String
+        public let phoneCardPreview: String
+
+        public var id: UInt8 { deviceType }
+    }
+
+    public struct DeviceIdentityCatalog: Decodable, Equatable, Sendable {
+        public let defaultDeviceType: UInt8
+        public let activeDeviceType: UInt8
+        public let options: [DeviceIdentityOption]
+    }
+
+    private static func deviceIdentityRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_device_identity_request($0), as: Output.self)
+        }
+    }
+
+    public static func deviceIdentityCatalog() throws -> DeviceIdentityCatalog {
+        struct Request: Encodable {
+            let operation = "options"
+        }
+        return try deviceIdentityRequest(Request())
+    }
+
+    @discardableResult
+    public static func setDeviceIdentity(_ deviceType: UInt8) throws -> UInt8 {
+        struct Request: Encodable {
+            let operation = "set"
+            let deviceType: UInt8
+        }
+        struct Response: Decodable {
+            let activeDeviceType: UInt8
+        }
+        let response: Response = try deviceIdentityRequest(Request(deviceType: deviceType))
+        return response.activeDeviceType
+    }
+
+    public static func enrollDeviceIdentity(
+        _ deviceType: UInt8,
+        force: Bool = false
+    ) throws -> AccountStatus {
+        struct Request: Encodable {
+            let operation = "enroll"
+            let deviceType: UInt8
+            let force: Bool
+        }
+        return try deviceIdentityRequest(Request(deviceType: deviceType, force: force))
     }
 
     public static func applyClipboardRetry(

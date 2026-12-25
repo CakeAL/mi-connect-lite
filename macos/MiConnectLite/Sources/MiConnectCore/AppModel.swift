@@ -166,6 +166,11 @@ public final class AppModel: ObservableObject {
     @Published public var deviceName: String {
         didSet { UserDefaults.standard.set(deviceName, forKey: Keys.deviceName) }
     }
+    @Published public var deviceType: UInt8 {
+        didSet { UserDefaults.standard.set(Int(deviceType), forKey: Keys.deviceType) }
+    }
+    @Published public private(set) var deviceIdentityOptions: [RustCore.DeviceIdentityOption]
+    @Published public private(set) var isUpdatingDeviceType = false
     @Published public var inboxDir: String {
         didSet { UserDefaults.standard.set(inboxDir, forKey: Keys.inboxDir) }
     }
@@ -175,6 +180,8 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var notificationSync = UserDefaults.standard.bool(forKey: "mcl.notificationSync")
     @Published public private(set) var notificationStatus = "等待手机连接"
     private let phoneNotifications = PhoneNotificationDelegate()
+    private var fileNotificationState = RustCore.FileReceiveNotificationState()
+    private var fileNotificationFlushTask: Task<Void, Never>?
 
     func setNotificationSync(_ enabled: Bool) {
         notificationSync = enabled
@@ -227,7 +234,14 @@ public final class AppModel: ObservableObject {
         }
     }
     @Published public var notificationsEnabled: Bool {
-        didSet { UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
+        didSet {
+            UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled)
+            if !notificationsEnabled {
+                fileNotificationFlushTask?.cancel()
+                fileNotificationFlushTask = nil
+                fileNotificationState = RustCore.FileReceiveNotificationState()
+            }
+        }
     }
     @Published public var mirrorGestureTakeoverEnabled = MirrorGesturePreference.isEnabled {
         didSet { MirrorGesturePreference.setEnabled(mirrorGestureTakeoverEnabled) }
@@ -330,6 +344,7 @@ public final class AppModel: ObservableObject {
 
     private enum Keys {
         static let deviceName = "mcl.deviceName"
+        static let deviceType = "mcl.deviceType"
         static let inboxDir = "mcl.inboxDir"
         static let inboxDirCustomized = "mcl.inboxDirCustomized"
         static let autoAccept = "mcl.autoAccept"
@@ -375,7 +390,23 @@ public final class AppModel: ObservableObject {
             resolvedInbox = storedInbox ?? defaultInbox
         }
 
+        let catalog = try? RustCore.deviceIdentityCatalog()
+        let fallbackOptions: [RustCore.DeviceIdentityOption] = [
+            RustCore.DeviceIdentityOption(
+                deviceType: 14,
+                slug: "macbook",
+                label: "MacBook (14)",
+                phoneCardPreview: "我的 MacBook"
+            )
+        ]
+        self.deviceIdentityOptions = catalog?.options ?? fallbackOptions
+        let defaultDeviceType = catalog?.defaultDeviceType ?? 14
+        let storedDeviceType = defaults.object(forKey: Keys.deviceType) as? Int
+        let initialDeviceType = storedDeviceType.flatMap { UInt8(exactly: $0) } ?? defaultDeviceType
+        let effectiveDeviceType = (try? RustCore.setDeviceIdentity(initialDeviceType)) ?? defaultDeviceType
+
         self.deviceName = defaults.string(forKey: Keys.deviceName) ?? defaultName
+        self.deviceType = effectiveDeviceType
         self.inboxDir = resolvedInbox
         self.autoAccept = defaults.object(forKey: Keys.autoAccept) as? Bool ?? true
         self.clipboardEnabled = defaults.object(forKey: Keys.clipboardEnabled) as? Bool ?? true
@@ -431,15 +462,20 @@ public final class AppModel: ObservableObject {
                 }
             }
         }
-        phoneNotifications.install { [weak self] target in
-            guard let self, self.notificationSync, self.useAccount else { return }
-            guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
-                NotificationHelper.post(title: "无法打开手机应用", body: "请重新连接发送通知的手机")
-                self.refreshPeers()
-                return
+        phoneNotifications.install(
+            open: { [weak self] target in
+                guard let self, self.notificationSync, self.useAccount else { return }
+                guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
+                    NotificationHelper.post(title: "无法打开手机应用", body: "请重新连接发送通知的手机")
+                    self.refreshPeers()
+                    return
+                }
+                self.openMirror(for: peer, action: .application, application: target)
+            },
+            revealFiles: { [weak self] paths, fallbackDir in
+                self?.revealReceivedFiles(paths: paths, fallbackDir: fallbackDir)
             }
-            self.openMirror(for: peer, action: .application, application: target)
-        }
+        )
         NotificationHelper.requestPermissionIfBundled()
         checkForUpdatesIfDue()
         bleScanner.onBecameReady = { [weak self] in
@@ -461,6 +497,8 @@ public final class AppModel: ObservableObject {
             self.wakeObserver = nil
         }
         closeMirror()
+        fileNotificationFlushTask?.cancel()
+        fileNotificationFlushTask = nil
         pollTask?.cancel()
         pollTask = nil
         cancelQrLogin()
@@ -509,7 +547,8 @@ public final class AppModel: ObservableObject {
             clipboardEnabled: clipboardEnabled,
             externalClipboard: true,
             useAccount: useAccount,
-            port: 0
+            port: 0,
+            deviceType: deviceType
         )
         let oldService = service
         service = nil
@@ -731,9 +770,49 @@ public final class AppModel: ObservableObject {
         qrState = .idle
     }
 
-    public func enrollCert(force: Bool = false) {
+    public func deviceIdentityLabel(for type: UInt8) -> String {
+        deviceIdentityOptions.first(where: { $0.deviceType == type })?.label ?? "类型 \(type)"
+    }
+
+    public func deviceIdentityPreview(for type: UInt8) -> String {
+        deviceIdentityOptions.first(where: { $0.deviceType == type })?.phoneCardPreview ?? "类型 \(type)"
+    }
+
+    public func selectDeviceType(_ newType: UInt8) {
+        let effective = (try? RustCore.setDeviceIdentity(newType)) ?? newType
+        if deviceType != effective {
+            deviceType = effective
+        }
+        let label = deviceIdentityLabel(for: effective)
+        let needsEnroll = accountStatus?.loggedIn == true
+            && accountStatus?.deviceType != UInt32(effective)
+        guard needsEnroll else {
+            showBanner("设备标识符已切换为「\(label)」，正在重启服务…", isError: false)
+            restartService()
+            return
+        }
+        isUpdatingDeviceType = true
+        showBanner("正在为「\(label)」签发云端设备证书…", isError: false)
         Task.detached {
-            let result = Result { try RustCore.enrollCert(force: force) }
+            let result = Result { try RustCore.enrollDeviceIdentity(effective, force: true) }
+            await MainActor.run {
+                self.isUpdatingDeviceType = false
+                switch result {
+                case let .success(status):
+                    self.accountStatus = status
+                    self.showBanner("设备标识符已切换为「\(label)」，正在重启服务…", isError: false)
+                    self.restartService()
+                case let .failure(error):
+                    self.showBanner("切换设备标识符失败: \(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+
+    public func enrollCert(force: Bool = false) {
+        let selectedType = deviceType
+        Task.detached {
+            let result = Result { try RustCore.enrollDeviceIdentity(selectedType, force: force) }
             await MainActor.run {
                 switch result {
                 case let .success(status):
@@ -942,6 +1021,74 @@ public final class AppModel: ObservableObject {
             showBanner("发送失败: \(error.localizedDescription)", isError: true)
         }
         return result
+    }
+
+    private func enqueueFileReceiveNotification(path: String, filename: String, bytes: UInt64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        do {
+            let step = try RustCore.pushFileReceiveNotification(
+                state: fileNotificationState,
+                item: RustCore.ReceivedFileItem(path: path, filename: filename, bytes: bytes),
+                now: now
+            )
+            fileNotificationState = step.state
+            scheduleFileNotificationFlush(after: step.nextFlushDelaySecs)
+        } catch {
+            logSwiftFailure("coalesce file receive notification", error)
+        }
+    }
+
+    private func scheduleFileNotificationFlush(after delaySecs: Double?) {
+        fileNotificationFlushTask?.cancel()
+        guard let delaySecs else {
+            fileNotificationFlushTask = nil
+            return
+        }
+        let delayMs = max(50, Int((delaySecs * 1000.0).rounded(.up)))
+        fileNotificationFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self else { return }
+            self.flushFileReceiveNotificationIfDue()
+        }
+    }
+
+    private func flushFileReceiveNotificationIfDue() {
+        guard notificationsEnabled else {
+            fileNotificationFlushTask = nil
+            fileNotificationState = RustCore.FileReceiveNotificationState()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        do {
+            let step = try RustCore.pollFileReceiveNotification(
+                state: fileNotificationState,
+                now: now
+            )
+            fileNotificationState = step.state
+            if let notif = step.notification {
+                NotificationHelper.postFileReceived(notif)
+            }
+            scheduleFileNotificationFlush(after: step.nextFlushDelaySecs)
+        } catch {
+            logSwiftFailure("flush file receive notification", error)
+        }
+    }
+
+    private func revealReceivedFiles(paths: [String], fallbackDir: String) {
+        guard let target = NotificationHelper.resolveRevealTarget(
+            paths: paths,
+            fallbackDir: fallbackDir,
+            defaultInboxDir: inboxDir
+        ) else {
+            openInboxFolder()
+            return
+        }
+        switch target {
+        case let .selectFiles(urls):
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
+        case let .openFolder(dirURL):
+            NSWorkspace.shared.open(dirURL)
+        }
     }
 
     public func openInboxFolder() {
@@ -1492,10 +1639,7 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             if notificationsEnabled {
-                NotificationHelper.post(
-                    title: "收到小米互传文件",
-                    body: "\(filename)（\(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))）"
-                )
+                enqueueFileReceiveNotification(path: path, filename: filename, bytes: bytes)
             }
         case let .fileReceiveFailed(streamId, error):
             transfers.insert(

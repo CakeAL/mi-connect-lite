@@ -875,3 +875,59 @@ func mirrorStatusPillDoesNotWidenWindowAndHidesSentToast() {
     window.layoutIfNeeded()
     #expect(controller.statusPill.isHidden)
 }
+
+@Test
+func rustCoreFileNotificationBatcherCoalescesAndRevealsTargets() throws {
+    let first = try RustCore.pushFileReceiveNotification(
+        state: RustCore.FileReceiveNotificationState(),
+        item: RustCore.ReceivedFileItem(
+            path: "/Users/test/Downloads/IMG_001.jpg",
+            filename: "IMG_001.jpg",
+            bytes: 2048
+        ),
+        now: 10.0
+    )
+    #expect(first.notification == nil)
+    #expect((first.nextFlushDelaySecs ?? 0) > 1.0)
+
+    let second = try RustCore.pushFileReceiveNotification(
+        state: first.state,
+        item: RustCore.ReceivedFileItem(
+            path: "/Users/test/Downloads/IMG_002.jpg",
+            filename: "IMG_002.jpg",
+            bytes: 4096
+        ),
+        now: 10.5
+    )
+    let flushed = try RustCore.pollFileReceiveNotification(state: second.state, now: 11.8)
+    let notif = try #require(flushed.notification)
+    #expect(notif.notificationId == "mcl-rx-1")
+    #expect(notif.title == "已接收 2 个文件")
+    #expect(notif.body == "IMG_001.jpg、IMG_002.jpg（共 6.0 KB）")
+    #expect(notif.paths == ["/Users/test/Downloads/IMG_001.jpg", "/Users/test/Downloads/IMG_002.jpg"])
+    #expect(notif.fallbackDir == "/Users/test/Downloads")
+    #expect(!notif.isUpdate)
+
+    let target = NotificationHelper.resolveRevealTarget(
+        paths: notif.paths,
+        fallbackDir: notif.fallbackDir,
+        defaultInboxDir: "/Users/test/Downloads",
+        fileExists: { $0 == "/Users/test/Downloads/IMG_002.jpg" }
+    )
+    #expect(target == .selectFiles([URL(fileURLWithPath: "/Users/test/Downloads/IMG_002.jpg")]))
+
+    let fallbackTarget = NotificationHelper.resolveRevealTarget(
+        paths: notif.paths,
+        fallbackDir: notif.fallbackDir,
+        defaultInboxDir: "/Users/test/MiConnect",
+        fileExists: { $0 == "/Users/test/Downloads" }
+    )
+    #expect(fallbackTarget == .openFolder(URL(fileURLWithPath: "/Users/test/Downloads")))
+}
+
+@Test
+func rustCoreDeviceIdentityCatalogIncludesAllComputerOptions() throws {
+    let catalog = try RustCore.deviceIdentityCatalog()
+    #expect(catalog.defaultDeviceType == 14)
+    #expect(catalog.options.map(\.deviceType) == [4, 21, 14, 13, 15, 16, 17])
+}
