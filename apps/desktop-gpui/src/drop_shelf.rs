@@ -125,7 +125,8 @@ impl DropShelfView {
             .flex_row()
             .gap(px(8.))
             .w(px(CONTENT_W))
-            .flex_1();
+            .flex_1()
+            .min_h(px(0.));
 
         for (index, peer) in peers.iter().enumerate() {
             let did = peer.did.clone();
@@ -166,6 +167,7 @@ impl DropShelfView {
                         .rounded(px(4.))
                         .bg(argb(p.attention_bg))
                         .text_size(px(10.))
+                        .line_height(px(14.))
                         .text_color(argb(p.attention))
                         .child("电脑"),
                 );
@@ -181,6 +183,7 @@ impl DropShelfView {
                         p.caution_bg
                     }))
                     .text_size(px(10.))
+                    .line_height(px(14.))
                     .text_color(argb(if peer.same_account {
                         p.success
                     } else {
@@ -195,12 +198,14 @@ impl DropShelfView {
 
             let selector = format!("shelf-card-{index}");
             let selector_dbg = selector.clone();
+            let name_selector = format!("shelf-card-{index}-name");
             let card = div()
                 .id(SharedString::from(selector))
                 .debug_selector(move || selector_dbg.clone())
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()
+                .overflow_hidden()
                 .p(px(10.))
                 .rounded(px(10.))
                 .border_1()
@@ -245,12 +250,14 @@ impl DropShelfView {
                 ))
                 .child(
                     div()
+                        .debug_selector(move || name_selector.clone())
                         .w_full()
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_center()
                         .text_size(px(13.))
+                        .line_height(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb(if is_hovered { p.accent_text } else { p.text }))
                         .child(peer.name.clone()),
@@ -400,6 +407,7 @@ impl DropShelfView {
             .flex_col()
             .gap(px(8.))
             .flex_1()
+            .min_h(px(0.))
             .w(px(CONTENT_W))
             .child(pills)
             .child(drop_zone)
@@ -490,6 +498,14 @@ fn text(
 
 impl Render for DropShelfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the shelf viewport locked to its design size: hidden `show: false`
+        // Win32 windows start at `CW_USEDEFAULT`, and synchronous `SetWindowPos`
+        // can race with GPUI's resize callback.
+        let design = gpui::size(px(SHELF_W), px(SHELF_H));
+        if window.bounds().size != design {
+            window.resize(design);
+        }
+
         let p = ui::palette(window.appearance());
         let (peers, discovering, running) = {
             let root = self.root.read(cx);
@@ -527,6 +543,7 @@ impl Render for DropShelfView {
             .items_center()
             .gap(px(8.))
             .w(px(CONTENT_W))
+            .flex_shrink_0()
             .child(ui::brand_logo("shelf-logo", 24.0))
             .child(
                 div()
@@ -547,6 +564,7 @@ impl Render for DropShelfView {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(11.))
+                            .line_height(px(16.))
                             .text_color(argb(p.text_secondary))
                             .child(subtitle),
                     ),
@@ -578,6 +596,7 @@ impl Render for DropShelfView {
             }
             ShelfPhase::Sending { summary } => div()
                 .flex_1()
+                .min_h(px(0.))
                 .w(px(CONTENT_W))
                 .rounded(px(10.))
                 .bg(argb(p.layer))
@@ -596,6 +615,7 @@ impl Render for DropShelfView {
                 .into_any_element(),
             ShelfPhase::Failed { message } => div()
                 .flex_1()
+                .min_h(px(0.))
                 .w(px(CONTENT_W))
                 .rounded(px(10.))
                 .bg(argb(p.critical_bg))
@@ -620,16 +640,21 @@ impl Render for DropShelfView {
                 .into_any_element(),
         };
 
+        // Constrain the root explicitly to `SHELF_W x SHELF_H` so even if a
+        // Win32 resize frame lags behind, flex children never stretch past the
+        // physical popup window and push centered card content off-screen.
+        // Windows 11 DWM supplies the native corner rounding and drop shadow.
         div()
-            .size_full()
+            .w(px(SHELF_W))
+            .h(px(SHELF_H))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.))
             .p(px(14.))
-            .rounded(px(10.))
             .bg(argb(p.bg))
             .border_1()
-            .border_color(argb(p.card_stroke))
+            .border_color(argb(p.control_stroke))
             .child(header)
             .child(body)
     }

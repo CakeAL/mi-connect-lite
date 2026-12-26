@@ -271,7 +271,7 @@ fn main() {
                                 focus: false,
                                 show: false,
                                 kind: WindowKind::PopUp,
-                                window_background: WindowBackgroundAppearance::Transparent,
+                                window_background: WindowBackgroundAppearance::Opaque,
                                 titlebar: Some(TitlebarOptions {
                                     title: Some(SharedString::from(tray::SHELF_TITLE)),
                                     appears_transparent: true,
