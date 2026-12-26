@@ -10,7 +10,7 @@
 //! `TlvStreamlet` chunks (plus the EOF marker), and streams them across one
 //! or more TCP connections.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -116,6 +116,68 @@ struct OwnedStreamlet {
 }
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(180);
+const RATE_WINDOW: Duration = Duration::from_millis(1500);
+const MIN_RATE_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
+
+/// Sliding-window transfer rate meter with light EWMA smoothing.
+///
+/// Express transfers multiplex up to 8 TCP connections carrying 2 MiB encrypted
+/// records, so raw 180 ms deltas spike to ~2× the real link speed whenever
+/// several connections finish decrypting a chunk in the same tick. Measuring
+/// over a ~1.5 s sliding window (while still emitting progress every 180 ms)
+/// keeps the displayed speed accurate and steady.
+struct RateMeter {
+    samples: VecDeque<(Instant, u64)>,
+    smoothed_bps: Option<u64>,
+}
+
+impl RateMeter {
+    fn new(started_at: Instant, initial_bytes: u64) -> Self {
+        let mut samples = VecDeque::with_capacity(16);
+        samples.push_back((started_at, initial_bytes));
+        Self {
+            samples,
+            smoothed_bps: None,
+        }
+    }
+
+    fn reset_baseline(&mut self, now: Instant, bytes: u64) {
+        self.samples.clear();
+        self.samples.push_back((now, bytes));
+        self.smoothed_bps = None;
+    }
+
+    fn record(&mut self, now: Instant, cumulative_bytes: u64) -> u64 {
+        self.samples.push_back((now, cumulative_bytes));
+        while self.samples.len() >= 2
+            && self
+                .samples
+                .get(1)
+                .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) >= RATE_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        let Some(&(oldest_at, oldest_bytes)) = self.samples.front() else {
+            return 0;
+        };
+        let elapsed = now.saturating_duration_since(oldest_at);
+        if elapsed < MIN_RATE_SAMPLE_WINDOW {
+            return self.smoothed_bps.unwrap_or(0);
+        }
+        let delta = cumulative_bytes.saturating_sub(oldest_bytes);
+        let window_bps = compute_rate_bytes_per_sec(delta, elapsed);
+        let smoothed = match self.smoothed_bps {
+            Some(prev) => {
+                // 35% new window rate + 65% previous smoothed value.
+                let blended = (u128::from(window_bps) * 35 + u128::from(prev) * 65) / 100;
+                u64::try_from(blended).unwrap_or(window_bps)
+            }
+            None => window_bps,
+        };
+        self.smoothed_bps = Some(smoothed);
+        smoothed
+    }
+}
 
 struct ActiveStream {
     temp_path: PathBuf,
@@ -125,9 +187,8 @@ struct ActiveStream {
     inbox_dir: PathBuf,
     expected_bytes: u64,
     received_bytes: u64,
-    started_at: Instant,
+    rate_meter: RateMeter,
     last_progress_at: Option<Instant>,
-    last_progress_bytes: u64,
 }
 
 impl ActiveStream {
@@ -187,15 +248,23 @@ impl ServerState {
             inbox_dir: inbox_dir.to_path_buf(),
             expected_bytes,
             received_bytes: 0,
-            started_at: Instant::now(),
+            rate_meter: RateMeter::new(Instant::now(), 0),
             last_progress_at: None,
-            last_progress_bytes: 0,
         };
         self.streams.insert(stream_id, active);
 
         if let Some(buffered) = self.pending.remove(&stream_id) {
             for item in buffered {
                 self.apply_streamlet(stream_id, item.offset, item.status, &item.bytes);
+            }
+            // Pre-buffered chunks arrived before `start_receive`; anchor the
+            // rate meter after draining them so the initial tick never divides
+            // megabytes of queued data by ~1 ms.
+            if let Some(active) = self.streams.get_mut(&stream_id) {
+                active
+                    .rate_meter
+                    .reset_baseline(Instant::now(), active.received_bytes);
+                active.last_progress_at = None;
             }
         }
         Ok(())
@@ -274,18 +343,8 @@ impl ServerState {
             .last_progress_at
             .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL);
         if should_emit && active.received_bytes > 0 {
-            let (elapsed, delta_bytes) = match active.last_progress_at {
-                Some(prev) => (
-                    now.duration_since(prev),
-                    active
-                        .received_bytes
-                        .saturating_sub(active.last_progress_bytes),
-                ),
-                None => (now.duration_since(active.started_at), active.received_bytes),
-            };
-            let bytes_per_sec = compute_rate_bytes_per_sec(delta_bytes, elapsed);
+            let bytes_per_sec = active.rate_meter.record(now, active.received_bytes);
             active.last_progress_at = Some(now);
-            active.last_progress_bytes = active.received_bytes;
             let _ = self.events_tx.send(StreamEvent::Progress {
                 stream_id,
                 filename: active.filename.clone(),
@@ -712,9 +771,8 @@ impl ExpressDataClient {
         let chunk_len = chunk_size.clamp(1024, MAX_CHUNK_SIZE);
         let mut buffer = vec![0_u8; chunk_len];
         let mut offset: u64 = 0;
-        let started_at = Instant::now();
+        let mut rate_meter = RateMeter::new(Instant::now(), 0);
         let mut last_progress_at: Option<Instant> = None;
-        let mut last_progress_bytes: u64 = 0;
 
         loop {
             let read = read_full_chunk(reader, &mut buffer)?;
@@ -735,16 +793,8 @@ impl ExpressDataClient {
             if last_progress_at
                 .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL)
             {
-                let (elapsed, delta_bytes) = match last_progress_at {
-                    Some(prev) => (
-                        now.duration_since(prev),
-                        offset.saturating_sub(last_progress_bytes),
-                    ),
-                    None => (now.duration_since(started_at), offset),
-                };
-                let rate = compute_rate_bytes_per_sec(delta_bytes, elapsed);
+                let rate = rate_meter.record(now, offset);
                 last_progress_at = Some(now);
-                last_progress_bytes = offset;
                 on_progress(offset, rate);
             }
         }
@@ -1130,5 +1180,50 @@ mod tests {
             started.elapsed()
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rate_meter_smooths_bursty_parallel_chunks_without_2x_spikes() {
+        let base = Instant::now();
+        let mut meter = RateMeter::new(base, 0);
+        // Simulate 20 MB/s steady average delivered as bursty 2 MiB chunks
+        // across 8 parallel TCP connections: alternating quiet ticks (0 B) and
+        // burst ticks (7.2 MB in 180 ms -> 40 MB/s raw instantaneous rate).
+        let mut total: u64 = 0;
+        let mut max_after_warmup: u64 = 0;
+        let mut min_after_warmup: u64 = u64::MAX;
+        for tick in 1..=30_u64 {
+            let now = base + Duration::from_millis(tick * 180);
+            if tick % 2 == 0 {
+                total += 7_200_000;
+            }
+            let rate = meter.record(now, total);
+            if tick >= 10 {
+                max_after_warmup = max_after_warmup.max(rate);
+                min_after_warmup = min_after_warmup.min(rate);
+            }
+        }
+        assert!(
+            max_after_warmup <= 23_500_000 && min_after_warmup >= 17_000_000,
+            "expected smoothed rate near 20 MB/s, got range {min_after_warmup}..={max_after_warmup}"
+        );
+    }
+
+    #[test]
+    fn rate_meter_suppresses_sub_250ms_and_prebuffered_spikes() {
+        let base = Instant::now();
+        let mut meter = RateMeter::new(base, 0);
+        // Pre-buffered pending bytes reset the baseline instead of dividing by ~1ms.
+        meter.reset_baseline(base, 6 * 1024 * 1024);
+        assert_eq!(
+            meter.record(base + Duration::from_millis(100), 8 * 1024 * 1024),
+            0
+        );
+        let after_half_sec = meter.record(base + Duration::from_millis(500), 16 * 1024 * 1024);
+        // 10 MiB over 500 ms == 20 MiB/s (~20_971_520 B/s), NOT 16 MiB / 0.5s.
+        assert!(
+            (20_000_000..=22_000_000).contains(&after_half_sec),
+            "unexpected rate after baseline reset: {after_half_sec}"
+        );
     }
 }
