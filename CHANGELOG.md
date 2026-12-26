@@ -8,6 +8,10 @@ MiConnectLite 的版本变更记录。格式参考 [Keep a Changelog](https://ke
 
 相较 v0.2.1，v0.3.0 重构了跨平台通知中心与设置页，新增隐私模式、设备类型切换、方案 C 拖放快传、传输审批、Windows ARM64 实验性构建，并集中修复了自 v0.2.1 以来反馈的 mDNS 解析、大文件传输、投屏、相机与剪贴板问题。
 
+我们甚至可以通过该协议在两台电脑之间互传：
+
+![两台电脑之间通过 MiConnectLite 快传互传](https://raw.githubusercontent.com/CakeAL/mi-connect-lite/main/pic/pc-to-pc-transfer.jpg)
+
 ### Added
 
 - **跨平台自绘通知中心（macOS & Windows）**：支持在「自绘通知 / 系统通知 / 关闭」三种模式间切换；内置 1.5s 滑动窗口平滑的实时传输速率与进度条、多文件合并为单条通知并点击定位选中文件、通知历史栏目与分类筛选、分类弹窗/声音开关、系统提示音预设（macOS 默认 Bubble）、自定义停留时长，以及入站文件传输审批开关（接收前由电脑端同意/拒绝）。
