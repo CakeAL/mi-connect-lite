@@ -52,3 +52,29 @@ pub(crate) fn http_agent_builder(
         .user_agent(user_agent)
         .tls_config(tls)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn http_agent_initializes_rustls_webpki_without_panicking() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let agent: ureq::Agent = super::http_agent_builder("mc-identity-test")
+            .timeout_global(Some(std::time::Duration::from_secs(2)))
+            .build()
+            .into();
+        // Hits the TLS handshake path (which materializes `RootCerts::WebPki`)
+        // against a loopback socket that drops immediately — must return an
+        // Err rather than panicking on disabled WebPki roots.
+        let result = agent.get(format!("https://127.0.0.1:{port}/")).call();
+        assert!(result.is_err());
+        let _ = server.join();
+    }
+}
