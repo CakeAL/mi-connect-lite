@@ -219,6 +219,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var notificationSync = UserDefaults.standard.bool(forKey: "mcl.notificationSync")
     @Published public private(set) var notificationStatus = "等待手机连接"
     private let phoneNotifications = PhoneNotificationDelegate()
+    public let customNotifications = CustomNotificationCenter()
     private var fileNotificationState = RustCore.FileReceiveNotificationState()
     private var fileNotificationFlushTask: Task<Void, Never>?
 
@@ -275,6 +276,18 @@ public final class AppModel: ObservableObject {
             onDragAutoPopupChanged?(dragAutoPopupEnabled)
         }
     }
+    @Published public var notificationStyle: NotificationStyle {
+        didSet {
+            UserDefaults.standard.set(notificationStyle.rawValue, forKey: Keys.notificationStyle)
+            let enabled = notificationStyle != .off
+            if notificationsEnabled != enabled {
+                notificationsEnabled = enabled
+            }
+            if notificationStyle != .custom {
+                customNotifications.dismissAll()
+            }
+        }
+    }
     @Published public var notificationsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled)
@@ -282,6 +295,12 @@ public final class AppModel: ObservableObject {
                 fileNotificationFlushTask?.cancel()
                 fileNotificationFlushTask = nil
                 fileNotificationState = RustCore.FileReceiveNotificationState()
+                customNotifications.dismissAll()
+                if notificationStyle != .off {
+                    notificationStyle = .off
+                }
+            } else if notificationStyle == .off {
+                notificationStyle = .custom
             }
         }
     }
@@ -387,6 +406,7 @@ public final class AppModel: ObservableObject {
         static let discoverableByEveryone = "mcl.discoverableByEveryone"
         static let dragAutoPopupEnabled = "mcl.dragAutoPopupEnabled"
         static let notificationsEnabled = "mcl.notificationsEnabled"
+        static let notificationStyle = "mcl.notificationStyle"
         static let lastUpdateCheck = "mcl.lastUpdateCheck"
         static let lastNotifiedRelease = "mcl.lastNotifiedRelease"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
@@ -448,7 +468,12 @@ public final class AppModel: ObservableObject {
         self.useAccount = defaults.object(forKey: Keys.useAccount) as? Bool ?? true
         self.discoverableByEveryone = defaults.object(forKey: Keys.discoverableByEveryone) as? Bool ?? false
         self.dragAutoPopupEnabled = defaults.object(forKey: Keys.dragAutoPopupEnabled) as? Bool ?? true
-        self.notificationsEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
+        let legacyNotifEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
+        let initialStyle = defaults.string(forKey: Keys.notificationStyle)
+            .flatMap(NotificationStyle.init(rawValue:))
+            ?? (legacyNotifEnabled ? .custom : .off)
+        self.notificationStyle = initialStyle
+        self.notificationsEnabled = initialStyle != .off
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
 
@@ -474,7 +499,10 @@ public final class AppModel: ObservableObject {
         {
             return match
         }
-        return peers.first(where: \.sameAccount) ?? peers.first
+        return peers.first(where: { $0.sameAccount && !$0.isComputer })
+            ?? peers.first(where: { !$0.isComputer })
+            ?? peers.first(where: \.sameAccount)
+            ?? peers.first
     }
 
     public var effectiveClipboardTargetAddress: String? {
@@ -498,20 +526,29 @@ public final class AppModel: ObservableObject {
                 }
             }
         }
-        phoneNotifications.install(
-            open: { [weak self] target in
-                guard let self, self.notificationSync, self.useAccount else { return }
-                guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
-                    NotificationHelper.post(title: "无法打开手机应用", body: "请重新连接发送通知的手机")
-                    self.refreshPeers()
-                    return
-                }
-                self.openMirror(for: peer, action: .application, application: target)
-            },
-            revealFiles: { [weak self] paths, fallbackDir in
-                self?.revealReceivedFiles(paths: paths, fallbackDir: fallbackDir)
+        let openPhoneAppFromNotification: (PhoneApplication) -> Void = { [weak self] target in
+            guard let self, self.notificationSync, self.useAccount else { return }
+            guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
+                self.dispatchGeneralNotification(
+                    title: "无法打开手机应用",
+                    body: "请重新连接发送通知的手机",
+                    symbol: "exclamationmark.triangle.fill",
+                    accent: .orange
+                )
+                self.refreshPeers()
+                return
             }
+            self.openMirror(for: peer, action: .application, application: target)
+        }
+        let revealFilesFromNotification: ([String], String) -> Void = { [weak self] paths, fallbackDir in
+            self?.revealReceivedFiles(paths: paths, fallbackDir: fallbackDir)
+        }
+        phoneNotifications.install(
+            open: openPhoneAppFromNotification,
+            revealFiles: revealFilesFromNotification
         )
+        customNotifications.onOpenPhoneApp = openPhoneAppFromNotification
+        customNotifications.onRevealFiles = revealFilesFromNotification
         NotificationHelper.requestPermissionIfBundled()
         checkForUpdatesIfDue()
         bleScanner.onBecameReady = { [weak self] in
@@ -1059,12 +1096,13 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("已发送 \(report.filesSent) 个文件至 \(report.peerLabel)", isError: false)
-            if notificationsEnabled {
-                NotificationHelper.post(
-                    title: "已发送至小米设备",
-                    body: "\(title)（\(ByteCountFormatter.string(fromByteCount: Int64(report.totalBytes), countStyle: .file))）"
-                )
-            }
+            customNotifications.clearTransfers(direction: "send")
+            dispatchGeneralNotification(
+                title: "已发送至 \(report.peerLabel)",
+                body: "\(title)（\(ByteCountFormatter.string(fromByteCount: Int64(report.totalBytes), countStyle: .file))）",
+                symbol: "arrow.up.circle.fill",
+                accent: .green
+            )
         case let .failure(error):
             transfers.insert(
                 TransferItem(
@@ -1127,7 +1165,14 @@ public final class AppModel: ObservableObject {
             )
             fileNotificationState = step.state
             if let notif = step.notification {
-                NotificationHelper.postFileReceived(notif)
+                switch notificationStyle {
+                case .custom:
+                    customNotifications.postFileReceived(notif)
+                case .system:
+                    NotificationHelper.postFileReceived(notif)
+                case .off:
+                    break
+                }
             }
             scheduleFileNotificationFlush(after: step.nextFlushDelaySecs)
         } catch {
@@ -1467,12 +1512,17 @@ public final class AppModel: ObservableObject {
             let result = await UpdateChecker.checkLatestRelease(currentVersion: version)
             guard let self else { return }
             self.updateState = result
-            if automatically, self.notificationsEnabled,
+            if automatically, self.notificationStyle != .off,
                case let .updateAvailable(latest, _, _) = result,
                UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != latest
             {
                 UserDefaults.standard.set(latest, forKey: Keys.lastNotifiedRelease)
-                NotificationHelper.post(title: "MiConnectLite 有新版本", body: "版本 \(latest) 已发布，可前往设置下载。")
+                self.dispatchGeneralNotification(
+                    title: "MiConnectLite 有新版本",
+                    body: "版本 \(latest) 已发布，可前往设置下载。",
+                    symbol: "arrow.down.app.fill",
+                    accent: .accent
+                )
             }
         }
     }
@@ -1683,9 +1733,37 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private func dispatchGeneralNotification(
+        title: String,
+        body: String,
+        symbol: String = "checkmark.circle.fill",
+        accent: CustomNoticeAccent = .accent
+    ) {
+        switch notificationStyle {
+        case .custom:
+            customNotifications.postInfo(title: title, body: body, symbol: symbol, accent: accent)
+        case .system:
+            NotificationHelper.post(title: title, body: body)
+        case .off:
+            break
+        }
+    }
+
     private func handleNativeEvent(_ event: NativeEvent) {
         switch event {
-        case let .fileReceived(_, path, filename, bytes, _):
+        case let .fileTransferProgress(transferId, direction, filename, transferredBytes, totalBytes, bytesPerSec):
+            if notificationStyle == .custom {
+                customNotifications.upsertTransferProgress(
+                    transferId: transferId,
+                    direction: direction,
+                    filename: filename,
+                    transferredBytes: transferredBytes,
+                    totalBytes: totalBytes,
+                    bytesPerSec: bytesPerSec
+                )
+            }
+        case let .fileReceived(streamId, path, filename, bytes, _):
+            customNotifications.clearTransferProgress(id: "rx-\(streamId)")
             transfers.insert(
                 TransferItem(
                     direction: .incoming,
@@ -1703,6 +1781,7 @@ public final class AppModel: ObservableObject {
                 enqueueFileReceiveNotification(path: path, filename: filename, bytes: bytes)
             }
         case let .fileReceiveFailed(streamId, error):
+            customNotifications.clearTransferProgress(id: "rx-\(streamId)")
             transfers.insert(
                 TransferItem(
                     direction: .incoming,
@@ -1750,12 +1829,25 @@ public final class AppModel: ObservableObject {
             } else {
                 nil
             }
-            phoneNotifications.post(
-                target: PhoneApplication(peerDid: peerDid, package: package, name: name),
-                title: title,
-                subtitle: subtitle,
-                body: content
-            )
+            let target = PhoneApplication(peerDid: peerDid, package: package, name: name)
+            switch notificationStyle {
+            case .custom:
+                customNotifications.postPhoneNotification(
+                    target: target,
+                    title: title,
+                    subtitle: subtitle,
+                    body: content
+                )
+            case .system:
+                phoneNotifications.post(
+                    target: target,
+                    title: title,
+                    subtitle: subtitle,
+                    body: content
+                )
+            case .off:
+                break
+            }
         case let .clipboardReceived(sourceDid, preview, charCount, text):
             applyRemoteClipboardToPasteboard(text)
             clipboardLogs.insert(
@@ -1788,8 +1880,13 @@ public final class AppModel: ObservableObject {
                 peerDid: peerDid,
                 payloadHex: payloadHex
             )
-        case let .peerConnected(peerDid, peerAddr, sameAccount):
-            upsertObservedPeer(did: peerDid, socketAddress: peerAddr, sameAccount: sameAccount)
+        case let .peerConnected(peerDid, peerAddr, sameAccount, deviceType):
+            upsertObservedPeer(
+                did: peerDid,
+                socketAddress: peerAddr,
+                sameAccount: sameAccount,
+                deviceType: deviceType
+            )
         case let .eventsDropped(count):
             print("<- Swift event queue dropped \(count) older event(s)")
             showBanner("事件队列积压：已丢弃 \(count) 条旧事件，请查看日志或重试", isError: true)
@@ -1892,7 +1989,12 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func upsertObservedPeer(did: String, socketAddress: String, sameAccount: Bool) {
+    private func upsertObservedPeer(
+        did: String,
+        socketAddress: String,
+        sameAccount: Bool,
+        deviceType: UInt8? = nil
+    ) {
         guard !did.isEmpty else { return }
         let parts = socketAddress.split(separator: ":", maxSplits: 1)
         let observedIP = parts.count == 2 ? String(parts[0]) : nil
@@ -1917,7 +2019,7 @@ public final class AppModel: ObservableObject {
             }
             RememberedPeerStore.forgetStaleIP(did: did, observedIP: observedIP)
         }
-        if let existing = peers.first(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame })
+        if var existing = peers.first(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame })
             ?? RememberedPeerStore.loadCombined().first(where: {
                 $0.did.caseInsensitiveCompare(did) == .orderedSame
             })
@@ -1928,14 +2030,15 @@ public final class AppModel: ObservableObject {
                 }
                 return
             }
-            peerLastSeen[did] = Date()
-            if !peers.contains(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame }) {
-                peers = mergeDiscoveredPeers(
-                    existing: peers,
-                    lastSeen: &peerLastSeen,
-                    discovered: [existing]
-                )
+            if let deviceType, existing.deviceType == nil {
+                existing.deviceType = deviceType
             }
+            peerLastSeen[did] = Date()
+            peers = mergeDiscoveredPeers(
+                existing: peers,
+                lastSeen: &peerLastSeen,
+                discovered: [existing]
+            )
             maybeAutoConnectClipboard()
             return
         }

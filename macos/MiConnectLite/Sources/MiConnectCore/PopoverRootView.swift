@@ -229,13 +229,22 @@ public struct PopoverRootView: View {
                         let isSelected = appModel.selectedPeer?.id == peer.id
                         VStack(alignment: .leading, spacing: 7) {
                             HStack(spacing: 8) {
-                                Image(systemName: "iphone")
+                                Image(systemName: peer.isComputer ? "laptopcomputer" : "iphone")
                                     .font(.system(size: 15))
                                     .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(peer.name)
                                             .font(.system(size: 12, weight: .medium))
+                                            .lineLimit(1)
+                                        if peer.isComputer {
+                                            Text("电脑")
+                                                .font(.system(size: 9, weight: .semibold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.blue.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(.blue)
+                                        }
                                         if peer.sameAccount {
                                             Text("同账号")
                                                 .font(.system(size: 9, weight: .semibold))
@@ -259,7 +268,7 @@ public struct PopoverRootView: View {
                             .onTapGesture {
                                 appModel.selectPeer(peer)
                             }
-                            if peer.sameAccount {
+                            if peer.sameAccount && !peer.isComputer {
                                 deviceActions(for: peer)
                             }
                         }
@@ -819,11 +828,24 @@ public struct PopoverRootView: View {
                 }
 
                 settingsCard(title: "通知与同步", systemImage: "bell.badge") {
-                    settingsToggleRow(
-                        title: "发送传输与更新通知",
-                        detail: "收发文件完成（批量自动合并）与新版本提醒",
-                        isOn: $appModel.notificationsEnabled
-                    )
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("通知样式")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer()
+                            Picker("", selection: $appModel.notificationStyle) {
+                                ForEach(NotificationStyle.allCases) { style in
+                                    Text(style.label).tag(style)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 204)
+                        }
+                        Text(appModel.notificationStyle.summary)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
 
                     Divider().opacity(0.35)
 

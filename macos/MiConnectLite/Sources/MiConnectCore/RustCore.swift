@@ -97,11 +97,19 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
     public let port: UInt16
     public let uidHashHex: String
     public let sameAccount: Bool
+    /// Optional Lyra device type (`4`, `13..=17`, `21` for computers).
+    public var deviceType: UInt8?
     /// Where this endpoint came from. Discovery peers decode to `.discovery`.
     public var source: PeerSource
 
     public var id: String { "\(did)-\(ip)-\(port)" }
     public var socketAddress: String { "\(ip):\(port)" }
+
+    /// Whether this peer advertises a computer Lyra `device_type` (matches `mc_core::peers::is_computer_device_type`).
+    public var isComputer: Bool {
+        guard let dt = deviceType else { return false }
+        return dt == 4 || (13...17).contains(dt) || dt == 21
+    }
 
     public init(
         did: String,
@@ -110,6 +118,7 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         port: UInt16,
         uidHashHex: String,
         sameAccount: Bool,
+        deviceType: UInt8? = nil,
         source: PeerSource = .discovery
     ) {
         self.did = did
@@ -118,6 +127,7 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         self.port = port
         self.uidHashHex = uidHashHex
         self.sameAccount = sameAccount
+        self.deviceType = deviceType
         self.source = source
     }
 
@@ -128,6 +138,7 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         case port
         case uidHashHex = "uid_hash_hex"
         case sameAccount = "same_account"
+        case deviceType = "device_type"
         case source
     }
 
@@ -139,6 +150,7 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         port = try values.decode(UInt16.self, forKey: .port)
         uidHashHex = try values.decode(String.self, forKey: .uidHashHex)
         sameAccount = try values.decode(Bool.self, forKey: .sameAccount)
+        deviceType = try values.decodeIfPresent(UInt8.self, forKey: .deviceType)
         // Older caches predate the source field.
         source = try values.decodeIfPresent(PeerSource.self, forKey: .source) ?? .discovery
     }
@@ -151,6 +163,9 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         try values.encode(port, forKey: .port)
         try values.encode(uidHashHex, forKey: .uidHashHex)
         try values.encode(sameAccount, forKey: .sameAccount)
+        if let deviceType {
+            try values.encode(deviceType, forKey: .deviceType)
+        }
         // Omit discovery so the Swift-owned defaults cache stays readable by
         // older builds; keep verified sources visible to the Rust merger.
         if source != .discovery {
@@ -379,9 +394,17 @@ public struct ServiceStatus: Codable, Sendable, Equatable {
 
 public enum NativeEvent: Decodable, Sendable, Equatable {
     case serverStarted(port: UInt16, did: String, accountHash: String)
-    case peerConnected(peerDid: String, peerAddr: String, sameAccount: Bool)
+    case peerConnected(peerDid: String, peerAddr: String, sameAccount: Bool, deviceType: UInt8?)
     case peerDisconnected(peerDid: String)
     case meshSynced(peerDid: String)
+    case fileTransferProgress(
+        transferId: String,
+        direction: String,
+        filename: String,
+        transferredBytes: UInt64,
+        totalBytes: UInt64,
+        bytesPerSec: UInt64
+    )
     case fileReceived(streamId: Int32, path: String, filename: String, bytes: UInt64, sha256Hex: String)
     case fileReceiveFailed(streamId: Int32, error: String)
     case phoneNotification(peerDid: String, package: String, appName: String, title: String, content: String, verifyCode: String?)
@@ -404,7 +427,13 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case peerDid = "peer_did"
         case peerAddr = "peer_addr"
         case sameAccount = "same_account"
+        case deviceType = "device_type"
         case streamId = "stream_id"
+        case transferId = "transfer_id"
+        case direction
+        case transferredBytes = "transferred_bytes"
+        case totalBytes = "total_bytes"
+        case bytesPerSec = "bytes_per_sec"
         case path
         case filename
         case bytes
@@ -436,12 +465,22 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
             self = .peerConnected(
                 peerDid: try container.decode(String.self, forKey: .peerDid),
                 peerAddr: try container.decode(String.self, forKey: .peerAddr),
-                sameAccount: try container.decode(Bool.self, forKey: .sameAccount)
+                sameAccount: try container.decode(Bool.self, forKey: .sameAccount),
+                deviceType: try container.decodeIfPresent(UInt8.self, forKey: .deviceType)
             )
         case "peer_disconnected":
             self = .peerDisconnected(peerDid: try container.decode(String.self, forKey: .peerDid))
         case "mesh_synced":
             self = .meshSynced(peerDid: try container.decode(String.self, forKey: .peerDid))
+        case "file_transfer_progress":
+            self = .fileTransferProgress(
+                transferId: try container.decode(String.self, forKey: .transferId),
+                direction: try container.decode(String.self, forKey: .direction),
+                filename: try container.decode(String.self, forKey: .filename),
+                transferredBytes: try container.decode(UInt64.self, forKey: .transferredBytes),
+                totalBytes: try container.decode(UInt64.self, forKey: .totalBytes),
+                bytesPerSec: try container.decode(UInt64.self, forKey: .bytesPerSec)
+            )
         case "file_received":
             self = .fileReceived(
                 streamId: try container.decode(Int32.self, forKey: .streamId),

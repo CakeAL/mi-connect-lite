@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Security
+import SwiftUI
 import Testing
 @testable import MiConnectCore
 @testable import MiConnectMirrorKit
@@ -960,4 +961,88 @@ func managedNativeServiceStopWaitsForInFlightClipboardConnect() async throws {
     service.stop()
     _ = await connectTask.value
     #expect(service.eventSequence() == 0)
+}
+
+@MainActor
+@Test
+func dropShelfPlanCRendersCleanlyFor2To5Devices() throws {
+    let samplePeers: [DiscoveredPeer] = [
+        DiscoveredPeer(did: "9160C327", name: "Xiaomi 16", ip: "192.168.0.106", port: 47759, uidHashHex: "AF5F", sameAccount: true, deviceType: nil),
+        DiscoveredPeer(did: "00192A40", name: "CAKEALSCOMPUTER", ip: "192.168.0.102", port: 60562, uidHashHex: "AF5F", sameAccount: true, deviceType: 21),
+        DiscoveredPeer(did: "A1B2C3D4", name: "Xiaomi Pad 7", ip: "192.168.0.108", port: 51200, uidHashHex: "AF5F", sameAccount: true, deviceType: nil),
+        DiscoveredPeer(did: "E5F60718", name: "Mac Studio", ip: "192.168.0.109", port: 58201, uidHashHex: "AF5F", sameAccount: true, deviceType: 15),
+        DiscoveredPeer(did: "99887766", name: "Redmi K80", ip: "192.168.0.115", port: 49312, uidHashHex: "0000", sameAccount: false, deviceType: nil),
+    ]
+    #expect(samplePeers[0].isComputer == false)
+    #expect(samplePeers[1].isComputer == true)
+    #expect(samplePeers[3].isComputer == true)
+    #expect(dropShelfCardSize(peerCount: 2).width == 404)
+    #expect(dropShelfCardSize(peerCount: 3).width == 484)
+    #expect(dropShelfCardSize(peerCount: 4).width == 460)
+
+    guard let outDir = ProcessInfo.processInfo.environment["MCL_RENDER_SHELF_PREVIEWS_DIR"],
+          !outDir.isEmpty
+    else { return }
+
+    let outURL = URL(fileURLWithPath: outDir, isDirectory: true)
+    try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+
+    let cases: [(count: Int, hoveredIndex: Int, filename: String)] = [
+        (2, 0, "shelf-2-devices.png"),
+        (3, 1, "shelf-3-devices.png"),
+        (4, 2, "shelf-4-devices.png"),
+        (5, 3, "shelf-5-devices.png"),
+    ]
+    for item in cases {
+        let subset = Array(samplePeers.prefix(item.count))
+        let hovered = subset[item.hoveredIndex].id
+        let cardView = DropShelfCardView(
+            peers: subset,
+            selectedPeerId: hovered,
+            hoveredPeerId: hovered,
+            isDropTargeted: false,
+            isDiscovering: false,
+            phase: .awaitingDrop
+        )
+        let cardSize = dropShelfCardSize(peerCount: item.count)
+        let canvasSize = NSSize(width: cardSize.width + 44, height: cardSize.height + 38)
+        let container = ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.90, green: 0.93, blue: 0.97), Color(red: 0.95, green: 0.96, blue: 0.98)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            cardView
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+
+        let hosting = NSHostingView(rootView: container)
+        hosting.frame = NSRect(origin: .zero, size: canvasSize)
+        hosting.appearance = NSAppearance(named: .aqua)
+        hosting.layoutSubtreeIfNeeded()
+
+        let scale: CGFloat = 2.0
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(canvasSize.width * scale),
+            pixelsHigh: Int(canvasSize.height * scale),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            Issue.record("Failed to allocate bitmap for \(item.filename)")
+            continue
+        }
+        rep.size = canvasSize
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            Issue.record("Failed to encode PNG for \(item.filename)")
+            continue
+        }
+        try png.write(to: outURL.appendingPathComponent(item.filename))
+    }
 }
