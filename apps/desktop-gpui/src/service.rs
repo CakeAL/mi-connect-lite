@@ -38,6 +38,21 @@ pub enum ServiceEvent {
     WorkerError(String),
     /// Live progress and transfer speed update for an active file receive or send.
     FileTransferProgress(mc_core::file_notification::TransferProgress),
+    /// An incoming file offer requires explicit approval on this computer.
+    FileTransferApprovalRequested {
+        /// Correlation ID to pass back to `Service::respond_file_offer`.
+        offer_id: u64,
+        /// Sender peer short device ID.
+        peer_did: String,
+        /// Sender display name from the offer (may be empty).
+        sender_name: String,
+        /// File count in the offer.
+        file_count: usize,
+        /// Combined size in bytes.
+        total_bytes: u64,
+        /// Human-readable file summary.
+        summary: String,
+    },
     /// A file was published to the inbox.
     FileReceived {
         /// Published full file path on disk.
@@ -516,6 +531,16 @@ impl Service {
     /// the running receiver.
     pub fn set_inbox_dir(&self, dir: PathBuf) -> bool {
         self.send_command(ServiceCommand::SetInboxDir(dir))
+    }
+
+    /// Toggles whether incoming file offers require explicit user approval.
+    pub fn set_transfer_approval(&self, require_approval: bool) -> bool {
+        self.send_command(ServiceCommand::SetTransferApproval { require_approval })
+    }
+
+    /// Accepts or rejects a pending incoming file transfer offer.
+    pub fn respond_file_offer(&self, offer_id: u64, accept: bool) -> bool {
+        self.send_command(ServiceCommand::RespondFileOffer { offer_id, accept })
     }
 
     /// Toggles lock-screen notification sync on the running receiver without
@@ -1055,6 +1080,21 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
                 bytes_per_sec,
             ))
         }
+        NativeEvent::FileTransferApprovalRequested {
+            offer_id,
+            peer_did,
+            sender_name,
+            file_count,
+            total_bytes,
+            summary,
+        } => ServiceEvent::FileTransferApprovalRequested {
+            offer_id,
+            peer_did,
+            sender_name,
+            file_count,
+            total_bytes,
+            summary,
+        },
         NativeEvent::FileReceived {
             path,
             filename,

@@ -25,7 +25,7 @@ static NEXT_TAB: AtomicU8 = AtomicU8::new(u8::MAX);
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Output file stem per tab, in tab order.
-const NAMES: [&str; 4] = ["share", "clipboard", "account", "settings"];
+const NAMES: [&str; 5] = ["share", "clipboard", "notifications", "account", "settings"];
 
 /// The tab the capture thread wants staged next, if any.
 pub fn take_tab_request() -> Option<u8> {

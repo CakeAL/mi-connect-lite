@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AppContext, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Styled, Window, div, ease_out_quint, px,
+    Animation, AnimationExt, AppContext, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, ease_out_quint, px,
 };
 
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
@@ -20,6 +21,11 @@ use mc_core::clipboard::{
 };
 use mc_core::file_notification::{FileReceiveNotificationState, ReceivedFileItem};
 use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport};
+use mc_core::notification_center::{
+    ApprovalState, DEFAULT_NOTIFICATION_DURATION_SECS, MAX_NOTIFICATION_DURATION_SECS,
+    MIN_NOTIFICATION_DURATION_SECS, NotificationAction, NotificationCategory, NotificationFilter,
+    NotificationHistory, NotificationRecord, NotificationSound,
+};
 
 use crate::input::{TextInput, TextInputEvent};
 use crate::login::{self, LoginEvent, QrMatrix};
@@ -59,6 +65,8 @@ enum Tab {
     Share,
     /// Cross-device clipboard.
     Clipboard,
+    /// Clickable notification history & pending transfer approvals.
+    Notifications,
     /// Xiaomi account management.
     Account,
     /// Advertised name, inbox directory and behaviour switches.
@@ -70,8 +78,9 @@ impl Tab {
     const fn from_index(index: u8) -> Self {
         match index {
             1 => Self::Clipboard,
-            2 => Self::Account,
-            3 => Self::Settings,
+            2 => Self::Notifications,
+            3 => Self::Account,
+            4 => Self::Settings,
             _ => Self::Share,
         }
     }
@@ -81,8 +90,9 @@ impl Tab {
         match self {
             Self::Share => 0,
             Self::Clipboard => 1,
-            Self::Account => 2,
-            Self::Settings => 3,
+            Self::Notifications => 2,
+            Self::Account => 3,
+            Self::Settings => 4,
         }
     }
 }
@@ -370,6 +380,20 @@ impl LogEntry {
     }
 }
 
+struct NotificationPost<'a> {
+    id: String,
+    category: NotificationCategory,
+    title: String,
+    subtitle: Option<String>,
+    body: String,
+    icon: ui::Icon,
+    success: bool,
+    silent: bool,
+    action: Option<NotificationAction>,
+    toast_tag: Option<&'a str>,
+    toast_group: Option<&'a str>,
+}
+
 /// Interval between automatic GitHub release checks (7 days, matching macOS).
 const AUTO_UPDATE_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
@@ -381,6 +405,10 @@ static PICK_DONE: AtomicBool = AtomicBool::new(false);
 static FILES_RESULT: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
 /// Whether a fresh file-picker result is waiting for the main loop.
 static FILES_DONE: AtomicBool = AtomicBool::new(false);
+/// Result of the background custom notification sound picker.
+static SOUND_PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
+/// Whether a fresh sound-picker result is waiting for the main loop.
+static SOUND_PICK_DONE: AtomicBool = AtomicBool::new(false);
 /// Result of the background update check, consumed by the poll loop.
 static UPDATE_RESULT: Mutex<Option<Result<crate::update::ReleaseInfo, String>>> = Mutex::new(None);
 /// Whether a fresh update-check result is waiting for the main loop.
@@ -563,6 +591,19 @@ pub struct RootView {
     custom_notify_store: Arc<Mutex<crate::custom_notify::CustomNotifyStore>>,
     /// Active custom notification overlay window handle, when open.
     custom_notify_window: Option<gpui::WindowHandle<crate::custom_notify::CustomNotifyView>>,
+    /// Guard preventing duplicate notification popups while `open_window` awaits.
+    custom_notify_opening: bool,
+    /// Clickable notification history displayed in the Notifications tab.
+    notification_history: NotificationHistory,
+    /// Active category filter in the Notifications tab.
+    notification_filter: NotificationFilter,
+    /// Whether the Notifications tab is currently showing Notification Settings
+    /// (`false` = history list, `true` = notification customization settings).
+    notifications_settings_open: bool,
+    /// Whether the inline Windows system sound list is expanded in Notification Settings.
+    sound_picker_open: bool,
+    /// Short-window deduplication state for peer connect/disconnect notices: `(did, connected, at)`.
+    last_conn_notice: Option<(String, bool, Instant)>,
     /// Monotonic clock epoch used by [`clipboard_retry`] and [`file_notifications`].
     clock_origin: Instant,
     /// Whether a clipboard mesh connect attempt is currently in flight.
@@ -808,6 +849,12 @@ impl RootView {
                 crate::custom_notify::CustomNotifyStore::default(),
             )),
             custom_notify_window: None,
+            custom_notify_opening: false,
+            notification_history: NotificationHistory::default(),
+            notification_filter: NotificationFilter::All,
+            notifications_settings_open: false,
+            sound_picker_open: false,
+            last_conn_notice: None,
             clock_origin: Instant::now(),
             clipboard_connecting: false,
             clipboard_connect_started: None,
@@ -947,20 +994,271 @@ impl RootView {
         cx.notify();
     }
 
+    fn local_time_hhmm() -> String {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let local = unsafe { GetLocalTime() };
+        format!("{:02}:{:02}", local.wHour, local.wMinute)
+    }
+
+    fn peer_display_name(&self, did: &str) -> String {
+        self.peers
+            .iter()
+            .find(|peer| peer.did.eq_ignore_ascii_case(did))
+            .map(|peer| peer.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| did.to_owned())
+    }
+
+    fn switch_tab(&mut self, next: Tab) {
+        if next != self.tab {
+            self.tab_previous = self.tab;
+            self.tab = next;
+            self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        }
+        if next == Tab::Notifications {
+            self.notification_history.mark_all_read();
+        }
+    }
+
+    fn to_toast_activation(action: &NotificationAction) -> Option<crate::tray::ToastActivation> {
+        match action {
+            NotificationAction::RevealFiles {
+                paths,
+                fallback_dir,
+            } => Some(crate::tray::ToastActivation::RevealFiles {
+                paths: paths.iter().map(std::path::PathBuf::from).collect(),
+                fallback_dir: std::path::PathBuf::from(fallback_dir),
+            }),
+            NotificationAction::OpenPhoneApp {
+                peer_did,
+                peer_addr,
+                package_name,
+                app_name,
+            } => Some(crate::tray::ToastActivation::OpenPhoneApp {
+                peer_did: peer_did.clone(),
+                peer_addr: peer_addr.clone(),
+                package_name: package_name.clone(),
+                app_name: app_name.clone(),
+            }),
+            NotificationAction::CopyClipboardText { text } => {
+                Some(crate::tray::ToastActivation::CopyClipboardText { text: text.clone() })
+            }
+            NotificationAction::OpenTab { tab } => {
+                Some(crate::tray::ToastActivation::OpenTab { tab: tab.clone() })
+            }
+            NotificationAction::ApproveTransfer { .. } => {
+                Some(crate::tray::ToastActivation::OpenTab {
+                    tab: "notifications".to_owned(),
+                })
+            }
+        }
+    }
+
+    fn execute_notification_action(&mut self, action: NotificationAction, cx: &mut Context<Self>) {
+        match action {
+            NotificationAction::RevealFiles {
+                paths,
+                fallback_dir,
+            } => {
+                let paths: Vec<std::path::PathBuf> =
+                    paths.into_iter().map(std::path::PathBuf::from).collect();
+                let fallback = if fallback_dir.trim().is_empty() {
+                    self.settings.inbox_dir()
+                } else {
+                    std::path::PathBuf::from(fallback_dir)
+                };
+                crate::tray::reveal_files_in_explorer(&paths, &fallback);
+            }
+            NotificationAction::OpenPhoneApp {
+                peer_did,
+                peer_addr,
+                package_name,
+                app_name,
+            } => {
+                self.open_app_from_notification(
+                    crate::tray::ToastActivation::OpenPhoneApp {
+                        peer_did,
+                        peer_addr,
+                        package_name,
+                        app_name,
+                    },
+                    cx,
+                );
+            }
+            NotificationAction::CopyClipboardText { text } => {
+                if !text.is_empty() {
+                    let _ = SystemPasteboard::new().write_text_local_only(&text);
+                    self.banner = Some(Banner::transient("已复制到剪贴板", text));
+                }
+                self.switch_tab(Tab::Clipboard);
+                if SERVICE_ENABLED.load(Ordering::SeqCst) {
+                    self.reveal();
+                    crate::tray::show_panel_window();
+                }
+                cx.notify();
+            }
+            NotificationAction::OpenTab { tab } => {
+                let target = match tab.as_str() {
+                    "clipboard" => Tab::Clipboard,
+                    "notifications" => Tab::Notifications,
+                    "account" => Tab::Account,
+                    "settings" => Tab::Settings,
+                    _ => Tab::Share,
+                };
+                self.switch_tab(target);
+                if SERVICE_ENABLED.load(Ordering::SeqCst) {
+                    self.reveal();
+                    crate::tray::show_panel_window();
+                }
+                cx.notify();
+            }
+            NotificationAction::ApproveTransfer { .. } => {
+                self.switch_tab(Tab::Notifications);
+                if SERVICE_ENABLED.load(Ordering::SeqCst) {
+                    self.reveal();
+                    crate::tray::show_panel_window();
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn respond_file_offer(&mut self, offer_id: u64, accept: bool, cx: &mut Context<Self>) {
+        let _ = self.service.respond_file_offer(offer_id, accept);
+        self.notification_history.resolve_approval(offer_id, accept);
+        if let Ok(mut guard) = self.custom_notify_store.lock() {
+            guard.resolve_approval(offer_id);
+        }
+        self.sync_custom_notify_window(cx);
+        if accept {
+            self.banner = Some(Banner::transient(
+                "已接受文件传输",
+                "正在接收来自手机的文件…",
+            ));
+            self.push_log(LogEntry::success(format!("已批准传入文件请求 #{offer_id}")));
+        } else {
+            self.banner = Some(Banner::transient(
+                "已拒绝文件传输",
+                "已拒收该次传入文件请求",
+            ));
+            self.push_log(LogEntry::warn(format!("已拒绝传入文件请求 #{offer_id}")));
+        }
+        cx.notify();
+    }
+
+    fn post_notification(&mut self, post: NotificationPost<'_>) {
+        let prefs = self.settings.notification_prefs.clone();
+        if !prefs.is_category_enabled(post.category) {
+            return;
+        }
+        self.notification_history.record(NotificationRecord {
+            id: post.id.clone(),
+            category: post.category,
+            title: post.title.clone(),
+            subtitle: post.subtitle.clone(),
+            body: post.body.clone(),
+            time_label: Self::local_time_hhmm(),
+            success: post.success,
+            unread: self.tab != Tab::Notifications,
+            action: post.action.clone(),
+            approval: None,
+        });
+        if !prefs.should_show_popup(post.category) {
+            return;
+        }
+        let activation = post.action.as_ref().and_then(Self::to_toast_activation);
+        let play_sound = !post.silent && prefs.should_play_sound(post.category);
+        match prefs.style {
+            mc_core::file_notification::NotificationStyle::Custom => {
+                if let Ok(mut guard) = self.custom_notify_store.lock() {
+                    guard.post_message(crate::custom_notify::CustomMessage {
+                        id: post.id,
+                        category: post.category,
+                        title: post.title,
+                        subtitle: post.subtitle,
+                        body: post.body,
+                        icon: post.icon,
+                        success: post.success,
+                        activation,
+                        ttl: Some(Duration::from_secs(u64::from(
+                            prefs.effective_duration_secs(),
+                        ))),
+                    });
+                }
+                if play_sound && SERVICE_ENABLED.load(Ordering::SeqCst) {
+                    crate::tray::play_notification_sound(&prefs);
+                }
+            }
+            mc_core::file_notification::NotificationStyle::System => {
+                if SERVICE_ENABLED.load(Ordering::SeqCst) {
+                    crate::tray::notify_system_with_prefs(
+                        &post.title,
+                        &post.body,
+                        &prefs,
+                        post.toast_tag,
+                        post.toast_group,
+                        !play_sound,
+                        activation,
+                    );
+                }
+            }
+            mc_core::file_notification::NotificationStyle::Off => {}
+        }
+    }
+
     fn dispatch_file_received_notification(
         &mut self,
         notif: &mc_core::file_notification::FileReceiveNotification,
         cx: &mut Context<Self>,
     ) {
-        match self.settings.notification_style {
+        let prefs = self.settings.notification_prefs.clone();
+        if !prefs.is_category_enabled(NotificationCategory::FileReceive) {
+            return;
+        }
+        let action = NotificationAction::RevealFiles {
+            paths: notif.paths.clone(),
+            fallback_dir: notif.fallback_dir.clone(),
+        };
+        self.notification_history.record(NotificationRecord {
+            id: notif.notification_id.clone(),
+            category: NotificationCategory::FileReceive,
+            title: notif.title.clone(),
+            subtitle: Some("点击在资源管理器中定位并选中文件".to_owned()),
+            body: notif.body.clone(),
+            time_label: Self::local_time_hhmm(),
+            success: true,
+            unread: self.tab != Tab::Notifications,
+            action: Some(action.clone()),
+            approval: None,
+        });
+        if !prefs.should_show_popup(NotificationCategory::FileReceive) {
+            return;
+        }
+        let play_sound =
+            !notif.is_update && prefs.should_play_sound(NotificationCategory::FileReceive);
+        match prefs.style {
             mc_core::file_notification::NotificationStyle::Custom => {
+                let ttl = Duration::from_secs(u64::from(prefs.effective_duration_secs()));
                 if let Ok(mut guard) = self.custom_notify_store.lock() {
-                    guard.post_file_received(notif);
+                    guard.post_file_received(notif, ttl);
+                }
+                if play_sound && SERVICE_ENABLED.load(Ordering::SeqCst) {
+                    crate::tray::play_notification_sound(&prefs);
                 }
                 self.sync_custom_notify_window(cx);
             }
             mc_core::file_notification::NotificationStyle::System => {
-                crate::tray::notify_received_files(notif);
+                if SERVICE_ENABLED.load(Ordering::SeqCst) {
+                    crate::tray::notify_system_with_prefs(
+                        &notif.title,
+                        &notif.body,
+                        &prefs,
+                        Some(&notif.notification_id),
+                        Some(mc_core::file_notification::NOTIFICATION_GROUP),
+                        !play_sound,
+                        Self::to_toast_activation(&action),
+                    );
+                }
             }
             mc_core::file_notification::NotificationStyle::Off => {}
         }
@@ -973,26 +1271,20 @@ impl RootView {
         body: &str,
         cx: &mut Context<Self>,
     ) {
-        match self.settings.notification_style {
-            mc_core::file_notification::NotificationStyle::Custom => {
-                if let Ok(mut guard) = self.custom_notify_store.lock() {
-                    guard.post_message(crate::custom_notify::CustomMessage {
-                        id,
-                        title: title.to_owned(),
-                        subtitle: None,
-                        body: body.to_owned(),
-                        icon: ui::Icon::Warning,
-                        success: false,
-                        activation: None,
-                    });
-                }
-                self.sync_custom_notify_window(cx);
-            }
-            mc_core::file_notification::NotificationStyle::System => {
-                crate::tray::notify_phone_app(title, body, None);
-            }
-            mc_core::file_notification::NotificationStyle::Off => {}
-        }
+        self.post_notification(NotificationPost {
+            id,
+            category: NotificationCategory::System,
+            title: title.to_owned(),
+            subtitle: None,
+            body: body.to_owned(),
+            icon: ui::Icon::Warning,
+            success: false,
+            silent: false,
+            action: None,
+            toast_tag: None,
+            toast_group: None,
+        });
+        self.sync_custom_notify_window(cx);
     }
 
     fn tick_custom_notifications(&mut self, cx: &mut Context<Self>) {
@@ -1039,6 +1331,7 @@ impl RootView {
                         crate::custom_notify::NOTIFY_W,
                         height,
                     );
+                    window.bounds_changed(cx);
                     cx.notify();
                 })
                 .is_ok()
@@ -1047,13 +1340,17 @@ impl RootView {
             }
             self.custom_notify_window = None;
         }
+        if self.custom_notify_opening {
+            return;
+        }
+        self.custom_notify_opening = true;
         let bounds = crate::custom_notify::overlay_bounds(cx, count);
         let height = crate::custom_notify::overlay_height(count);
         let store = Arc::clone(&self.custom_notify_store);
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                window_background: gpui::WindowBackgroundAppearance::Opaque,
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some(SharedString::from("MiConnectLite 通知")),
                     appears_transparent: true,
@@ -1073,16 +1370,38 @@ impl RootView {
                     crate::custom_notify::NOTIFY_W,
                     height,
                 );
+                window.bounds_changed(cx);
                 cx.new(|_| crate::custom_notify::CustomNotifyView::new(store))
             },
         );
         cx.spawn(async move |this, cx| {
-            if let Ok(handle) = opened.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.custom_notify_window = Some(handle);
-                    let _ = handle.update(cx, |_, _, cx| cx.notify());
+            let result = opened.await;
+            let _ = this.update(cx, |this, cx| {
+                this.custom_notify_opening = false;
+                let Ok(handle) = result else {
+                    return;
+                };
+                let current_count = this
+                    .custom_notify_store
+                    .lock()
+                    .map(|guard| guard.items.len())
+                    .unwrap_or(0);
+                if current_count == 0 {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return;
+                }
+                let current_height = crate::custom_notify::overlay_height(current_count);
+                let _ = handle.update(cx, |_, window, cx| {
+                    crate::tray::position_custom_notify_window(
+                        window,
+                        crate::custom_notify::NOTIFY_W,
+                        current_height,
+                    );
+                    window.bounds_changed(cx);
+                    cx.notify();
                 });
-            }
+                this.custom_notify_window = Some(handle);
+            });
         })
         .detach();
     }
@@ -1132,6 +1451,24 @@ impl RootView {
                                     fallback_dir
                                 };
                                 crate::tray::reveal_files_in_explorer(&paths, &fallback);
+                            }
+                            crate::tray::ToastActivation::CopyClipboardText { text } => {
+                                view.execute_notification_action(
+                                    NotificationAction::CopyClipboardText { text },
+                                    cx,
+                                );
+                                changed = true;
+                            }
+                            crate::tray::ToastActivation::OpenTab { tab } => {
+                                view.execute_notification_action(
+                                    NotificationAction::OpenTab { tab },
+                                    cx,
+                                );
+                                changed = true;
+                            }
+                            crate::tray::ToastActivation::RespondFileOffer { offer_id, accept } => {
+                                view.respond_file_offer(offer_id, accept, cx);
+                                changed = true;
                             }
                         }
                     }
@@ -1188,7 +1525,15 @@ impl RootView {
                             view.shelf_hide_at = None;
                             view.kept_panel_for_drag = false;
                             if let Some(shelf) = view.shelf_window {
-                                let _ = shelf.update(cx, |shelf, _window, _cx| shelf.reset());
+                                let _ = shelf.update(cx, |shelf, window, cx| {
+                                    // `show_shelf_window` resizes the hidden HWND via synchronous
+                                    // `SetWindowPos` while `App` is borrowed, so GPUI's `on_resize`
+                                    // callback cannot re-enter to update `viewport_size`. Sync it
+                                    // here so card layout and drop hitboxes match `SHELF_W x SHELF_H`.
+                                    window.bounds_changed(cx);
+                                    shelf.reset();
+                                    cx.notify();
+                                });
                             }
                             if view.peers.is_empty() && !view.discovering && view.service.discover()
                             {
@@ -2748,6 +3093,14 @@ impl RootView {
                 if self.settings.notification_sync {
                     self.notification_sync.state = "waiting_mesh".to_owned();
                 }
+                if self
+                    .settings
+                    .notification_prefs
+                    .transfer
+                    .require_transfer_approval
+                {
+                    let _ = self.service.set_transfer_approval(true);
+                }
             }
             Ok(false) => {
                 // A live worker already owns the receiver; never claim to have
@@ -2819,6 +3172,21 @@ impl RootView {
                 changed = true;
             }
         }
+        if SOUND_PICK_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let picked = SOUND_PICK_RESULT
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(Some(path)) = picked {
+                self.settings.notification_prefs.sound =
+                    NotificationSound::CustomFile(path.clone());
+                self.settings.notification_prefs.sound_enabled = true;
+                self.settings.save();
+                crate::tray::play_notification_sound(&self.settings.notification_prefs);
+                self.push_log(LogEntry::success(format!("自定义通知音效已设置为 {path}")));
+                changed = true;
+            }
+        }
         if UPDATE_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let result = UPDATE_RESULT.lock().ok().and_then(|mut guard| guard.take());
             if let Some(result) = result {
@@ -2871,17 +3239,76 @@ impl RootView {
                 }
                 ServiceEvent::WorkerError(error) => self.push_log(LogEntry::error(error)),
                 ServiceEvent::FileTransferProgress(progress) => {
-                    match self.settings.notification_style {
-                        mc_core::file_notification::NotificationStyle::Custom => {
-                            if let Ok(mut guard) = self.custom_notify_store.lock() {
-                                guard.upsert_transfer(progress);
+                    let category = match progress.direction {
+                        mc_core::file_notification::TransferDirection::Receive => {
+                            NotificationCategory::FileReceive
+                        }
+                        mc_core::file_notification::TransferDirection::Send => {
+                            NotificationCategory::FileSend
+                        }
+                    };
+                    if self.settings.notification_prefs.should_show_popup(category) {
+                        match self.settings.notification_prefs.style {
+                            mc_core::file_notification::NotificationStyle::Custom => {
+                                if let Ok(mut guard) = self.custom_notify_store.lock() {
+                                    guard.upsert_transfer(progress);
+                                }
                             }
+                            mc_core::file_notification::NotificationStyle::System => {
+                                crate::tray::notify_transfer_progress(&progress);
+                            }
+                            mc_core::file_notification::NotificationStyle::Off => {}
                         }
-                        mc_core::file_notification::NotificationStyle::System => {
-                            crate::tray::notify_transfer_progress(&progress);
-                        }
-                        mc_core::file_notification::NotificationStyle::Off => {}
                     }
+                }
+                ServiceEvent::FileTransferApprovalRequested {
+                    offer_id,
+                    peer_did,
+                    sender_name,
+                    file_count,
+                    total_bytes,
+                    summary,
+                } => {
+                    let peer_label = if sender_name.is_empty() {
+                        self.peer_display_name(&peer_did)
+                    } else {
+                        sender_name
+                    };
+                    let size = format_bytes(total_bytes);
+                    let title = format!("{peer_label} 请求发送文件");
+                    let body = if file_count > 1 {
+                        format!("{summary}（共 {size}）")
+                    } else {
+                        format!("{summary}（{size}）")
+                    };
+                    self.notification_history.record(NotificationRecord {
+                        id: format!("offer-{offer_id}"),
+                        category: NotificationCategory::FileApproval,
+                        title: title.clone(),
+                        subtitle: Some("需要电脑端批准接收".to_owned()),
+                        body: body.clone(),
+                        time_label: Self::local_time_hhmm(),
+                        success: false,
+                        unread: self.tab != Tab::Notifications,
+                        action: Some(NotificationAction::ApproveTransfer { offer_id }),
+                        approval: Some(ApprovalState::Pending),
+                    });
+                    if let Ok(mut guard) = self.custom_notify_store.lock() {
+                        guard.post_approval(offer_id, title.clone(), body.clone());
+                    }
+                    if SERVICE_ENABLED.load(Ordering::SeqCst)
+                        && self
+                            .settings
+                            .notification_prefs
+                            .should_play_sound(NotificationCategory::FileApproval)
+                    {
+                        crate::tray::play_notification_sound(&self.settings.notification_prefs);
+                    }
+                    self.banner =
+                        Some(Banner::transient(&title, format!("{body}，请在通知中确认")));
+                    self.push_log(LogEntry::info(format!(
+                        "收到传入文件审批请求 #{offer_id}：{peer_label} · {body}"
+                    )));
                 }
                 ServiceEvent::FileReceived { path, name, bytes } => {
                     let size = format_bytes(bytes);
@@ -2955,6 +3382,38 @@ impl RootView {
                         }
                     }
                     self.sort_peers_with_pin();
+                    let peer_label = self.peer_display_name(&did);
+                    let now = Instant::now();
+                    let dup = self.last_conn_notice.as_ref().is_some_and(|(d, c, t)| {
+                        d.eq_ignore_ascii_case(&did)
+                            && *c
+                            && now.duration_since(*t) < Duration::from_secs(2)
+                    });
+                    if !dup {
+                        self.last_conn_notice = Some((did.clone(), true, now));
+                        self.post_notification(NotificationPost {
+                            id: format!("conn-up-{did}-{}", mc_daemon::now_millis()),
+                            category: NotificationCategory::Connection,
+                            title: format!("设备已连接 · {peer_label}"),
+                            subtitle: Some(
+                                if same_account {
+                                    "同账号设备已连上"
+                                } else {
+                                    "局域网设备已连上"
+                                }
+                                .to_owned(),
+                            ),
+                            body: format!("设备 ID：{did}，点击查看设备列表"),
+                            icon: ui::Icon::Phone,
+                            success: true,
+                            silent: false,
+                            action: Some(NotificationAction::OpenTab {
+                                tab: "share".to_owned(),
+                            }),
+                            toast_tag: None,
+                            toast_group: None,
+                        });
+                    }
                     self.push_log(LogEntry::info(format!(
                         "设备已连接：{did}{}",
                         if same_account { "（同账号）" } else { "" }
@@ -2975,6 +3434,38 @@ impl RootView {
                         self.clipboard_connect_started = None;
                         self.clipboard_retry
                             .apply(ClipboardRetryEvent::PeerDisconnected, self.now_secs());
+                    }
+                    let peer_label = self.peer_display_name(&did);
+                    let now = Instant::now();
+                    let dup = self.last_conn_notice.as_ref().is_some_and(|(d, c, t)| {
+                        d.eq_ignore_ascii_case(&did)
+                            && !*c
+                            && now.duration_since(*t) < Duration::from_secs(2)
+                    });
+                    if !dup {
+                        self.last_conn_notice = Some((did.clone(), false, now));
+                        self.post_notification(NotificationPost {
+                            id: format!("conn-down-{did}-{}", mc_daemon::now_millis()),
+                            category: NotificationCategory::Connection,
+                            title: format!("设备已断开 · {peer_label}"),
+                            subtitle: Some(
+                                if was_mesh_peer {
+                                    "同账号连接已断开，将自动重连"
+                                } else {
+                                    "远端连接已断开"
+                                }
+                                .to_owned(),
+                            ),
+                            body: format!("设备 ID：{did}，点击前往互传页检查状态"),
+                            icon: ui::Icon::Phone,
+                            success: false,
+                            silent: false,
+                            action: Some(NotificationAction::OpenTab {
+                                tab: "share".to_owned(),
+                            }),
+                            toast_tag: None,
+                            toast_group: None,
+                        });
                     }
                     self.push_log(LogEntry::info(format!("设备已断开：{did}")));
                 }
@@ -3101,21 +3592,21 @@ impl RootView {
                     } else {
                         format!("{files} 个文件")
                     };
-                    if matches!(
-                        self.settings.notification_style,
-                        mc_core::file_notification::NotificationStyle::Custom
-                    ) && let Ok(mut guard) = self.custom_notify_store.lock()
-                    {
-                        guard.post_message(crate::custom_notify::CustomMessage {
-                            id: format!("tx-done-{}", mc_daemon::now_millis()),
-                            title: format!("已发送至 {peer}"),
-                            subtitle: None,
-                            body: format!("{label}（{size}）"),
-                            icon: ui::Icon::ArrowUpload,
-                            success: true,
-                            activation: None,
-                        });
-                    }
+                    self.post_notification(NotificationPost {
+                        id: format!("tx-done-{}", mc_daemon::now_millis()),
+                        category: NotificationCategory::FileSend,
+                        title: format!("已发送至 {peer}"),
+                        subtitle: Some("电脑 → 手机传输完成".to_owned()),
+                        body: format!("{label}（{size}）"),
+                        icon: ui::Icon::ArrowUpload,
+                        success: true,
+                        silent: false,
+                        action: Some(NotificationAction::OpenTab {
+                            tab: "share".to_owned(),
+                        }),
+                        toast_tag: None,
+                        toast_group: None,
+                    });
                     self.transfers.insert(
                         0,
                         Transfer {
@@ -3137,6 +3628,24 @@ impl RootView {
                     )));
                 }
                 ServiceEvent::SendFailed(error) => {
+                    if let Ok(mut guard) = self.custom_notify_store.lock() {
+                        guard.clear_direction(mc_core::file_notification::TransferDirection::Send);
+                    }
+                    self.post_notification(NotificationPost {
+                        id: format!("tx-fail-{}", mc_daemon::now_millis()),
+                        category: NotificationCategory::FileSend,
+                        title: "文件发送失败".to_owned(),
+                        subtitle: Some("电脑 → 手机传输中断".to_owned()),
+                        body: error.clone(),
+                        icon: ui::Icon::Warning,
+                        success: false,
+                        silent: false,
+                        action: Some(NotificationAction::OpenTab {
+                            tab: "share".to_owned(),
+                        }),
+                        toast_tag: None,
+                        toast_group: None,
+                    });
                     self.pending_send_name.clear();
                     self.banner = Some(Banner::error(error.clone()));
                     self.push_log(LogEntry::error(error));
@@ -3188,33 +3697,26 @@ impl RootView {
                             format!("验证码 {code} 已复制到剪贴板"),
                         ));
                     }
-                    let activation = (!package_name.is_empty()).then(|| {
-                        crate::tray::ToastActivation::OpenPhoneApp {
+                    let action =
+                        (!package_name.is_empty()).then(|| NotificationAction::OpenPhoneApp {
                             peer_did,
                             peer_addr,
                             package_name,
                             app_name: app_name.clone(),
-                        }
+                        });
+                    self.post_notification(NotificationPost {
+                        id: format!("phone-{}", mc_daemon::now_millis()),
+                        category: NotificationCategory::PhoneMessage,
+                        title: toast_title,
+                        subtitle: copied.as_ref().map(|c| format!("验证码 {c} 已复制")),
+                        body: toast_body,
+                        icon: ui::Icon::Phone,
+                        success: false,
+                        silent: false,
+                        action,
+                        toast_tag: None,
+                        toast_group: None,
                     });
-                    match self.settings.notification_style {
-                        mc_core::file_notification::NotificationStyle::Custom => {
-                            if let Ok(mut guard) = self.custom_notify_store.lock() {
-                                guard.post_message(crate::custom_notify::CustomMessage {
-                                    id: format!("phone-{}", mc_daemon::now_millis()),
-                                    title: toast_title,
-                                    subtitle: copied.as_ref().map(|c| format!("验证码 {c} 已复制")),
-                                    body: toast_body,
-                                    icon: ui::Icon::Phone,
-                                    success: false,
-                                    activation,
-                                });
-                            }
-                        }
-                        mc_core::file_notification::NotificationStyle::System => {
-                            crate::tray::notify_phone_app(&toast_title, &toast_body, activation);
-                        }
-                        mc_core::file_notification::NotificationStyle::Off => {}
-                    }
                     self.push_log(LogEntry::info(format!(
                         "手机通知：{app_name} {title}{}",
                         if copied.is_some() {
@@ -3281,11 +3783,25 @@ impl RootView {
                     preview,
                     char_count,
                 } => {
+                    let peer_label = self.peer_display_name(&source_did);
                     self.push_clipboard_log(
                         ClipboardDirection::Incoming,
                         format!("来自 {source_did}（{char_count} 字）"),
-                        preview,
+                        preview.clone(),
                     );
+                    self.post_notification(NotificationPost {
+                        id: format!("clip-rx-{}", mc_daemon::now_millis()),
+                        category: NotificationCategory::Clipboard,
+                        title: format!("收到剪贴板 · {peer_label}"),
+                        subtitle: Some(format!("共 {char_count} 字 · 点击复制并查看")),
+                        body: preview.clone(),
+                        icon: ui::Icon::DocumentText,
+                        success: true,
+                        silent: false,
+                        action: Some(NotificationAction::CopyClipboardText { text: preview }),
+                        toast_tag: None,
+                        toast_group: None,
+                    });
                     self.push_log(LogEntry::info(format!("收到剪贴板（{char_count} 字符）")));
                 }
                 ServiceEvent::ClipboardSent {
@@ -3301,8 +3817,21 @@ impl RootView {
                     self.push_clipboard_log(
                         ClipboardDirection::Outgoing,
                         format!("同步至手机（{channel} #{sequence}）"),
-                        detail,
+                        detail.clone(),
                     );
+                    self.post_notification(NotificationPost {
+                        id: format!("clip-tx-{sequence}-{}", mc_daemon::now_millis()),
+                        category: NotificationCategory::Clipboard,
+                        title: "剪贴板已同步至手机".to_owned(),
+                        subtitle: Some("点击复制该条内容".to_owned()),
+                        body: detail.clone(),
+                        icon: ui::Icon::DocumentText,
+                        success: false,
+                        silent: false,
+                        action: Some(NotificationAction::CopyClipboardText { text: detail }),
+                        toast_tag: None,
+                        toast_group: None,
+                    });
                     self.push_log(LogEntry::info(format!(
                         "剪贴板已同步（{channel} #{sequence}）"
                     )));
@@ -3728,12 +4257,53 @@ impl RootView {
                 subscribed_count: 12,
                 message: String::new(),
             };
+            self.notification_history.record(NotificationRecord {
+                id: "demo-conn".to_owned(),
+                category: NotificationCategory::Connection,
+                title: "设备已连接 · Xiaomi 16".to_owned(),
+                subtitle: Some("同账号设备已连上".to_owned()),
+                body: "设备 ID：28DD5FF0，点击查看设备列表".to_owned(),
+                time_label: "18:20".to_owned(),
+                success: true,
+                unread: false,
+                action: Some(NotificationAction::OpenTab {
+                    tab: "share".to_owned(),
+                }),
+                approval: None,
+            });
+            self.notification_history.record(NotificationRecord {
+                id: "demo-clip".to_owned(),
+                category: NotificationCategory::Clipboard,
+                title: "收到剪贴板 · Xiaomi 16".to_owned(),
+                subtitle: Some("共 18 字 · 点击复制并查看".to_owned()),
+                body: "明天 10 点开会，会议室 A302".to_owned(),
+                time_label: "18:24".to_owned(),
+                success: true,
+                unread: false,
+                action: Some(NotificationAction::CopyClipboardText {
+                    text: "明天 10 点开会，会议室 A302".to_owned(),
+                }),
+                approval: None,
+            });
+            self.notification_history.record(NotificationRecord {
+                id: "demo-rx".to_owned(),
+                category: NotificationCategory::FileReceive,
+                title: "已接收文件".to_owned(),
+                subtitle: Some("点击在资源管理器中定位并选中文件".to_owned()),
+                body: "IMG_20241215_083012.jpg（3.4 MB）".to_owned(),
+                time_label: "18:30".to_owned(),
+                success: true,
+                unread: false,
+                action: Some(NotificationAction::RevealFiles {
+                    paths: vec![r"C:\Users\you\Downloads\IMG_20241215_083012.jpg".to_owned()],
+                    fallback_dir: r"C:\Users\you\Downloads".to_owned(),
+                }),
+                approval: None,
+            });
             self.reveal();
         }
         let next = Tab::from_index(tab);
-        self.tab_previous = self.tab;
-        self.tab = next;
-        self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        self.switch_tab(next);
         cx.notify();
     }
 
@@ -4553,6 +5123,988 @@ impl RootView {
         )
     }
 
+    /// Tab: 通知 — sub-segmented between clickable notification history and
+    /// full notification customization settings (keeps the Settings tab uncluttered).
+    fn render_notifications(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let sub_switch = div()
+            .w_full()
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(argb(p.layer))
+            .border_1()
+            .border_color(argb(p.card_stroke))
+            .flex()
+            .flex_row()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("notif-sub-history")
+                    .debug_selector(|| "notif-sub-history".into())
+                    .flex_1()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(argb(if !self.notifications_settings_open {
+                        p.accent_tint(0x22)
+                    } else {
+                        0x0000_0000
+                    }))
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .font_weight(if !self.notifications_settings_open {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(argb(if !self.notifications_settings_open {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.notifications_settings_open = false;
+                        cx.notify();
+                    }))
+                    .child("历史通知"),
+            )
+            .child(
+                div()
+                    .id("notif-sub-settings")
+                    .debug_selector(|| "notif-sub-settings".into())
+                    .flex_1()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(argb(if self.notifications_settings_open {
+                        p.accent_tint(0x22)
+                    } else {
+                        0x0000_0000
+                    }))
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .font_weight(if self.notifications_settings_open {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(argb(if self.notifications_settings_open {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.notifications_settings_open = true;
+                        cx.notify();
+                    }))
+                    .child("通知设置"),
+            );
+
+        if self.notifications_settings_open {
+            let mut items = vec![sub_switch.into_any_element(), ui::section_gap()];
+            items.extend(self.render_notification_settings_sections(p, cx));
+            return self.scroll_page("notifications-scroll", items, None, p, cx);
+        }
+
+        let clear_history = ui::hyperlink_button(
+            SharedString::from("notif-clear-history"),
+            None,
+            "清空",
+            !self.notification_history.items().is_empty(),
+            p,
+            cx.listener(|this, _, _window, cx| {
+                this.notification_history.clear_resolved();
+                cx.notify();
+            }),
+        );
+
+        let subtle_hover = p.subtle_hover;
+        let accent_hover = p.accent_hover;
+        let control_hover = p.control_hover;
+        let filters = [
+            NotificationFilter::All,
+            NotificationFilter::Files,
+            NotificationFilter::Connection,
+            NotificationFilter::Clipboard,
+            NotificationFilter::Phone,
+        ];
+        let mut filter_bar = div().flex().flex_row().flex_wrap().gap(px(6.));
+        for (idx, filter) in filters.into_iter().enumerate() {
+            let active = self.notification_filter == filter;
+            let sel = format!("notif-filter-{idx}");
+            let sel_dbg = sel.clone();
+            filter_bar = filter_bar.child(
+                div()
+                    .id(SharedString::from(sel))
+                    .debug_selector(move || sel_dbg.clone())
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(argb(if active { p.accent } else { p.card_stroke }))
+                    .bg(argb(if active { p.accent_tint(0x22) } else { p.layer }))
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(argb(if active {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(argb(subtle_hover)))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.notification_filter = filter;
+                        cx.notify();
+                    }))
+                    .child(filter.label()),
+            );
+        }
+
+        let records: Vec<&NotificationRecord> = self
+            .notification_history
+            .filtered(self.notification_filter)
+            .collect();
+
+        let list_body: gpui::AnyElement = if records.is_empty() {
+            ui::empty_state(
+                "empty-notifications",
+                ui::Icon::History,
+                "暂无历史通知",
+                "文件收发、传输审批、设备连接、剪贴板同步与手机通知都会记录在这里，点击即可直接操作。",
+                p,
+            )
+        } else {
+            let mut list = div().flex().flex_col().gap(px(6.));
+            for (idx, rec) in records.into_iter().enumerate() {
+                let icon = match rec.category {
+                    NotificationCategory::FileReceive | NotificationCategory::FileApproval => {
+                        ui::Icon::ArrowDownload
+                    }
+                    NotificationCategory::FileSend => ui::Icon::ArrowUpload,
+                    NotificationCategory::Connection | NotificationCategory::PhoneMessage => {
+                        ui::Icon::Phone
+                    }
+                    NotificationCategory::Clipboard => ui::Icon::DocumentText,
+                    NotificationCategory::System => ui::Icon::Warning,
+                };
+                let accent = if rec.success {
+                    p.success
+                } else {
+                    p.accent_text
+                };
+                let is_pending_approval = rec.approval == Some(ApprovalState::Pending);
+                let pending_offer_id = match rec.action {
+                    Some(NotificationAction::ApproveTransfer { offer_id })
+                        if is_pending_approval =>
+                    {
+                        Some(offer_id)
+                    }
+                    _ => None,
+                };
+                let action_for_click = rec.action.clone();
+                let id_for_remove = rec.id.clone();
+                let card_sel = format!("notif-hist-{idx}");
+                let card_sel_dbg = card_sel.clone();
+                let del_sel = format!("notif-hist-del-{idx}");
+
+                let mut text_col = div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb(p.text))
+                                    .child(rec.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(argb(p.control))
+                                    .text_size(px(10.))
+                                    .line_height(px(14.))
+                                    .text_color(argb(p.text_secondary))
+                                    .flex_shrink_0()
+                                    .child(rec.category.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.))
+                                    .text_color(argb(p.text_tertiary))
+                                    .flex_shrink_0()
+                                    .child(rec.time_label.clone()),
+                            ),
+                    );
+                if let Some(sub) = &rec.subtitle {
+                    text_col = text_col.child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(argb(accent))
+                            .child(sub.clone()),
+                    );
+                }
+                if !rec.body.is_empty() {
+                    text_col = text_col.child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(argb(p.text_secondary))
+                            .child(rec.body.clone()),
+                    );
+                }
+                if let Some(offer_id) = pending_offer_id {
+                    let accept_sel = format!("notif-hist-accept-{offer_id}");
+                    let accept_dbg = accept_sel.clone();
+                    let reject_sel = format!("notif-hist-reject-{offer_id}");
+                    let reject_dbg = reject_sel.clone();
+                    text_col = text_col.child(
+                        div()
+                            .pt(px(4.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(accept_sel))
+                                    .debug_selector(move || accept_dbg.clone())
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(argb(p.accent))
+                                    .hover(move |s| s.bg(argb(accent_hover)))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb(p.on_accent))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.respond_file_offer(offer_id, true, cx);
+                                    }))
+                                    .child("接受"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(reject_sel))
+                                    .debug_selector(move || reject_dbg.clone())
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(argb(p.control))
+                                    .border_1()
+                                    .border_color(argb(p.control_stroke))
+                                    .hover(move |s| s.bg(argb(control_hover)))
+                                    .text_size(px(11.5))
+                                    .text_color(argb(p.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.respond_file_offer(offer_id, false, cx);
+                                    }))
+                                    .child("拒绝"),
+                            ),
+                    );
+                }
+
+                let mut card = div()
+                    .id(SharedString::from(card_sel))
+                    .debug_selector(move || card_sel_dbg.clone())
+                    .w_full()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(argb(if is_pending_approval {
+                        p.accent_tint(0x88)
+                    } else {
+                        p.card_stroke
+                    }))
+                    .bg(argb(if is_pending_approval {
+                        p.accent_tint(0x10)
+                    } else {
+                        p.layer
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(ui::icon(icon, 16.0, accent, false))
+                    .child(text_col);
+
+                if !is_pending_approval {
+                    card = card.child(
+                        div()
+                            .id(SharedString::from(del_sel))
+                            .size(px(20.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(argb(subtle_hover)))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.notification_history.remove(&id_for_remove);
+                                cx.notify();
+                            }))
+                            .child(ui::icon(ui::Icon::Dismiss, 10.0, p.text_tertiary, false)),
+                    );
+                }
+
+                if let Some(action) = action_for_click {
+                    card = card
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(argb(subtle_hover)))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.execute_notification_action(action.clone(), cx);
+                        }));
+                }
+
+                list = list.child(card);
+            }
+            list.into_any_element()
+        };
+
+        self.scroll_page(
+            "notifications-scroll",
+            vec![
+                sub_switch.into_any_element(),
+                ui::section_gap(),
+                ui::section_header("历史通知", [clear_history]),
+                filter_bar.into_any_element(),
+                list_body,
+            ],
+            None,
+            p,
+            cx,
+        )
+    }
+
+    /// Notification customization cards displayed inside the Notifications tab.
+    fn render_notification_settings_sections(
+        &self,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let toggle_notif = cx.listener(|this, _, _window, cx| {
+            this.toggle_notification_sync();
+            cx.notify();
+        });
+        let open_config = cx.listener(|this, _, _window, cx| {
+            this.open_notification_config();
+            cx.notify();
+        });
+        let reload_config = cx.listener(|this, _, _window, cx| {
+            this.reload_notification_config();
+            cx.notify();
+        });
+        let caption = |text: &str, colour| {
+            ui::text(ui::CAPTION)
+                .text_color(argb(colour))
+                .child(text.to_owned())
+                .into_any_element()
+        };
+        let field_label = |title: &str, detail: &str| {
+            ui::label_pair(title, detail, p)
+                .flex_none()
+                .into_any_element()
+        };
+        let notif_on = self.settings.notification_sync;
+        let notif_prefs = &self.settings.notification_prefs;
+        let current_notif_style = notif_prefs.style;
+        let notif_style_buttons = {
+            use mc_core::file_notification::NotificationStyle;
+            let choices = [
+                ("notif-style-custom", "自绘通知", NotificationStyle::Custom),
+                ("notif-style-system", "系统通知", NotificationStyle::System),
+                ("notif-style-off", "关闭", NotificationStyle::Off),
+            ];
+            let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
+            for (id, label, style) in choices {
+                let variant = if current_notif_style == style {
+                    ui::ButtonVariant::Accent
+                } else {
+                    ui::ButtonVariant::Standard
+                };
+                row = row.child(ui::button(
+                    id,
+                    label,
+                    variant,
+                    p,
+                    cx.listener(move |this, _, _window, cx| {
+                        this.settings.notification_prefs.style = style;
+                        this.settings.notification_style = style;
+                        this.settings.save();
+                        if style != NotificationStyle::Custom {
+                            if let Ok(mut guard) = this.custom_notify_store.lock() {
+                                guard.items.clear();
+                            }
+                            if let Some(handle) = this.custom_notify_window.take() {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            row
+        };
+        let notif_style_hint = match current_notif_style {
+            mc_core::file_notification::NotificationStyle::Custom => {
+                "右下角自绘 Fluent 卡片（贴合 Windows 原生阴影），支持实时进度、文件审批与点击交互"
+            }
+            mc_core::file_notification::NotificationStyle::System => {
+                "使用 Windows 系统通知中心（传输中同步推送原生进度条与速率）"
+            }
+            mc_core::file_notification::NotificationStyle::Off => {
+                "已关闭常规弹窗，历史通知仍可在「通知」标签页查看（待批准文件仍会弹窗提醒）"
+            }
+        };
+
+        let sound_enabled = notif_prefs.sound_enabled;
+        let current_sound = notif_prefs.sound.clone();
+        let win_sounds = crate::tray::list_windows_notification_sounds();
+        let active_sound_path = match &current_sound {
+            NotificationSound::CustomFile(path) if !path.trim().is_empty() => {
+                path.trim().to_owned()
+            }
+            _ => win_sounds
+                .first()
+                .map(|(_, path)| path.clone())
+                .unwrap_or_default(),
+        };
+        let active_sound_label = win_sounds
+            .iter()
+            .find(|(_, path)| path.eq_ignore_ascii_case(&active_sound_path))
+            .map(|(name, _)| name.clone())
+            .or_else(|| {
+                std::path::Path::new(&active_sound_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "Windows Notify System Generic".to_owned());
+        let pick_sound = cx.listener(|_this, _, _window, _cx| {
+            if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+                return;
+            }
+            NATIVE_DIALOG_ACTIVE.store(true, Ordering::SeqCst);
+            std::thread::spawn(|| {
+                let picked = crate::tray::pick_sound_file("选择自定义通知音效")
+                    .map(|p| p.to_string_lossy().into_owned());
+                if let Ok(mut slot) = SOUND_PICK_RESULT.lock() {
+                    *slot = Some(picked);
+                }
+                NATIVE_DIALOG_ACTIVE.store(false, Ordering::SeqCst);
+                SOUND_PICK_DONE.store(true, Ordering::SeqCst);
+            });
+        });
+        let preview_sound = cx.listener(|this, _, _window, _cx| {
+            crate::tray::play_notification_sound(&this.settings.notification_prefs);
+        });
+        let toggle_sound_picker = cx.listener(|this, _, _window, cx| {
+            this.sound_picker_open = !this.sound_picker_open;
+            cx.notify();
+        });
+        let sound_dropdown_list = self.sound_picker_open.then(|| {
+            let subtle_hover = p.subtle_hover;
+            let mut list = div()
+                .w_full()
+                .p(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(argb(p.card_stroke))
+                .bg(argb(p.bg))
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            for (idx, (name, path)) in win_sounds.iter().enumerate() {
+                let selected = path.eq_ignore_ascii_case(&active_sound_path);
+                let path_for_click = path.clone();
+                let item_id = format!("notif-win-sound-{idx}");
+                list = list.child(
+                    div()
+                        .id(SharedString::from(item_id))
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(4.))
+                        .bg(argb(if selected {
+                            p.accent_tint(0x22)
+                        } else {
+                            0x0000_0000
+                        }))
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(argb(if selected { p.accent_text } else { p.text }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(argb(subtle_hover)))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.settings.notification_prefs.sound =
+                                NotificationSound::CustomFile(path_for_click.clone());
+                            this.sound_picker_open = false;
+                            this.settings.save();
+                            if SERVICE_ENABLED.load(Ordering::SeqCst) {
+                                crate::tray::play_notification_sound(
+                                    &this.settings.notification_prefs,
+                                );
+                            }
+                            cx.notify();
+                        }))
+                        .child(name.clone()),
+                );
+            }
+            list
+        });
+
+        let category_sound_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(ui::button(
+                "notif-sound-file",
+                if notif_prefs.core_sounds.sound_file {
+                    "文件：有声"
+                } else {
+                    "文件：静音"
+                },
+                if notif_prefs.core_sounds.sound_file {
+                    ui::ButtonVariant::Accent
+                } else {
+                    ui::ButtonVariant::Standard
+                },
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.core_sounds.sound_file =
+                        !this.settings.notification_prefs.core_sounds.sound_file;
+                    this.settings.save();
+                    cx.notify();
+                }),
+            ))
+            .child(ui::button(
+                "notif-sound-conn",
+                if notif_prefs.core_sounds.sound_connection {
+                    "连接：有声"
+                } else {
+                    "连接：静音"
+                },
+                if notif_prefs.core_sounds.sound_connection {
+                    ui::ButtonVariant::Accent
+                } else {
+                    ui::ButtonVariant::Standard
+                },
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings
+                        .notification_prefs
+                        .core_sounds
+                        .sound_connection = !this
+                        .settings
+                        .notification_prefs
+                        .core_sounds
+                        .sound_connection;
+                    this.settings.save();
+                    cx.notify();
+                }),
+            ))
+            .child(ui::button(
+                "notif-sound-clip",
+                if notif_prefs.message_sounds.sound_clipboard {
+                    "剪贴板：有声"
+                } else {
+                    "剪贴板：静音"
+                },
+                if notif_prefs.message_sounds.sound_clipboard {
+                    ui::ButtonVariant::Accent
+                } else {
+                    ui::ButtonVariant::Standard
+                },
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings
+                        .notification_prefs
+                        .message_sounds
+                        .sound_clipboard = !this
+                        .settings
+                        .notification_prefs
+                        .message_sounds
+                        .sound_clipboard;
+                    this.settings.save();
+                    cx.notify();
+                }),
+            ))
+            .child(ui::button(
+                "notif-sound-phone",
+                if notif_prefs.message_sounds.sound_phone {
+                    "手机通知：有声"
+                } else {
+                    "手机通知：静音"
+                },
+                if notif_prefs.message_sounds.sound_phone {
+                    ui::ButtonVariant::Accent
+                } else {
+                    ui::ButtonVariant::Standard
+                },
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.message_sounds.sound_phone =
+                        !this.settings.notification_prefs.message_sounds.sound_phone;
+                    this.settings.save();
+                    cx.notify();
+                }),
+            ));
+
+        let duration_secs = notif_prefs.effective_duration_secs();
+        let duration_controls = {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.));
+            row = row.child(ui::button(
+                "notif-dur-dec",
+                "-",
+                ui::ButtonVariant::Standard,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    let cur = this.settings.notification_prefs.effective_duration_secs();
+                    this.settings.notification_prefs.duration_secs =
+                        cur.saturating_sub(1).max(MIN_NOTIFICATION_DURATION_SECS);
+                    this.settings.save();
+                    cx.notify();
+                }),
+            ));
+            row = row.child(
+                div()
+                    .debug_selector(|| "notif-dur-value".into())
+                    .px(px(8.))
+                    .text_size(px(ui::BODY_STRONG.size))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb(p.text))
+                    .child(format!("{duration_secs} 秒")),
+            );
+            row = row.child(ui::button(
+                "notif-dur-inc",
+                "+",
+                ui::ButtonVariant::Standard,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    let cur = this.settings.notification_prefs.effective_duration_secs();
+                    this.settings.notification_prefs.duration_secs =
+                        cur.saturating_add(1).min(MAX_NOTIFICATION_DURATION_SECS);
+                    this.settings.save();
+                    cx.notify();
+                }),
+            ));
+            for (id, label, preset_secs) in [
+                ("notif-dur-3", "3秒", 3_u16),
+                ("notif-dur-6", "6秒", 6),
+                ("notif-dur-10", "10秒", 10),
+                ("notif-dur-15", "15秒", 15),
+            ] {
+                row = row.child(ui::button(
+                    id,
+                    label,
+                    if duration_secs == preset_secs {
+                        ui::ButtonVariant::Accent
+                    } else {
+                        ui::ButtonVariant::Standard
+                    },
+                    p,
+                    cx.listener(move |this, _, _window, cx| {
+                        this.settings.notification_prefs.duration_secs = preset_secs;
+                        this.settings.save();
+                        cx.notify();
+                    }),
+                ));
+            }
+            if duration_secs != DEFAULT_NOTIFICATION_DURATION_SECS {
+                row = row.child(ui::hyperlink_button(
+                    SharedString::from("notif-dur-reset"),
+                    None,
+                    "恢复默认",
+                    true,
+                    p,
+                    cx.listener(|this, _, _window, cx| {
+                        this.settings.notification_prefs.duration_secs =
+                            DEFAULT_NOTIFICATION_DURATION_SECS;
+                        this.settings.save();
+                        cx.notify();
+                    }),
+                ));
+            }
+            row
+        };
+
+        let mut notif_card_items: Vec<gpui::AnyElement> = vec![
+            field_label("通知样式", notif_style_hint),
+            notif_style_buttons.into_any_element(),
+            ui::divider(p),
+            self.switch_row(
+                "notif-sound-enabled",
+                (
+                    "通知音效总开关",
+                    "收到新通知时播放系统提示音或自定义 WAV 音效",
+                ),
+                sound_enabled,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.sound_enabled =
+                        !this.settings.notification_prefs.sound_enabled;
+                    this.settings.save();
+                    cx.notify();
+                }),
+                cx,
+            ),
+        ];
+        if sound_enabled {
+            notif_card_items.push(field_label(
+                "分类声音提醒",
+                "可分别开启或关闭文件、连接、剪贴板、手机通知的声音提醒",
+            ));
+            notif_card_items.push(category_sound_row.into_any_element());
+            notif_card_items.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(ui::CAPTION.size))
+                            .text_color(argb(p.text))
+                            .child(active_sound_label),
+                    )
+                    .child(ui::button(
+                        "notif-sound-list",
+                        if self.sound_picker_open {
+                            "系统音效 ▲"
+                        } else {
+                            "系统音效 ▼"
+                        },
+                        ui::ButtonVariant::Standard,
+                        p,
+                        toggle_sound_picker,
+                    ))
+                    .child(ui::button(
+                        "notif-sound-pick",
+                        "自定义…",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        pick_sound,
+                    ))
+                    .child(ui::button(
+                        "notif-sound-test",
+                        "试听",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        preview_sound,
+                    ))
+                    .into_any_element(),
+            );
+            if let Some(dropdown) = sound_dropdown_list {
+                notif_card_items.push(dropdown.into_any_element());
+            }
+        }
+        notif_card_items.extend([
+            ui::divider(p),
+            field_label(
+                "弹窗停留时效",
+                &format!(
+                    "自绘通知自动消失时间（默认 {DEFAULT_NOTIFICATION_DURATION_SECS} 秒，范围 {MIN_NOTIFICATION_DURATION_SECS}–{MAX_NOTIFICATION_DURATION_SECS} 秒）"
+                ),
+            ),
+            duration_controls.into_any_element(),
+            ui::divider(p),
+            self.switch_row(
+                "notif-cat-receive",
+                ("接收文件通知（手机 → 电脑）", "显示传入文件实时进度、速率与接收完成提醒"),
+                notif_prefs.transfer.notify_file_receive,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.transfer.notify_file_receive =
+                        !this.settings.notification_prefs.transfer.notify_file_receive;
+                    this.settings.save();
+                    cx.notify();
+                }),
+                cx,
+            ),
+            self.switch_row(
+                "notif-cat-send",
+                ("发送文件通知（电脑 → 手机）", "显示发出文件实时进度及发送完成/失败提醒"),
+                notif_prefs.transfer.notify_file_send,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.transfer.notify_file_send =
+                        !this.settings.notification_prefs.transfer.notify_file_send;
+                    this.settings.save();
+                    cx.notify();
+                }),
+                cx,
+            ),
+            self.switch_row(
+                "notif-req-approval",
+                (
+                    "接收文件需电脑端批准",
+                    "开启后手机发来文件时先弹窗询问，点击「接受」后才开始接收",
+                ),
+                notif_prefs.transfer.require_transfer_approval,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.transfer.require_transfer_approval =
+                        !this.settings.notification_prefs.transfer.require_transfer_approval;
+                    this.settings.save();
+                    let _ = this.service.set_transfer_approval(
+                        this.settings.notification_prefs.transfer.require_transfer_approval,
+                    );
+                    cx.notify();
+                }),
+                cx,
+            ),
+            self.switch_row(
+                "notif-cat-conn",
+                ("远程连接状态通知", "远端手机连上或断开连接时弹出提醒"),
+                notif_prefs.events.notify_connection,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.events.notify_connection =
+                        !this.settings.notification_prefs.events.notify_connection;
+                    this.settings.save();
+                    cx.notify();
+                }),
+                cx,
+            ),
+            self.switch_row(
+                "notif-cat-clip",
+                ("剪贴板同步通知", "手机与电脑同步新剪贴板内容时提醒，点击可复制"),
+                notif_prefs.events.notify_clipboard,
+                p,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings.notification_prefs.events.notify_clipboard =
+                        !this.settings.notification_prefs.events.notify_clipboard;
+                    this.settings.save();
+                    cx.notify();
+                }),
+                cx,
+            ),
+            ui::divider(p),
+            self.switch_row(
+                "notif-sync",
+                (
+                    "同步手机锁屏通知",
+                    "手机授权后，锁屏期间收到的通知会按上述样式推送，验证码自动复制",
+                ),
+                notif_on,
+                p,
+                toggle_notif,
+                cx,
+            ),
+        ]);
+        if notif_on {
+            notif_card_items.push(caption(&self.notification_sync.summary(), p.text_secondary));
+            notif_card_items.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("notif-open-config"),
+                        Some(ui::Icon::FolderOpen),
+                        "编辑订阅名单 (JSON)",
+                        true,
+                        p,
+                        open_config,
+                    ))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("notif-reload"),
+                        Some(ui::Icon::ArrowClockwise),
+                        "重新加载名单",
+                        true,
+                        p,
+                        reload_config,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if let Some(warn) = self.notif_permission.warning() {
+            notif_card_items.push(
+                div()
+                    .p(px(8.))
+                    .rounded(px(4.))
+                    .bg(argb(p.caution_bg))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(caption(warn, p.caution))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("open-win-notif-settings"),
+                        None,
+                        "打开 Windows 通知设置",
+                        true,
+                        p,
+                        cx.listener(|_, _, _, _| {
+                            Self::open_external("ms-settings:notifications");
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        vec![
+            ui::section_header("通知与同步设置", []),
+            ui::card("card-notifications", p, notif_card_items),
+        ]
+    }
+
     /// Tab: 账号 — signed in: identity + sign out; signed out: start login.
     fn render_account(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let sign_out = cx.listener(|this, _, _window, cx| {
@@ -4696,18 +6248,6 @@ impl RootView {
             this.set_launch_at_login(!this.settings.launch_at_login);
             cx.notify();
         });
-        let toggle_notif = cx.listener(|this, _, _window, cx| {
-            this.toggle_notification_sync();
-            cx.notify();
-        });
-        let open_config = cx.listener(|this, _, _window, cx| {
-            this.open_notification_config();
-            cx.notify();
-        });
-        let reload_config = cx.listener(|this, _, _window, cx| {
-            this.reload_notification_config();
-            cx.notify();
-        });
         let open_repo = cx.listener(|_this, _, _window, _cx| {
             Self::open_external(REPO_URL);
         });
@@ -4736,7 +6276,6 @@ impl RootView {
                 .flex_none()
                 .into_any_element()
         };
-        let notif_on = self.settings.notification_sync;
         let selected_device_type = self.settings.effective_device_type();
         let selected_identity = mc_proto::platform::device_identity_option(selected_device_type);
         let preview_caption = selected_identity.map_or_else(
@@ -4856,120 +6395,6 @@ impl RootView {
             ),
         ]);
 
-        let current_notif_style = self.settings.notification_style;
-        let notif_style_buttons = {
-            use mc_core::file_notification::NotificationStyle;
-            let choices = [
-                ("notif-style-custom", "自绘通知", NotificationStyle::Custom),
-                ("notif-style-system", "系统通知", NotificationStyle::System),
-                ("notif-style-off", "关闭", NotificationStyle::Off),
-            ];
-            let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
-            for (id, label, style) in choices {
-                let variant = if current_notif_style == style {
-                    ui::ButtonVariant::Accent
-                } else {
-                    ui::ButtonVariant::Standard
-                };
-                row = row.child(ui::button(
-                    id,
-                    label,
-                    variant,
-                    p,
-                    cx.listener(move |this, _, _window, cx| {
-                        this.settings.notification_style = style;
-                        this.settings.save();
-                        if style != NotificationStyle::Custom {
-                            if let Ok(mut guard) = this.custom_notify_store.lock() {
-                                guard.items.clear();
-                            }
-                            if let Some(handle) = this.custom_notify_window.take() {
-                                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                            }
-                        }
-                        cx.notify();
-                    }),
-                ));
-            }
-            row
-        };
-        let notif_style_hint = match current_notif_style {
-            mc_core::file_notification::NotificationStyle::Custom => {
-                "右下角自绘 Fluent 卡片，支持实时传输速度与进度条，点击定位文件或打开手机应用"
-            }
-            mc_core::file_notification::NotificationStyle::System => {
-                "使用 Windows 系统通知中心（传输中同步推送原生进度条与速率）"
-            }
-            mc_core::file_notification::NotificationStyle::Off => {
-                "已关闭文件传输与手机转发通知弹窗"
-            }
-        };
-        let mut notif_card_items: Vec<gpui::AnyElement> = vec![
-            field_label("通知样式", notif_style_hint),
-            notif_style_buttons.into_any_element(),
-            ui::divider(p),
-            self.switch_row(
-                "notif-sync",
-                (
-                    "同步手机锁屏通知",
-                    "手机授权后，锁屏期间收到的通知会按上述样式推送，验证码自动复制",
-                ),
-                notif_on,
-                p,
-                toggle_notif,
-                cx,
-            ),
-        ];
-        if notif_on {
-            notif_card_items.push(caption(&self.notification_sync.summary(), p.text_secondary));
-            notif_card_items.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.))
-                    .child(ui::hyperlink_button(
-                        SharedString::from("notif-open-config"),
-                        Some(ui::Icon::FolderOpen),
-                        "编辑订阅名单 (JSON)",
-                        true,
-                        p,
-                        open_config,
-                    ))
-                    .child(ui::hyperlink_button(
-                        SharedString::from("notif-reload"),
-                        Some(ui::Icon::ArrowClockwise),
-                        "重新加载名单",
-                        true,
-                        p,
-                        reload_config,
-                    ))
-                    .into_any_element(),
-            );
-        }
-        if let Some(warn) = self.notif_permission.warning() {
-            notif_card_items.push(
-                div()
-                    .p(px(8.))
-                    .rounded(px(4.))
-                    .bg(argb(p.caution_bg))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(caption(warn, p.caution))
-                    .child(ui::hyperlink_button(
-                        SharedString::from("open-win-notif-settings"),
-                        None,
-                        "打开 Windows 通知设置",
-                        true,
-                        p,
-                        cx.listener(|_, _, _, _| {
-                            Self::open_external("ms-settings:notifications");
-                        }),
-                    ))
-                    .into_any_element(),
-            );
-        }
-
         self.scroll_page(
             "settings-scroll",
             vec![
@@ -5036,9 +6461,6 @@ impl RootView {
                         ),
                     ],
                 ),
-                ui::section_gap(),
-                ui::section_header("通知与同步", []),
-                ui::card("card-notifications", p, notif_card_items),
                 ui::section_gap(),
                 ui::section_header("妙享桌面与安全", []),
                 ui::card(
@@ -5842,19 +7264,8 @@ impl Render for RootView {
         }
 
         let on_select = cx.listener(|this, index: &u8, _window, cx| {
-            let next = match index {
-                1 => Tab::Clipboard,
-                2 => Tab::Account,
-                3 => Tab::Settings,
-                _ => Tab::Share,
-            };
-            if next != this.tab {
-                // Remember where the indicator slides from, and bump the
-                // epoch so the page fade restarts for the new tab.
-                this.tab_previous = this.tab;
-                this.tab = next;
-                this.tab_epoch = this.tab_epoch.wrapping_add(1);
-            }
+            let next = Tab::from_index(*index);
+            this.switch_tab(next);
             cx.notify();
         });
         let dismiss_banner = cx.listener(|this, _, _window, cx| {
@@ -5890,6 +7301,7 @@ impl Render for RootView {
             .child(match self.tab {
                 Tab::Share => self.render_share(p, cx),
                 Tab::Clipboard => self.render_clipboard(p, cx),
+                Tab::Notifications => self.render_notifications(p, cx),
                 Tab::Account => self.render_account(p, cx),
                 Tab::Settings => self.render_settings(p, cx),
             });
@@ -6169,8 +7581,9 @@ mod headless {
             self.click(match tab {
                 Tab::Share => "seg-0",
                 Tab::Clipboard => "seg-1",
-                Tab::Account => "seg-2",
-                Tab::Settings => "seg-3",
+                Tab::Notifications => "seg-2",
+                Tab::Account => "seg-3",
+                Tab::Settings => "seg-4",
             });
             assert_eq!(self.read(RootView::current_tab), tab);
             // Positive check only: the selector map is never pruned between
@@ -6244,13 +7657,8 @@ mod headless {
             "{logo:?} vs {action:?}"
         );
 
-        for index in 0_u8..4 {
-            let tab = panel.bounds(match index {
-                0 => "seg-0",
-                1 => "seg-1",
-                2 => "seg-2",
-                _ => "seg-3",
-            });
+        for index in 0_u8..5 {
+            let tab = panel.bounds(tab_selector(index));
             assert!(
                 close(width(tab), ui::nav_item_width()) && close(height(tab), 40.0),
                 "{tab:?}"
@@ -6264,7 +7672,7 @@ mod headless {
             );
         }
 
-        assert!(close(right(panel.bounds("seg-3")), right(action)));
+        assert!(close(right(panel.bounds("seg-4")), right(action)));
         let bar = panel.bounds("status-bar");
         assert!(
             close(height(bar), 36.0)
@@ -6288,7 +7696,8 @@ mod headless {
             0 => "seg-0",
             1 => "seg-1",
             2 => "seg-2",
-            _ => "seg-3",
+            3 => "seg-3",
+            _ => "seg-4",
         }
     }
 
@@ -6359,13 +7768,16 @@ mod headless {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         panel.open_tab(Tab::Settings);
         assert!(panel.find("card-service").is_some());
-        assert_indicator_on_strip(&mut panel, 3);
+        assert_indicator_on_strip(&mut panel, 4);
         panel.open_tab(Tab::Clipboard);
         let card = panel.bounds("card-clipboard");
         assert!(
             close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
             "clipboard card {card:?}"
         );
+        panel.open_tab(Tab::Notifications);
+        assert!(panel.find("empty-notifications").is_some());
+        assert_indicator_on_strip(&mut panel, 2);
         panel.open_tab(Tab::Account);
         let card = panel.bounds("card-account");
         assert!(
@@ -6382,6 +7794,63 @@ mod headless {
         panel.open_tab(Tab::Share);
         assert!(panel.find("send-box").is_some());
         assert_indicator_on_strip(&mut panel, 0);
+    }
+
+    #[test]
+    fn notifications_tab_displays_clickable_history_and_approval_controls() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
+            view.service
+                .push_event_for_test(ServiceEvent::PeerConnected {
+                    did: "28DD5FF0".to_owned(),
+                    addr: "192.168.1.2:288".to_owned(),
+                    same_account: true,
+                    device_type: None,
+                });
+            view.service
+                .push_event_for_test(ServiceEvent::FileTransferApprovalRequested {
+                    offer_id: 42,
+                    peer_did: "28DD5FF0".to_owned(),
+                    sender_name: "Xiaomi 16".to_owned(),
+                    file_count: 1,
+                    total_bytes: 2_048_000,
+                    summary: "report.pdf".to_owned(),
+                });
+            let _ = view.poll();
+        });
+        panel.open_tab(Tab::Notifications);
+        assert!(panel.find("notif-hist-0").is_some());
+        assert!(panel.find("notif-hist-accept-42").is_some());
+        panel.click("notif-hist-accept-42");
+        assert_eq!(
+            panel.read(|view| view.notification_history.items()[0].approval),
+            Some(ApprovalState::Accepted)
+        );
+        // Switch to Notification Settings inside the Notifications tab and toggle
+        // independent per-category sound switches.
+        panel.click("notif-sub-settings");
+        assert!(panel.find("card-notifications").is_some());
+        panel.click("notif-sound-file");
+        panel.click("notif-sound-clip");
+        assert!(panel.read(|view| {
+            !view.settings.notification_prefs.core_sounds.sound_file
+                && view
+                    .settings
+                    .notification_prefs
+                    .core_sounds
+                    .sound_connection
+                && !view
+                    .settings
+                    .notification_prefs
+                    .message_sounds
+                    .sound_clipboard
+                && view.settings.notification_prefs.message_sounds.sound_phone
+        }));
+        panel.click("notif-sub-history");
+        // Clicking the connection record jumps back to the Share tab.
+        panel.click("notif-hist-1");
+        assert_eq!(panel.read(RootView::current_tab), Tab::Share);
     }
 
     fn assert_same_box(a: Bounds<Pixels>, b: Bounds<Pixels>, what: &str) {
@@ -7545,9 +9014,58 @@ mod headless {
         );
     }
 
+    #[test]
+    fn direct_shelf_cards_keep_content_visible_within_shelf_bounds() {
+        use crate::drop_shelf::{DropShelfView, SHELF_H, SHELF_W};
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.peers = vec![
+                peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true),
+                peer("39EE6AA1", "Redmi Pad", "192.168.1.3", false),
+            ];
+        });
+        let root = panel.view.clone();
+        let (_, shelf) = panel
+            .cx
+            .add_window_view(|window, cx| DropShelfView::new(root, window, cx));
+
+        // Verify both the normal design viewport and an oversized stale viewport
+        // (simulating an unresized hidden `CW_USEDEFAULT` Win32 popup).
+        for viewport in [size(px(SHELF_W), px(SHELF_H)), size(px(1024.), px(768.))] {
+            shelf.simulate_resize(viewport);
+            shelf.update(|window, app| {
+                let _ = window.draw(app);
+            });
+            for (idx, (card_id, name_id)) in [
+                ("shelf-card-0", "shelf-card-0-name"),
+                ("shelf-card-1", "shelf-card-1-name"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let card = shelf
+                    .debug_bounds(card_id)
+                    .expect("direct card must render");
+                let name = shelf
+                    .debug_bounds(name_id)
+                    .expect("card device name must render");
+                assert!(
+                    bottom(card) <= SHELF_H - 10. && height(card) >= 100.,
+                    "viewport {viewport:?}: card {idx} clipped or collapsed: {card:?}"
+                );
+                assert!(
+                    top(name) >= top(card)
+                        && bottom(name) <= bottom(card)
+                        && bottom(name) <= SHELF_H - 10.,
+                    "viewport {viewport:?}: card {idx} name pushed outside card: {name:?} in {card:?}"
+                );
+            }
+        }
+    }
+
     fn scroll_settings_into_view(panel: &mut Panel, id: &'static str) {
         let page = panel.bounds(page_selector(Tab::Settings));
-        for _ in 0..40 {
+        for _ in 0..80 {
             let bounds = panel.bounds(id);
             if top(bounds) >= top(page) && bottom(bounds) <= bottom(page) {
                 return;
@@ -7574,7 +9092,6 @@ mod headless {
         for key in [
             "card-identity",
             "card-transfer",
-            "card-notifications",
             "card-mirror-prefs",
             "card-service",
             "card-about",
@@ -7589,7 +9106,6 @@ mod headless {
             ("card-identity", "discoverable-everyone-track"),
             ("card-identity", "use-account-track"),
             ("card-transfer", "drop-shelf-track"),
-            ("card-notifications", "notif-sync-track"),
             ("card-mirror-prefs", "windows-hello-unlock-track"),
             ("card-service", "launch-at-login-track"),
             ("card-service", "autostart-track"),
@@ -7615,15 +9131,32 @@ mod headless {
         panel.click("discoverable-everyone-track");
         assert!(panel.read(|view| !view.settings.discoverable_by_everyone));
 
-        // The notification and service cards sit below the fold: scroll the
-        // page to reach each switch, as a user would.
         let page = panel.bounds(page_selector(Tab::Settings));
         assert!(close(bottom(page), STATUS_TOP), "{page:?}");
-        scroll_settings_into_view(&mut panel, "notif-sync-track");
+        scroll_settings_into_view(&mut panel, "autostart-track");
+        panel.click("autostart-track");
+        assert!(panel.read(|view| !view.settings.autostart_service));
+
+        // Notification settings now live inside the Notifications tab.
+        panel.open_tab(Tab::Notifications);
+        panel.click("notif-sub-settings");
+        let notif_page = panel.bounds(page_selector(Tab::Notifications));
+        for _ in 0..80 {
+            let bounds = panel.bounds("notif-sync-track");
+            if top(bounds) >= top(notif_page) && bottom(bounds) <= bottom(notif_page) {
+                break;
+            }
+            let delta = if bottom(bounds) > bottom(notif_page) {
+                -6.0
+            } else {
+                6.0
+            };
+            panel.scroll(page_selector(Tab::Notifications), delta);
+        }
         let track = panel.bounds("notif-sync-track");
         assert!(
-            top(track) >= top(page) && bottom(track) <= bottom(page),
-            "switch {track:?} must be inside the page {page:?} after scrolling"
+            top(track) >= top(notif_page) && bottom(track) <= bottom(notif_page),
+            "switch {track:?} must be inside the page {notif_page:?} after scrolling"
         );
         panel.click("notif-sync-track");
         let (enabled, log_tail) = panel.read(|view| {
@@ -7648,9 +9181,6 @@ mod headless {
             panel.read(|view| view.notification_sync.state == "disabled"),
             "the sync state follows the switch"
         );
-        scroll_settings_into_view(&mut panel, "autostart-track");
-        panel.click("autostart-track");
-        assert!(panel.read(|view| !view.settings.autostart_service));
     }
 
     #[test]

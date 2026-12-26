@@ -147,8 +147,12 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub windows_hello_unlock: bool,
     /// Notification presentation mode (`custom` / `system` / `off`).
+    /// Kept in sync with [`Self::notification_prefs`] for backwards compatibility.
     #[serde(default)]
     pub notification_style: mc_core::file_notification::NotificationStyle,
+    /// Full custom notification preferences (style, sound, duration, per-event toggles).
+    #[serde(default)]
+    pub notification_prefs: mc_core::notification_center::NotificationPreferences,
     /// Unix timestamp (seconds) of the last automatic GitHub release check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_unix: Option<u64>,
@@ -214,6 +218,7 @@ impl Default for Settings {
             mirror_wheel_pixels_per_line: mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
             windows_hello_unlock: true,
             notification_style: mc_core::file_notification::NotificationStyle::Custom,
+            notification_prefs: mc_core::notification_center::NotificationPreferences::default(),
             last_update_check_unix: None,
         }
     }
@@ -230,10 +235,24 @@ impl Settings {
     /// Loads the settings, falling back to defaults on any error.
     #[must_use]
     pub fn load() -> Self {
-        let mut settings: Self = std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+        let raw = std::fs::read_to_string(Self::path()).ok();
+        let has_notif_prefs = raw
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .and_then(|val| val.get("notification_prefs").cloned())
+            .is_some();
+        let mut settings: Self = raw
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or_default();
+        if !has_notif_prefs {
+            // Preserve the user's earlier `notification_style` choice on upgrade.
+            settings.notification_prefs.style = settings.notification_style;
+        } else {
+            settings.notification_style = settings.notification_prefs.style;
+        }
+        settings.notification_prefs.duration_secs =
+            settings.notification_prefs.effective_duration_secs();
         let needs_migration = settings.settings_revision < SETTINGS_REVISION;
         settings.migrate();
         if needs_migration {
@@ -253,11 +272,15 @@ impl Settings {
 
     /// Writes the settings back to disk, ignoring failures.
     pub fn save(&self) {
+        let mut persisted = self.clone();
+        persisted.notification_style = persisted.notification_prefs.style;
+        persisted.notification_prefs.duration_secs =
+            persisted.notification_prefs.effective_duration_secs();
         let path = Self::path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
+        if let Ok(text) = serde_json::to_string_pretty(&persisted) {
             let _ = std::fs::write(path, text);
         }
     }

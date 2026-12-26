@@ -905,10 +905,10 @@ pub const fn nav_track_width() -> f32 {
     PANEL_W - 2.0 * PAGE_PAD
 }
 
-/// Width of one (equal-width) tab.
+/// Width of one (equal-width) tab across the 5-tab navigation strip.
 #[must_use]
 pub const fn nav_item_width() -> f32 {
-    nav_track_width() / 4.0
+    nav_track_width() / 5.0
 }
 
 /// Left edge of the selection indicator when tab `index` is selected.
@@ -917,7 +917,7 @@ pub const fn nav_indicator_left(index: u8) -> f32 {
     nav_item_width() * index as f32 + (nav_item_width() - NAV_INDICATOR_W) / 2.0
 }
 
-/// The page tabs (互传 / 剪贴板 / 账号 / 设置) as a Win11 top `NavigationView`.
+/// The page tabs (互传 / 剪贴板 / 通知 / 账号 / 设置) as a Win11 top `NavigationView`.
 ///
 /// `previous` is the tab selected on the previous render; the indicator
 /// slides from there to `selected`. Pass `selected` on first paint so the
@@ -928,7 +928,7 @@ pub fn segmented(
     p: &Palette,
     on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    const LABELS: [&str; 4] = ["互传", "剪贴板", "账号", "设置"];
+    const LABELS: [&str; 5] = ["互传", "剪贴板", "通知", "账号", "设置"];
     let on_select = std::rc::Rc::new(on_select);
 
     let items: Vec<_> = LABELS
@@ -2716,7 +2716,7 @@ mod tests {
     fn navigation_indicator_stays_under_its_tab() {
         assert_eq!(nav_track_width(), PANEL_W - 2.0 * PAGE_PAD);
         let item = nav_item_width();
-        for index in 0_u8..4 {
+        for index in 0_u8..5 {
             let left = nav_indicator_left(index);
             assert_eq!(
                 left,

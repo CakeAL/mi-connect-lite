@@ -294,8 +294,8 @@ pub fn show_shelf_window() {
     unsafe {
         // Position and size explicitly in physical pixels. `SetWindowPos`
         // takes the outer window rect, while GPUI lays the view out for the
-        // client area; add the invisible DWM frame so the 360x158 DIP content
-        // fits without clipping.
+        // client area; add the invisible DWM frame so the `SHELF_W x SHELF_H`
+        // DIP content fits without clipping.
         let mut area = RECT::default();
         let _ = SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -655,6 +655,23 @@ pub enum ToastActivation {
         /// Containing directory fallback if the files were moved or removed.
         fallback_dir: PathBuf,
     },
+    /// Copy synced clipboard text back to the local pasteboard and show Clipboard.
+    CopyClipboardText {
+        /// Text to copy.
+        text: String,
+    },
+    /// Bring the main panel forward and open a named tab (`"share"`, `"clipboard"`, `"notifications"`).
+    OpenTab {
+        /// Target tab identifier.
+        tab: String,
+    },
+    /// Accept or reject a pending incoming file transfer offer.
+    RespondFileOffer {
+        /// Correlation ID matching `ServiceCommand::RespondFileOffer`.
+        offer_id: u64,
+        /// `true` to accept, `false` to reject.
+        accept: bool,
+    },
 }
 
 static TOAST_ACTIVATIONS: OnceLock<std::sync::Mutex<Vec<ToastActivation>>> = OnceLock::new();
@@ -793,18 +810,139 @@ pub fn register_app_identity() {
     }
 }
 
-/// Shows a Windows 11 toast notification that opens a phone app window when clicked.
-pub fn notify_phone_app(title: &str, body: &str, activation: Option<ToastActivation>) {
+/// Built-in Windows notification `.wav` files in `%SystemRoot%\Media`, listed
+/// by their original Windows filenames.
+pub fn list_windows_notification_sounds() -> Vec<(String, String)> {
+    const CANDIDATES: &[&str] = &[
+        "Windows Notify System Generic",
+        "Windows Notify Messaging",
+        "Windows Notify Email",
+        "Windows Notify Calendar",
+        "Windows Notify",
+        "Windows Balloon",
+        "Windows Ding",
+        "Windows Foreground",
+        "Windows Message Nudge",
+        "Windows Proximity Notification",
+        "chimes",
+        "chord",
+        "ding",
+        "notify",
+        "tada",
+    ];
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let media_dir = root.join("Media");
+    let mut found: Vec<(String, String)> = CANDIDATES
+        .iter()
+        .filter_map(|name| {
+            let path = media_dir.join(format!("{name}.wav"));
+            path.is_file()
+                .then(|| ((*name).to_owned(), path.to_string_lossy().into_owned()))
+        })
+        .collect();
+    if found.is_empty() {
+        found = CANDIDATES
+            .iter()
+            .map(|name| {
+                let path = media_dir.join(format!("{name}.wav"));
+                ((*name).to_owned(), path.to_string_lossy().into_owned())
+            })
+            .collect();
+    }
+    found
+}
+
+/// Plays the user's configured notification sound asynchronously via Win32
+/// `PlaySoundW` (system sound alias or custom `.wav` file).
+pub fn play_notification_sound(prefs: &mc_core::notification_center::NotificationPreferences) {
+    use mc_core::notification_center::NotificationSound;
+    use windows::Win32::Media::Audio::{
+        PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_NODEFAULT,
+    };
+
+    if !prefs.sound_enabled {
+        return;
+    }
+    match &prefs.sound {
+        NotificationSound::CustomFile(path) => {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+                let wide = to_wide(trimmed);
+                let ok = unsafe {
+                    PlaySoundW(
+                        PCWSTR(wide.as_ptr()),
+                        None,
+                        SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+                    )
+                }
+                .as_bool();
+                if ok {
+                    return;
+                }
+            }
+            let fallback = to_wide(
+                mc_core::notification_center::SystemSoundPreset::Default.windows_sound_alias(),
+            );
+            unsafe {
+                let _ = PlaySoundW(
+                    PCWSTR(fallback.as_ptr()),
+                    None,
+                    SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+                );
+            }
+        }
+        NotificationSound::System(preset) => {
+            let alias = to_wide(preset.windows_sound_alias());
+            unsafe {
+                let _ = PlaySoundW(
+                    PCWSTR(alias.as_ptr()),
+                    None,
+                    SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+                );
+            }
+        }
+    }
+}
+
+/// Shows a Windows 11 system toast honoring the user's custom sound settings.
+pub fn notify_system_with_prefs(
+    title: &str,
+    body: &str,
+    prefs: &mc_core::notification_center::NotificationPreferences,
+    tag: Option<&str>,
+    group: Option<&str>,
+    force_silent: bool,
+    activation: Option<ToastActivation>,
+) {
+    use mc_core::notification_center::NotificationSound;
+
+    let play_custom_wav =
+        !force_silent && prefs.sound_enabled && prefs.custom_sound_path().is_some();
+    let silent = force_silent || !prefs.sound_enabled || play_custom_wav;
+    let audio_src = if silent {
+        None
+    } else {
+        match &prefs.sound {
+            NotificationSound::System(preset) => Some(preset.windows_toast_audio_uri()),
+            NotificationSound::CustomFile(_) => None,
+        }
+    };
     notify_with_options(
         title,
         body,
         ToastOptions {
-            tag: None,
-            group: None,
-            silent: false,
+            tag,
+            group,
+            silent,
+            audio_src,
             activation,
         },
     );
+    if play_custom_wav {
+        play_notification_sound(prefs);
+    }
 }
 
 /// Shows or updates a Windows 11 native Toast with a live `<progress>` bar and
@@ -856,42 +994,26 @@ fn build_progress_toast_xml(progress: &mc_core::file_notification::TransferProgr
     )
 }
 
-/// Shows or updates a coalesced Windows 11 toast notification for received files.
-///
-/// Reuses `notification.notification_id` as the `WinRT` Toast `Tag` under the
-/// shared `mcl-rx` group so slow multi-file batches replace the existing toast
-/// in place instead of stacking duplicates, and clicking the toast opens
-/// Explorer with the received file(s) selected.
-pub fn notify_received_files(notification: &mc_core::file_notification::FileReceiveNotification) {
-    let paths = notification.paths.iter().map(PathBuf::from).collect();
-    let fallback_dir = PathBuf::from(&notification.fallback_dir);
-    notify_with_options(
-        &notification.title,
-        &notification.body,
-        ToastOptions {
-            tag: Some(&notification.notification_id),
-            group: Some(mc_core::file_notification::NOTIFICATION_GROUP),
-            silent: notification.is_update,
-            activation: Some(ToastActivation::RevealFiles {
-                paths,
-                fallback_dir,
-            }),
-        },
-    );
-}
-
 struct ToastOptions<'a> {
     tag: Option<&'a str>,
     group: Option<&'a str>,
     silent: bool,
+    audio_src: Option<&'a str>,
     activation: Option<ToastActivation>,
 }
 
-fn build_toast_xml(title: &str, body: &str, silent: bool) -> String {
+fn build_toast_xml_with_audio(
+    title: &str,
+    body: &str,
+    silent: bool,
+    audio_src: Option<&str>,
+) -> String {
     let audio = if silent {
-        "<audio silent=\"true\"/>"
+        "<audio silent=\"true\"/>".to_owned()
+    } else if let Some(src) = audio_src {
+        format!("<audio src=\"{}\"/>", escape_xml(src))
     } else {
-        ""
+        String::new()
     };
     format!(
         "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{audio}</toast>",
@@ -900,13 +1022,18 @@ fn build_toast_xml(title: &str, body: &str, silent: bool) -> String {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_toast_xml(title: &str, body: &str, silent: bool) -> String {
+    build_toast_xml_with_audio(title, body, silent, None)
+}
+
 fn notify_with_options(title: &str, body: &str, options: ToastOptions<'_>) {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::core::{HSTRING, IInspectable};
 
-    let xml = build_toast_xml(title, body, options.silent);
+    let xml = build_toast_xml_with_audio(title, body, options.silent, options.audio_src);
 
     let result = (|| -> windows::core::Result<()> {
         let doc = XmlDocument::new()?;
@@ -1000,6 +1127,22 @@ pub fn hide_panel() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+/// Ensures the main panel is visible and brought to the foreground (e.g. when
+/// clicking a notification card that opens a tab in the main panel).
+pub fn show_panel_window() {
+    let Some(hwnd) = find_panel_hwnd() else {
+        return;
+    };
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    if !visible {
+        position_panel_near(None);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+    activate_panel_window();
 }
 
 /// Restores foreground focus to the still-visible main panel after a file
@@ -1176,6 +1319,15 @@ pub fn pick_files(title: &str) -> Option<Vec<std::path::PathBuf>> {
 #[must_use]
 pub fn pick_folders(title: &str) -> Option<Vec<std::path::PathBuf>> {
     rfd::FileDialog::new().set_title(title).pick_folders()
+}
+
+/// Opens a file picker filtered to `.wav` files for custom notification sounds.
+#[must_use]
+pub fn pick_sound_file(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("音频文件 (WAV)", &["wav"])
+        .pick_file()
 }
 
 /// Opens Windows Explorer with `path` selected, falling back to opening `fallback_dir`
@@ -1446,16 +1598,6 @@ unsafe extern "system" fn enumerate_tray_host(hwnd: HWND, _lparam: LPARAM) -> BO
         let _ = PostMessageW(Some(hwnd), WM_TRAY_CALLBACK, WPARAM(0), LPARAM(0x0202));
     }
     BOOL(0)
-}
-
-/// Show the resident panel after positioning it.
-pub fn show_panel_window() {
-    if let Some(hwnd) = find_panel_hwnd() {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
 }
 
 /// Writes the embedded icon to the settings directory for LoadImage.
