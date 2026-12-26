@@ -57,6 +57,10 @@ const DEVICE_TYPE_COMPUTER: u8 = 14;
 const DEVICE_TYPE_MAC_STUDIO: u8 = 15;
 /// Lyra device type for a `Mac Mini` (`TYPE_MAC_MINI` in `mc-proto`).
 const DEVICE_TYPE_MAC_MINI: u8 = 16;
+/// Maximum nearby device count that uses side-by-side direct-drop cards in
+/// the quick-send shelf before switching to hover-switch pills + a shared dropzone.
+pub const DROP_SHELF_DIRECT_CARD_MAX: usize = 3;
+
 /// Lyra device type for a `Mac Pro` (`TYPE_MAC_PRO` in `mc-proto`).
 const DEVICE_TYPE_MAC_PRO: u8 = 17;
 /// Lyra device type for another PC (`TYPE_OTHER_PC` in `mc-proto`).
@@ -251,8 +255,18 @@ pub fn remembered(
     {
         let key = peer.key();
         match merged.iter_mut().find(|kept| kept.key() == key) {
-            Some(kept) if peer.source > kept.source => *kept = peer,
-            Some(_) => {}
+            Some(kept) if peer.source > kept.source => {
+                let fallback_device_type = kept.device_type;
+                *kept = peer;
+                if kept.device_type.is_none() {
+                    kept.device_type = fallback_device_type;
+                }
+            }
+            Some(kept) => {
+                if kept.device_type.is_none() {
+                    kept.device_type = peer.device_type;
+                }
+            }
             None => merged.push(peer),
         }
     }
@@ -270,6 +284,18 @@ pub fn sort_peers(peers: &mut [DiscoveredPeer]) {
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.did.cmp(&right.did))
     });
+}
+
+/// Picks the default preferred target from `peers`, always preferring phones/tablets
+/// over computers when both are present.
+#[must_use]
+pub fn preferred_peer(peers: &[DiscoveredPeer]) -> Option<&DiscoveredPeer> {
+    peers
+        .iter()
+        .find(|p| p.same_account && !p.is_computer())
+        .or_else(|| peers.iter().find(|p| !p.is_computer()))
+        .or_else(|| peers.iter().find(|p| p.same_account))
+        .or_else(|| peers.first())
 }
 
 /// Current peers and observation times in seconds, using the caller's clock.
@@ -305,11 +331,23 @@ impl PeerSnapshot {
         for peer in discovered {
             let key = peer.key();
             let kept = match active.remove(&key) {
-                Some((old, old_seen)) if old.source > peer.source => (old, old_seen),
+                Some((mut old, old_seen)) if old.source > peer.source => {
+                    if peer.device_type.is_some() {
+                        old.device_type = peer.device_type;
+                    }
+                    (old, old_seen)
+                }
                 // A connected endpoint outranks a manual probe even if a user
                 // retries an older manual address; manual > discovery otherwise
                 // is already handled by `old.source > peer.source` above.
-                _ => (peer, now),
+                Some((old, _)) => {
+                    let mut updated = peer;
+                    if updated.device_type.is_none() {
+                        updated.device_type = old.device_type;
+                    }
+                    (updated, now)
+                }
+                None => (peer, now),
             };
             active.insert(key, kept);
         }
@@ -781,5 +819,38 @@ mod tests {
         );
         snapshot.refresh(vec![live_mdns.clone()], 1.0, None);
         assert_eq!(snapshot.peers, [live_mdns]);
+    }
+
+    #[test]
+    fn preserves_device_type_across_merges_and_prefers_phones_over_computers() {
+        let mut old_pc = peer("00192A40", 60_562);
+        old_pc.name = "CAKEALSCOMPUTER".into();
+        old_pc.same_account = true;
+        old_pc.source = PeerSource::Connected;
+        old_pc.device_type = None;
+
+        let mut fresh_pc = old_pc.clone();
+        fresh_pc.source = PeerSource::Discovery;
+        fresh_pc.device_type = Some(DEVICE_TYPE_OTHER_PC);
+
+        let mut phone = peer("9160C327", 47_759);
+        phone.name = "Xiaomi 16".into();
+        phone.same_account = true;
+        phone.device_type = None;
+
+        let merged = remembered(vec![old_pc.clone()], vec![fresh_pc.clone()], None);
+        assert_eq!(merged[0].device_type, Some(DEVICE_TYPE_OTHER_PC));
+        assert!(merged[0].is_computer());
+
+        let mut snapshot = PeerSnapshot::default();
+        snapshot.refresh(vec![old_pc, phone.clone()], 0.0, None);
+        snapshot.refresh(vec![fresh_pc, phone.clone()], 1.0, None);
+        assert_eq!(snapshot.peers[0].did, "9160C327");
+        assert_eq!(snapshot.peers[1].did, "00192A40");
+        assert!(snapshot.peers[1].is_computer());
+        assert_eq!(
+            preferred_peer(&snapshot.peers).map(|p| p.did.as_str()),
+            Some("9160C327")
+        );
     }
 }

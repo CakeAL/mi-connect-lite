@@ -18,7 +18,8 @@ use mc_daemon::config::Config;
 use mc_daemon::native_mirror::{MirrorController, MirrorInputCommand, MirrorOptions};
 use mc_daemon::native_send::{
     SendOptions, default_peer_cache_path, discover_peer, discover_peers, load_cached_peers,
-    probe_peer_hello, save_cached_peers, send_files, try_load_cached_peers, write_cached_peers,
+    probe_peer_hello, save_cached_peers, send_files_with_progress, try_load_cached_peers,
+    write_cached_peers,
 };
 use mc_daemon::receive_probe::{
     OfferMode, ReceiveOptions, ServiceCommand, notification_config_path, run_with_stop_and_commands,
@@ -835,6 +836,41 @@ fn probe_cached_peer_fallback(
     None
 }
 
+type ActiveServiceSink = (
+    std::sync::Weak<Mutex<VecDeque<NativeEvent>>>,
+    std::sync::Weak<Mutex<ServiceState>>,
+    std::sync::Weak<AtomicU64>,
+);
+
+static ACTIVE_SERVICE_SINK: Mutex<Option<ActiveServiceSink>> = Mutex::new(None);
+
+fn register_active_service_sink(
+    events: &Arc<Mutex<VecDeque<NativeEvent>>>,
+    state: &Arc<Mutex<ServiceState>>,
+    event_seq: &Arc<AtomicU64>,
+) {
+    if let Ok(mut guard) = ACTIVE_SERVICE_SINK.lock() {
+        *guard = Some((
+            Arc::downgrade(events),
+            Arc::downgrade(state),
+            Arc::downgrade(event_seq),
+        ));
+    }
+}
+
+fn emit_to_active_service(event: NativeEvent) {
+    let sink = ACTIVE_SERVICE_SINK
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some((events, state, seq)) = sink
+        && let (Some(events), Some(state), Some(seq)) =
+            (events.upgrade(), state.upgrade(), seq.upgrade())
+    {
+        push_event(&events, &state, &seq, event);
+    }
+}
+
 fn send_files_value(request_json: &str) -> Result<Value, String> {
     let req: SendFilesRequest = serde_json::from_str(request_json)
         .map_err(|e| format!("invalid send request JSON: {e}"))?;
@@ -869,14 +905,28 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
 
     let files: Vec<PathBuf> = req.files.into_iter().map(PathBuf::from).collect();
     let timeout = Duration::from_secs(req.timeout_secs.clamp(10, 600));
-    let mut attempt = send_files(&SendOptions {
-        identity: did,
-        name: req.device_name.clone(),
-        peer: peer_addr,
-        files: files.clone(),
-        timeout,
-        identity_bundle: bundle.clone(),
-    });
+    let send_id = format!("tx-{}", mc_daemon::now_millis());
+    let mut emit_progress = |filename: &str, transferred: u64, total: u64, rate: u64| {
+        emit_to_active_service(NativeEvent::FileTransferProgress {
+            transfer_id: send_id.clone(),
+            direction: "send".to_owned(),
+            filename: filename.to_owned(),
+            transferred_bytes: transferred,
+            total_bytes: total,
+            bytes_per_sec: rate,
+        });
+    };
+    let mut attempt = send_files_with_progress(
+        &SendOptions {
+            identity: did,
+            name: req.device_name.clone(),
+            peer: peer_addr,
+            files: files.clone(),
+            timeout,
+            identity_bundle: bundle.clone(),
+        },
+        &mut emit_progress,
+    );
 
     if let Err(err) = &attempt {
         let msg = err.to_string();
@@ -887,14 +937,17 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
         {
             peer_label = fresh_label;
             peer_addr = fresh_addr;
-            attempt = send_files(&SendOptions {
-                identity: did,
-                name: req.device_name,
-                peer: peer_addr,
-                files,
-                timeout,
-                identity_bundle: bundle,
-            });
+            attempt = send_files_with_progress(
+                &SendOptions {
+                    identity: did,
+                    name: req.device_name,
+                    peer: peer_addr,
+                    files,
+                    timeout,
+                    identity_bundle: bundle,
+                },
+                &mut emit_progress,
+            );
         }
     }
 
@@ -957,7 +1010,8 @@ fn push_event(
                     guard.clipboard_peer_addr = None;
                 }
             }
-            NativeEvent::ClipboardReceived { .. }
+            NativeEvent::FileTransferProgress { .. }
+            | NativeEvent::ClipboardReceived { .. }
             | NativeEvent::ClipboardSent { .. }
             | NativeEvent::TrustAuthRequest { .. }
             | NativeEvent::PhoneNotificationReceived { .. }
@@ -1110,6 +1164,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
     wait_for_service_ready(&state, &stop, &mut worker_slot)?;
 
     let wake_socket = UdpSocket::bind("127.0.0.1:0").ok();
+    register_active_service_sink(&events, &state, &event_seq);
     Ok(Box::new(McServiceHandle {
         stop,
         worker: worker_slot,

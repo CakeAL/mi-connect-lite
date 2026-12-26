@@ -29,6 +29,114 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
+/// User-selected notification presentation mode shared across desktop clients.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationStyle {
+    /// Custom overlay banner supporting live transfer speed/progress and click actions.
+    #[default]
+    Custom,
+    /// Native OS notifications (`UNUserNotificationCenter` on macOS, Toast on Windows).
+    System,
+    /// Notifications disabled.
+    Off,
+}
+
+/// Direction of an active file transfer shown in progress notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    /// Incoming file transfer from a phone or another computer.
+    Receive,
+    /// Outgoing file transfer sent from this computer.
+    Send,
+}
+
+/// Live file transfer progress snapshot formatted for desktop notification UIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    /// Stable identifier for updating one progress card/toast in place.
+    pub transfer_id: String,
+    /// Transfer direction (`receive` or `send`).
+    pub direction: TransferDirection,
+    /// Basename of the file currently transferring.
+    pub filename: String,
+    /// Bytes transferred so far.
+    pub transferred_bytes: u64,
+    /// Total expected bytes (`0` if unknown).
+    pub total_bytes: u64,
+    /// Smoothed transfer speed in bytes per second.
+    pub bytes_per_sec: u64,
+    /// Completion percentage clamped to `0..=100`.
+    pub percent: u8,
+    /// Human-readable speed string (e.g. `"24.6 MB/s"`).
+    pub speed_text: String,
+    /// Human-readable transferred / total summary (e.g. `"12.3 MB / 48.0 MB"`).
+    pub progress_text: String,
+}
+
+impl TransferProgress {
+    /// Builds a formatted live transfer snapshot from raw byte counters.
+    #[must_use]
+    pub fn new(
+        transfer_id: impl Into<String>,
+        direction: TransferDirection,
+        filename: impl Into<String>,
+        transferred_bytes: u64,
+        total_bytes: u64,
+        bytes_per_sec: u64,
+    ) -> Self {
+        let raw_name = filename.into();
+        let filename = {
+            let base = basename_of(raw_name.trim());
+            if base.is_empty() {
+                "文件".to_owned()
+            } else {
+                base.to_owned()
+            }
+        };
+        let percent = compute_transfer_percent(transferred_bytes, total_bytes);
+        let speed_text = format_transfer_speed(bytes_per_sec);
+        let progress_text = if total_bytes > 0 {
+            format!(
+                "{} / {}",
+                format_byte_size(transferred_bytes.min(total_bytes)),
+                format_byte_size(total_bytes)
+            )
+        } else {
+            format_byte_size(transferred_bytes)
+        };
+        Self {
+            transfer_id: transfer_id.into(),
+            direction,
+            filename,
+            transferred_bytes,
+            total_bytes,
+            bytes_per_sec,
+            percent,
+            speed_text,
+            progress_text,
+        }
+    }
+}
+
+/// Computes an integer completion percentage clamped to `0..=100`.
+#[must_use]
+pub fn compute_transfer_percent(transferred_bytes: u64, total_bytes: u64) -> u8 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    let clamped = transferred_bytes.min(total_bytes);
+    let pct = (u128::from(clamped) * 100) / u128::from(total_bytes);
+    u8::try_from(pct.min(100)).unwrap_or(100)
+}
+
+/// Formats a byte rate into a compact speed label (`B/s`, `KB/s`, `MB/s`, `GB/s`).
+#[must_use]
+pub fn format_transfer_speed(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_byte_size(bytes_per_sec))
+}
+
 /// One received file added to the notification batcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -467,5 +575,34 @@ mod tests {
         assert_eq!(format_byte_size(1536), "1.5 KB");
         assert_eq!(format_byte_size(3 * MIB + 512 * KIB), "3.5 MB");
         assert_eq!(format_byte_size(2 * GIB + 256 * MIB), "2.25 GB");
+    }
+
+    #[test]
+    fn formats_transfer_progress_speed_and_notification_style() {
+        let progress = TransferProgress::new(
+            "rx-7",
+            TransferDirection::Receive,
+            "/tmp/video.mp4",
+            12 * MIB,
+            48 * MIB,
+            24 * MIB,
+        );
+        assert_eq!(progress.filename, "video.mp4");
+        assert_eq!(progress.percent, 25);
+        assert_eq!(progress.speed_text, "24.0 MB/s");
+        assert_eq!(progress.progress_text, "12.0 MB / 48.0 MB");
+        assert_eq!(compute_transfer_percent(500, 0), 0);
+        assert_eq!(
+            serde_json::to_string(&NotificationStyle::default()).unwrap(),
+            "\"custom\""
+        );
+        assert_eq!(
+            serde_json::from_str::<NotificationStyle>("\"system\"").unwrap(),
+            NotificationStyle::System
+        );
+        assert_eq!(
+            serde_json::from_str::<NotificationStyle>("\"off\"").unwrap(),
+            NotificationStyle::Off
+        );
     }
 }

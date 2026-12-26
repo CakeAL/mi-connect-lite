@@ -708,19 +708,44 @@ fn process_command<P: Pasteboard>(
             }
         }
         ServiceCommand::DisconnectMesh => {
-            if notif_state.enabled {
-                if let Some(bundle) = options.identity_bundle.as_ref() {
-                    for session in links.values_mut() {
-                        if session
-                            .mesh
-                            .as_ref()
-                            .is_some_and(|m| m.synced && m.account_peer.is_some())
-                        {
-                            let _ =
-                                session.send_mesh_offline_notify(socket, now, options.name, bundle);
+            if let Some(bundle) = options.identity_bundle.as_ref() {
+                for session in links.values_mut() {
+                    let inbound: Vec<(u64, u64, u64)> = session
+                        .channel_sockets
+                        .iter()
+                        .filter(|ch| {
+                            ch.service_kind != ServiceKind::FileTransfer && ch.logical_tx != 0
+                        })
+                        .map(|ch| (ch.logical_tx, ch.local_seq, ch.peer_seq))
+                        .collect();
+                    for (ch_tx, ch_local, ch_peer) in inbound {
+                        let frame =
+                            mc_proto::announce::build_disconnect_with_seq(ch_tx, ch_local, ch_peer);
+                        if let Ok(dgrams) = session.endpoint.send_datagrams(&frame, now) {
+                            let _ = send(socket, session.remote, dgrams);
+                        }
+                    }
+                    let mesh_ids = session
+                        .mesh
+                        .as_ref()
+                        .filter(|m| m.synced && m.account_peer.is_some())
+                        .map(|m| (m.tx, m.local_seq, u64::from(m.peer_seq)));
+                    if mesh_ids.is_some() {
+                        let _ = session.send_mesh_offline_notify(socket, now, options.name, bundle);
+                    }
+                    if let Some((mesh_tx, mesh_local, mesh_peer)) = mesh_ids
+                        && mesh_tx != 0
+                    {
+                        let frame = mc_proto::announce::build_disconnect_with_seq(
+                            mesh_tx, mesh_local, mesh_peer,
+                        );
+                        if let Ok(dgrams) = session.endpoint.send_datagrams(&frame, now) {
+                            let _ = send(socket, session.remote, dgrams);
                         }
                     }
                 }
+            }
+            if notif_state.enabled {
                 notif_state.state = NotificationSyncState::WaitingMesh;
                 notif_state.next_subscribe_at = None;
                 notif_state.emit_state("", on_event);
@@ -1490,6 +1515,9 @@ fn run_receiver<P: Pasteboard>(
                     peer_did: hello.device.device_id.clone(),
                     peer_addr: from.to_string(),
                     same_account,
+                    device_type: u8::try_from(hello.device.device_type)
+                        .ok()
+                        .filter(|&dt| dt != 0),
                 });
             }
             let response = HelloRole::Responder.build_for_bundle(
@@ -1782,6 +1810,9 @@ struct ChannelSocket {
     transport_key: RecordKey,
     remote: Option<SocketAddr>,
     service_kind: ServiceKind,
+    logical_tx: u64,
+    local_seq: u64,
+    peer_seq: u64,
     negotiated: bool,
     pending_handshake_at: Option<Instant>,
     peer_mtu: usize,
@@ -2053,6 +2084,24 @@ impl ChannelSocket {
             for event in events {
                 activity = true;
                 match event {
+                    StreamEvent::Progress {
+                        stream_id,
+                        filename,
+                        received_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                    } => {
+                        if let Some(cb) = on_event {
+                            cb(crate::NativeEvent::FileTransferProgress {
+                                transfer_id: format!("rx-{stream_id}"),
+                                direction: "receive".to_owned(),
+                                filename,
+                                transferred_bytes: received_bytes,
+                                total_bytes,
+                                bytes_per_sec,
+                            });
+                        }
+                    }
                     StreamEvent::Completed {
                         stream_id,
                         path,
@@ -2542,7 +2591,10 @@ impl ChannelSocket {
                     return Ok(());
                 }
                 if let Some(server) = &self.express_server {
-                    if let Err(error) = server.start_receive(send.stream_id, filename) {
+                    let expected_bytes = u64::try_from(send.content_length).unwrap_or(0);
+                    if let Err(error) =
+                        server.start_receive_with_size(send.stream_id, filename, expected_bytes)
+                    {
                         eprintln!(
                             "<- failed to start express receive stream {}: {error}",
                             send.stream_id
@@ -4164,6 +4216,9 @@ impl Link {
                 peer_did: self.peer_did.clone(),
                 peer_addr: self.remote.to_string(),
                 same_account: true,
+                device_type: u8::try_from(peer_hello.device.device_type)
+                    .ok()
+                    .filter(|&dt| dt != 0),
             });
         }
         let tx = super::native_send::random_tx_id()?;
@@ -4569,7 +4624,7 @@ impl Link {
                         } else {
                             inbox_dir
                         };
-                        let (channel_socket, reply) = open_channel_socket(
+                        let (mut channel_socket, reply) = open_channel_socket(
                             &key,
                             &request,
                             peer_seq,
@@ -4579,6 +4634,9 @@ impl Link {
                             channel_inbox_dir.to_path_buf(),
                             trust_state,
                         )?;
+                        channel_socket.logical_tx = expected;
+                        channel_socket.local_seq = local_seq;
+                        channel_socket.peer_seq = u64::from(peer_seq);
                         send(
                             socket,
                             self.remote,
@@ -4761,7 +4819,7 @@ impl MirrorPrimaryBridge {
         &mut self,
         mesh_session: Option<super::native_send::MeshSession>,
     ) {
-        let Some((peer_seq, key)) =
+        let Some((tx, peer_seq, key)) =
             mesh_session.and_then(super::native_send::MeshSession::into_shared_mesh)
         else {
             return;
@@ -4772,7 +4830,7 @@ impl MirrorPrimaryBridge {
             notifications_denied: false,
             reactive_unsub_sent: HashSet::new(),
             account_peer: DidShort::parse(&self.session.peer_did).ok(),
-            tx: 0,
+            tx,
             local_seq: 1,
             peer_seq,
             mc_seq: 1,
@@ -4977,6 +5035,13 @@ impl MirrorPrimaryBridge {
         out
     }
 
+    pub(crate) fn has_ready_hardware_channel(&self) -> bool {
+        self.session
+            .channel_sockets
+            .iter()
+            .any(|ch| ch.service_kind == ServiceKind::DistributedHardware && ch.negotiated)
+    }
+
     pub(crate) fn drain_hardware_payloads(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         for ch in &mut self.session.channel_sockets {
@@ -4996,6 +5061,78 @@ impl MirrorPrimaryBridge {
             self.session.endpoint.send_datagrams(&frame, now)?,
         )?;
         let _ = self.session.flush(&self.socket, self.started);
+        Ok(())
+    }
+
+    /// Sends `00150323` `OfflineNotify` (when synced) plus `LOGI_CONN_DISCONNECT`
+    /// and briefly pumps KCP so the phone releases any reverse hardware/camera
+    /// channel immediately instead of holding the dead port until its ~14 s timeout.
+    pub(crate) fn send_graceful_disconnect(
+        &mut self,
+        bundle: &IdentityCertBundle,
+        tx: u64,
+        local_seq: u64,
+        peer_seq: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        let inbound_channels: Vec<(u64, u64, u64)> = self
+            .session
+            .channel_sockets
+            .iter()
+            .filter(|ch| ch.logical_tx != 0)
+            .map(|ch| (ch.logical_tx, ch.local_seq, ch.peer_seq))
+            .collect();
+        for (ch_tx, ch_local, ch_peer) in inbound_channels {
+            let frame = mc_proto::announce::build_disconnect_with_seq(ch_tx, ch_local, ch_peer);
+            let _ = send(
+                &self.socket,
+                self.session.remote,
+                self.session.endpoint.send_datagrams(&frame, now)?,
+            );
+        }
+        let mesh_ids = self
+            .session
+            .mesh
+            .as_ref()
+            .map(|m| (m.tx, m.local_seq, u64::from(m.peer_seq)));
+        if self.session.mesh.is_some() {
+            let _ =
+                self.session
+                    .send_mesh_offline_notify(&self.socket, now, &self.local_name, bundle);
+        }
+        if let Some((mesh_tx, mesh_local, mesh_peer)) = mesh_ids
+            && mesh_tx != 0
+        {
+            let frame =
+                mc_proto::announce::build_disconnect_with_seq(mesh_tx, mesh_local, mesh_peer);
+            let _ = send(
+                &self.socket,
+                self.session.remote,
+                self.session.endpoint.send_datagrams(&frame, now)?,
+            );
+        }
+        let frame = mc_proto::announce::build_disconnect_with_seq(tx, local_seq, peer_seq);
+        let _ = send(
+            &self.socket,
+            self.session.remote,
+            self.session.endpoint.send_datagrams(&frame, now)?,
+        );
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let mut buf = [0_u8; 4096];
+        while Instant::now() < deadline {
+            let tick = super::link_tick(self.started);
+            let _ = self.session.flush(&self.socket, self.started);
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, from)) if from == self.session.remote => {
+                    let _ = self.session.endpoint.receive(&buf[..len], tick);
+                }
+                Ok(_) => {}
+                Err(err) if crate::udp_recv_error_is_benign(&err) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
         Ok(())
     }
 
@@ -5176,6 +5313,9 @@ fn open_channel_socket(
         transport_key: RecordKey::new(&request.transport_key),
         remote: None,
         service_kind,
+        logical_tx: 0,
+        local_seq: 0,
+        peer_seq: u64::from(peer_seq),
         negotiated: false,
         pending_handshake_at: None,
         peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
@@ -7539,6 +7679,9 @@ mod tests {
             transport_key: RecordKey::new(&transport_key_bytes),
             remote: None,
             service_kind: ServiceKind::Synergy,
+            logical_tx: 0,
+            local_seq: 0,
+            peer_seq: 0,
             negotiated: false,
             pending_handshake_at: None,
             peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
@@ -7641,6 +7784,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
+    fn test_file_transfer_channel(
+        socket: UdpSocket,
+        inbox_dir: PathBuf,
+        server: ExpressDataServer,
+    ) -> ChannelSocket {
+        ChannelSocket {
+            socket,
+            endpoint: Endpoint::new(),
+            transport_key: RecordKey::new(&[0x11; 32]),
+            remote: None,
+            service_kind: ServiceKind::FileTransfer,
+            logical_tx: 0,
+            local_seq: 0,
+            peer_seq: 0,
+            negotiated: true,
+            pending_handshake_at: None,
+            peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
+            receive_files: true,
+            auto_accept: true,
+            inbox_dir,
+            reassembler: FragmentReassembler::new(),
+            byte_stream: ByteStreamReassembler::new(),
+            next_control_serial: 0,
+            express_server: Some(server),
+            received_files: Vec::new(),
+            completed_tasks: 0,
+            transfer_manifest: None,
+            active_transfer_streams: HashMap::new(),
+            completed_transfer_streams: HashMap::new(),
+            trust_session: None,
+            hardware_inbox: std::collections::VecDeque::new(),
+            synergy_incoming: HashMap::new(),
+            synergy_events: std::collections::VecDeque::new(),
+        }
+    }
+
     #[test]
     fn set_inbox_dir_updates_runtime_path_and_active_file_transfer_channel() {
         let root = std::env::temp_dir().join(format!(
@@ -7686,32 +7865,7 @@ mod tests {
                 outbound_mesh: None,
                 outbound_synergy: None,
                 next_local_seq: 1,
-                channel_sockets: vec![ChannelSocket {
-                    socket: ch_sock,
-                    endpoint: Endpoint::new(),
-                    transport_key: RecordKey::new(&[0x11; 32]),
-                    remote: None,
-                    service_kind: ServiceKind::FileTransfer,
-                    negotiated: true,
-                    pending_handshake_at: None,
-                    peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
-                    receive_files: true,
-                    auto_accept: true,
-                    inbox_dir: initial.clone(),
-                    reassembler: FragmentReassembler::new(),
-                    byte_stream: ByteStreamReassembler::new(),
-                    next_control_serial: 0,
-                    express_server: Some(server),
-                    received_files: Vec::new(),
-                    completed_tasks: 0,
-                    transfer_manifest: None,
-                    active_transfer_streams: HashMap::new(),
-                    completed_transfer_streams: HashMap::new(),
-                    trust_session: None,
-                    hardware_inbox: std::collections::VecDeque::new(),
-                    synergy_incoming: HashMap::new(),
-                    synergy_events: std::collections::VecDeque::new(),
-                }],
+                channel_sockets: vec![test_file_transfer_channel(ch_sock, initial.clone(), server)],
                 mesh: None,
                 mesh_disconnected: false,
             },

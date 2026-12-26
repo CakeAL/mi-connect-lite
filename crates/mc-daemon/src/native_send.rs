@@ -60,7 +60,7 @@ const SERVICE_FILE_TRANSFER_PHONE: &str = "com.miui.mishare.connectivity:miLyraS
 pub(crate) const USER_INFO_PLATFORM_DESKTOP: u32 = 2;
 /// App identifier reported in `UserInfo.appId`.
 pub(crate) const USER_INFO_APP_ID: &str = "com.xiaomi.hyperConnect";
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub(crate) const LOCAL_CHANNEL_ID: u32 = 1;
 
 /// A camera/media handshake was abandoned because its owning window closed.
@@ -492,8 +492,17 @@ pub fn expand_send_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Sends one or more files to a Lyra peer over the independent native stack.
-#[allow(clippy::too_many_lines)]
 pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::error::Error>> {
+    send_files_with_progress(options, |_, _, _, _| {})
+}
+
+/// Sends one or more files while reporting `(filename, transferred_bytes, total_bytes, bytes_per_sec)`
+/// periodically during streaming.
+#[allow(clippy::too_many_lines)]
+pub fn send_files_with_progress(
+    options: &SendOptions,
+    mut on_progress: impl FnMut(&str, u64, u64, u64),
+) -> Result<SendReport, Box<dyn std::error::Error>> {
     if options.files.is_empty() {
         return Err("at least one file path is required".into());
     }
@@ -781,7 +790,17 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         );
 
         let mut file = File::open(path)?;
-        let sent = data_client.send_stream(stream_id, &mut file, DEFAULT_CHUNK_SIZE)?;
+        let expected_size = info.size;
+        let file_label = info.name.as_str();
+        let sent = data_client.send_stream_with_progress(
+            stream_id,
+            &mut file,
+            DEFAULT_CHUNK_SIZE,
+            |transferred, rate| {
+                on_progress(file_label, transferred, expected_size, rate);
+            },
+        )?;
+        on_progress(file_label, sent, expected_size.max(sent), 0);
         total_bytes += sent;
 
         let end = channel.wait_express(&mut primary, deadline, |frame| {
@@ -1233,14 +1252,15 @@ impl MeshSession {
     /// Hands the authenticated Mesh key to a `MirrorPrimaryBridge` so mirror
     /// and camera setup can keep using this already-open `00150323` link
     /// instead of dropping it as an opaque primary.
-    pub(crate) fn into_shared_mesh(self) -> Option<(u8, Box<RecordKey>)> {
+    pub(crate) fn into_shared_mesh(self) -> Option<(u64, u8, Box<RecordKey>)> {
         match self.stage {
             MeshStage::Protected {
+                tx,
                 peer_seq,
                 key,
                 synced: true,
                 ..
-            } => Some((peer_seq, key)),
+            } => Some((tx, peer_seq, key)),
             _ => None,
         }
     }
@@ -2134,11 +2154,11 @@ fn sync_computer_device_info_on_primary(
         "-> mirror pre-cast 00150323 sent OfflineNotify (peer_seq={peer_seq_byte}, {} bytes)",
         offline.len()
     );
-    let off_wait = deadline.min(Instant::now() + Duration::from_millis(80));
+    let off_wait = deadline.min(Instant::now() + Duration::from_millis(30));
     while Instant::now() < off_wait {
         ensure_not_cancelled(stop)?;
         let _ = primary.tick_and_queue();
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     let sync = build_mesh_sync_frame_with_options(local_name, bundle, false);
@@ -2151,7 +2171,7 @@ fn sync_computer_device_info_on_primary(
         bundle.device_type,
         sync.len()
     );
-    let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
+    let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
     let _ = primary.wait_until_with_stop(reply_deadline, stop, |msg| {
         if msg.kind != Some(KIND_ENCRYPTED) {
             return None;

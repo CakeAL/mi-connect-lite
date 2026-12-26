@@ -59,6 +59,9 @@ pub enum NativeEvent {
         peer_addr: String,
         /// Whether the peer shares the local Xiaomi account hash.
         same_account: bool,
+        /// Optional Lyra device type reported in the peer's `Hello` frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_type: Option<u8>,
     },
     /// An active peer primary link timed out or closed.
     PeerDisconnected {
@@ -74,6 +77,21 @@ pub enum NativeEvent {
     ClipboardFailed {
         /// Human-readable failure description for the clipboard caller.
         error: String,
+    },
+    /// Live progress and speed snapshot for an in-flight file transfer.
+    FileTransferProgress {
+        /// Stable transfer identifier (`rx-<stream_id>` or `tx-<task_id>`).
+        transfer_id: String,
+        /// Direction (`"receive"` or `"send"`).
+        direction: String,
+        /// Basename of the file currently transferring.
+        filename: String,
+        /// Bytes transferred so far.
+        transferred_bytes: u64,
+        /// Expected total bytes (`0` if unknown).
+        total_bytes: u64,
+        /// Current transfer rate in bytes per second.
+        bytes_per_sec: u64,
     },
     /// A file sent by a peer completed verification and was published to disk.
     FileReceived {

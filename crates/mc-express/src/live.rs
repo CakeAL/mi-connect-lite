@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mc_proto::express_frame::encode_streamlet_payload;
 use ring::digest::{Context, SHA256};
@@ -64,9 +64,22 @@ pub enum LiveError {
     State(&'static str),
 }
 
-/// Completion or failure notification for one received Express stream.
+/// Progress, completion, or failure notification for one Express stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
+    /// Periodic transfer progress snapshot for an active incoming file stream.
+    Progress {
+        /// Express stream identifier from `StreamSnd`.
+        stream_id: i32,
+        /// Sanitized basename of the file being received.
+        filename: String,
+        /// Bytes written to the temporary file so far.
+        received_bytes: u64,
+        /// Expected total file size in bytes (`0` if unknown).
+        total_bytes: u64,
+        /// Instantaneous/windowed receive rate in bytes per second.
+        bytes_per_sec: u64,
+    },
     /// All bytes arrived contiguously, verified, and published to `path`.
     Completed {
         /// Express stream identifier from `StreamSnd`.
@@ -102,12 +115,19 @@ struct OwnedStreamlet {
     bytes: Vec<u8>,
 }
 
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(180);
+
 struct ActiveStream {
     temp_path: PathBuf,
     file: File,
     ranges: Ranges,
     filename: String,
     inbox_dir: PathBuf,
+    expected_bytes: u64,
+    received_bytes: u64,
+    started_at: Instant,
+    last_progress_at: Option<Instant>,
+    last_progress_bytes: u64,
 }
 
 impl ActiveStream {
@@ -151,6 +171,7 @@ impl ServerState {
         &mut self,
         stream_id: i32,
         filename: &str,
+        expected_bytes: u64,
         inbox_dir: &Path,
     ) -> Result<(), LiveError> {
         if self.streams.contains_key(&stream_id) {
@@ -164,6 +185,11 @@ impl ServerState {
             ranges: Ranges::default(),
             filename: sanitize_filename(filename),
             inbox_dir: inbox_dir.to_path_buf(),
+            expected_bytes,
+            received_bytes: 0,
+            started_at: Instant::now(),
+            last_progress_at: None,
+            last_progress_bytes: 0,
         };
         self.streams.insert(stream_id, active);
 
@@ -219,26 +245,54 @@ impl ServerState {
             });
             return;
         }
+        active.received_bytes = active.received_bytes.saturating_add(bytes.len() as u64);
 
-        if active.ranges.is_complete()
-            && let Some(finished) = self.streams.remove(&stream_id)
-        {
-            match publish_stream(finished) {
-                Ok((path, bytes, sha256)) => {
-                    let _ = self.events_tx.send(StreamEvent::Completed {
-                        stream_id,
-                        path,
-                        bytes,
-                        sha256,
-                    });
-                }
-                Err(error) => {
-                    let _ = self.events_tx.send(StreamEvent::Failed {
-                        stream_id,
-                        error: error.to_string(),
-                    });
+        if active.ranges.is_complete() {
+            if let Some(finished) = self.streams.remove(&stream_id) {
+                match publish_stream(finished) {
+                    Ok((path, bytes, sha256)) => {
+                        let _ = self.events_tx.send(StreamEvent::Completed {
+                            stream_id,
+                            path,
+                            bytes,
+                            sha256,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = self.events_tx.send(StreamEvent::Failed {
+                            stream_id,
+                            error: error.to_string(),
+                        });
+                    }
                 }
             }
+            return;
+        }
+
+        let now = Instant::now();
+        let should_emit = active
+            .last_progress_at
+            .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL);
+        if should_emit && active.received_bytes > 0 {
+            let (elapsed, delta_bytes) = match active.last_progress_at {
+                Some(prev) => (
+                    now.duration_since(prev),
+                    active
+                        .received_bytes
+                        .saturating_sub(active.last_progress_bytes),
+                ),
+                None => (now.duration_since(active.started_at), active.received_bytes),
+            };
+            let bytes_per_sec = compute_rate_bytes_per_sec(delta_bytes, elapsed);
+            active.last_progress_at = Some(now);
+            active.last_progress_bytes = active.received_bytes;
+            let _ = self.events_tx.send(StreamEvent::Progress {
+                stream_id,
+                filename: active.filename.clone(),
+                received_bytes: active.received_bytes,
+                total_bytes: active.expected_bytes,
+                bytes_per_sec,
+            });
         }
     }
 
@@ -317,11 +371,21 @@ impl ExpressDataServer {
 
     /// Registers an incoming stream announced by `TlvStreamSnd`.
     pub fn start_receive(&self, stream_id: i32, filename: &str) -> Result<(), LiveError> {
+        self.start_receive_with_size(stream_id, filename, 0)
+    }
+
+    /// Registers an incoming stream with its announced total byte length for progress reporting.
+    pub fn start_receive_with_size(
+        &self,
+        stream_id: i32,
+        filename: &str,
+        expected_bytes: u64,
+    ) -> Result<(), LiveError> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| LiveError::State("server state lock poisoned"))?;
-        guard.register_stream(stream_id, filename, &self.inbox_dir)
+        guard.register_stream(stream_id, filename, expected_bytes, &self.inbox_dir)
     }
 
     /// Cancels an in-progress inbound stream and removes its temporary file.
@@ -633,9 +697,24 @@ impl ExpressDataClient {
         reader: &mut impl Read,
         chunk_size: usize,
     ) -> Result<u64, LiveError> {
+        self.send_stream_with_progress(stream_id, reader, chunk_size, |_, _| {})
+    }
+
+    /// Streams `reader` as encrypted `TlvStreamlet` records while periodically
+    /// reporting `(sent_bytes, bytes_per_sec)` to `on_progress`.
+    pub fn send_stream_with_progress(
+        &mut self,
+        stream_id: i32,
+        reader: &mut impl Read,
+        chunk_size: usize,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<u64, LiveError> {
         let chunk_len = chunk_size.clamp(1024, MAX_CHUNK_SIZE);
         let mut buffer = vec![0_u8; chunk_len];
         let mut offset: u64 = 0;
+        let started_at = Instant::now();
+        let mut last_progress_at: Option<Instant> = None;
+        let mut last_progress_bytes: u64 = 0;
 
         loop {
             let read = read_full_chunk(reader, &mut buffer)?;
@@ -651,6 +730,23 @@ impl ExpressDataClient {
             offset = offset
                 .checked_add(read as u64)
                 .ok_or(LiveError::State("stream size overflow"))?;
+
+            let now = Instant::now();
+            if last_progress_at
+                .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL)
+            {
+                let (elapsed, delta_bytes) = match last_progress_at {
+                    Some(prev) => (
+                        now.duration_since(prev),
+                        offset.saturating_sub(last_progress_bytes),
+                    ),
+                    None => (now.duration_since(started_at), offset),
+                };
+                let rate = compute_rate_bytes_per_sec(delta_bytes, elapsed);
+                last_progress_at = Some(now);
+                last_progress_bytes = offset;
+                on_progress(offset, rate);
+            }
         }
 
         let signed_end =
@@ -685,6 +781,12 @@ impl ExpressDataClient {
         self.streams[index].write_all(record)?;
         Ok(())
     }
+}
+
+fn compute_rate_bytes_per_sec(delta_bytes: u64, elapsed: Duration) -> u64 {
+    let millis = elapsed.as_millis().max(1);
+    let rate = (u128::from(delta_bytes) * 1000) / millis;
+    u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
 fn read_full_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -859,6 +961,13 @@ mod tests {
 
         let mut client = ExpressDataClient::connect(addr, &key, 4).unwrap();
 
+        let recv_terminal = |srv: &ExpressDataServer| loop {
+            match srv.recv_event_timeout(Duration::from_secs(5)).unwrap() {
+                StreamEvent::Progress { .. } => {}
+                other => return other,
+            }
+        };
+
         // First transfer
         server.start_receive(1, "report.bin").unwrap();
         let sent = client
@@ -866,7 +975,7 @@ mod tests {
             .unwrap();
         assert_eq!(sent, payload.len() as u64);
 
-        let event1 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        let event1 = recv_terminal(&server);
         match event1 {
             StreamEvent::Completed {
                 stream_id,
@@ -881,6 +990,7 @@ mod tests {
                 assert_eq!(fs::read(&path).unwrap(), payload);
             }
             StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
+            StreamEvent::Progress { .. } => unreachable!(),
         }
 
         // Second transfer with identical filename must not overwrite the first.
@@ -890,7 +1000,7 @@ mod tests {
             .unwrap();
         assert_eq!(sent2, payload.len() as u64);
 
-        let event2 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        let event2 = recv_terminal(&server);
         match event2 {
             StreamEvent::Completed {
                 stream_id,
@@ -904,12 +1014,13 @@ mod tests {
                 assert_eq!(sha256, expected_sha);
             }
             StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
+            StreamEvent::Progress { .. } => unreachable!(),
         }
 
         // Empty (0-byte) file transfer
         server.start_receive(3, "empty.txt").unwrap();
         assert_eq!(client.send_stream(3, &mut &[][..], 4096).unwrap(), 0);
-        let event3 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        let event3 = recv_terminal(&server);
         assert!(matches!(
             event3,
             StreamEvent::Completed {
