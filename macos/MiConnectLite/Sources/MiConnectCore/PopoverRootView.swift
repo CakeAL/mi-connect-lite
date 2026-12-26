@@ -4,6 +4,7 @@ import SwiftUI
 public enum RootTab: String, CaseIterable, Identifiable {
     case transfer = "互传"
     case clipboard = "剪贴板"
+    case notifications = "通知"
     case account = "账号"
     case settings = "设置"
 
@@ -11,10 +12,16 @@ public enum RootTab: String, CaseIterable, Identifiable {
 }
 
 public struct PopoverRootView: View {
+    private enum NotificationSubTab: String, CaseIterable, Identifiable {
+        case history = "历史通知"
+        case settings = "通知设置"
+        var id: String { rawValue }
+    }
+
     @ObservedObject var appModel: AppModel
     @AppStorage(MirrorVolumePreference.key) private var desktopVolume = 0.0
-    @State private var selectedTab: RootTab = .transfer
     @State private var isInlineDropTargeted = false
+    @State private var notificationSubTab: NotificationSubTab = .history
 
     public init(appModel: AppModel) {
         self.appModel = appModel
@@ -30,9 +37,12 @@ public struct PopoverRootView: View {
                     .padding(.bottom, 8)
             }
 
-            Picker("", selection: $selectedTab) {
+            Picker("", selection: $appModel.selectedTab) {
                 ForEach(RootTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+                    let label = (tab == .notifications && appModel.unreadNotificationCount > 0)
+                        ? "通知•"
+                        : tab.rawValue
+                    Text(label).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
@@ -44,11 +54,13 @@ public struct PopoverRootView: View {
             Divider().opacity(0.45)
 
             Group {
-                switch selectedTab {
+                switch appModel.selectedTab {
                 case .transfer:
                     transferTab
                 case .clipboard:
                     clipboardTab
+                case .notifications:
+                    notificationsTab
                 case .account:
                     accountTab
                 case .settings:
@@ -561,6 +573,484 @@ public struct PopoverRootView: View {
         return "等待手机或主动连接建立剪贴板通道"
     }
 
+    // MARK: - 通知
+
+    private var notificationsTab: some View {
+        let filtered = appModel.notificationHistory.items.filter {
+            appModel.notificationFilter.matches($0.category)
+        }
+        return VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Picker("", selection: $notificationSubTab) {
+                        ForEach(NotificationSubTab.allCases) { sub in
+                            Text(sub.rawValue).tag(sub)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .fixedSize()
+
+                    Spacer(minLength: 0)
+
+                    Button("清空") {
+                        appModel.clearResolvedNotifications()
+                    }
+                    .miGlassControlButton()
+                    .controlSize(.small)
+                    .disabled(appModel.notificationHistory.items.isEmpty || notificationSubTab != .history)
+                    .opacity(notificationSubTab == .history ? 1 : 0)
+                    .allowsHitTesting(notificationSubTab == .history)
+                }
+
+                if notificationSubTab == .history {
+                    HStack(spacing: 5) {
+                        ForEach(NotificationFilter.allCases) { filter in
+                            let selected = appModel.notificationFilter == filter
+                            Button {
+                                appModel.notificationFilter = filter
+                            } label: {
+                                Text(filter.label)
+                                    .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        selected ? Color.accentColor.opacity(0.20) : Color.secondary.opacity(0.10),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            Divider().opacity(0.35)
+
+            if notificationSubTab == .settings {
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        notificationSettingsCard
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+            } else {
+                ScrollView(showsIndicators: false) {
+                    if filtered.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 24))
+                                .foregroundStyle(.secondary.opacity(0.7))
+                            Text("暂无历史通知")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text("文件传输、审批请求、连接状态、剪贴板与手机通知都会汇总在这里，点击即可执行对应操作。")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary.opacity(0.85))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                    } else {
+                        LazyVStack(spacing: 8) {
+                            ForEach(filtered) { item in
+                                notificationHistoryCard(item)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            appModel.markNotificationsRead()
+        }
+    }
+
+    private func categorySoundChip(title: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isOn.wrappedValue ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    .font(.system(size: 9))
+                Text(title)
+                    .font(.system(size: 10, weight: isOn.wrappedValue ? .semibold : .regular))
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                isOn.wrappedValue ? Color.accentColor.opacity(0.20) : Color.secondary.opacity(0.10),
+                in: Capsule()
+            )
+            .foregroundStyle(isOn.wrappedValue ? Color.accentColor : Color.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var notificationSettingsCard: some View {
+        settingsCard(title: "通知与同步", systemImage: "bell.badge") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("通知样式")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                    Picker("", selection: $appModel.notificationStyle) {
+                        ForEach(NotificationStyle.allCases) { style in
+                            Text(style.label).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 204)
+                }
+                Text(appModel.notificationStyle.summary)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider().opacity(0.35)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("通知提示音总开关")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text("可按分类单独开关声音，并选择系统音效或自定义音频")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("试听") {
+                        appModel.previewNotificationSound()
+                    }
+                    .miGlassControlButton()
+                    .controlSize(.small)
+                    .disabled(!appModel.notificationPrefs.soundEnabled)
+
+                    Toggle("", isOn: Binding(
+                        get: { appModel.notificationPrefs.soundEnabled },
+                        set: { appModel.notificationPrefs.soundEnabled = $0 }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+
+                if appModel.notificationPrefs.soundEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("分类声音提醒")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 5) {
+                            categorySoundChip(
+                                title: "文件",
+                                isOn: Binding(
+                                    get: { appModel.notificationPrefs.soundFile },
+                                    set: { appModel.notificationPrefs.soundFile = $0 }
+                                )
+                            )
+                            categorySoundChip(
+                                title: "连接",
+                                isOn: Binding(
+                                    get: { appModel.notificationPrefs.soundConnection },
+                                    set: { appModel.notificationPrefs.soundConnection = $0 }
+                                )
+                            )
+                            categorySoundChip(
+                                title: "剪贴板",
+                                isOn: Binding(
+                                    get: { appModel.notificationPrefs.soundClipboard },
+                                    set: { appModel.notificationPrefs.soundClipboard = $0 }
+                                )
+                            )
+                            categorySoundChip(
+                                title: "手机通知",
+                                isOn: Binding(
+                                    get: { appModel.notificationPrefs.soundPhone },
+                                    set: { appModel.notificationPrefs.soundPhone = $0 }
+                                )
+                            )
+                        }
+
+                        let systemSounds = NotificationHelper.availableSystemSounds()
+                        let activePath = NotificationHelper.resolvedSystemSoundPath(for: appModel.notificationPrefs.sound) ?? ""
+                        let isKnownSystemSound = systemSounds.contains { $0.filePath == activePath }
+
+                        HStack(spacing: 6) {
+                            Text("系统音效")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Picker("", selection: Binding<String>(
+                                get: { isKnownSystemSound ? activePath : "__custom__" },
+                                set: { nextPath in
+                                    guard nextPath != "__custom__" else { return }
+                                    appModel.notificationPrefs.sound = .customFile(nextPath)
+                                    if appModel.notificationPrefs.soundEnabled {
+                                        NotificationHelper.playSound(for: appModel.notificationPrefs)
+                                    }
+                                }
+                            )) {
+                                ForEach(systemSounds) { sound in
+                                    Text(sound.name).tag(sound.filePath)
+                                }
+                                if !isKnownSystemSound, let customPath = appModel.notificationPrefs.customSoundPath {
+                                    Text(URL(fileURLWithPath: customPath).lastPathComponent).tag("__custom__")
+                                }
+                            }
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(maxWidth: 140)
+
+                            Spacer()
+
+                            Button("自定义音频…") {
+                                appModel.chooseCustomSoundFile()
+                            }
+                            .miGlassControlButton()
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
+            Divider().opacity(0.35)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("弹窗停留时效")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text("默认 \(NotificationPreferences.defaultDurationSecs) 秒（范围 \(NotificationPreferences.minDurationSecs)–\(NotificationPreferences.maxDurationSecs) 秒）")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("−") {
+                        appModel.adjustNotificationDuration(by: -1)
+                    }
+                    .miGlassControlButton()
+                    .controlSize(.small)
+                    .disabled(appModel.notificationPrefs.durationSecs <= NotificationPreferences.minDurationSecs)
+
+                    Text("\(appModel.notificationPrefs.durationSecs) 秒")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .frame(minWidth: 36)
+
+                    Button("+") {
+                        appModel.adjustNotificationDuration(by: 1)
+                    }
+                    .miGlassControlButton()
+                    .controlSize(.small)
+                    .disabled(appModel.notificationPrefs.durationSecs >= NotificationPreferences.maxDurationSecs)
+                }
+
+                HStack(spacing: 5) {
+                    ForEach([UInt16(3), 6, 10, 15], id: \.self) { sec in
+                        let selected = appModel.notificationPrefs.durationSecs == sec
+                        Button {
+                            appModel.setNotificationDuration(sec)
+                        } label: {
+                            Text("\(sec)秒")
+                                .font(.system(size: 10, weight: selected ? .semibold : .regular))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    selected ? Color.accentColor.opacity(0.20) : Color.secondary.opacity(0.10),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                    if appModel.notificationPrefs.durationSecs != NotificationPreferences.defaultDurationSecs {
+                        Button("恢复默认") {
+                            appModel.resetNotificationDuration()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 10))
+                    }
+                }
+            }
+
+            Divider().opacity(0.35)
+
+            settingsToggleRow(
+                title: "接收文件通知（手机 → 电脑）",
+                detail: "显示传入文件实时进度、速率与接收完成提醒",
+                isOn: Binding(
+                    get: { appModel.notificationPrefs.notifyFileReceive },
+                    set: { appModel.notificationPrefs.notifyFileReceive = $0 }
+                )
+            )
+            settingsToggleRow(
+                title: "发送文件通知（电脑 → 手机）",
+                detail: "显示发出文件实时进度及发送完成/失败提醒",
+                isOn: Binding(
+                    get: { appModel.notificationPrefs.notifyFileSend },
+                    set: { appModel.notificationPrefs.notifyFileSend = $0 }
+                )
+            )
+            settingsToggleRow(
+                title: "接收文件需电脑端批准",
+                detail: "开启后手机发来文件时先弹窗询问，点击「接受」后才开始接收",
+                isOn: Binding(
+                    get: { appModel.notificationPrefs.requireTransferApproval },
+                    set: { appModel.notificationPrefs.requireTransferApproval = $0 }
+                )
+            )
+            settingsToggleRow(
+                title: "远程连接状态通知",
+                detail: "远端手机连上或断开连接时弹出提醒",
+                isOn: Binding(
+                    get: { appModel.notificationPrefs.notifyConnection },
+                    set: { appModel.notificationPrefs.notifyConnection = $0 }
+                )
+            )
+            settingsToggleRow(
+                title: "剪贴板同步通知",
+                detail: "手机与电脑同步新剪贴板内容时提醒，点击可复制",
+                isOn: Binding(
+                    get: { appModel.notificationPrefs.notifyClipboard },
+                    set: { appModel.notificationPrefs.notifyClipboard = $0 }
+                )
+            )
+
+            Divider().opacity(0.35)
+
+            settingsToggleRow(
+                title: "同步手机锁屏通知",
+                detail: "锁屏期间推送手机应用通知，短信验证码自动复制",
+                isOn: Binding(
+                    get: { appModel.notificationSync },
+                    set: { appModel.setNotificationSync($0) }
+                ),
+                disabled: appModel.isServiceTransitioning
+            )
+            if appModel.notificationSync {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(appModel.useAccount ? appModel.notificationStatus : "请启用小米账号并登录")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    if let warning = appModel.notificationWarning {
+                        Text(warning)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    }
+                    HStack(spacing: 8) {
+                        Button("编辑订阅名单 (JSON)") {
+                            appModel.openNotificationConfigFile()
+                        }
+                        .miGlassControlButton()
+                        .controlSize(.small)
+                        Button("重新加载名单") {
+                            appModel.reloadNotificationConfig()
+                        }
+                        .miGlassControlButton()
+                        .controlSize(.small)
+                        .disabled(appModel.isServiceTransitioning)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func notificationHistoryCard(_ item: NotificationRecord) -> some View {
+        let accentColor: Color = if item.approval == .pending {
+            .orange
+        } else if item.success {
+            .green
+        } else {
+            .accentColor
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: item.category.symbol)
+                    .font(.system(size: 15))
+                    .foregroundStyle(accentColor)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(item.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                        Text(item.category.label)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(accentColor)
+                        Spacer(minLength: 4)
+                        Text(item.timeLabel)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Button {
+                            appModel.removeNotificationHistoryItem(id: item.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let subtitle = item.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(accentColor)
+                            .lineLimit(1)
+                    }
+                    if !item.body.isEmpty {
+                        Text(item.body)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+            }
+
+            if item.approval == .pending, case let .approveTransfer(offerId) = item.action {
+                HStack(spacing: 8) {
+                    Button("接受") {
+                        appModel.respondFileOffer(offerId: offerId, accept: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("拒绝") {
+                        appModel.respondFileOffer(offerId: offerId, accept: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+                }
+                .padding(.leading, 23)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .miSurfaceRow(cornerRadius: 12, highlighted: item.approval == .pending)
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture {
+            if item.approval != .pending, let action = item.action {
+                appModel.executeNotificationAction(action)
+            }
+        }
+    }
+
     // MARK: - 账号
 
     private var accountTab: some View {
@@ -825,65 +1315,6 @@ public struct PopoverRootView: View {
                         detail: "在访达中拖拽文件时自动呼出快传拖放栏",
                         isOn: $appModel.dragAutoPopupEnabled
                     )
-                }
-
-                settingsCard(title: "通知与同步", systemImage: "bell.badge") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("通知样式")
-                                .font(.system(size: 11.5, weight: .medium))
-                            Spacer()
-                            Picker("", selection: $appModel.notificationStyle) {
-                                ForEach(NotificationStyle.allCases) { style in
-                                    Text(style.label).tag(style)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(width: 204)
-                        }
-                        Text(appModel.notificationStyle.summary)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Divider().opacity(0.35)
-
-                    settingsToggleRow(
-                        title: "同步手机锁屏通知",
-                        detail: "锁屏期间推送手机应用通知，短信验证码自动复制",
-                        isOn: Binding(
-                            get: { appModel.notificationSync },
-                            set: { appModel.setNotificationSync($0) }
-                        ),
-                        disabled: appModel.isServiceTransitioning
-                    )
-                    if appModel.notificationSync {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(appModel.useAccount ? appModel.notificationStatus : "请启用小米账号并登录")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                            if let warning = appModel.notificationWarning {
-                                Text(warning)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.orange)
-                            }
-                            HStack(spacing: 8) {
-                                Button("编辑订阅名单 (JSON)") {
-                                    appModel.openNotificationConfigFile()
-                                }
-                                .miGlassControlButton()
-                                .controlSize(.small)
-                                Button("重新加载名单") {
-                                    appModel.reloadNotificationConfig()
-                                }
-                                .miGlassControlButton()
-                                .controlSize(.small)
-                                .disabled(appModel.isServiceTransitioning)
-                            }
-                        }
-                        .padding(.top, 2)
-                    }
                 }
 
                 settingsCard(title: "妙享桌面与安全", systemImage: "iphone.and.arrow.forward") {

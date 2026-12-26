@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct TransferItem: Identifiable, Sendable {
     public enum Direction: Sendable {
@@ -276,12 +277,56 @@ public final class AppModel: ObservableObject {
             onDragAutoPopupChanged?(dragAutoPopupEnabled)
         }
     }
+    @Published public var selectedTab: RootTab = .transfer {
+        didSet {
+            if selectedTab == .notifications {
+                markNotificationsRead()
+            }
+        }
+    }
+    @Published public var notificationPrefs: NotificationPreferences {
+        didSet {
+            guard !isSyncingNotificationPrefs else { return }
+            isSyncingNotificationPrefs = true
+            defer { isSyncingNotificationPrefs = false }
+            let normalized = (try? RustCore.normalizeNotificationPreferences(notificationPrefs))
+                ?? notificationPrefs
+            if normalized != notificationPrefs {
+                notificationPrefs = normalized
+            }
+            if let data = try? JSONEncoder().encode(notificationPrefs) {
+                UserDefaults.standard.set(data, forKey: Keys.notificationPrefs)
+            }
+            if notificationStyle != notificationPrefs.style {
+                notificationStyle = notificationPrefs.style
+            }
+            let enabled = notificationPrefs.style != .off
+            if notificationsEnabled != enabled {
+                notificationsEnabled = enabled
+            }
+            if notificationPrefs.style != .custom {
+                customNotifications.dismissAll()
+            }
+            if oldValue.requireTransferApproval != notificationPrefs.requireTransferApproval {
+                service?.setTransferApproval(notificationPrefs.requireTransferApproval)
+            }
+        }
+    }
+    @Published public private(set) var notificationHistory = NotificationHistory()
+    @Published public private(set) var unreadNotificationCount = 0
+    @Published public var notificationFilter: NotificationFilter = .all
+    private var isSyncingNotificationPrefs = false
+    private var lastConnectionNotice: (did: String, connected: Bool, at: Date)?
+
     @Published public var notificationStyle: NotificationStyle {
         didSet {
             UserDefaults.standard.set(notificationStyle.rawValue, forKey: Keys.notificationStyle)
             let enabled = notificationStyle != .off
             if notificationsEnabled != enabled {
                 notificationsEnabled = enabled
+            }
+            if !isSyncingNotificationPrefs, notificationPrefs.style != notificationStyle {
+                notificationPrefs.style = notificationStyle
             }
             if notificationStyle != .custom {
                 customNotifications.dismissAll()
@@ -407,6 +452,7 @@ public final class AppModel: ObservableObject {
         static let dragAutoPopupEnabled = "mcl.dragAutoPopupEnabled"
         static let notificationsEnabled = "mcl.notificationsEnabled"
         static let notificationStyle = "mcl.notificationStyle"
+        static let notificationPrefs = "mcl.notificationPrefs"
         static let lastUpdateCheck = "mcl.lastUpdateCheck"
         static let lastNotifiedRelease = "mcl.lastNotifiedRelease"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
@@ -472,8 +518,16 @@ public final class AppModel: ObservableObject {
         let initialStyle = defaults.string(forKey: Keys.notificationStyle)
             .flatMap(NotificationStyle.init(rawValue:))
             ?? (legacyNotifEnabled ? .custom : .off)
-        self.notificationStyle = initialStyle
-        self.notificationsEnabled = initialStyle != .off
+        var initialPrefs = defaults.data(forKey: Keys.notificationPrefs)
+            .flatMap { try? JSONDecoder().decode(NotificationPreferences.self, from: $0) }
+            ?? NotificationPreferences()
+        if defaults.data(forKey: Keys.notificationPrefs) == nil {
+            initialPrefs.style = initialStyle
+        }
+        initialPrefs = (try? RustCore.normalizeNotificationPreferences(initialPrefs)) ?? initialPrefs
+        self.notificationPrefs = initialPrefs
+        self.notificationStyle = initialPrefs.style
+        self.notificationsEnabled = initialPrefs.style != .off
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
 
@@ -543,12 +597,25 @@ public final class AppModel: ObservableObject {
         let revealFilesFromNotification: ([String], String) -> Void = { [weak self] paths, fallbackDir in
             self?.revealReceivedFiles(paths: paths, fallbackDir: fallbackDir)
         }
+        let copyClipboardFromNotification: (String) -> Void = { [weak self] text in
+            self?.copyTextFromNotification(text)
+        }
+        let openTabFromNotification: (String) -> Void = { [weak self] tab in
+            self?.openTabFromNotification(tab)
+        }
         phoneNotifications.install(
             open: openPhoneAppFromNotification,
-            revealFiles: revealFilesFromNotification
+            revealFiles: revealFilesFromNotification,
+            copyClipboardText: copyClipboardFromNotification,
+            openTab: openTabFromNotification
         )
         customNotifications.onOpenPhoneApp = openPhoneAppFromNotification
         customNotifications.onRevealFiles = revealFilesFromNotification
+        customNotifications.onCopyClipboardText = copyClipboardFromNotification
+        customNotifications.onOpenTab = openTabFromNotification
+        customNotifications.onRespondFileOffer = { [weak self] offerId, accept in
+            self?.respondFileOffer(offerId: offerId, accept: accept)
+        }
         NotificationHelper.requestPermissionIfBundled()
         checkForUpdatesIfDue()
         bleScanner.onBecameReady = { [weak self] in
@@ -654,6 +721,9 @@ public final class AppModel: ObservableObject {
                     self.hasLocalTrustKey = cap.hasStoredKey
                     for peer in self.peers where peer.sameAccount {
                         handle.allowPeerIp(peer.ip)
+                    }
+                    if self.notificationPrefs.requireTransferApproval {
+                        handle.setTransferApproval(true)
                     }
                     self.maybeAutoConnectClipboard()
                 case let .failure(error):
@@ -1097,11 +1167,16 @@ public final class AppModel: ObservableObject {
             trimHistory()
             showBanner("已发送 \(report.filesSent) 个文件至 \(report.peerLabel)", isError: false)
             customNotifications.clearTransfers(direction: "send")
-            dispatchGeneralNotification(
+            postAppNotification(
+                id: "tx-done-\(UUID().uuidString.prefix(8))",
+                category: .fileSend,
                 title: "已发送至 \(report.peerLabel)",
+                subtitle: "电脑 → 手机传输完成",
                 body: "\(title)（\(ByteCountFormatter.string(fromByteCount: Int64(report.totalBytes), countStyle: .file))）",
                 symbol: "arrow.up.circle.fill",
-                accent: .green
+                accent: .green,
+                success: true,
+                action: .openTab(tab: "share")
             )
         case let .failure(error):
             transfers.insert(
@@ -1118,6 +1193,18 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("发送失败: \(error.localizedDescription)", isError: true)
+            customNotifications.clearTransfers(direction: "send")
+            postAppNotification(
+                id: "tx-fail-\(UUID().uuidString.prefix(8))",
+                category: .fileSend,
+                title: "文件发送失败",
+                subtitle: "电脑 → 手机传输中断",
+                body: "\(title)：\(error.localizedDescription)",
+                symbol: "exclamationmark.triangle.fill",
+                accent: .orange,
+                success: false,
+                action: .openTab(tab: "share")
+            )
         }
         return result
     }
@@ -1152,11 +1239,6 @@ public final class AppModel: ObservableObject {
     }
 
     private func flushFileReceiveNotificationIfDue() {
-        guard notificationsEnabled else {
-            fileNotificationFlushTask = nil
-            fileNotificationState = RustCore.FileReceiveNotificationState()
-            return
-        }
         let now = ProcessInfo.processInfo.systemUptime
         do {
             let step = try RustCore.pollFileReceiveNotification(
@@ -1165,13 +1247,41 @@ public final class AppModel: ObservableObject {
             )
             fileNotificationState = step.state
             if let notif = step.notification {
-                switch notificationStyle {
-                case .custom:
-                    customNotifications.postFileReceived(notif)
-                case .system:
-                    NotificationHelper.postFileReceived(notif)
-                case .off:
-                    break
+                let eval = evaluateNotificationPrefs(category: .fileReceive)
+                if eval.categoryEnabled {
+                    recordNotification(
+                        NotificationRecord(
+                            id: notif.notificationId,
+                            category: .fileReceive,
+                            title: notif.title,
+                            subtitle: "点击在访达中定位选中文件",
+                            body: notif.body,
+                            timeLabel: Self.localTimeHHMM(),
+                            success: true,
+                            unread: selectedTab != .notifications,
+                            action: .revealFiles(paths: notif.paths, fallbackDir: notif.fallbackDir),
+                            approval: nil
+                        )
+                    )
+                    if eval.shouldShowPopup {
+                        let playSound = !notif.isUpdate && eval.shouldPlaySound
+                        switch notificationPrefs.style {
+                        case .custom:
+                            customNotifications.postFileReceived(
+                                notif,
+                                duration: Double(eval.effectiveDurationSecs)
+                            )
+                            if playSound {
+                                NotificationHelper.playSound(for: notificationPrefs)
+                            }
+                        case .system:
+                            var sysPrefs = notificationPrefs
+                            if !playSound { sysPrefs.soundEnabled = false }
+                            NotificationHelper.postFileReceived(notif, prefs: sysPrefs)
+                        case .off:
+                            break
+                        }
+                    }
                 }
             }
             scheduleFileNotificationFlush(after: step.nextFlushDelaySecs)
@@ -1733,26 +1843,279 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private static func localTimeHHMM() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: Date())
+    }
+
+    private func peerDisplayName(for did: String) -> String {
+        if let match = peers.first(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame }),
+           !match.name.isEmpty
+        {
+            return match.name
+        }
+        return did.isEmpty ? "小米设备" : did
+    }
+
+    private func evaluateNotificationPrefs(category: NotificationCategory) -> NotificationEvaluation {
+        do {
+            return try RustCore.evaluateNotification(prefs: notificationPrefs, category: category)
+        } catch {
+            logSwiftFailure("evaluate notification preferences", error)
+            return NotificationEvaluation(
+                categoryEnabled: true,
+                shouldShowPopup: notificationPrefs.style != .off,
+                shouldPlaySound: notificationPrefs.soundEnabled,
+                effectiveDurationSecs: NotificationPreferences.defaultDurationSecs,
+                macosSoundName: nil,
+                customSoundPath: notificationPrefs.customSoundPath
+            )
+        }
+    }
+
+    private func applyNotificationHistoryStep(_ operation: String, _ call: () throws -> NotificationHistoryStep) {
+        do {
+            let step = try call()
+            notificationHistory = step.history
+            unreadNotificationCount = step.unreadCount
+        } catch {
+            logSwiftFailure(operation, error)
+        }
+    }
+
+    private func recordNotification(_ record: NotificationRecord) {
+        applyNotificationHistoryStep("record notification history") {
+            try RustCore.recordNotificationHistory(history: notificationHistory, item: record)
+        }
+    }
+
+    public func markNotificationsRead() {
+        guard unreadNotificationCount > 0 else { return }
+        applyNotificationHistoryStep("mark notifications read") {
+            try RustCore.markAllNotificationsRead(history: notificationHistory)
+        }
+    }
+
+    public func clearResolvedNotifications() {
+        applyNotificationHistoryStep("clear resolved notifications") {
+            try RustCore.clearResolvedNotifications(history: notificationHistory)
+        }
+    }
+
+    public func removeNotificationHistoryItem(id: String) {
+        applyNotificationHistoryStep("remove notification history item") {
+            try RustCore.removeNotificationHistoryItem(history: notificationHistory, id: id)
+        }
+    }
+
+    public func previewNotificationSound() {
+        var previewPrefs = notificationPrefs
+        previewPrefs.soundEnabled = true
+        NotificationHelper.playSound(for: previewPrefs)
+    }
+
+    public func chooseCustomSoundFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.audio]
+        panel.prompt = "选择提示音"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            notificationPrefs.sound = .customFile(url.path)
+            notificationPrefs.soundEnabled = true
+            NotificationHelper.playSound(for: notificationPrefs)
+        }
+    }
+
+    public func adjustNotificationDuration(by delta: Int) {
+        let current = Int(notificationPrefs.durationSecs)
+        let clamped = min(
+            max(current + delta, Int(NotificationPreferences.minDurationSecs)),
+            Int(NotificationPreferences.maxDurationSecs)
+        )
+        notificationPrefs.durationSecs = UInt16(clamped)
+    }
+
+    public func setNotificationDuration(_ secs: UInt16) {
+        notificationPrefs.durationSecs = secs
+    }
+
+    public func resetNotificationDuration() {
+        notificationPrefs.durationSecs = NotificationPreferences.defaultDurationSecs
+    }
+
+    public func respondFileOffer(offerId: UInt64, accept: Bool) {
+        service?.respondFileOffer(offerId: offerId, accept: accept)
+        customNotifications.dismiss(id: "offer-\(offerId)")
+        if let step = try? RustCore.resolveNotificationApproval(
+            history: notificationHistory,
+            offerId: offerId,
+            accepted: accept
+        ) {
+            notificationHistory = step.history
+            unreadNotificationCount = step.unreadCount
+        }
+        showBanner(accept ? "已接受传入文件传输" : "已拒绝传入文件传输", isError: !accept)
+    }
+
+    private func copyTextFromNotification(_ text: String) {
+        applyRemoteClipboardToPasteboard(text)
+        selectedTab = .clipboard
+        showBanner("已复制剪贴板内容", isError: false)
+    }
+
+    private func openTabFromNotification(_ tab: String) {
+        switch tab {
+        case "clipboard": selectedTab = .clipboard
+        case "notifications": selectedTab = .notifications
+        case "account": selectedTab = .account
+        case "settings": selectedTab = .settings
+        default: selectedTab = .transfer
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func executeNotificationAction(_ action: NotificationAction) {
+        switch action {
+        case let .revealFiles(paths, fallbackDir):
+            revealReceivedFiles(paths: paths, fallbackDir: fallbackDir)
+        case let .openPhoneApp(peerDid, _, packageName, appName):
+            let target = PhoneApplication(peerDid: peerDid, package: packageName, name: appName)
+            guard notificationSync, useAccount else {
+                showBanner("请先启用并登录小米账号通知同步", isError: true)
+                return
+            }
+            guard let peer = peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
+                showBanner("未找到对应手机，正在重新扫描…", isError: true)
+                refreshPeers()
+                return
+            }
+            openMirror(for: peer, action: .application, application: target)
+        case let .copyClipboardText(text):
+            copyTextFromNotification(text)
+        case let .openTab(tab):
+            openTabFromNotification(tab)
+        case .approveTransfer:
+            selectedTab = .notifications
+        }
+    }
+
+    private func customAction(from action: NotificationAction?) -> CustomNotificationAction {
+        guard let action else { return .none }
+        switch action {
+        case let .revealFiles(paths, fallbackDir):
+            return .revealFiles(paths: paths, fallbackDir: fallbackDir)
+        case let .openPhoneApp(peerDid, _, packageName, appName):
+            return .openPhoneApp(PhoneApplication(peerDid: peerDid, package: packageName, name: appName))
+        case let .copyClipboardText(text):
+            return .copyClipboardText(text)
+        case let .openTab(tab):
+            return .openTab(tab)
+        case let .approveTransfer(offerId):
+            return .approveTransfer(offerId: offerId)
+        }
+    }
+
+    private func postAppNotification(
+        id: String,
+        category: NotificationCategory,
+        title: String,
+        subtitle: String? = nil,
+        body: String,
+        symbol: String? = nil,
+        accent: CustomNoticeAccent = .accent,
+        success: Bool = false,
+        silent: Bool = false,
+        action: NotificationAction? = nil
+    ) {
+        let eval = evaluateNotificationPrefs(category: category)
+        guard eval.categoryEnabled else { return }
+
+        recordNotification(
+            NotificationRecord(
+                id: id,
+                category: category,
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                timeLabel: Self.localTimeHHMM(),
+                success: success,
+                unread: selectedTab != .notifications,
+                action: action,
+                approval: nil
+            )
+        )
+        guard eval.shouldShowPopup else { return }
+
+        let playSound = !silent && eval.shouldPlaySound
+        switch notificationPrefs.style {
+        case .custom:
+            customNotifications.postInfo(
+                id: id,
+                categoryLabel: category.label,
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                symbol: symbol ?? category.symbol,
+                accent: accent,
+                action: customAction(from: action),
+                duration: Double(eval.effectiveDurationSecs)
+            )
+            if playSound {
+                NotificationHelper.playSound(for: notificationPrefs)
+            }
+        case .system:
+            var userInfo: [AnyHashable: Any] = [:]
+            switch action {
+            case let .revealFiles(paths, fallbackDir):
+                userInfo[NotificationHelper.fileReceivePathsKey] = paths
+                userInfo[NotificationHelper.fileReceiveFallbackDirKey] = fallbackDir
+            case let .copyClipboardText(text):
+                userInfo[NotificationHelper.copyClipboardTextKey] = text
+            case let .openTab(tab):
+                userInfo[NotificationHelper.openTabKey] = tab
+            case .openPhoneApp, .approveTransfer, .none:
+                break
+            }
+            NotificationHelper.post(
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                prefs: notificationPrefs,
+                silent: !playSound,
+                userInfo: userInfo,
+                identifier: id
+            )
+        case .off:
+            break
+        }
+    }
+
     private func dispatchGeneralNotification(
         title: String,
         body: String,
         symbol: String = "checkmark.circle.fill",
         accent: CustomNoticeAccent = .accent
     ) {
-        switch notificationStyle {
-        case .custom:
-            customNotifications.postInfo(title: title, body: body, symbol: symbol, accent: accent)
-        case .system:
-            NotificationHelper.post(title: title, body: body)
-        case .off:
-            break
-        }
+        postAppNotification(
+            id: "sys-\(UUID().uuidString.prefix(8))",
+            category: .system,
+            title: title,
+            body: body,
+            symbol: symbol,
+            accent: accent
+        )
     }
 
     private func handleNativeEvent(_ event: NativeEvent) {
         switch event {
         case let .fileTransferProgress(transferId, direction, filename, transferredBytes, totalBytes, bytesPerSec):
-            if notificationStyle == .custom {
+            let category: NotificationCategory = direction == "send" ? .fileSend : .fileReceive
+            let eval = evaluateNotificationPrefs(category: category)
+            if notificationPrefs.style == .custom, eval.shouldShowPopup {
                 customNotifications.upsertTransferProgress(
                     transferId: transferId,
                     direction: direction,
@@ -1760,6 +2123,47 @@ public final class AppModel: ObservableObject {
                     transferredBytes: transferredBytes,
                     totalBytes: totalBytes,
                     bytesPerSec: bytesPerSec
+                )
+            }
+        case let .fileTransferApprovalRequested(offerId, peerDid, senderName, fileCount, totalBytes, summary):
+            let sender = senderName.isEmpty ? peerDisplayName(for: peerDid) : senderName
+            let sizeText = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
+            let title = "\(sender) 请求发送文件"
+            let subtitle = "需要电脑端批准（共 \(fileCount) 项）"
+            let body = "\(summary)（\(sizeText)）"
+            recordNotification(
+                NotificationRecord(
+                    id: "offer-\(offerId)",
+                    category: .fileApproval,
+                    title: title,
+                    subtitle: subtitle,
+                    body: body,
+                    timeLabel: Self.localTimeHHMM(),
+                    success: false,
+                    unread: selectedTab != .notifications,
+                    action: .approveTransfer(offerId: offerId),
+                    approval: .pending
+                )
+            )
+            customNotifications.postApproval(
+                offerId: offerId,
+                title: title,
+                subtitle: subtitle,
+                body: body
+            )
+            let approvalEval = evaluateNotificationPrefs(category: .fileApproval)
+            if approvalEval.shouldPlaySound {
+                NotificationHelper.playSound(for: notificationPrefs)
+            }
+            if notificationPrefs.style == .system {
+                NotificationHelper.post(
+                    title: title,
+                    subtitle: "点击打开通知列表批准或拒绝",
+                    body: body,
+                    prefs: notificationPrefs,
+                    silent: true,
+                    userInfo: [NotificationHelper.openTabKey: "notifications"],
+                    identifier: "offer-\(offerId)"
                 )
             }
         case let .fileReceived(streamId, path, filename, bytes, _):
@@ -1777,7 +2181,7 @@ public final class AppModel: ObservableObject {
                 at: 0
             )
             trimHistory()
-            if notificationsEnabled {
+            if evaluateNotificationPrefs(category: .fileReceive).categoryEnabled {
                 enqueueFileReceiveNotification(path: path, filename: filename, bytes: bytes)
             }
         case let .fileReceiveFailed(streamId, error):
@@ -1796,6 +2200,17 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("接收文件失败: \(error)", isError: true)
+            postAppNotification(
+                id: "rx-fail-\(streamId)-\(UUID().uuidString.prefix(6))",
+                category: .fileReceive,
+                title: "文件接收失败",
+                subtitle: "手机 → 电脑传输中断",
+                body: error,
+                symbol: "exclamationmark.triangle.fill",
+                accent: .orange,
+                success: false,
+                action: .openTab(tab: "share")
+            )
         case let .notificationSyncState(state, count, message):
             if state == "active" { refreshNotificationPermission() }
             notificationStatus = switch state {
@@ -1830,23 +2245,57 @@ public final class AppModel: ObservableObject {
                 nil
             }
             let target = PhoneApplication(peerDid: peerDid, package: package, name: name)
-            switch notificationStyle {
-            case .custom:
-                customNotifications.postPhoneNotification(
-                    target: target,
-                    title: title,
-                    subtitle: subtitle,
-                    body: content
+            let displayTitle = title.isEmpty ? (target.name.isEmpty ? "手机通知" : target.name) : title
+            let recordId = "phone-\(peerDid)-\(package)-\(UUID().uuidString.prefix(8))"
+            let eval = evaluateNotificationPrefs(category: .phoneMessage)
+            if eval.categoryEnabled {
+                recordNotification(
+                    NotificationRecord(
+                        id: recordId,
+                        category: .phoneMessage,
+                        title: displayTitle,
+                        subtitle: subtitle,
+                        body: content,
+                        timeLabel: Self.localTimeHHMM(),
+                        success: false,
+                        unread: selectedTab != .notifications,
+                        action: .openPhoneApp(
+                            peerDid: peerDid,
+                            peerAddr: "",
+                            packageName: package,
+                            appName: name
+                        ),
+                        approval: nil
+                    )
                 )
-            case .system:
-                phoneNotifications.post(
-                    target: target,
-                    title: title,
-                    subtitle: subtitle,
-                    body: content
-                )
-            case .off:
-                break
+                if eval.shouldShowPopup {
+                    switch notificationPrefs.style {
+                    case .custom:
+                        customNotifications.postPhoneNotification(
+                            id: recordId,
+                            target: target,
+                            title: title,
+                            subtitle: subtitle,
+                            body: content,
+                            duration: Double(eval.effectiveDurationSecs)
+                        )
+                        if eval.shouldPlaySound {
+                            NotificationHelper.playSound(for: notificationPrefs)
+                        }
+                    case .system:
+                        var sysPrefs = notificationPrefs
+                        if !eval.shouldPlaySound { sysPrefs.soundEnabled = false }
+                        phoneNotifications.post(
+                            target: target,
+                            title: title,
+                            subtitle: subtitle,
+                            body: content,
+                            prefs: sysPrefs
+                        )
+                    case .off:
+                        break
+                    }
+                }
             }
         case let .clipboardReceived(sourceDid, preview, charCount, text):
             applyRemoteClipboardToPasteboard(text)
@@ -1860,17 +2309,41 @@ public final class AppModel: ObservableObject {
                 at: 0
             )
             trimHistory()
+            let peerLabel = peerDisplayName(for: sourceDid)
+            postAppNotification(
+                id: "clip-rx-\(UUID().uuidString.prefix(8))",
+                category: .clipboard,
+                title: "收到剪贴板 · \(peerLabel)",
+                subtitle: "共 \(charCount) 字 · 点击复制并查看",
+                body: preview,
+                symbol: "doc.on.clipboard.fill",
+                accent: .green,
+                success: true,
+                action: .copyClipboardText(text: text)
+            )
         case let .clipboardSent(sequence, channel, preview):
+            let detail = preview.isEmpty ? "已推送本地剪贴板更新" : preview
             clipboardLogs.insert(
                 ClipboardLogItem(
                     direction: .outgoing,
                     summary: "同步至手机（\(channel) #\(sequence)）",
-                    detail: preview.isEmpty ? "已推送本地剪贴板更新" : preview,
+                    detail: detail,
                     timestamp: Date()
                 ),
                 at: 0
             )
             trimHistory()
+            postAppNotification(
+                id: "clip-tx-\(sequence)-\(UUID().uuidString.prefix(6))",
+                category: .clipboard,
+                title: "剪贴板已同步至手机",
+                subtitle: "点击复制该条内容",
+                body: detail,
+                symbol: "doc.on.clipboard.fill",
+                accent: .accent,
+                success: false,
+                action: .copyClipboardText(text: detail)
+            )
         case .meshSynced, .serverStarted, .unknown:
             break
         case let .trustAuthRequest(requestId, operation, peerDid, payloadHex):
@@ -1887,12 +2360,54 @@ public final class AppModel: ObservableObject {
                 sameAccount: sameAccount,
                 deviceType: deviceType
             )
+            let now = Date()
+            let dup = lastConnectionNotice.map {
+                $0.did.caseInsensitiveCompare(peerDid) == .orderedSame
+                    && $0.connected
+                    && now.timeIntervalSince($0.at) < 2.0
+            } ?? false
+            if !dup {
+                lastConnectionNotice = (peerDid, true, now)
+                let peerLabel = peerDisplayName(for: peerDid)
+                postAppNotification(
+                    id: "conn-up-\(peerDid)-\(UUID().uuidString.prefix(6))",
+                    category: .connection,
+                    title: "设备已连接 · \(peerLabel)",
+                    subtitle: sameAccount ? "同账号设备已连上" : "局域网设备已连上",
+                    body: "设备 ID：\(peerDid)，点击查看设备列表",
+                    symbol: "iphone.radiowaves.left.and.right",
+                    accent: .green,
+                    success: true,
+                    action: .openTab(tab: "share")
+                )
+            }
         case let .eventsDropped(count):
             print("<- Swift event queue dropped \(count) older event(s)")
             showBanner("事件队列积压：已丢弃 \(count) 条旧事件，请查看日志或重试", isError: true)
-        case .peerDisconnected:
+        case let .peerDisconnected(peerDid):
             applyClipboardRetry(.peerDisconnected)
             maybeAutoConnectClipboard()
+            let now = Date()
+            let dup = lastConnectionNotice.map {
+                $0.did.caseInsensitiveCompare(peerDid) == .orderedSame
+                    && !$0.connected
+                    && now.timeIntervalSince($0.at) < 2.0
+            } ?? false
+            if !dup {
+                lastConnectionNotice = (peerDid, false, now)
+                let peerLabel = peerDisplayName(for: peerDid)
+                postAppNotification(
+                    id: "conn-down-\(peerDid)-\(UUID().uuidString.prefix(6))",
+                    category: .connection,
+                    title: "设备已断开 · \(peerLabel)",
+                    subtitle: "远端连接已断开",
+                    body: "设备 ID：\(peerDid)，点击前往互传页检查状态",
+                    symbol: "iphone.slash",
+                    accent: .orange,
+                    success: false,
+                    action: .openTab(tab: "share")
+                )
+            }
             if !isMediaOpen {
                 refreshPeers(timeoutMs: 1500)
             }

@@ -407,6 +407,14 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
     )
     case fileReceived(streamId: Int32, path: String, filename: String, bytes: UInt64, sha256Hex: String)
     case fileReceiveFailed(streamId: Int32, error: String)
+    case fileTransferApprovalRequested(
+        offerId: UInt64,
+        peerDid: String,
+        senderName: String,
+        fileCount: Int,
+        totalBytes: UInt64,
+        summary: String
+    )
     case phoneNotification(peerDid: String, package: String, appName: String, title: String, content: String, verifyCode: String?)
     case notificationSyncState(state: String, count: Int, message: String)
     case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
@@ -438,6 +446,10 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case filename
         case bytes
         case sha256Hex = "sha256_hex"
+        case offerId = "offer_id"
+        case senderName = "sender_name"
+        case fileCount = "file_count"
+        case summary
         case error
         case sourceDid = "source_did"
         case preview
@@ -493,6 +505,15 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
             self = .fileReceiveFailed(
                 streamId: try container.decode(Int32.self, forKey: .streamId),
                 error: try container.decode(String.self, forKey: .error)
+            )
+        case "file_transfer_approval_requested":
+            self = .fileTransferApprovalRequested(
+                offerId: try container.decode(UInt64.self, forKey: .offerId),
+                peerDid: try container.decode(String.self, forKey: .peerDid),
+                senderName: try container.decodeIfPresent(String.self, forKey: .senderName) ?? "",
+                fileCount: try container.decode(Int.self, forKey: .fileCount),
+                totalBytes: try container.decode(UInt64.self, forKey: .totalBytes),
+                summary: try container.decode(String.self, forKey: .summary)
             )
         case "phone_notification_received":
             self = .phoneNotification(
@@ -787,6 +808,97 @@ public enum RustCore {
             let now: Double
         }
         return try fileNotificationRequest(Request(state: state, now: now))
+    }
+
+    private static func notificationCenterRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_notification_center_request($0), as: Output.self)
+        }
+    }
+
+    public static func normalizeNotificationPreferences(
+        _ prefs: NotificationPreferences
+    ) throws -> NotificationPreferences {
+        struct Request: Encodable {
+            let operation = "normalize_prefs"
+            let prefs: NotificationPreferences
+        }
+        return try notificationCenterRequest(Request(prefs: prefs))
+    }
+
+    public static func evaluateNotification(
+        prefs: NotificationPreferences,
+        category: NotificationCategory
+    ) throws -> NotificationEvaluation {
+        struct Request: Encodable {
+            let operation = "evaluate"
+            let prefs: NotificationPreferences
+            let category: NotificationCategory
+        }
+        return try notificationCenterRequest(Request(prefs: prefs, category: category))
+    }
+
+    public static func recordNotificationHistory(
+        history: NotificationHistory,
+        item: NotificationRecord
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_record"
+            let history: NotificationHistory
+            let item: NotificationRecord
+        }
+        return try notificationCenterRequest(Request(history: history, item: item))
+    }
+
+    public static func markAllNotificationsRead(
+        history: NotificationHistory
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_mark_all_read"
+            let history: NotificationHistory
+        }
+        return try notificationCenterRequest(Request(history: history))
+    }
+
+    public static func resolveNotificationApproval(
+        history: NotificationHistory,
+        offerId: UInt64,
+        accepted: Bool
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_resolve_approval"
+            let history: NotificationHistory
+            let offer_id: UInt64
+            let accepted: Bool
+        }
+        return try notificationCenterRequest(
+            Request(history: history, offer_id: offerId, accepted: accepted)
+        )
+    }
+
+    public static func clearResolvedNotifications(
+        history: NotificationHistory
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_clear_resolved"
+            let history: NotificationHistory
+        }
+        return try notificationCenterRequest(Request(history: history))
+    }
+
+    public static func removeNotificationHistoryItem(
+        history: NotificationHistory,
+        id: String
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_remove"
+            let history: NotificationHistory
+            let id: String
+        }
+        return try notificationCenterRequest(Request(history: history, id: id))
     }
 
     public struct DeviceIdentityOption: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -1190,6 +1302,20 @@ public final class ManagedNativeService: @unchecked Sendable {
     public func reloadNotificationConfig() -> Bool {
         withHandleOptional(default: false) { ptr in
             mc_service_reload_notification_config(ptr)
+        }
+    }
+
+    @discardableResult
+    public func setTransferApproval(_ requireApproval: Bool) -> Bool {
+        withHandleOptional(default: false) { ptr in
+            mc_service_set_transfer_approval(ptr, requireApproval)
+        }
+    }
+
+    @discardableResult
+    public func respondFileOffer(offerId: UInt64, accept: Bool) -> Bool {
+        withHandleOptional(default: false) { ptr in
+            mc_service_respond_file_offer(ptr, offerId, accept)
         }
     }
 

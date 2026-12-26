@@ -1046,3 +1046,74 @@ func dropShelfPlanCRendersCleanlyFor2To5Devices() throws {
         try png.write(to: outURL.appendingPathComponent(item.filename))
     }
 }
+
+@Test
+func macOSNotificationsTabOrderAndRustCoreNotificationCenterBridgeWork() throws {
+    #expect(RootTab.allCases.map(\.rawValue) == ["互传", "剪贴板", "通知", "账号", "设置"])
+
+    let offerJSON = #"{"kind":"file_transfer_approval_requested","offer_id":99,"peer_did":"9160C327","sender_name":"Xiaomi 16","file_count":2,"total_bytes":4096,"summary":"a.jpg 等 2 个文件"}"#
+    let decoded = try JSONDecoder().decode(NativeEvent.self, from: Data(offerJSON.utf8))
+    #expect(
+        decoded == .fileTransferApprovalRequested(
+            offerId: 99,
+            peerDid: "9160C327",
+            senderName: "Xiaomi 16",
+            fileCount: 2,
+            totalBytes: 4096,
+            summary: "a.jpg 等 2 个文件"
+        )
+    )
+
+    var prefs = NotificationPreferences()
+    prefs.durationSecs = 120
+    prefs.sound = .system(.mail)
+    prefs.requireTransferApproval = true
+    prefs.soundFile = false
+    prefs.soundClipboard = false
+    let normalized = try RustCore.normalizeNotificationPreferences(prefs)
+    #expect(normalized.durationSecs == NotificationPreferences.maxDurationSecs)
+
+    let eval = try RustCore.evaluateNotification(prefs: prefs, category: .fileApproval)
+    #expect(eval.categoryEnabled)
+    #expect(eval.shouldShowPopup)
+    #expect(!eval.shouldPlaySound)
+    #expect(eval.effectiveDurationSecs == NotificationPreferences.maxDurationSecs)
+    #expect(eval.macosSoundName == "Ping")
+
+    let connEval = try RustCore.evaluateNotification(prefs: prefs, category: .connection)
+    #expect(connEval.shouldPlaySound)
+    let clipEval = try RustCore.evaluateNotification(prefs: prefs, category: .clipboard)
+    #expect(!clipEval.shouldPlaySound)
+    let phoneEval = try RustCore.evaluateNotification(prefs: prefs, category: .phoneMessage)
+    #expect(phoneEval.shouldPlaySound)
+
+    let recorded = try RustCore.recordNotificationHistory(
+        history: NotificationHistory(),
+        item: NotificationRecord(
+            id: "offer-99",
+            category: .fileApproval,
+            title: "Xiaomi 16 请求发送文件",
+            subtitle: "需要电脑端批准",
+            body: "a.jpg 等 2 个文件",
+            timeLabel: "20:55",
+            success: false,
+            unread: true,
+            action: .approveTransfer(offerId: 99),
+            approval: .pending
+        )
+    )
+    #expect(recorded.unreadCount == 1)
+    #expect(recorded.history.items.count == 1)
+
+    // Clearing keeps pending approvals intact.
+    let kept = try RustCore.clearResolvedNotifications(history: recorded.history)
+    #expect(kept.history.items.count == 1)
+
+    let resolved = try RustCore.resolveNotificationApproval(
+        history: kept.history,
+        offerId: 99,
+        accepted: true
+    )
+    #expect(resolved.history.items.first?.approval == .accepted)
+    #expect(resolved.history.items.first?.action == .openTab(tab: "share"))
+}
