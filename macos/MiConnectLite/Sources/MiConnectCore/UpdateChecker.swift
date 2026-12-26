@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AppMetadata {
-    public static let fallbackVersion = "0.2.1"
+    public static let fallbackVersion = "0.3.0"
     public static let githubRepoURL = URL(string: "https://github.com/CakeAL/mi-connect-lite")!
     public static let githubReleasesURL = URL(string: "https://github.com/CakeAL/mi-connect-lite/releases")!
     public static let latestReleaseAPIURL = URL(

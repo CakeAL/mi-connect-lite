@@ -152,7 +152,7 @@ open target/macos/MiConnectLite.app
 open target/macos/debug/MiConnectLite.app
 
 # 指定架构或版本号打包
-./scripts/build-macos-app.sh --arch arm64 --version 0.2.1
+./scripts/build-macos-app.sh --arch arm64 --version 0.3.0
 
 # 在 Apple Silicon 上使用已安装的 macOS 26 SDK 交叉构建 Intel 版
 ./scripts/build-macos-app.sh --arch x86_64 --sdk /path/to/MacOSX26.sdk --out-dir target/macos/x86_64

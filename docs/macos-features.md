@@ -1,6 +1,6 @@
-# macOS 客户端功能清单对照表（v0.2.1）
+# macOS 客户端功能清单对照表（v0.3.0）
 
-本文档汇总 `MiConnectLite.app`（v0.2.1）在 macOS 端当前已实现的功能、交互入口、底层模块归属、系统权限要求与验证状态。Windows 客户端的功能、构建与平台差异见 [Windows 客户端](windows-port.md)。
+本文档汇总 `MiConnectLite.app`（v0.3.0）在 macOS 端当前已实现的功能、交互入口、底层模块归属、系统权限要求与验证状态。Windows 客户端的功能、构建与平台差异见 [Windows 客户端](windows-port.md)。
 
 > **架构与运行前提**
 > - **纯原生轻量实现**：核心协议与跨平台业务规则由 Rust 实现（`mc-*` workspace + `mc-ffi` 静态库），macOS 端仅使用 SwiftUI / AppKit 负责界面、系统 API 与硬件解码，不依赖 Electron 或官方「小米互联服务.app」，手机端无需安装任何第三方伴侣 App。

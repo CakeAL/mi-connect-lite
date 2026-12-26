@@ -4,26 +4,53 @@ MiConnectLite 的版本变更记录。格式参考 [Keep a Changelog](https://ke
 
 发布时，GitHub Actions 会从本文件中读取与 `v*` 标签对应版本的章节作为 GitHub Release 说明。
 
-## [Unreleased]
+## [0.3.0] - 2026-12-26
+
+相较 v0.2.1，v0.3.0 重构了跨平台通知中心与设置页，新增隐私模式、设备类型切换、方案 C 拖放快传、传输审批、Windows ARM64 实验性构建，并集中修复了自 v0.2.1 以来反馈的 mDNS 解析、大文件传输、投屏、相机与剪贴板问题。
 
 ### Added
 
-- Windows 主投屏支持折叠右侧工具栏、记住窗口布局和音量，断开后可在原窗口重新连接同一设备。
-- Windows 投屏音量支持滚轮调节和滑块拖动。停止操作约两秒后，底栏自动恢复导航键。
-- 手机锁定时，Windows 投屏窗口显示可关闭的 Windows Hello 绑定与解锁卡片。
+- **跨平台自绘通知中心（macOS & Windows）**：支持在「自绘通知 / 系统通知 / 关闭」三种模式间切换；内置 1.5s 滑动窗口平滑的实时传输速率与进度条、多文件合并为单条通知并点击定位选中文件、通知历史栏目与分类筛选、分类弹窗/声音开关、系统提示音预设（macOS 默认 Bubble）、自定义停留时长，以及入站文件传输审批开关（接收前由电脑端同意/拒绝）。
+- **隐私模式（仅自己可见）**：设置页新增「允许所有人发现」开关（默认关闭）。关闭时不再向全网组播，仅被动学习同账号手机 IP 并单播回复，拦截陌生设备连接；开启后恢复全网发现。
+- **设备类型标识切换**：设置页支持在 6 种纯局域网可用的计算机类型（`21` / `14` / `13` / `15` / `16` / `17`）间切换并自动重签证书；Windows 默认上报 `21`（Windows 笔记本），macOS 默认上报 `14`（MacBook）。暂移除在纯局域网下会触发 HyperOS `MISHARE_P2P_CONFLICT (36018)`（「设备正忙」）的小米笔记本类型（`4`）。
+- **方案 C 快传接收框**：1–3 台设备时并排显示目标卡片，拖动文件移入卡片即可自动切换目标并直投；4 台及以上设备时切换为顶部胶囊栏 + 统一拖放区。Windows 端快传小窗固定主屏右下角并置顶，macOS 端修复外层投影灰边。
+- **锁屏打开独立应用提示与跨端解锁**：双端在手机锁屏打开独立应用时弹出主屏幕醒目提示窗，Windows 端修复 `IUserConsentVerifierInterop` 呼出 Windows Hello 验证与可关闭解锁卡片。
+- **Windows Fluent 界面与投屏交互**：主投屏支持固定导航栏、可折叠右侧工具栏、记忆窗口布局与音量、滚轮/滑块调节音量（约两秒后恢复导航键）、断开后原窗口重连同一设备；托盘面板统一浅深主题 Fluent 控件、字阶与分组布局；独立应用选择器增加空状态提示，相机控件跟随系统明暗主题。
+- **Windows ARM64 实验性构建**：`apps/desktop-gpui/build.ps1` 与 Release 工作流新增 `aarch64-pc-windows-msvc` 构建产物（暂未在真机验证）。
 
 ### Changed
 
-- Windows 托盘面板统一了浅深主题下的字阶、卡片、间距和鼠标反馈。互传页根据设备数量提示发送方式，设置页将说明与对应选项分组显示。
-- Windows 独立应用选择器增加空列表提示，手机相机控件跟随系统明暗主题。
+- **设置页重构与设备展示优化**：macOS 与 Windows 同步重构设置页分组；保留并回填 `device_type`，双端正确标注「电脑」徽章、隐藏电脑端的手机专属按钮（投屏/相机）、默认优先选中手机；旧版 Windows 统一默认广播名迁移为主机名。
+- **构建瘦身与跨平台共用核心**：移除重复 `aws-lc-sys` 构建、macOS 共享 `libmc_ffi.dylib`、补齐 Windows Release 优化配置；下沉更新检查与通知中心状态机至 `mc-core`，剪贴板支持序列号短路读取。
 
 ### Fixed
 
-- 修复 Windows 托盘面板快速开关后可能残留透明空框、快传小窗中长设备名挤占拖放区域的问题。
-- 修复 Windows 投屏提示被视频层遮挡、锁定提示挤压画面及展开和收起工具栏时按钮移位的问题。
-- Windows 取消静音时恢复原来的音量，包括低音量。跨端解锁提示不再把验证方式写死为 Mac 触控 ID。
-- 保存默认音量会立即更新已打开的投屏窗口。关闭主投屏窗口时保留独立应用的显示密度设置。
-- Windows 构建脚本不再强制退出其他目录中的客户端。修复 Debug 构建禁用汇编时的依赖编译错误。
+- **设备发现与 mDNS 解析**：`Advert::link_port()` 与 `model_name()` 改为 TLV 解析，修复小米 13 等变长 `AppData` 端口错读为 `384` 与中文/带尾字段设备名解析失败；保护已验证端点不被后台 mDNS 覆盖；新增 VPN / TUN / Wintun / Docker 与 `198.18.0.0/15` 虚拟网卡过滤，并修复设备换 IP 后的缓存锁死。
+- **文件互传稳定性**：修复文件接收控制应答、重试流与重复落盘（`(1)`/`(2)`），修复大文件发送期间主链路 KCP 保活未响应导致的 `10054` 断连；接收目录支持运行中热更新；修复 Express 停机卡住。
+- **手机相机**：兼容不同 HyperOS 查询回复格式与配置超时，优雅断开旧硬件通道，修复二次打开相机卡顿（Xiaomi 16 实测二次连入首帧从 14.99s 降至 1.10s）；修复媒体会话互相占用。
+- **投屏与输入法**：Windows 忽略 UDP `10054` 并有限重试 WFD RTSP 重置；投屏鼠标输入改用 `ProtoMouse` 且声明硬件键盘，避免弹出手机软键盘；点击投屏画面时主动激活并聚焦窗口；关闭独立应用副屏时发送 `DestroyScreen (5)` 销毁虚拟屏；统一双端投屏音频缓冲与软限幅；修复窗口僵尸轮询、限制解码队列并减少每帧覆盖层 `SetWindowPos` 抖动。
+- **剪贴板**：对齐 `TrustedDeviceInfo` 中 `universalClipboard` 能力位 `[1]` 及 HyperClix 服务能力声明，改用静态话题 ID `2` 兼容旧版 HyperOS，修复投屏期间连接协调与日志落盘。
+- **桌面壳与日志**：修复 Windows 快传小窗拖放引用、关闭按钮、退出卡死、透明弹窗与多设备卡片裁切、取消静音音量恢复、面板快速开关残留透明框、长设备名挤压拖放区；增加「点击主面板外自动收起」开关；修复 Windows 日志时间戳误用 UTC `Z`，改为本地时间与显式时区偏移；修复 macOS 句柄竞态崩溃。
+
+### 下载
+
+- macOS 14+（Apple Silicon，arm64）：[MiConnectLite-0.3.0-macos-arm64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.0/MiConnectLite-0.3.0-macos-arm64.zip)
+- macOS 14+（Intel，x86_64）：[MiConnectLite-0.3.0-macos-x86_64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.0/MiConnectLite-0.3.0-macos-x86_64.zip)
+- Windows 11（x86_64）：[MiConnectLite-0.3.0-windows-x86_64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.0/MiConnectLite-0.3.0-windows-x86_64.zip)
+- Windows 11（ARM64，实验构建）：[MiConnectLite-0.3.0-windows-arm64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.0/MiConnectLite-0.3.0-windows-arm64.zip)
+- 校验文件：[SHA256SUMS.txt](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.0/SHA256SUMS.txt)
+
+macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。功能与平台差异详见 [README](https://github.com/CakeAL/mi-connect-lite/blob/v0.3.0/README.md)。
+
+### 已知限制
+
+- 剪贴板同步目前只支持短文本（≤ 3072 字节），超长文本与图片的按需拉取尚未完善。
+- 非投屏状态下的独立剪贴板同步在部分 HyperOS 3 机型（如小米 13）上尚未完成真机复测确认。
+- Windows ARM64 构建为实验性产物，尚未在真实 ARM64 设备上完成端到端验收。
+- 手机端同账号互传卡片前缀（「我的」）固定来自手机本地资源，协议侧无法自定义该前缀，仅可通过切换 `lyraDeviceType` 改变机型与图标。
+- macOS 使用前请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
+- Windows 的 HEVC 投屏与手机相机依赖系统已安装的 Media Foundation HEVC 解码器；缺少时需通过提示安装 OEM HEVC 视频扩展。
+- Windows 的 OBS 桥接只提供本地 HTTP MPEG-TS 拉流，不支持 macOS 的 OBS Virtual Camera 直推；Windows 也无法在无驱动的情况下全局接管系统三指手势。
 
 ## [0.2.1] - 2026-12-17
 

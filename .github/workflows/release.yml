@@ -18,9 +18,9 @@ on:
           - windows
           - macos
       version:
-        description: "Release version (e.g. 0.2.1)"
+        description: "Release version (e.g. 0.3.0)"
         required: false
-        default: "0.2.1"
+        default: "0.3.0"
         type: string
 
 concurrency:
@@ -70,7 +70,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RAW_VERSION="${GITHUB_REF_NAME}"
           else
-            RAW_VERSION="${{ inputs.version || '0.2.1' }}"
+            RAW_VERSION="${{ inputs.version || '0.3.0' }}"
           fi
           VERSION="${RAW_VERSION#v}"
           VERSION="${VERSION#V}"
@@ -159,7 +159,7 @@ jobs:
             $raw = $env:GITHUB_REF_NAME
           } else {
             $raw = '${{ inputs.version }}'
-            if (-not $raw) { $raw = '0.2.1' }
+            if (-not $raw) { $raw = '0.3.0' }
           }
           $version = $raw.TrimStart('v', 'V')
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
