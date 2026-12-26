@@ -559,6 +559,10 @@ pub struct RootView {
     clipboard_retry: ClipboardRetryState,
     /// Shared inbound file-receive notification coalescer (`mc-core::file_notification`).
     file_notifications: FileReceiveNotificationState,
+    /// Shared queue for the custom bottom-right Fluent notification overlay.
+    custom_notify_store: Arc<Mutex<crate::custom_notify::CustomNotifyStore>>,
+    /// Active custom notification overlay window handle, when open.
+    custom_notify_window: Option<gpui::WindowHandle<crate::custom_notify::CustomNotifyView>>,
     /// Monotonic clock epoch used by [`clipboard_retry`] and [`file_notifications`].
     clock_origin: Instant,
     /// Whether a clipboard mesh connect attempt is currently in flight.
@@ -800,6 +804,10 @@ impl RootView {
             media_notifications_suspended: false,
             clipboard_retry: ClipboardRetryState::default(),
             file_notifications: FileReceiveNotificationState::default(),
+            custom_notify_store: Arc::new(Mutex::new(
+                crate::custom_notify::CustomNotifyStore::default(),
+            )),
+            custom_notify_window: None,
             clock_origin: Instant::now(),
             clipboard_connecting: false,
             clipboard_connect_started: None,
@@ -873,14 +881,12 @@ impl RootView {
         self.service.is_running()
     }
 
-    /// Starts a send initiated by dropping files on the compact send shelf.
-    ///
-    /// Uses the same in-process service and peer list as the main panel. If
-    /// several devices are nearby the first one (same-account devices sort
-    /// first) is used automatically.
-    pub(crate) fn shelf_send_files(
+    /// Starts a send initiated by dropping files onto a specific device card or
+    /// pill in the quick-send shelf (falling back to the default preferred peer).
+    pub(crate) fn shelf_send_files_to(
         &mut self,
         files: Vec<std::path::PathBuf>,
+        target_did: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
         if files.is_empty() {
@@ -889,7 +895,22 @@ impl RootView {
         if self.service.is_busy() {
             return Err("已有任务正在进行，请稍候再试".to_owned());
         }
-        let Some(peer) = self.peers.first().cloned() else {
+        let peer = target_did
+            .and_then(|did| {
+                self.peers
+                    .iter()
+                    .find(|p| p.did.eq_ignore_ascii_case(did))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .find(|p| p.same_account && !p.is_computer())
+                    .or_else(|| self.peers.iter().find(|p| !p.is_computer()))
+                    .or_else(|| self.peers.first())
+                    .cloned()
+            });
+        let Some(peer) = peer else {
             if self.service.is_running() && !self.discovering && self.service.discover() {
                 self.discovering = true;
             }
@@ -926,6 +947,146 @@ impl RootView {
         cx.notify();
     }
 
+    fn dispatch_file_received_notification(
+        &mut self,
+        notif: &mc_core::file_notification::FileReceiveNotification,
+        cx: &mut Context<Self>,
+    ) {
+        match self.settings.notification_style {
+            mc_core::file_notification::NotificationStyle::Custom => {
+                if let Ok(mut guard) = self.custom_notify_store.lock() {
+                    guard.post_file_received(notif);
+                }
+                self.sync_custom_notify_window(cx);
+            }
+            mc_core::file_notification::NotificationStyle::System => {
+                crate::tray::notify_received_files(notif);
+            }
+            mc_core::file_notification::NotificationStyle::Off => {}
+        }
+    }
+
+    fn dispatch_warning_notification(
+        &mut self,
+        id: String,
+        title: &str,
+        body: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match self.settings.notification_style {
+            mc_core::file_notification::NotificationStyle::Custom => {
+                if let Ok(mut guard) = self.custom_notify_store.lock() {
+                    guard.post_message(crate::custom_notify::CustomMessage {
+                        id,
+                        title: title.to_owned(),
+                        subtitle: None,
+                        body: body.to_owned(),
+                        icon: ui::Icon::Warning,
+                        success: false,
+                        activation: None,
+                    });
+                }
+                self.sync_custom_notify_window(cx);
+            }
+            mc_core::file_notification::NotificationStyle::System => {
+                crate::tray::notify_phone_app(title, body, None);
+            }
+            mc_core::file_notification::NotificationStyle::Off => {}
+        }
+    }
+
+    fn tick_custom_notifications(&mut self, cx: &mut Context<Self>) {
+        let (count, expired_any) = if let Ok(mut guard) = self.custom_notify_store.lock() {
+            let expired = guard.prune_expired(Instant::now());
+            (guard.items.len(), expired)
+        } else {
+            (0, false)
+        };
+        if count == 0 {
+            if let Some(handle) = self.custom_notify_window.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            return;
+        }
+        if expired_any || self.custom_notify_window.is_none() {
+            self.sync_custom_notify_window(cx);
+        } else if let Some(handle) = self.custom_notify_window.as_ref()
+            && handle.update(cx, |_, _, cx| cx.notify()).is_err()
+        {
+            self.custom_notify_window = None;
+            self.sync_custom_notify_window(cx);
+        }
+    }
+
+    fn sync_custom_notify_window(&mut self, cx: &mut Context<Self>) {
+        let count = self
+            .custom_notify_store
+            .lock()
+            .map(|guard| guard.items.len())
+            .unwrap_or(0);
+        if count == 0 {
+            if let Some(handle) = self.custom_notify_window.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            return;
+        }
+        if let Some(handle) = self.custom_notify_window.as_ref() {
+            let height = crate::custom_notify::overlay_height(count);
+            if handle
+                .update(cx, |_, window, cx| {
+                    crate::tray::position_custom_notify_window(
+                        window,
+                        crate::custom_notify::NOTIFY_W,
+                        height,
+                    );
+                    cx.notify();
+                })
+                .is_ok()
+            {
+                return;
+            }
+            self.custom_notify_window = None;
+        }
+        let bounds = crate::custom_notify::overlay_bounds(cx, count);
+        let height = crate::custom_notify::overlay_height(count);
+        let store = Arc::clone(&self.custom_notify_store);
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(SharedString::from("MiConnectLite 通知")),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                focus: false,
+                show: true,
+                kind: gpui::WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                crate::tray::position_custom_notify_window(
+                    window,
+                    crate::custom_notify::NOTIFY_W,
+                    height,
+                );
+                cx.new(|_| crate::custom_notify::CustomNotifyView::new(store))
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = opened.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.custom_notify_window = Some(handle);
+                    let _ = handle.update(cx, |_, _, cx| cx.notify());
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Background poll loop that folds worker events into the view.
     ///
     /// 60ms rather than 150ms: the tray's show/hide requests are picked up
@@ -947,10 +1108,15 @@ impl RootView {
                     changed |= view.advance_app_launches(cx);
                     changed |= view.reconcile_media_windows(cx);
                     changed |= view.tick_scrollbars(cx);
+                    view.tick_custom_notifications(cx);
                     if let Some(notif) = view.file_notifications.poll(view.now_secs()) {
-                        crate::tray::notify_received_files(&notif);
+                        view.dispatch_file_received_notification(&notif, cx);
                     }
-                    for activation in crate::tray::take_toast_activations() {
+                    let mut activations = crate::tray::take_toast_activations();
+                    if let Ok(mut guard) = view.custom_notify_store.lock() {
+                        activations.append(&mut guard.pending_activations);
+                    }
+                    for activation in activations {
                         match activation {
                             crate::tray::ToastActivation::OpenPhoneApp { .. } => {
                                 view.open_app_from_notification(activation, cx);
@@ -2130,7 +2296,12 @@ impl RootView {
         let title = format!("无法打开 {label}");
         self.banner = Some(Banner::error(format!("{title}：{reason}")));
         self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
-        crate::tray::notify_phone_app(&title, reason, None);
+        self.dispatch_warning_notification(
+            format!("launch-err-{}", mc_daemon::now_millis()),
+            &title,
+            reason,
+            cx,
+        );
 
         let error_state = crate::mirror::launch_prompt::LaunchPromptState {
             kind: crate::mirror::launch_prompt::LaunchPromptKind::Error,
@@ -2699,6 +2870,19 @@ impl RootView {
                     self.push_log(LogEntry::warn("服务已停止"));
                 }
                 ServiceEvent::WorkerError(error) => self.push_log(LogEntry::error(error)),
+                ServiceEvent::FileTransferProgress(progress) => {
+                    match self.settings.notification_style {
+                        mc_core::file_notification::NotificationStyle::Custom => {
+                            if let Ok(mut guard) = self.custom_notify_store.lock() {
+                                guard.upsert_transfer(progress);
+                            }
+                        }
+                        mc_core::file_notification::NotificationStyle::System => {
+                            crate::tray::notify_transfer_progress(&progress);
+                        }
+                        mc_core::file_notification::NotificationStyle::Off => {}
+                    }
+                }
                 ServiceEvent::FileReceived { path, name, bytes } => {
                     let size = format_bytes(bytes);
                     self.transfers.insert(
@@ -2733,6 +2917,7 @@ impl RootView {
                     did,
                     addr,
                     same_account,
+                    device_type,
                 } => {
                     let observed_ip = addr
                         .parse::<std::net::SocketAddr>()
@@ -2765,7 +2950,11 @@ impl RootView {
                         .find(|peer| peer.did.eq_ignore_ascii_case(&did))
                     {
                         peer.source = mc_core::peers::PeerSource::Connected;
+                        if device_type.is_some() {
+                            peer.device_type = device_type;
+                        }
                     }
+                    self.sort_peers_with_pin();
                     self.push_log(LogEntry::info(format!(
                         "设备已连接：{did}{}",
                         if same_account { "（同账号）" } else { "" }
@@ -2903,12 +3092,30 @@ impl RootView {
                     self.manual_probe_connect_mesh = false;
                 }
                 ServiceEvent::SendFinished { files, bytes, peer } => {
+                    if let Ok(mut guard) = self.custom_notify_store.lock() {
+                        guard.clear_direction(mc_core::file_notification::TransferDirection::Send);
+                    }
                     let size = format_bytes(bytes);
                     let label = if files == 1 {
                         self.pending_send_name.clone()
                     } else {
                         format!("{files} 个文件")
                     };
+                    if matches!(
+                        self.settings.notification_style,
+                        mc_core::file_notification::NotificationStyle::Custom
+                    ) && let Ok(mut guard) = self.custom_notify_store.lock()
+                    {
+                        guard.post_message(crate::custom_notify::CustomMessage {
+                            id: format!("tx-done-{}", mc_daemon::now_millis()),
+                            title: format!("已发送至 {peer}"),
+                            subtitle: None,
+                            body: format!("{label}（{size}）"),
+                            icon: ui::Icon::ArrowUpload,
+                            success: true,
+                            activation: None,
+                        });
+                    }
                     self.transfers.insert(
                         0,
                         Transfer {
@@ -2989,7 +3196,25 @@ impl RootView {
                             app_name: app_name.clone(),
                         }
                     });
-                    crate::tray::notify_phone_app(&toast_title, &toast_body, activation);
+                    match self.settings.notification_style {
+                        mc_core::file_notification::NotificationStyle::Custom => {
+                            if let Ok(mut guard) = self.custom_notify_store.lock() {
+                                guard.post_message(crate::custom_notify::CustomMessage {
+                                    id: format!("phone-{}", mc_daemon::now_millis()),
+                                    title: toast_title,
+                                    subtitle: copied.as_ref().map(|c| format!("验证码 {c} 已复制")),
+                                    body: toast_body,
+                                    icon: ui::Icon::Phone,
+                                    success: false,
+                                    activation,
+                                });
+                            }
+                        }
+                        mc_core::file_notification::NotificationStyle::System => {
+                            crate::tray::notify_phone_app(&toast_title, &toast_body, activation);
+                        }
+                        mc_core::file_notification::NotificationStyle::Off => {}
+                    }
                     self.push_log(LogEntry::info(format!(
                         "手机通知：{app_name} {title}{}",
                         if copied.is_some() {
@@ -4631,17 +4856,70 @@ impl RootView {
             ),
         ]);
 
-        let mut notif_card_items: Vec<gpui::AnyElement> = vec![self.switch_row(
-            "notif-sync",
-            (
-                "同步手机锁屏通知",
-                "手机授权后，锁屏期间收到的通知会显示在 Windows 通知中心",
+        let current_notif_style = self.settings.notification_style;
+        let notif_style_buttons = {
+            use mc_core::file_notification::NotificationStyle;
+            let choices = [
+                ("notif-style-custom", "自绘通知", NotificationStyle::Custom),
+                ("notif-style-system", "系统通知", NotificationStyle::System),
+                ("notif-style-off", "关闭", NotificationStyle::Off),
+            ];
+            let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
+            for (id, label, style) in choices {
+                let variant = if current_notif_style == style {
+                    ui::ButtonVariant::Accent
+                } else {
+                    ui::ButtonVariant::Standard
+                };
+                row = row.child(ui::button(
+                    id,
+                    label,
+                    variant,
+                    p,
+                    cx.listener(move |this, _, _window, cx| {
+                        this.settings.notification_style = style;
+                        this.settings.save();
+                        if style != NotificationStyle::Custom {
+                            if let Ok(mut guard) = this.custom_notify_store.lock() {
+                                guard.items.clear();
+                            }
+                            if let Some(handle) = this.custom_notify_window.take() {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            row
+        };
+        let notif_style_hint = match current_notif_style {
+            mc_core::file_notification::NotificationStyle::Custom => {
+                "右下角自绘 Fluent 卡片，支持实时传输速度与进度条，点击定位文件或打开手机应用"
+            }
+            mc_core::file_notification::NotificationStyle::System => {
+                "使用 Windows 系统通知中心（传输中同步推送原生进度条与速率）"
+            }
+            mc_core::file_notification::NotificationStyle::Off => {
+                "已关闭文件传输与手机转发通知弹窗"
+            }
+        };
+        let mut notif_card_items: Vec<gpui::AnyElement> = vec![
+            field_label("通知样式", notif_style_hint),
+            notif_style_buttons.into_any_element(),
+            ui::divider(p),
+            self.switch_row(
+                "notif-sync",
+                (
+                    "同步手机锁屏通知",
+                    "手机授权后，锁屏期间收到的通知会按上述样式推送，验证码自动复制",
+                ),
+                notif_on,
+                p,
+                toggle_notif,
+                cx,
             ),
-            notif_on,
-            p,
-            toggle_notif,
-            cx,
-        )];
+        ];
         if notif_on {
             notif_card_items.push(caption(&self.notification_sync.summary(), p.text_secondary));
             notif_card_items.push(

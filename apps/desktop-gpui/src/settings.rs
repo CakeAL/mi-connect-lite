@@ -146,6 +146,9 @@ pub struct Settings {
     /// Whether Windows Hello biometric unlock is advertised to the phone.
     #[serde(default = "default_true")]
     pub windows_hello_unlock: bool,
+    /// Notification presentation mode (`custom` / `system` / `off`).
+    #[serde(default)]
+    pub notification_style: mc_core::file_notification::NotificationStyle,
     /// Unix timestamp (seconds) of the last automatic GitHub release check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_unix: Option<u64>,
@@ -210,6 +213,7 @@ impl Default for Settings {
             mirror_layout: MirrorLayout::default(),
             mirror_wheel_pixels_per_line: mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
             windows_hello_unlock: true,
+            notification_style: mc_core::file_notification::NotificationStyle::Custom,
             last_update_check_unix: None,
         }
     }

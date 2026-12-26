@@ -36,6 +36,8 @@ pub enum ServiceEvent {
     Stopped,
     /// The receiver loop returned an error before exiting.
     WorkerError(String),
+    /// Live progress and transfer speed update for an active file receive or send.
+    FileTransferProgress(mc_core::file_notification::TransferProgress),
     /// A file was published to the inbox.
     FileReceived {
         /// Published full file path on disk.
@@ -53,6 +55,8 @@ pub enum ServiceEvent {
         addr: String,
         /// Whether the peer shares the signed-in Xiaomi account.
         same_account: bool,
+        /// Optional Lyra device type advertised in the peer's `Hello`.
+        device_type: Option<u8>,
     },
     /// A peer's primary link closed.
     PeerDisconnected {
@@ -924,7 +928,21 @@ impl Service {
                     timeout: std::time::Duration::from_secs(120),
                     identity_bundle: bundle,
                 };
-                let outcome = native_send::send_files(&options);
+                let send_id = format!("tx-{}", mc_daemon::now_millis());
+                let outcome = native_send::send_files_with_progress(
+                    &options,
+                    |filename, transferred, total, rate| {
+                        let progress = mc_core::file_notification::TransferProgress::new(
+                            send_id.clone(),
+                            mc_core::file_notification::TransferDirection::Send,
+                            filename,
+                            transferred,
+                            total,
+                            rate,
+                        );
+                        queue_event(&events, None, ServiceEvent::FileTransferProgress(progress));
+                    },
+                );
                 match outcome {
                     Ok(report) => queue_event(
                         &events,
@@ -1003,16 +1021,40 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             peer_did,
             peer_addr,
             same_account,
+            device_type,
         } => ServiceEvent::PeerConnected {
             did: peer_did,
             addr: peer_addr,
             same_account,
+            device_type,
         },
         NativeEvent::PeerDisconnected { peer_did } => {
             ServiceEvent::PeerDisconnected { did: peer_did }
         }
         NativeEvent::MeshSynced { peer_did } => ServiceEvent::MeshSynced { did: peer_did },
         NativeEvent::ClipboardFailed { error } => ServiceEvent::ClipboardFailed { error },
+        NativeEvent::FileTransferProgress {
+            transfer_id,
+            direction,
+            filename,
+            transferred_bytes,
+            total_bytes,
+            bytes_per_sec,
+        } => {
+            let dir = if direction == "send" {
+                mc_core::file_notification::TransferDirection::Send
+            } else {
+                mc_core::file_notification::TransferDirection::Receive
+            };
+            ServiceEvent::FileTransferProgress(mc_core::file_notification::TransferProgress::new(
+                transfer_id,
+                dir,
+                filename,
+                transferred_bytes,
+                total_bytes,
+                bytes_per_sec,
+            ))
+        }
         NativeEvent::FileReceived {
             path,
             filename,

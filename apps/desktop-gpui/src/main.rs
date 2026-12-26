@@ -13,6 +13,7 @@ mod app;
 mod autostart;
 mod ble;
 mod camera;
+mod custom_notify;
 mod drop_shelf;
 mod input;
 mod logger;

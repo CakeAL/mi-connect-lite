@@ -807,6 +807,55 @@ pub fn notify_phone_app(title: &str, body: &str, activation: Option<ToastActivat
     );
 }
 
+/// Shows or updates a Windows 11 native Toast with a live `<progress>` bar and
+/// real-time speed label (`24.6 MB/s`) during file transfer.
+pub fn notify_transfer_progress(progress: &mc_core::file_notification::TransferProgress) {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    let xml = build_progress_toast_xml(progress);
+    let _ = (|| -> windows::core::Result<()> {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(xml.as_str()))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        let _ = toast.SetTag(&HSTRING::from(progress.transfer_id.as_str()));
+        let _ = toast.SetGroup(&HSTRING::from(
+            mc_core::file_notification::NOTIFICATION_GROUP,
+        ));
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+            crate::APP_USER_MODEL_ID,
+        ))?;
+        notifier.Show(&toast)?;
+        Ok(())
+    })();
+}
+
+fn build_progress_toast_xml(progress: &mc_core::file_notification::TransferProgress) -> String {
+    let heading = match progress.direction {
+        mc_core::file_notification::TransferDirection::Receive => "正在接收文件",
+        mc_core::file_notification::TransferDirection::Send => "正在发送文件",
+    };
+    let value = if progress.total_bytes > 0 {
+        format!("{:.3}", f64::from(progress.percent) / 100.0)
+    } else {
+        "indeterminate".to_owned()
+    };
+    let speed = if progress.bytes_per_sec > 0 {
+        progress.speed_text.as_str()
+    } else {
+        "传输中…"
+    };
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><progress title=\"{}\" value=\"{}\" valueStringOverride=\"{}\" status=\"{}\"/></binding></visual><audio silent=\"true\"/></toast>",
+        escape_xml(heading),
+        escape_xml(&progress.filename),
+        value,
+        escape_xml(speed),
+        escape_xml(&progress.progress_text),
+    )
+}
+
 /// Shows or updates a coalesced Windows 11 toast notification for received files.
 ///
 /// Reuses `notification.notification_id` as the `WinRT` Toast `Tag` under the
@@ -1232,6 +1281,56 @@ pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
         return false;
     }
     pin_hwnd(hwnd, topmost)
+}
+
+/// Positions the custom notification overlay in the bottom-right corner of the
+/// primary work area, pinned topmost without stealing focus from foreground apps.
+pub(crate) fn position_custom_notify_window(
+    window: &gpui::Window,
+    content_width_dips: f32,
+    content_height_dips: f32,
+) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let mut area = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut area as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        let width = (content_width_dips * scale).round() as i32;
+        let height = (content_height_dips * scale).round() as i32;
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut outer);
+        let _ = GetClientRect(hwnd, &mut client);
+        let frame_w = ((outer.right - outer.left) - (client.right - client.left)).max(0);
+        let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
+        let outer_w = width + frame_w;
+        let outer_h = height + frame_h;
+        let gap = (12.0 * scale).round() as i32;
+        let x = (area.right - outer_w - gap).max(area.left + gap);
+        let y = (area.bottom - outer_h - gap).max(area.top + gap);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            outer_w,
+            outer_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
 }
 
 /// Pin the exact mirror window even if two phones share the same name.

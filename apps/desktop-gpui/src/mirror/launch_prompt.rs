@@ -73,12 +73,15 @@ pub fn centered_bounds(cx: &App) -> gpui::Bounds<gpui::Pixels> {
     )
 }
 
+/// Callback fired when the user cancels a pending app launch prompt.
+pub type CancelCallback = Rc<dyn Fn(&mut App)>;
+
 /// Standalone main-screen Fluent prompt for locked/failed app launches.
 pub struct AppLaunchPromptView {
     shared: Arc<Mutex<LaunchPromptState>>,
     state: LaunchPromptState,
     on_trust_action: Option<Rc<dyn Fn(bool)>>,
-    on_cancel: Option<Rc<dyn Fn(&mut App)>>,
+    on_cancel: Option<CancelCallback>,
 }
 
 impl AppLaunchPromptView {
@@ -87,7 +90,7 @@ impl AppLaunchPromptView {
     pub fn new(
         shared: Arc<Mutex<LaunchPromptState>>,
         on_trust_action: Option<Rc<dyn Fn(bool)>>,
-        on_cancel: Option<Rc<dyn Fn(&mut App)>>,
+        on_cancel: Option<CancelCallback>,
     ) -> Self {
         let state = shared
             .lock()
@@ -126,7 +129,7 @@ impl AppLaunchPromptView {
 
 impl Render for AppLaunchPromptView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = ui::palette_for(window.appearance());
+        let p = ui::palette(window.appearance());
         let (accent_fg, badge_bg, glyph, badge_text) = match self.state.kind {
             LaunchPromptKind::WaitingUnlock => {
                 (p.caution, p.caution_bg, ui::Icon::Lock, "手机已锁屏")
@@ -282,9 +285,9 @@ impl Render for AppLaunchPromptView {
                                 div()
                                     .p(px(10.))
                                     .rounded(px(6.))
-                                    .bg(argb(p.card))
+                                    .bg(argb(p.layer))
                                     .border_1()
-                                    .border_color(argb(p.border))
+                                    .border_color(argb(p.card_stroke))
                                     .text_size(px(13.))
                                     .text_color(argb(p.text))
                                     .child(self.state.detail.clone()),
