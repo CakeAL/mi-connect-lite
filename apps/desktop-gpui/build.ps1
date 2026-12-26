@@ -121,11 +121,11 @@ if ($Clean) {
     exit $LASTEXITCODE
 }
 
-# --- aws-lc-sys: debug uses C fallback (no NASM); x86_64 release requires NASM ---
-if ($Release -and -not $isArm64) {
+# --- aws-lc-sys: debug uses C fallback; release enables ASM (NASM on x86_64, clang-cl on arm64) ---
+if ($Release) {
     $env:AWS_LC_SYS_NO_ASM = $null
     Remove-Item Env:AWS_LC_SYS_NO_ASM -ErrorAction SilentlyContinue
-    if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+    if (-not $isArm64 -and -not (Get-Command nasm -ErrorAction SilentlyContinue)) {
         Write-Warning "release build needs NASM (not found on PATH); continuing anyway"
     }
 } else {
