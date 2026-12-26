@@ -20,8 +20,9 @@ Windows 11 客户端使用 Rust 和 GPUI 0.3，在同一进程内调用共享协
 - `src/service.rs`、`src/login.rs`：后台接收/发现线程与进程内 Passport 扫码登录。
 - [投屏窗口](src/mirror/view.rs)管理会话、重连、输入和视频布局。[投屏控件](src/mirror/view/chrome.rs)绘制导航、工具栏、音量条和悬浮提示。[原生覆盖窗口](src/mirror/overlay.rs)负责 D3D11 视频与 GPUI 浮层的可见区域。
 - [独立应用选择器](src/mirror/picker.rs)和[手机相机](src/camera/view.rs)使用各自的窗口。主投屏窗口的布局和音量由 [`MirrorLayout`](src/settings.rs) 保存。
-- `src/tray.rs`、`src/drop_shelf.rs`、`src/ui.rs`、`src/input.rs`：Win32 托盘、托盘快传小窗、WinUI 3 / Fluent 2 自绘组件与 IME 文本输入。
-- `src/settings.rs`、`src/logger.rs`、`src/update.rs`、`src/autostart.rs`、`src/trust.rs`、`src/ble.rs`：设置持久化、2 MiB 轮转日志、更新检查、登录项、Windows Hello 与 BLE 扫描。
+- `src/tray.rs`、`src/drop_shelf.rs`、`src/custom_notify.rs`、`src/ui.rs`、`src/input.rs`：Win32 托盘、方案 C 快传小窗、透明置顶自绘通知中心（含实时速度进度条与传输审批）、WinUI 3 / Fluent 2 自绘组件与 IME 文本输入。
+- [锁屏应用启动提示](src/mirror/launch_prompt.rs)负责手机锁屏打开独立应用时的主屏幕醒目提示浮层；`src/trust.rs` 通过 `IUserConsentVerifierInterop::RequestVerificationForWindowAsync` 绑定窗口呼出 Windows Hello。
+- `src/settings.rs`、`src/logger.rs`、`src/update.rs`、`src/autostart.rs`、`src/trust.rs`、`src/ble.rs`：设置持久化、本地时区 2 MiB 轮转日志、更新检查、登录项、Windows Hello 与 BLE 扫描。
 
 ## Fluent 界面约定
 
@@ -46,7 +47,7 @@ Windows 11 客户端使用 Rust 和 GPUI 0.3，在同一进程内调用共享协
 
 ## 构建与运行
 
-在 Windows 11 x86_64 上安装最新 stable Rust（MSVC 工具链）、Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载和 CMake。无需启动 Visual Studio。Release 构建还需要在 `PATH` 中提供 NASM。
+在 Windows 11 x86_64（或 ARM64）上安装最新 stable Rust（MSVC 工具链）、Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载和 CMake。无需启动 Visual Studio。x86_64 Release 构建还需要在 `PATH` 中提供 NASM；ARM64 构建需要 `clang` / `clang-cl`（Release 会直接启用原生 ARM64 汇编，不设置 `AWS_LC_SYS_NO_ASM=1`）。
 
 以下命令均从**仓库根目录**执行。请使用 [`build.ps1`](build.ps1)，它通过 `vswhere` 定位 MSVC，设置 `C:\mcl-target` 作为输出目录，并为不同构建模式配置 `aws-lc-sys`。
 
@@ -56,8 +57,11 @@ Windows 11 客户端使用 Rust 和 GPUI 0.3，在同一进程内调用共享协
 # debug 构建（无需 NASM）
 powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1
 
-# release 构建（需要 NASM 在 PATH）
+# x86_64 release 构建（需要 NASM 在 PATH）
 powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
+
+# ARM64 release 构建（需要 clang / clang-cl，实验性产物）
+powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release -Arch arm64
 
 # 构建并运行无头单元测试
 powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Test
@@ -113,4 +117,4 @@ powershell -NoProfile -Command {
 
 ## 发布工作流
 
-[Release 工作流](../../.github/workflows/release.yml)校验版本并构建、打包各平台产物。手动触发只上传工作流产物，推送 `v*` 标签才会发布 GitHub Release。发布说明来自 [CHANGELOG.md](../../CHANGELOG.md) 的对应版本章节。Windows 构建还会尝试离屏截图，完整测试仍需在本地运行。
+[Release 工作流](../../.github/workflows/release.yml)校验版本并构建、打包四个平台/架构产物（macOS arm64 / x86_64、Windows x86_64 / ARM64 实验构建）。手动触发只上传工作流产物，推送 `v*` 标签才会发布 GitHub Release。发布说明来自 [CHANGELOG.md](../../CHANGELOG.md) 的对应版本章节。Windows x86_64 构建还会尝试离屏截图，完整测试仍需在本地运行。

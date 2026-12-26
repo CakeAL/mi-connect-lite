@@ -11,15 +11,19 @@ mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS �
 ## 功能
 
 **互传与账号**
-- mDNS 自动发现与 BLE 辅助扫描；支持历史设备回退、手动地址和设备固定。
+- mDNS 自动发现与 BLE 辅助扫描；支持历史设备回退、手动地址、设备固定、虚拟网卡过滤与换 IP 缓存刷新。
+- **隐私模式（仅自己可见）**：「设置 → 设备与隐私 → 允许所有人发现」默认关闭，仅单播回复同账号手机并拦截陌生设备连接；需要面向局域网内其他小米设备时可随时开启。
 - 小米账号扫码登录、云端设备证书与同账号免确认互认；也可关闭账号模式，改由手机确认接收。
-- 双向文件互传：手机 → 电脑自动接收；电脑 → 手机主动发送，支持多文件、文件夹、自定义接收目录和传输历史。
-- 可将文件拖入面板发送。macOS 提供屏幕顶部拖拽发送框，Windows 在主面板隐藏时提供托盘快传小窗。
+- 支持在设置页切换 6 种纯局域网可用的计算机设备类型（Windows 默认 `21` Windows 笔记本，macOS 默认 `14` MacBook），并区分「电脑」徽章、优先选中手机；**两台电脑之间也可通过该协议互传文件**。
+- 双向文件互传：手机 → 电脑自动接收（可选开启接收前审批，由电脑端同意/拒绝）；电脑 → 手机主动发送，支持多文件、文件夹、运行中热更新接收目录和传输历史。
+- **方案 C 快传接收框**：可将文件拖入面板发送；macOS 顶部悬浮框与 Windows 右下角置顶快传小窗均支持多设备拖入自动切换（1–3 台并排卡片直投，4 台及以上顶部胶囊栏 + 统一拖放区）。
+
+![两台电脑之间通过 MiConnectLite 快传互传](pic/pc-to-pc-transfer.jpg)
 
 **剪贴板与通知**
 - 跨设备剪贴板实时双向同步（当前为短文本，≤ 3072 字节）：自动重连、敏感内容过滤、防回环与同步日志。
-- 可自定义锁屏通知的应用订阅名单，短信验证码可自动复制到电脑剪贴板。
-- 点击通知可直接打开对应应用的独立窗口。
+- **跨平台自绘通知中心**：支持在「自绘通知 / 系统通知 / 关闭」三种模式间切换；提供 1.5s 滑动窗口平滑的实时传输速率与进度条、多文件合并为单条通知并点击定位选中文件、通知历史栏目与分类筛选、分类弹窗/声音开关、系统提示音预设（macOS 默认 Bubble）、自定义停留时长、剪贴板/连接提醒及传输审批卡片。
+- 可自定义手机锁屏通知的应用订阅名单，短信验证码可自动复制到电脑剪贴板；点击通知可直接打开对应应用的独立窗口。
 
 **妙享桌面（投屏）**
 - 可以投放整个手机屏幕，也可以在独立窗口打开最近使用的应用。支持应用接力、窗口置顶和投屏音量调节。
@@ -59,7 +63,7 @@ mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS �
 | 应用体积 | 约 23 MB（x86_64 Release） | 12.4 MB（Apple Silicon） | 617.2 MB |
 | 常驻内存（未打开投屏） | 约 30 MB（进程工作集） | 约 22 MB |  约 600 MB |
 
-> macOS 版对比官方「小米互联服务.app」（Apple Silicon 本机实测）：体积 **12.4 MB** 对 617.2 MB，空闲常驻内存 **约 22 MB** 对约 600 MB。体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用。Windows 数据来自本机 x86_64 Release 构建；内存为未打开投屏时进程工作集（`WorkingSet64`），包含共享页面，会随连接、面板与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
+> macOS 版对比官方「小米互联服务.app」（Apple Silicon 早期采样）：体积 **12.4 MB** 对 617.2 MB，空闲常驻内存 **约 22 MB** 对约 600 MB（v0.3.0 改为共享 `libmc_ffi.dylib` 后体积进一步精简，详见 [性能与共用重构现状](docs/refactoring-plan.md)）。体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用。Windows 数据来自本机 x86_64 Release 构建；内存为未打开投屏时进程工作集（`WorkingSet64`），包含共享页面，会随连接、面板与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
 
 <details>
 <summary>Windows 11 界面截图（演示数据）</summary>
@@ -74,9 +78,9 @@ mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS �
 
 ## 下载
 
-**[下载最新稳定版](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
+**[下载最新稳定版（v0.3.0）](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
 
-本文介绍当前源码。稳定版可能尚未包含[未发布的改动](CHANGELOG.md#unreleased)。如需提前体验，可按下方步骤构建。
+发布说明与版本差异见 [v0.3.0 更新日志](CHANGELOG.md#030---2026-12-26)。如需提前体验 `main` 分支最新改动，可按下方步骤构建。
 
 | 系统 | 架构 | Release 资产 |
 | --- | --- | --- |
@@ -117,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 **验证与发布**
 
 - [Windows 本地检查](apps/desktop-gpui/README.md#测试与门禁)覆盖 Rust 主工作区和 GPUI 客户端。另行运行[结构检查脚本](scripts/check-structure.sh)核对 Clippy 豁免数量和两份 FFI 头文件。Swift 测试需要在 Mac 上运行。
-- [Release 工作流](.github/workflows/release.yml)在推送 `v*` 标签时构建并发布三个平台的压缩包，发布说明来自 [CHANGELOG.md](CHANGELOG.md)。手动触发只上传工作流产物。完整测试在本地执行。
+- [Release 工作流](.github/workflows/release.yml)在推送 `v*` 标签时构建并发布四个平台/架构的压缩包（macOS arm64 / x86_64、Windows x86_64 / ARM64 实验构建），发布说明来自 [CHANGELOG.md](CHANGELOG.md)。手动触发只上传工作流产物。完整测试在本地执行。
 
 ## 文档
 
@@ -125,13 +129,16 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 - [macOS 功能清单](docs/macos-features.md) — 功能、交互入口、底层模块与验证状态
 - [Windows 客户端](docs/windows-port.md) — 首次使用、投屏操作、平台差异与排错
 - [Windows 壳 README](apps/desktop-gpui/README.md) — 架构、构建、测试与截图
-- [跨平台职责](docs/cross-platform.md)
+- [跨平台职责](docs/cross-platform.md) — Rust 核心与双端平台适配边界
+- [性能与共用重构现状](docs/refactoring-plan.md) — 已落地优化与后续计划
 - [小米互传设备卡片：名称、图标与设备类型](docs/mishare-device-identity.md)
+- [Wi-Fi Direct P2P 跨网直连研究](docs/wifi-direct-p2p.md)
 - [开发者 / Agent 指南](AGENTS.md)
 
 ## 已知限制
 
-- 剪贴板同步目前只支持短文本（≤ 3072 字节）；超长文本与图片的按需拉取尚未完善。
+- 剪贴板同步目前只支持短文本（≤ 3072 字节）；超长文本与图片的按需拉取尚未完善。非投屏独立剪贴板同步在部分 HyperOS 3 机型（如小米 13）上待新版复测确认。
+- Windows ARM64 构建（`MiConnectLite-<version>-windows-arm64.zip`）为实验性产物，仅确认编译打包通过，尚未在真实 ARM64 设备上完成端到端验收。
 - 使用 `MiConnectLite.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
 - Windows 的 HEVC 投屏与手机相机依赖系统已安装的 Media Foundation HEVC 解码器（OEM HEVC 视频扩展或显卡 MFT）；缺少 HEVC 组件时，应用会在启动媒体功能时提示并可一键跳转 Microsoft Store。
 - Windows 的 OBS 桥接只提供本地 HTTP MPEG-TS 拉流，不像 macOS 支持 OBS Virtual Camera 直推；Windows 无法在无驱动的情况下全局接管系统三指手势，且从浏览器或第三方文件管理器拖起文件不会自动弹出托盘快传小窗。完整差异见 [Windows 客户端](docs/windows-port.md)。

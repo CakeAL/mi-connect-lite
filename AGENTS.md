@@ -51,9 +51,9 @@ crates/
   mc-express/       ExpressChannel 多连接 AES-GCM TCP 实时数据面（ExpressDataServer / ExpressDataClient）
   mc-clipboard/     dist_clipboard BroadcastCodec / MimeMapper 与零 unsafe macOS 剪贴板桥接
   mc-ble/           FC66 蓝牙广播解析，扫描由平台提供
-  mc-core/          跨平台业务规则与设备管理
+  mc-core/          跨平台业务规则、设备管理、通知中心策略、更新检查与传输进度
   mc-mirror/        投屏协议与媒体解封装
-  mc-ffi/           面向平台客户端的 C ABI 绑定
+  mc-ffi/           面向平台客户端的 C ABI 绑定（含通知中心与传输审批）
   mc-daemon/        mcl 唯一可执行文件（CLI、native-serve/send/clipboard、receive-probe、launchd）
 macos/
   MiConnectLite/    macOS 原生菜单栏应用（SwiftUI）与 MiConnectMirror 投屏窗口进程
@@ -124,7 +124,7 @@ fmt/clippy/test）：
 powershell -ExecutionPolicy Bypass -File gate.ps1
 ```
 
-GitHub Actions 中，`.github/workflows/release.yml` 只在 `v*` tag 或手动触发时做三平台构建发布，标签发布不运行测试套件；完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，不随每次推送自动跑测试。发版时先同步根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml`、macOS `APP_VERSION` / `fallbackVersion`、workflow 默认版本与文档版本号，再在根目录 `CHANGELOG.md` 写入 `## [x.y.z] - YYYY-MM-DD` 章节；tag 发布时 `release.yml` 通过 `taiki-e/create-gh-release-action` 读取该章节作为 GitHub Release 说明，不再维护 `docs/release-notes/`。
+GitHub Actions 中，`.github/workflows/release.yml` 只在 `v*` tag 或手动触发时做四平台构建发布（macOS arm64 / x86_64、Windows x86_64 / ARM64），标签发布不运行测试套件；完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，不随每次推送自动跑测试。发版时先同步根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml`、macOS `APP_VERSION` / `fallbackVersion`、workflow 默认版本与文档版本号，再在根目录 `CHANGELOG.md` 写入 `## [x.y.z] - YYYY-MM-DD` 章节；tag 发布时 `release.yml` 通过 `taiki-e/create-gh-release-action` 读取该章节作为 GitHub Release 说明，不再维护 `docs/release-notes/`。
 
 ### Windows 构建约定
 

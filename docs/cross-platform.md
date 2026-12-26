@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | 账号、扫码登录、云端证书 | `mc-identity` 的登录、轮询、超时与证书注册/注销 | Swift 展示二维码、发起登录流程 | GPUI 展示二维码、进程内驱动登录 |
 | 协议与认证 | `mc-proto`、`mc-identity`、`mc-transport` | 系统权限与密钥存储 | Win32/WinRT 系统能力 |
-| 文件互传 | `mc-daemon`、`mc-express` 收发、校验、进度；`native_send::expand_send_paths` 递归展开与元数据过滤 | 文件选择、拖放、访达定位、通知 | 文件选择、拖放、资源管理器定位、Toast |
+| 文件互传 | `mc-daemon`、`mc-express`（1.5s 滑动窗口平滑速率、大文件 KCP 保活响应）收发、校验、进度；`native_send::expand_send_paths` 递归展开与元数据过滤 | 文件选择、拖放、访达定位、通知 | 文件选择、拖放、资源管理器定位、Toast |
 | mDNS 发现 | `mc-discovery`、`mc-proto::discovery` 广播/浏览/解析 | 本地网络权限 | 网络权限、Windows 防火墙 |
 | BLE 辅助发现 | `mc-ble` 解析 `FC66` 线索与候选规则 | CoreBluetooth 扫描 | WinRT `BluetoothLEAdvertisementWatcher` 扫描 |
 | 设备合并与缓存 | `mc-core::peers`、`mc-daemon::native_send::probe_peers_batch`；`peers.json` 读写 | 上报扫描结果、设备 Pin 与列表交互 | 同左，直接调用 Rust API |
@@ -22,7 +22,7 @@
 | 手机相机 | `mc-core::camera`、`mc-daemon::native_camera`：关联、取流、裁切/旋转状态与本地 TS 服务 | AVFoundation 预览、OBS Virtual Camera 直推 | GPUI 预览、Media Foundation 解码、本地 HTTP MPEG-TS 流 |
 | 生物识别解锁 | `mc-identity::trust` 处理挑战、绑定和签名，`mc-daemon::native_mirror` 发出与平台无关的解锁状态 | LocalAuthentication / 触控 ID | GPUI 浮层引导绑定，CNG RSA-2048 密钥与 Windows Hello（`UserConsentVerifier`）完成验证 |
 | 更新检查 | `mc-core::update` 统一版本比较、Release JSON 解析、安全链接校验与状态映射 | `UpdateChecker.swift` 负责网络请求并委托 `mc-ffi` | `src/update.rs` 负责网络请求并直接调用 `mc-core::update` |
-| 界面、托盘与通知 | `mc-core::file_notification` 负责批量文件接收通知防抖合并、原位更新标识与定位目标计算；事件、状态和错误类型在共享 Rust crate | SwiftUI / AppKit、通知中心（同 ID 原位替换、点击唤起访达多选定位） | GPUI / Win32 托盘、WinRT Toast（Tag/Group 原位替换、点击调用 `SHOpenFolderAndSelectItems` 多选定位） |
+| 界面、托盘与通知 | `mc-core::file_notification`（批量接收防抖合并、实时传输进度与 `NotificationStyle`）；`mc-core::notification_center`（通知分类、音效策略、停留时长、历史状态机与入站传输审批 FFI） | SwiftUI / AppKit、`CustomNotificationCenter`、系统通知（默认 Bubble 音效、访达多选定位） | GPUI / Win32 托盘、透明置顶 `CustomNotifyView`、WinRT Toast（`SHOpenFolderAndSelectItems` 多选定位） |
 | 发现隐私控制 | `mc-discovery::Responder`（`Visibility::SameAccountOnly` / `Everyone`）与 `mc-daemon::receive_probe`：默认关闭全网组播、仅单播回复同账号白名单并拦截非同账号入站 `Hello` | 「设置 → 设备与隐私 → 允许所有人发现」开关（默认关闭） | 同左，共用 `mc-daemon` / `mc-discovery` 规则 |
 | 设备身份与手机端展示 | `mc-proto::platform` 维护 6 种纯局域网可选计算机 `lyraDeviceType`、默认档位（Windows 默认 `21` Windows 笔记本，macOS 默认 `14` MacBook）与型号映射；`mc-identity::cloud_cert` 支持按类型签发 `Cert3` | 设置页设备标识符选择器、本机名称与窗口展示 | 设置页设备标识符按钮组、本机名称与托盘展示 |
 

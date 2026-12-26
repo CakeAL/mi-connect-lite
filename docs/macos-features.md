@@ -36,9 +36,10 @@
 | 自动接收开关 | 「设置 → 自动接收手机发来的文件」 | `mc-daemon::receive_probe` | `PopoverRootView` | 无 | **已实现**：默认开启，变更后自动重启后台服务生效 |
 | Mac → 手机主动发送 | 「互传 → 选择文件…」或拖拽文件 | `mc-daemon::native_send`、`mc-express` | `AppModel.sendFiles` | 同局域网 | **真机实测**：同账号免确认直存手机 `Download/MiShare/`，SHA-256 一致；支持多文件与文件夹递归展开（自动跳过隐藏文件/`.DS_Store`） |
 | 面板内拖拽发送区 | 「互传」页虚线拖拽框 | `mc-daemon::native_send` | `FileDropTargetView` | 无 | **已实现**：支持直接拖入多个文件或目录 |
-| 全局拖拽顶部悬浮接收框 | 任意位置拖起文件自动弹出；右键菜单手动呼出 | — | `DragMonitor`、`DropShelfController` | 可在「设置」开关 | **已实现**：无需先点击菜单栏即可将文件拖到屏幕顶部直接发送 |
-| 默认免 TCC 接收目录与自定义 | 「设置 → 接收目录 → 更改…」 | `mc-daemon::config` | `AppModel.isMacOSTCCProtectedPath` | 改到 `~/Downloads` 需 TCC 授权 | **已实现**：默认 `~/MiConnect` 避免后台写入反复弹窗请求「下载」文件夹权限 |
-| 传输历史、访达定位与合并通知 | 「互传 → 传输记录」；系统通知 | `mc-core::file_notification`、`mc-ffi`、`NativeEvent::FileReceived` | `PopoverRootView`、`NotificationHelper`、`PhoneNotificationDelegate` | 通知权限（可选） | **已实现（单测通过，待真机多文件通知点击验收）**：保留最近 50 条记录；连续接收多个文件自动合并为单条通知并同 ID 原位静音更新，点击通知直接唤起访达打开文件夹并选中已接收文件 |
+| 全局拖拽顶部悬浮接收框（方案 C） | 任意位置拖起文件自动弹出；右键菜单手动呼出 | `mc-core::peers` | `DragMonitor`、`DropShelfController` | 可在「设置」开关 | **已实现**：1–3 台设备并排卡片拖入自动切换直投，4 台及以上顶部胶囊栏 + 统一拖放区；已修复透明层外侧投影灰边 |
+| 默认免 TCC 接收目录与自定义 | 「设置 → 接收目录 → 更改…」 | `mc-daemon::config` | `AppModel.isMacOSTCCProtectedPath` | 改到 `~/Downloads` 需 TCC 授权 | **已实现**：默认 `~/MiConnect`，支持运行中热更新接收目录 |
+| 入站传输审批（可选） | 「设置 → 通知与同步」开启传输审批开关 | `mc-core::notification_center`、`mc-daemon::receive_probe`、`mc-ffi` | `CustomNotificationCenter` / `PopoverRootView` | 无 | **已实现（单测通过）**：接收前弹出审批卡片/历史条目，支持同意或拒绝 |
+| 传输历史、访达定位与实时进度通知 | 「互传 → 传输记录」；通知中心 | `mc-core::{file_notification,notification_center}`、`mc-express`、`mc-ffi` | `PopoverRootView`、`CustomNotificationCenter`、`NotificationHelper` | 通知权限（可选） | **已实现（单测通过）**：保留最近 50 条传输记录；支持 1.5s 滑动窗口平滑的实时速率与进度条；连续接收多个文件自动合并为单条通知并点击唤起访达多选定位 |
 
 ---
 
@@ -57,6 +58,7 @@
 
 | 功能项 | 界面入口 / 触发方式 | Rust 核心 | macOS 端实现 | 权限 / 前提 | 当前状态与说明 |
 | --- | --- | --- | --- | --- | --- |
+| 自绘通知中心与音效/历史栏目 | 菜单栏面板「通知」栏目；「设置 → 通知与同步」 | `mc-core::notification_center`、`mc-ffi` | `CustomNotificationCenter`、`NotificationHelper`、`PopoverRootView` | 系统通知模式需通知权限 | **已实现（单测通过）**：支持「自绘通知 / 系统通知 / 关闭」切换、分类弹窗/声音开关、系统提示音预设（默认 Bubble）、自定义停留时长、剪贴板/连接提醒及可筛选历史栏 |
 | 锁屏通知实时同步 | 「设置 → 同步手机锁屏通知」 | `mc-core::notification`、`mc-proto::message_center`、`mc-daemon` | `AppModel`、`PhoneNotificationDelegate` | 同账号；手机首次弹窗授权；macOS 通知权限 | **真机实测**：基于 `notifi_trans` 主题，锁屏/熄屏判定由 HyperOS 负责；支持运行时开关且不重启其他服务 |
 | 常用应用包名名单与分批订阅 | 开启同步自动生效 | `mc-core::notification::DEFAULT_SUBSCRIBED_APPS`、`Subscription` | 状态显示手机确认订阅数量 | 同账号 | **真机实测分批订阅 + 单测**：内置 39 个常用包名（短信、微信、QQ、飞书、钉钉、企业微信、美团、饿了么、滴滴、高德/百度地图、菜鸟、顺丰、12306、支付宝、电商、邮箱日程等），每批 10 个分批订阅 |
 | 自定义 JSON 订阅名单与热重载 | 「设置 → 编辑订阅名单 (JSON) / 重新加载名单」 | `NotificationSubscriptionConfig`、`ServiceCommand::ReloadNotificationConfig`、`mc-ffi` | `AppModel.openNotificationConfigFile` / `reloadNotificationConfig` | 无 | **单测 / 本地闭环（待真机热重载验收）**：自动生成 `~/.config/mcl/notification-apps.json`，兼容对象/字符串/数组格式；重载时自动退订移除的包名，支持可选 `include_recent_apps` |
@@ -88,7 +90,7 @@
 
 | 功能项 | 界面入口 / 触发方式 | Rust 核心 | macOS 端实现 | 权限 / 前提 | 当前状态与说明 |
 | --- | --- | --- | --- | --- | --- |
-| 原生手机相机实时预览 | 「互传 → 设备卡片 → 手机相机」 | `mc-core::camera`、`mc-daemon::native_camera`、`mc-ffi` | `CameraWindowController`、`MirrorVideoRenderer` | 同小米账号 | **真机实测**：自动优先前置镜头（回退首颗镜头），在 `distributedHardware` 主连接内复用 `00150323` 注册，再承接 `cameraP2P` + WFD RTSP；投屏未关闭时相机入口暂停 |
+| 原生手机相机实时预览 | 「互传 → 设备卡片 → 手机相机」 | `mc-core::camera`、`mc-daemon::native_camera`、`mc-ffi` | `CameraWindowController`、`MirrorVideoRenderer` | 同小米账号 | **真机实测**：自动优先前置镜头（回退首颗镜头），在 `distributedHardware` 主连接内复用 `00150323` 注册，再承接 `cameraP2P` + WFD RTSP；退出时优雅断开硬件通道（Xiaomi 16 实测二次连入首帧 14.99s → 1.10s）；投屏未关闭时相机入口暂停 |
 | 镜头切换、镜像翻转与窗口置顶 | 手机相机窗口底部控制栏 | `mc_camera_switch_lens` | `CameraWindowController` | 手机已连接 | **真机实测**：前后置镜头实时切换、水平镜像翻转、窗口置顶 |
 | 画面比例裁切与手动旋转 | 手机相机窗口底部画面菜单 | `mc-core::camera`、`mc_camera_set_orientation_mode` / `rotate_clockwise` / `reset_rotation` | `CameraWindowController` | 无 | **真机实测 + 单测**：支持「自动（16:9 原流）」「竖屏裁切（9:16）」「横屏（16:9）」「顺时针旋转 90° / 重置旋转」，实时应答 `deviceOrientation` 回调消除超时 |
 | OBS 虚拟相机免签名直推 | 手机相机窗口「OBS 虚拟相机 → 直推 OBS Virtual Camera」 | — | `ObsVirtualCameraSink`（CoreMediaIO Sink） | 需在系统设置启用 OBS Virtual Camera 扩展 | **单测 + 打包完成（待 OBS 现场验收）**：免开 OBS 主界面直推像素流，同步裁剪/旋转/镜像 |
@@ -103,7 +105,7 @@
 | 菜单栏状态图标与悬浮主面板 | 顶部菜单栏图标（左键开面板、右键快捷菜单） | — | `AppMain`、`AppIconFactory`、`PopoverRootView`、`GlassStyle` | 无 | **已实现**：4 大分页（互传 / 剪贴板 / 账号 / 设置），面板关闭即释放视图内存；支持 macOS 26+ Liquid Glass |
 | 本机广播名称与后台服务启停 | 面板顶栏「启动/停止」；「设置 → 本机广播名称」 | `mc_service_start` / `stop` | `AppModel` / `PopoverRootView` | 无 | **已实现**：可自定义本机广播名称并即时重启服务，用于广播与本机展示名称（如投屏虚拟屏标题）；**不影响**手机互传卡片上由 `device_type` 映射的「我的 MacBook」，见 [设备名称、图标与设备类型](mishare-device-identity.md) |
 | 登录时自动启动 | 「设置 → 登录时自动启动」 | — | `SMAppService.mainApp` | 需以 `.app` 打包运行 | **已实现**：自动检测系统设置审批状态并提供跳转链接 |
-| GitHub Release 更新检查 | 自动每 7 天检查；「设置 → 关于 → 检查更新」 | — | `UpdateChecker`、`AppMetadata` | 联网（GitHub API） | **单测通过**：支持语义化版本比较、新版本通知与一键跳转下载页 |
+| GitHub Release 更新检查 | 自动每 7 天检查；「设置 → 关于 → 检查更新」 | `mc-core::update`、`mc-ffi` | `UpdateChecker`、`AppMetadata` | 联网（GitHub API） | **单测通过**：版本比较、Release JSON 解析与安全链接校验已下沉至 Rust |
 | 运行日志收集与快捷查看 | 面板底栏「日志」按钮 | Rust stdout/stderr | `AppMain.redirectLogsIfBundled` / `AppModel.openLogFile` | 无 | **已实现**：输出至 `~/Library/Logs/mcl/miconnectlite.log`（超 2MB 自动轮转截断），一键在访达定位 |
 | CLI 工具（`mcl`） | 终端执行 `mcl` | `mc-daemon`（`native-serve` / `native-send` / `native-clipboard` / `native-mirror` / `camera-probe` / `login` / `cert-enroll`） | — | 无 | **真机实测**：完整无界面命令行入口，与 macOS 应用共用同一套 Rust 核心 |
 
