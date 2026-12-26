@@ -582,6 +582,55 @@ struct FileNotificationResponse {
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
+enum NotificationCenterRequest {
+    NormalizePrefs {
+        prefs: mc_core::notification_center::NotificationPreferences,
+    },
+    Evaluate {
+        prefs: mc_core::notification_center::NotificationPreferences,
+        category: mc_core::notification_center::NotificationCategory,
+    },
+    HistoryRecord {
+        history: mc_core::notification_center::NotificationHistory,
+        item: mc_core::notification_center::NotificationRecord,
+    },
+    HistoryMarkAllRead {
+        history: mc_core::notification_center::NotificationHistory,
+    },
+    HistoryResolveApproval {
+        history: mc_core::notification_center::NotificationHistory,
+        offer_id: u64,
+        accepted: bool,
+    },
+    HistoryClearResolved {
+        history: mc_core::notification_center::NotificationHistory,
+    },
+    HistoryRemove {
+        history: mc_core::notification_center::NotificationHistory,
+        id: String,
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+struct NotificationEvaluateResponse {
+    category_enabled: bool,
+    should_show_popup: bool,
+    should_play_sound: bool,
+    effective_duration_secs: u16,
+    macos_sound_name: Option<&'static str>,
+    custom_sound_path: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+struct NotificationHistoryResponse {
+    history: mc_core::notification_center::NotificationHistory,
+    unread_count: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
 enum DeviceIdentityRequest {
     Options,
     Set {
@@ -683,6 +732,82 @@ fn file_notification_request_value(input: &str) -> Result<Value, String> {
                 state,
                 notification,
                 next_flush_delay_secs,
+            })
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn notification_center_request_value(input: &str) -> Result<Value, String> {
+    let request: NotificationCenterRequest =
+        serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        NotificationCenterRequest::NormalizePrefs { prefs } => {
+            serde_json::to_value(prefs.normalized()).map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::Evaluate { prefs, category } => {
+            let macos_sound_name = match &prefs.sound {
+                mc_core::notification_center::NotificationSound::System(preset) => {
+                    Some(preset.macos_sound_name())
+                }
+                mc_core::notification_center::NotificationSound::CustomFile(_) => None,
+            };
+            serde_json::to_value(NotificationEvaluateResponse {
+                category_enabled: prefs.is_category_enabled(category),
+                should_show_popup: prefs.should_show_popup(category),
+                should_play_sound: prefs.should_play_sound(category),
+                effective_duration_secs: prefs.effective_duration_secs(),
+                macos_sound_name,
+                custom_sound_path: prefs.custom_sound_path().map(str::to_owned),
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryRecord { mut history, item } => {
+            history.record(item);
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryMarkAllRead { mut history } => {
+            history.mark_all_read();
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryResolveApproval {
+            mut history,
+            offer_id,
+            accepted,
+        } => {
+            history.resolve_approval(offer_id, accepted);
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryClearResolved { mut history } => {
+            history.clear_resolved();
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryRemove { mut history, id } => {
+            history.remove(&id);
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
             })
             .map_err(|e| e.to_string())
         }
@@ -1011,6 +1136,7 @@ fn push_event(
                 }
             }
             NativeEvent::FileTransferProgress { .. }
+            | NativeEvent::FileTransferApprovalRequested { .. }
             | NativeEvent::ClipboardReceived { .. }
             | NativeEvent::ClipboardSent { .. }
             | NativeEvent::TrustAuthRequest { .. }
@@ -1680,6 +1806,18 @@ mod capi {
         }))
     }
 
+    /// Evaluates shared notification preferences and updates notification history.
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_notification_center_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::notification_center_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
     /// Queries or updates the active `lyraDeviceType` identifier (`options`, `set`, or `enroll`).
     ///
     /// # Safety
@@ -1908,6 +2046,45 @@ mod capi {
         // SAFETY: the caller retains the handle during this call.
         unsafe { handle.as_ref() }.is_some_and(|handle| {
             super::send_command(handle, super::ServiceCommand::ReloadNotificationConfig).is_ok()
+        })
+    }
+
+    /// Enables or disables interactive computer-side approval for incoming file offers.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_set_transfer_approval(
+        handle: *const McServiceHandle,
+        require_approval: bool,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(
+                handle,
+                super::ServiceCommand::SetTransferApproval { require_approval },
+            )
+            .is_ok()
+        })
+    }
+
+    /// Accepts or rejects a pending `file_transfer_approval_requested` offer.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_respond_file_offer(
+        handle: *const McServiceHandle,
+        offer_id: u64,
+        accept: bool,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(
+                handle,
+                super::ServiceCommand::RespondFileOffer { offer_id, accept },
+            )
+            .is_ok()
         })
     }
 
@@ -3170,6 +3347,65 @@ mod tests {
         );
         assert_eq!(notif["isUpdate"], false);
         assert!(flushed["nextFlushDelaySecs"].is_null());
+    }
+
+    #[test]
+    fn notification_center_request_evaluates_prefs_and_updates_history() {
+        let eval = notification_center_request_value(
+            &json!({
+                "operation": "evaluate",
+                "prefs": {
+                    "style": "custom",
+                    "sound_enabled": true,
+                    "sound": { "kind": "system", "value": "mail" },
+                    "duration_secs": 99,
+                    "require_transfer_approval": true,
+                    "sound_file": false
+                },
+                "category": "file_approval"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(eval["category_enabled"], true);
+        assert_eq!(eval["should_show_popup"], true);
+        assert_eq!(eval["should_play_sound"], false);
+        assert_eq!(eval["effective_duration_secs"], 30);
+        assert_eq!(eval["macos_sound_name"], "Ping");
+
+        let recorded = notification_center_request_value(
+            &json!({
+                "operation": "history_record",
+                "history": { "items": [] },
+                "item": {
+                    "id": "offer-9",
+                    "category": "file_approval",
+                    "title": "Xiaomi 16 请求发送文件",
+                    "subtitle": "等待电脑端批准",
+                    "body": "demo.pdf",
+                    "time_label": "18:30",
+                    "success": false,
+                    "unread": true,
+                    "action": { "kind": "approve_transfer", "offer_id": 9 },
+                    "approval": "pending"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(recorded["unread_count"], 1);
+
+        let resolved = notification_center_request_value(
+            &json!({
+                "operation": "history_resolve_approval",
+                "history": recorded["history"],
+                "offer_id": 9,
+                "accepted": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolved["history"]["items"][0]["approval"], "accepted");
     }
 
     #[test]

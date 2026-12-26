@@ -126,6 +126,9 @@ char *mc_clipboard_policy_request(const char *request);
 /* Coalesced file-receive notification batcher: operation = push or poll. Free the JSON with mc_string_free. */
 char *mc_file_notification_request(const char *request);
 
+/* Shared notification preferences evaluation and history reducer. Free the JSON with mc_string_free. */
+char *mc_notification_center_request(const char *request);
+
 /* Selectable Lyra device identity options/set/enroll. Free the JSON with mc_string_free. */
 char *mc_device_identity_request(const char *request);
 
@@ -196,6 +199,12 @@ bool mc_service_set_notification_sync(const McServiceHandle *handle, bool enable
 
 /** Reloads `notification-apps.json` and updates active subscriptions. Returns false if unavailable. */
 bool mc_service_reload_notification_config(const McServiceHandle *handle);
+
+/** Enables or disables interactive computer-side approval for incoming file offers. */
+bool mc_service_set_transfer_approval(const McServiceHandle *handle, bool require_approval);
+
+/** Accepts or rejects a pending `file_transfer_approval_requested` offer. */
+bool mc_service_respond_file_offer(const McServiceHandle *handle, uint64_t offer_id, bool accept);
 
 /** Adds a verified same-account peer IP (or `ip:port`) to the unicast mDNS allowlist. */
 bool mc_service_allow_peer_ip(const McServiceHandle *handle, const char *peer_ip);

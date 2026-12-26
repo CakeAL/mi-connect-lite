@@ -93,6 +93,21 @@ pub enum NativeEvent {
         /// Current transfer rate in bytes per second.
         bytes_per_sec: u64,
     },
+    /// An incoming file transfer offer is waiting for explicit user approval.
+    FileTransferApprovalRequested {
+        /// Unique correlation ID to pass back to `ServiceCommand::RespondFileOffer`.
+        offer_id: u64,
+        /// Sender peer short device ID.
+        peer_did: String,
+        /// Sender display name reported in the offer (may be empty).
+        sender_name: String,
+        /// Number of files included in this offer.
+        file_count: usize,
+        /// Combined size of offered files in bytes.
+        total_bytes: u64,
+        /// Human-readable file summary (e.g. `"photo.jpg"` or `"photo.jpg 等 3 个文件"`).
+        summary: String,
+    },
     /// A file sent by a peer completed verification and was published to disk.
     FileReceived {
         /// Express stream identifier.

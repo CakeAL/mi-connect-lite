@@ -294,6 +294,20 @@ pub enum ServiceCommand {
     /// Updates the destination directory used for incoming file transfers
     /// without restarting the receiver or dropping active peers.
     SetInboxDir(PathBuf),
+    /// Enables or disables interactive user approval for incoming file offers.
+    SetTransferApproval {
+        /// When `true`, incoming `FileSendRequest` offers emit
+        /// [`crate::NativeEvent::FileTransferApprovalRequested`] and wait for
+        /// [`ServiceCommand::RespondFileOffer`] instead of auto-accepting.
+        require_approval: bool,
+    },
+    /// Responds to a pending [`crate::NativeEvent::FileTransferApprovalRequested`].
+    RespondFileOffer {
+        /// Correlation ID from the approval request event.
+        offer_id: u64,
+        /// `true` to accept and start receiving; `false` to reject.
+        accept: bool,
+    },
     /// Adds a verified same-account peer IP to the mDNS responder's unicast
     /// allowlist (used when `discoverable_by_everyone` is disabled so peers
     /// found via active mDNS/BLE scans can discover this host).
@@ -622,6 +636,7 @@ fn process_command<P: Pasteboard>(
     now: u32,
     options: &ReceiveOptions<'_>,
     inbox_dir: &mut PathBuf,
+    require_approval: &mut bool,
     links: &mut HashMap<SocketAddr, Link>,
     trust_state: &mut TrustRuntimeState,
     notif_state: &mut NotificationRuntimeState,
@@ -958,6 +973,34 @@ fn process_command<P: Pasteboard>(
                 }
             }
         }
+        ServiceCommand::SetTransferApproval {
+            require_approval: next,
+        } => {
+            *require_approval = next;
+            for session in links.values_mut() {
+                for ch in &mut session.channel_sockets {
+                    if ch.service_kind == ServiceKind::FileTransfer {
+                        ch.set_require_approval(next);
+                    }
+                }
+            }
+        }
+        ServiceCommand::RespondFileOffer { offer_id, accept } => {
+            for session in links.values_mut() {
+                for ch in &mut session.channel_sockets {
+                    if ch
+                        .pending_file_offer
+                        .as_ref()
+                        .is_some_and(|pending| pending.offer_id == offer_id)
+                    {
+                        if let Err(error) = ch.respond_pending_file_offer(now, accept) {
+                            eprintln!("-> failed to respond to file offer {offer_id}: {error}");
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         ServiceCommand::AllowPeerIp(_) => {
             // Handled directly on the mDNS Responder in the main loop.
         }
@@ -1149,6 +1192,7 @@ fn run_receiver<P: Pasteboard>(
     let mut last_clip_poll = Instant::now();
     let mut last_clip_poll_err: Option<String> = None;
     let mut inbox_dir = options.inbox_dir.clone();
+    let mut require_approval = false;
     let mut links: HashMap<SocketAddr, Link> = HashMap::new();
     let mut trust_state = TrustRuntimeState::new(
         options.identity.to_text(),
@@ -1203,6 +1247,7 @@ fn run_receiver<P: Pasteboard>(
                     now,
                     options,
                     &mut inbox_dir,
+                    &mut require_approval,
                     &mut links,
                     &mut trust_state,
                     &mut notif_state,
@@ -1368,7 +1413,16 @@ fn run_receiver<P: Pasteboard>(
             ) {
                 eprintln!("-> failed to send deferred mesh SyncFrame to {remote}: {error}");
             }
-            if session.keepalive_enabled && session.last_ping.elapsed() >= MESH_KEEPALIVE_INTERVAL {
+            let active_file_only_link = session.mesh.is_none()
+                && session.outbound_mesh.is_none()
+                && session.channel_sockets.iter().any(|ch| {
+                    ch.service_kind == ServiceKind::FileTransfer
+                        && !ch.active_transfer_streams.is_empty()
+                });
+            if session.keepalive_enabled
+                && !active_file_only_link
+                && session.last_ping.elapsed() >= MESH_KEEPALIVE_INTERVAL
+            {
                 let own = session.endpoint.take_counter();
                 let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(own));
                 if let Ok(dgrams) = session.endpoint.send_datagrams(&ping, now) {
@@ -1602,6 +1656,11 @@ fn run_receiver<P: Pasteboard>(
                     }
                 }
             }
+            for ch in &mut session.channel_sockets {
+                if ch.service_kind == ServiceKind::FileTransfer {
+                    ch.set_require_approval(require_approval);
+                }
+            }
             if let Some(error) = message_error {
                 // A send/protocol error belongs to this peer link, not to the
                 // receiver. Drop the link (the UI can reconnect it) and keep
@@ -1804,6 +1863,32 @@ fn has_synced_mesh_elsewhere(links: &HashMap<SocketAddr, Link>, remote: SocketAd
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingFilePolicy {
+    Disabled,
+    Reject,
+    AutoAccept,
+    RequireApproval,
+}
+
+impl IncomingFilePolicy {
+    const fn from_flags(receive_files: bool, auto_accept: bool, require_approval: bool) -> Self {
+        if !receive_files {
+            Self::Disabled
+        } else if !auto_accept {
+            Self::Reject
+        } else if require_approval {
+            Self::RequireApproval
+        } else {
+            Self::AutoAccept
+        }
+    }
+
+    const fn accepts_express_handshake(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
 struct ChannelSocket {
     socket: UdpSocket,
     endpoint: Endpoint,
@@ -1816,8 +1901,8 @@ struct ChannelSocket {
     negotiated: bool,
     pending_handshake_at: Option<Instant>,
     peer_mtu: usize,
-    receive_files: bool,
-    auto_accept: bool,
+    file_policy: IncomingFilePolicy,
+    pending_file_offer: Option<PendingFileOffer>,
     inbox_dir: PathBuf,
     reassembler: FragmentReassembler,
     byte_stream: ByteStreamReassembler,
@@ -1841,6 +1926,14 @@ struct ChannelSocket {
     synergy_incoming: HashMap<i32, SynergyIncomingStream>,
     synergy_events: std::collections::VecDeque<SynergyEvent>,
 }
+
+struct PendingFileOffer {
+    offer_id: u64,
+    peer: SocketAddr,
+    request: FileSendRequest,
+}
+
+static NEXT_FILE_OFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct IncomingTransfer {
     task_id: String,
@@ -2268,7 +2361,9 @@ impl ChannelSocket {
             )?;
             println!("-> channel negotiation response ({} bytes)", reply.len());
 
-            if self.receive_files && self.service_kind == ServiceKind::FileTransfer {
+            if self.file_policy.accepts_express_handshake()
+                && self.service_kind == ServiceKind::FileTransfer
+            {
                 // Give the peer's callback thread a brief window to install SetSocketPacket
                 // before sending the first encrypted 81 04 Express handshake.
                 self.pending_handshake_at = Some(Instant::now() + Duration::from_millis(60));
@@ -2330,7 +2425,7 @@ impl ChannelSocket {
                         self.hardware_inbox.push_back(express_bytes);
                     }
                 } else {
-                    self.handle_express_control(peer, now, &express_bytes, on_event)?;
+                    self.handle_express_control(peer, peer_did, now, &express_bytes, on_event)?;
                 }
             }
             ChannelPayload::StreamEvent {
@@ -2510,6 +2605,7 @@ impl ChannelSocket {
     fn handle_express_control(
         &mut self,
         peer: SocketAddr,
+        peer_did: &str,
         now: u32,
         bytes: &[u8],
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
@@ -2525,7 +2621,7 @@ impl ChannelSocket {
             SELECTOR_BYTE_STREAM => {
                 let chunk = ByteStreamChunk::decode(frame)?;
                 if let Some((sn, assembled)) = self.byte_stream.push(&chunk)? {
-                    self.handle_file_protocol(peer, now, sn, &assembled)?;
+                    self.handle_file_protocol(peer, peer_did, now, sn, &assembled, on_event)?;
                 }
             }
             SELECTOR_STREAM_SND => {
@@ -2800,12 +2896,145 @@ impl ChannelSocket {
         self.send_channel_frame(peer, now, &cf)
     }
 
-    fn handle_file_protocol(
+    fn accept_file_request(
         &mut self,
         peer: SocketAddr,
         now: u32,
+        request: &FileSendRequest,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Remember the accepted manifest. Later StreamSnd frames are matched
+        // against it so a retried announcement of an already-saved file is
+        // acknowledged, not published again as `filename (1)`.
+        let same_task = !request.task_id.is_empty()
+            && self
+                .transfer_manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.task_id == request.task_id);
+        if !same_task {
+            self.active_transfer_streams.clear();
+            self.completed_transfer_streams.clear();
+            self.transfer_manifest = Some(IncomingTransfer::new(
+                request.task_id.clone(),
+                request.files.clone(),
+            ));
+        }
+        println!("-> accepting file offer (version {})", request.version);
+        let reply =
+            FileSendRequestResponse::accept_with_task(request.version, request.task_id.clone())
+                .encode_envelope();
+        self.send_file_protocol_response(peer, now, &reply)
+    }
+
+    fn respond_pending_file_offer(
+        &mut self,
+        now: u32,
+        accept: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(pending) = self.pending_file_offer.take() else {
+            return Ok(());
+        };
+        if accept {
+            self.accept_file_request(pending.peer, now, &pending.request)
+        } else {
+            println!(
+                "-> rejecting file offer {} (declined by user)",
+                pending.offer_id
+            );
+            let reply =
+                FileSendRequestResponse::reject(pending.request.version, 1).encode_envelope();
+            self.send_file_protocol_response(pending.peer, now, &reply)
+        }
+    }
+
+    fn set_require_approval(&mut self, require: bool) {
+        if matches!(
+            self.file_policy,
+            IncomingFilePolicy::AutoAccept | IncomingFilePolicy::RequireApproval
+        ) {
+            self.file_policy = if require {
+                IncomingFilePolicy::RequireApproval
+            } else {
+                IncomingFilePolicy::AutoAccept
+            };
+        }
+    }
+
+    fn handle_file_send_request(
+        &mut self,
+        peer: SocketAddr,
+        peer_did: &str,
+        now: u32,
+        request: FileSendRequest,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let names: Vec<String> = request
+            .files
+            .iter()
+            .map(|file| format!("{} ({} B)", file.name, file.size))
+            .collect();
+        println!(
+            "<- file offer from {:?} (task {}): {}",
+            request.device_name,
+            request.task_id,
+            names.join(", ")
+        );
+        if self.file_policy == IncomingFilePolicy::RequireApproval
+            && let Some(cb) = on_event
+        {
+            let offer_id = NEXT_FILE_OFFER_ID.fetch_add(1, Ordering::Relaxed);
+            let file_count = request.files.len().max(1);
+            let total_bytes: u64 = request
+                .files
+                .iter()
+                .fold(0_u64, |acc, f| acc.saturating_add(f.size));
+            let first_name = request
+                .files
+                .first()
+                .map(|f| f.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("文件");
+            let summary = if request.files.len() > 1 {
+                format!("{first_name} 等 {} 个文件", request.files.len())
+            } else {
+                first_name.to_owned()
+            };
+            let sender_name = request.device_name.trim().to_owned();
+            self.pending_file_offer = Some(PendingFileOffer {
+                offer_id,
+                peer,
+                request,
+            });
+            cb(crate::NativeEvent::FileTransferApprovalRequested {
+                offer_id,
+                peer_did: peer_did.to_owned(),
+                sender_name,
+                file_count,
+                total_bytes,
+                summary,
+            });
+            return Ok(());
+        }
+        if matches!(
+            self.file_policy,
+            IncomingFilePolicy::AutoAccept | IncomingFilePolicy::RequireApproval
+        ) {
+            self.accept_file_request(peer, now, &request)?;
+        } else {
+            println!("-> rejecting file offer (auto_accept disabled)");
+            let reply = FileSendRequestResponse::reject(request.version, 1).encode_envelope();
+            self.send_file_protocol_response(peer, now, &reply)?;
+        }
+        Ok(())
+    }
+
+    fn handle_file_protocol(
+        &mut self,
+        peer: SocketAddr,
+        peer_did: &str,
+        now: u32,
         _sn: i32,
         bytes: &[u8],
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let protocol = match FileSendProtocol::decode(bytes) {
             Ok(protocol) => protocol,
@@ -2820,48 +3049,7 @@ impl ChannelSocket {
         match protocol.msg_type {
             TYPE_SEND_REQUEST => {
                 let request = FileSendRequest::decode(&protocol.data)?;
-                let names: Vec<String> = request
-                    .files
-                    .iter()
-                    .map(|file| format!("{} ({} B)", file.name, file.size))
-                    .collect();
-                println!(
-                    "<- file offer from {:?} (task {}): {}",
-                    request.device_name,
-                    request.task_id,
-                    names.join(", ")
-                );
-                if self.auto_accept {
-                    // Remember the accepted manifest. Later StreamSnd frames
-                    // are matched against it so a retried announcement of an
-                    // already-saved file is acknowledged, not published again
-                    // as `filename (1)`.
-                    let same_task = !request.task_id.is_empty()
-                        && self
-                            .transfer_manifest
-                            .as_ref()
-                            .is_some_and(|manifest| manifest.task_id == request.task_id);
-                    if !same_task {
-                        self.active_transfer_streams.clear();
-                        self.completed_transfer_streams.clear();
-                        self.transfer_manifest = Some(IncomingTransfer::new(
-                            request.task_id.clone(),
-                            request.files.clone(),
-                        ));
-                    }
-                }
-                let reply = if self.auto_accept {
-                    println!("-> accepting file offer (version {})", request.version);
-                    FileSendRequestResponse::accept_with_task(
-                        request.version,
-                        request.task_id.clone(),
-                    )
-                    .encode_envelope()
-                } else {
-                    println!("-> rejecting file offer (auto_accept disabled)");
-                    FileSendRequestResponse::reject(request.version, 1).encode_envelope()
-                };
-                self.send_file_protocol_response(peer, now, &reply)?;
+                self.handle_file_send_request(peer, peer_did, now, request, on_event)?;
             }
             TYPE_SEND_COMPLETE => {
                 let complete = FileSendComplete::decode(&protocol.data)?;
@@ -5319,8 +5507,8 @@ fn open_channel_socket(
         negotiated: false,
         pending_handshake_at: None,
         peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
-        receive_files,
-        auto_accept,
+        file_policy: IncomingFilePolicy::from_flags(receive_files, auto_accept, false),
+        pending_file_offer: None,
         inbox_dir,
         reassembler: FragmentReassembler::new(),
         byte_stream: ByteStreamReassembler::new(),
@@ -7685,8 +7873,8 @@ mod tests {
             negotiated: false,
             pending_handshake_at: None,
             peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
-            receive_files: false,
-            auto_accept: true,
+            file_policy: IncomingFilePolicy::Disabled,
+            pending_file_offer: None,
             inbox_dir: inbox_dir.clone(),
             reassembler: FragmentReassembler::new(),
             byte_stream: ByteStreamReassembler::new(),
@@ -7801,8 +7989,8 @@ mod tests {
             negotiated: true,
             pending_handshake_at: None,
             peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
-            receive_files: true,
-            auto_accept: true,
+            file_policy: IncomingFilePolicy::AutoAccept,
+            pending_file_offer: None,
             inbox_dir,
             reassembler: FragmentReassembler::new(),
             byte_stream: ByteStreamReassembler::new(),
@@ -7871,6 +8059,7 @@ mod tests {
             },
         )]);
         let mut active_inbox = initial;
+        let mut require_approval = false;
         let mut trust_state = TrustRuntimeState::new("0F1E2D3C".to_owned(), String::new());
         let mut notif_state = NotificationRuntimeState::new(false, root.join("notif.json"));
 
@@ -7880,6 +8069,7 @@ mod tests {
             0,
             &options,
             &mut active_inbox,
+            &mut require_approval,
             &mut links,
             &mut trust_state,
             &mut notif_state,
@@ -7888,8 +8078,26 @@ mod tests {
         );
 
         assert_eq!(active_inbox, updated);
+        assert_eq!(links[&peer_addr].channel_sockets[0].inbox_dir, updated);
+
+        process_command::<NoopPasteboard>(
+            ServiceCommand::SetTransferApproval {
+                require_approval: true,
+            },
+            &socket,
+            0,
+            &options,
+            &mut active_inbox,
+            &mut require_approval,
+            &mut links,
+            &mut trust_state,
+            &mut notif_state,
+            None,
+            None,
+        );
+        assert!(require_approval);
         let ch = &links[&peer_addr].channel_sockets[0];
-        assert_eq!(ch.inbox_dir, updated);
+        assert_eq!(ch.file_policy, IncomingFilePolicy::RequireApproval);
         ch.express_server
             .as_ref()
             .unwrap()
