@@ -766,6 +766,7 @@ pub fn send_files_with_progress(
     );
 
     // 10. Stream each file: StreamSend -> StreamRcvBegin -> TCP streamlets -> StreamRcvEnd
+    let control_timeout = options.timeout.max(Duration::from_secs(60));
     let mut total_bytes = 0_u64;
     for (index, (path, info)) in file_specs.iter().enumerate() {
         let stream_id = i32::try_from(index + 1)?;
@@ -776,7 +777,8 @@ pub fn send_files_with_progress(
             info.name, info.size
         );
 
-        let begin = channel.wait_express(&mut primary, deadline, |frame| {
+        let begin_deadline = Instant::now() + control_timeout;
+        let begin = channel.wait_express(&mut primary, begin_deadline, |frame| {
             if frame.selector == SELECTOR_STREAM_RCV_BEGIN {
                 let b = StreamRcvBegin::decode(frame).ok()?;
                 (b.stream_id == stream_id).then_some(b)
@@ -792,18 +794,30 @@ pub fn send_files_with_progress(
         let mut file = File::open(path)?;
         let expected_size = info.size;
         let file_label = info.name.as_str();
-        let sent = data_client.send_stream_with_progress(
+        // Keep primary KCP keepalive ACKs/Pongs flowing while streaming large
+        // files over TCP: both HyperOS and `receive_probe` send periodic KCP
+        // keepalive pings on the primary UDP link and reset the Express TCP
+        // sockets if pings go unacknowledged for ~25-30 s.
+        let _ = primary.socket.set_nonblocking(true);
+        let send_result = data_client.send_stream_with_progress(
             stream_id,
             &mut file,
             DEFAULT_CHUNK_SIZE,
             |transferred, rate| {
+                let _ = primary.pump_keepalive_nonblocking();
+                let _ = channel.flush_kcp();
                 on_progress(file_label, transferred, expected_size, rate);
             },
-        )?;
+        );
+        let _ = primary.pump_keepalive_nonblocking();
+        let _ = primary.socket.set_nonblocking(false);
+        let _ = primary.socket.set_read_timeout(Some(POLL_INTERVAL));
+        let sent = send_result?;
         on_progress(file_label, sent, expected_size.max(sent), 0);
         total_bytes += sent;
 
-        let end = channel.wait_express(&mut primary, deadline, |frame| {
+        let end_deadline = Instant::now() + control_timeout;
+        let end = channel.wait_express(&mut primary, end_deadline, |frame| {
             if frame.selector == SELECTOR_STREAM_RCV_END {
                 let e = StreamRcvEnd::decode(frame).ok()?;
                 (e.stream_id == stream_id).then_some(e)
@@ -828,7 +842,8 @@ pub fn send_files_with_progress(
         task_id: task_id.clone(),
     };
     channel.send_byte_stream(next_sn, &complete.encode_complete())?;
-    let _ack = channel.wait_file_protocol(&mut primary, deadline, |proto| {
+    let complete_deadline = Instant::now() + control_timeout;
+    let _ack = channel.wait_file_protocol(&mut primary, complete_deadline, |proto| {
         if proto.msg_type == TYPE_SEND_COMPLETE_RESPONSE {
             FileSendComplete::decode(&proto.data).ok()
         } else {
@@ -2459,6 +2474,45 @@ impl PrimaryClient {
         Ok(())
     }
 
+    /// Drains every queued UDP datagram on a non-blocking primary socket,
+    /// ACKs KCP segments, replies to keepalive pings with v5 Pongs, and buffers
+    /// any other application messages in `self.queued`.
+    fn pump_keepalive_nonblocking(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            send_udp(&self.socket, &dgram, self.peer)?;
+        }
+        let mut buf = [0_u8; 4096];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, from)) if from == self.peer => {
+                    self.last_rx = Instant::now();
+                    let messages = self.endpoint.receive(&buf[..len], now)?;
+                    for dgram in self.endpoint.flush_datagrams(now)? {
+                        send_udp(&self.socket, &dgram, self.peer)?;
+                    }
+                    for msg in messages {
+                        if let Some(keepalive) = msg.keepalive_body()
+                            && let Some(counter) = keepalive_request_counter(&keepalive)
+                        {
+                            let own = self.endpoint.take_counter();
+                            let pong = Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(
+                                own, counter,
+                            ));
+                            self.send(&pong)?;
+                        } else {
+                            self.queued.push(msg);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if crate::udp_recv_error_is_benign(&error) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn tick(&mut self) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
@@ -2629,6 +2683,16 @@ impl ChannelClient {
     ) -> Result<(), Box<dyn std::error::Error>> {
         for chunk in ByteStreamChunk::encode_all(sn, payload) {
             self.send_express(&chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any pending KCP timers/ACKs on this channel without draining
+    /// incoming application payloads.
+    fn flush_kcp(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         Ok(())
     }
@@ -3722,5 +3786,50 @@ mod tests {
             guess_mime(&dir.path().join("报价单.xlsx")),
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         );
+    }
+
+    #[test]
+    fn primary_nonblocking_keepalive_pump_acks_and_replies_during_long_transfers() {
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_sock
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let started = Instant::now();
+        let mut primary = PrimaryClient::open(peer_addr, started).unwrap();
+        primary.socket.set_nonblocking(true).unwrap();
+        let client_addr =
+            SocketAddr::from(([127, 0, 0, 1], primary.socket.local_addr().unwrap().port()));
+
+        let mut peer_ep = Endpoint::new();
+        let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(7));
+        for dgram in peer_ep.send_datagrams(&ping, 100).unwrap() {
+            peer_sock.send_to(&dgram, client_addr).unwrap();
+        }
+
+        let mut buf = [0_u8; 4096];
+        let mut saw_pong = false;
+        for _ in 0..10 {
+            primary.pump_keepalive_nonblocking().unwrap();
+            while let Ok((len, from)) = peer_sock.recv_from(&mut buf) {
+                assert_eq!(from, client_addr);
+                for msg in peer_ep.receive(&buf[..len], 120).unwrap() {
+                    if msg.keepalive_body().is_some() {
+                        saw_pong = true;
+                    }
+                }
+            }
+            if saw_pong {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            saw_pong,
+            "primary keepalive pump must answer peer ping with Pong while streaming TCP"
+        );
+        // Peer KCP must have received ACK so flush never returns SessionError::Unreachable.
+        assert!(peer_ep.flush_datagrams(30_000).is_ok());
     }
 }
