@@ -266,6 +266,24 @@ jobs:
           Write-Host ("screenshot smoke: exit={0}, png={1}, peak working set={2:N1} MiB" -f $exitCode, $pngs.Count, ($peak / 1MB))
           if ($exitCode -ne 0 -or $pngs.Count -ne 4) { throw "screenshot smoke failed" }
 
+      - name: Package HyperOS 2 Compatibility Edition (Windows x64)
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $versions = foreach ($manifest in @('hyperos2-compat/Cargo.toml', 'hyperos2-compat/apps/desktop-gpui/Cargo.toml')) {
+            $line = Select-String -Path $manifest -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+            if (!$line) { throw "Missing version in $manifest" }
+            $line.Matches[0].Groups[1].Value
+          }
+          if ($versions[0] -ne $versions[1]) { throw "HyperOS 2 manifest versions differ" }
+          if ($versions[0] -ne $env:RELEASE_VERSION) {
+            Write-Host "::notice::Skipping HyperOS 2 $($versions[0]) for release $env:RELEASE_VERSION"
+            return
+          }
+          .\hyperos2-compat\scripts\package-windows.ps1 -Destination "$env:GITHUB_WORKSPACE\dist"
+
       - name: Upload Windows build artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
@@ -306,7 +324,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          extra_assets=()
+          compat=artifacts/MiConnectLite-hyperOS2_Windows.exe
+          if [[ -f "$compat" ]]; then
+            extra_assets+=("$compat")
+          fi
           gh release upload "${GITHUB_REF_NAME}" \
             artifacts/MiConnectLite-*.zip \
+            "${extra_assets[@]}" \
             artifacts/SHA256SUMS.txt \
             --clobber
