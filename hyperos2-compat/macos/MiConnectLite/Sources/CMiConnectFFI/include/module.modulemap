@@ -1,0 +1,4 @@
+module CMiConnectFFI {
+    header "mc_ffi.h"
+    export *
+}

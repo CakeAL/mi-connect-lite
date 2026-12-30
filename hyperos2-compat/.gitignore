@@ -1,0 +1,10 @@
+/target
+/dist/
+.DS_Store
+*.swp
+.mcl-dev/
+macos/*/.build/
+macos/*/.swiftpm/
+/backup/
+/Windows/
+/.config/

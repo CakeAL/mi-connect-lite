@@ -1,0 +1,16 @@
+[package]
+name = "mc-discovery"
+description = "mDNS discovery and advertisement for the _lyra-mdns._udp service, plus the peer device model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mc-proto.workspace = true
+hickory-proto = { workspace = true, features = ["mdns"] }
+if-addrs.workspace = true
+socket2.workspace = true
+
+[lints]
+workspace = true

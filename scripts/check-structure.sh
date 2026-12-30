@@ -10,7 +10,7 @@ check_suppressions() {
   local baseline="$2"
   local label="$3"
   local count
-  count="$(git grep -h -E "$pattern" -- '*.rs' | wc -l | tr -d '[:space:]')"
+  count="$(git grep -h -E "$pattern" -- '*.rs' ':(exclude)hyperos2-compat/**' | wc -l | tr -d '[:space:]')"
   if (( count > baseline )); then
     echo "structural lint debt grew: $label is $count, baseline is $baseline" >&2
     echo "Extract or simplify the function instead of adding another clippy allow." >&2
@@ -34,6 +34,12 @@ if ! cmp -s \
   failed=1
 else
   echo "mc_ffi.h copies are identical"
+fi
+
+# Each edition owns its lint budget and its pair of FFI headers.
+if [[ -d hyperos2-compat ]]; then
+  echo "HyperOS 2 Compatibility Edition"
+  bash hyperos2-compat/scripts/check-structure.sh || failed=1
 fi
 
 exit "$failed"

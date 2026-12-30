@@ -1,0 +1,567 @@
+//! Compact recent-apps picker for the device-card「独立应用」entry.
+//!
+//! This mirrors macOS `RecentAppsView`: choosing an app opens a standalone app
+//! window directly, without first showing (or raising) the phone-screen mirror
+//! window. A private background mirror session hosts the subscreen until the
+//! phone is streaming and unlocked.
+
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+};
+use mc_daemon::native_mirror::{MirrorOptions, PhoneApp, query_recent};
+
+use crate::input::{TextInput, TextInputEvent};
+use crate::ui::{self, argb};
+
+/// Handles a chosen package (`""` means app relay) from the picker.
+pub type OpenAppCallback = Rc<dyn Fn(String, String, &mut App)>;
+
+type RecentAppsResult = Arc<Mutex<Option<Result<Vec<PhoneApp>, String>>>>;
+
+/// Whether `package` is a syntactically valid Android application id, using
+/// the same rule as the macOS picker (`a.b.c` with Java identifier segments).
+#[must_use]
+pub fn valid_android_package(package: &str) -> bool {
+    let mut segments = package.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    if !valid_package_segment(first) || segments.clone().next().is_none() {
+        return false;
+    }
+    segments.all(valid_package_segment)
+}
+
+fn valid_package_segment(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// The standalone picker window.
+pub struct AppPickerView {
+    options: MirrorOptions,
+    peer_name: String,
+    result: RecentAppsResult,
+    loading: bool,
+    package_input: Entity<TextInput>,
+    package_error: bool,
+    on_open: OpenAppCallback,
+    list_scroll: ScrollHandle,
+}
+
+impl AppPickerView {
+    /// Builds the picker and starts reading the phone's recent applications.
+    pub fn new(
+        options: MirrorOptions,
+        peer_name: String,
+        on_open: OpenAppCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let package_input =
+            cx.new(|cx| TextInput::new("picker-package-input", "", "其他应用的 Android 包名", cx));
+        let mut view = Self {
+            options,
+            peer_name,
+            result: Arc::default(),
+            loading: false,
+            package_input,
+            package_error: false,
+            on_open,
+            list_scroll: ScrollHandle::default(),
+        };
+        cx.subscribe(
+            &view.package_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed(text) => {
+                    if this.package_error && valid_android_package(text.trim()) {
+                        this.package_error = false;
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(text) => {
+                    this.open_manual(text, cx);
+                }
+            },
+        )
+        .detach();
+        view.load_recent(cx);
+        view
+    }
+
+    fn load_recent(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        // A late completion must never overwrite the next refresh.
+        self.result = Arc::default();
+        let options = self.options.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("mcl-query-recent".to_owned())
+            .spawn(move || {
+                let result = query_recent(&options).map_err(|error| {
+                    let message = error.to_string();
+                    if message.contains("reason 15021") {
+                        "手机关闭了最近应用请求（15021）".to_owned()
+                    } else if message.contains("timed out") || message.contains("超时") {
+                        "读取手机最近应用超时".to_owned()
+                    } else {
+                        "暂时无法读取最近应用".to_owned()
+                    }
+                });
+                let _ = sender.send(result);
+            });
+        if worker.is_err() {
+            self.finish_query(Err("无法启动应用查询".to_owned()), cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let start = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if this.upgrade().is_none() {
+                    break;
+                }
+                let result = match receiver.try_recv() {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                        if start.elapsed() < Duration::from_secs(8) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => Err("最近应用查询未完成".to_owned()),
+                };
+                let _ = this.update(cx, |view, cx| view.finish_query(result, cx));
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_query(&mut self, result: Result<Vec<PhoneApp>, String>, cx: &mut Context<Self>) {
+        if !cfg!(test) {
+            match &result {
+                Ok(apps) => crate::logger::write_line(
+                    "INFO",
+                    &format!("最近应用查询完成，返回 {} 项", apps.len()),
+                ),
+                Err(reason) => crate::logger::write_line("WARN", reason),
+            }
+        }
+        if let Ok(mut slot) = self.result.lock() {
+            *slot = Some(result);
+        }
+        self.loading = false;
+        cx.notify();
+    }
+
+    fn choose(&self, package: String, label: String, cx: &mut App) {
+        if !valid_android_package(&package) {
+            return;
+        }
+        (self.on_open)(package, label, cx);
+    }
+
+    fn open_manual(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let package = raw.trim().to_owned();
+        if valid_android_package(&package) {
+            self.package_error = false;
+            self.choose(package.clone(), package, cx);
+        } else {
+            self.package_error = true;
+        }
+        cx.notify();
+    }
+
+    fn load_error(&self) -> Option<String> {
+        match self.result.lock().ok()?.as_ref()? {
+            Ok(_) => None,
+            Err(error) => Some(error.clone()),
+        }
+    }
+
+    fn apps(&self) -> Vec<PhoneApp> {
+        match self.result.lock().ok().and_then(|guard| guard.clone()) {
+            Some(Ok(apps)) => apps,
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Render for AppPickerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ui::palette(window.appearance());
+        let mut apps = self.apps();
+        let failed = self.load_error();
+        let shortcuts = !self.loading && apps.is_empty();
+        if shortcuts {
+            apps = mc_daemon::native_mirror::common_app_shortcuts();
+        }
+
+        let mut body: gpui::AnyElement = if self.loading {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(ui::spinner(22.0, p.accent))
+                .child(
+                    div()
+                        .text_size(px(ui::CAPTION.size))
+                        .text_color(argb(p.text_secondary))
+                        .child("正在读取手机应用…"),
+                )
+                .into_any_element()
+        } else if apps.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .child(ui::empty_state(
+                    "picker-empty",
+                    ui::Icon::Phone,
+                    if failed.is_some() {
+                        "暂时无法读取应用"
+                    } else {
+                        "暂无最近使用的应用"
+                    },
+                    "点击刷新，或在下方输入应用包名打开。",
+                    p,
+                ))
+                .into_any_element()
+        } else {
+            let rows: Vec<gpui::AnyElement> = apps
+                .iter()
+                .enumerate()
+                .map(|(index, app)| {
+                    let package = app.package.clone();
+                    let label = if app.name.is_empty() {
+                        app.package.clone()
+                    } else {
+                        app.name.clone()
+                    };
+                    let title = label.clone();
+                    let pkg = app.package.clone();
+                    let avatar = app
+                        .name
+                        .chars()
+                        .next()
+                        .or_else(|| app.package.chars().next())
+                        .map_or_else(|| "A".to_owned(), |ch| ch.to_uppercase().collect());
+                    div()
+                        .id(SharedString::from(format!("picker-app-{index}")))
+                        .debug_selector(move || format!("picker-app-{index}"))
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(ui::CARD_RADIUS))
+                        .bg(argb(p.layer))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(argb(p.subtle_hover)))
+                        .active(move |style| style.bg(argb(p.subtle_pressed)))
+                        .child(
+                            div()
+                                .size(px(32.))
+                                .flex_shrink_0()
+                                .rounded(px(8.))
+                                .bg(argb(p.accent_tint(0x18)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(15.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(argb(p.accent_text))
+                                .child(avatar),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    ui::text(ui::BODY_STRONG)
+                                        .text_color(argb(p.text))
+                                        .text_ellipsis()
+                                        .child(title),
+                                )
+                                .child(
+                                    ui::text(ui::CAPTION)
+                                        .text_color(argb(p.text_secondary))
+                                        .text_ellipsis()
+                                        .child(pkg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .text_color(argb(p.text_secondary))
+                                .child("↗"),
+                        )
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.choose(package.clone(), label.clone(), cx);
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .id("picker-app-list")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&self.list_scroll)
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(rows)
+                .into_any_element()
+        };
+
+        if shortcuts {
+            let reason = failed.as_deref().unwrap_or("手机未返回最近应用");
+            body = div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .px(px(4.))
+                        .text_size(px(ui::CAPTION.size))
+                        .text_color(argb(p.text_secondary))
+                        .child(format!("{reason}。以下为预设入口，仅已安装的应用可打开。")),
+                )
+                .child(body)
+                .into_any_element();
+        }
+
+        let refresh = ui::button(
+            "picker-refresh",
+            if self.loading {
+                "读取中…"
+            } else {
+                "刷新"
+            },
+            ui::ButtonVariant::Standard,
+            p,
+            cx.listener(|this, _, _window, cx| this.load_recent(cx)),
+        );
+
+        div()
+            .id("app-picker-root")
+            .debug_selector(|| "app-picker-root".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(18.))
+            .bg(argb(p.bg))
+            .text_color(argb(p.text))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(if shortcuts {
+                                "常用应用入口"
+                            } else {
+                                "最近使用的手机应用"
+                            }),
+                    )
+                    .child(refresh),
+            )
+            .child(body)
+            .child(ui::divider(p))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.package_input.clone()),
+                    )
+                    .child(ui::button(
+                        "picker-open-manual",
+                        "打开",
+                        ui::ButtonVariant::Accent,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            let raw = this.package_input.read(cx).text().to_owned();
+                            this.open_manual(&raw, cx);
+                        }),
+                    )),
+            )
+            .children(self.package_error.then(|| {
+                div()
+                    .text_size(px(ui::CAPTION.size))
+                    .text_color(argb(p.critical))
+                    .child("请输入有效的 Android 包名，例如 com.tencent.mm")
+                    .into_any_element()
+            }))
+            .child(
+                ui::text(ui::CAPTION)
+                    .text_color(argb(p.text_secondary))
+                    .text_ellipsis()
+                    .child(format!("独立窗口 · {}", self.peer_name)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_validation_matches_the_macos_picker() {
+        assert!(valid_android_package("com.tencent.mm"));
+        assert!(valid_android_package("com.example.my_app2"));
+        assert!(!valid_android_package(""));
+        assert!(!valid_android_package("single"));
+        assert!(!valid_android_package("com..bad"));
+        assert!(!valid_android_package("com.1bad.app"));
+        assert!(!valid_android_package("com.example-app"));
+    }
+}
+
+#[cfg(all(test, feature = "headless-tests"))]
+mod ui_tests {
+    use super::*;
+    use crate::app::headless_serial;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use std::cell::RefCell;
+
+    fn fake_options() -> MirrorOptions {
+        MirrorOptions {
+            identity: mc_proto::did::DidShort::from_bytes([1, 2, 3, 4]),
+            name: "test-pc".to_owned(),
+            peer: "127.0.0.1:9".parse().expect("loopback address"),
+            identity_bundle: None,
+            width: 1080,
+            height: 2400,
+            duration: None,
+            trust_rsa_pub_pkcs1: None,
+            touch_id_available: false,
+            inbox_dir: None,
+            on_file_received: None,
+            on_clipboard_status: None,
+            sync_clipboard: false,
+            external_clipboard: false,
+        }
+    }
+
+    #[test]
+    fn unavailable_recent_service_still_has_valid_manual_targets() {
+        let apps = mc_daemon::native_mirror::common_app_shortcuts();
+        assert!(apps.iter().any(|a| a.package == "com.tencent.mm"));
+        assert!(apps.iter().all(|a| valid_android_package(&a.package)));
+    }
+
+    #[test]
+    fn picker_lists_recent_apps_and_opens_without_a_mirror_window() {
+        let _serial = headless_serial();
+        let opened: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+        let opened_for_view = Rc::clone(&opened);
+        let mut cx = TestAppContext::single();
+        let (view, _) = cx.add_window_view(|_, cx| {
+            AppPickerView::new(
+                fake_options(),
+                "Xiaomi 16".to_owned(),
+                Rc::new(move |package, label, _app| {
+                    opened_for_view.borrow_mut().push((package, label));
+                }),
+                cx,
+            )
+        });
+        let handle = cx.update(|app| app.windows().into_iter().next().expect("window"));
+        let mut vcx = VisualTestContext::from_window(handle, &cx);
+        vcx.simulate_resize(size(px(380.), px(430.)));
+        // Let the intentionally failing background query settle, then replace
+        // it with a deterministic recent-apps response.
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.update(|window, cx| {
+            view.update(cx, |picker, cx| {
+                *picker.result.lock().unwrap() = Some(Ok(vec![PhoneApp {
+                    name: "微信".to_owned(),
+                    package: "com.tencent.mm".to_owned(),
+                    icon: String::new(),
+                }]));
+                picker.loading = false;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let row = vcx.debug_bounds("picker-app-0").expect("recent app row");
+        vcx.simulate_mouse_move(row.center(), None, Modifiers::none());
+        vcx.simulate_click(row.center(), Modifiers::none());
+        assert_eq!(
+            opened.borrow().as_slice(),
+            [("com.tencent.mm".to_owned(), "微信".to_owned())]
+        );
+
+        // The manual package field accepts real clicked keyboard input and
+        // validates before invoking the same open callback.
+        let input = vcx
+            .debug_bounds("picker-package-input")
+            .expect("package input");
+        vcx.simulate_mouse_move(input.center(), None, Modifiers::none());
+        vcx.simulate_click(input.center(), Modifiers::none());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("c o m . t e n c e n t . m m");
+        vcx.update(|window, cx| {
+            view.update(cx, |_picker, cx| {
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let text = vcx.read(|app| view.read(app).package_input.read(app).text().to_owned());
+        assert_eq!(text, "com.tencent.mm");
+        let open = vcx
+            .debug_bounds("picker-open-manual")
+            .expect("manual open button");
+        vcx.simulate_mouse_move(open.center(), None, Modifiers::none());
+        vcx.simulate_click(open.center(), Modifiers::none());
+        assert_eq!(
+            opened
+                .borrow()
+                .last()
+                .map(|(package, label)| (package.as_str(), label.as_str())),
+            Some(("com.tencent.mm", "com.tencent.mm"))
+        );
+    }
+}

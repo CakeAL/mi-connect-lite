@@ -1,0 +1,96 @@
+[package]
+name = "mcl-desktop-gpui"
+description = "MiConnectLite — HyperOS 2 Compatibility Edition"
+version = "0.3.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "MiConnectLite"
+path = "src/main.rs"
+
+# Independent workspace: the GPUI desktop shell is not part of the protocol CI.
+[workspace]
+
+[features]
+# Headless layout tests: drive the real view through gpui's TestAppContext
+# (no window is ever shown). Opt-in because `gpui/test-support` drags in the
+# Linux backend crates, which would otherwise slow every plain `cargo test`.
+headless-tests = ["gpui/test-support"]
+
+[build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+gpui = { package = "gpui-fast", version = "0.1.25" }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.25", features = ["windows-manifest-provided-by-host"] }
+raw-window-handle = "0.6"
+rfd = "0.18"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Matches `gpui-fast-d3d11`'s `windows-core` version so we can safely downcast
+# the DirectComposition visual `IUnknown` returned by `PlatformSurfaceAttachment::platform_handle`.
+windows-core-gpui = { package = "windows-core", version = "0.62" }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WinRT",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Data_Xml_Dom",
+    "Devices_Bluetooth_Advertisement",
+    "Foundation",
+    "Security_Credentials_UI",
+    "Storage_Streams",
+    "UI_Notifications",
+    "Win32_UI_WindowsAndMessaging",
+] }
+mc-ble = { path = "../../crates/mc-ble" }
+mc-core = { path = "../../crates/mc-core" }
+mc-daemon = { path = "../../crates/mc-daemon" }
+mc-discovery = { path = "../../crates/mc-discovery" }
+mc-clipboard = { path = "../../crates/mc-clipboard" }
+mc-identity = { path = "../../crates/mc-identity" }
+mc-mirror = { path = "../../crates/mc-mirror" }
+mc-proto = { path = "../../crates/mc-proto" }
+# Already in the lock through gpui; used only by the off-screen screenshot mode.
+image = { version = "0.25", default-features = false, features = ["png"] }
+qrcode = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+# The Windows shell renders live 1200×2668 video on the same CPU code path in
+# dev and release builds. An unoptimised dev build used to spend hundreds of
+# milliseconds per frame in the scalar NV12→BGRA conversion + box filter
+# (several fps), which looks like severe mirror lag even though the Media
+# Foundation decoder is fast. Keep dev assertions and symbols, but optimise the
+# code so a plain `cargo build` is usable for real mirroring too.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

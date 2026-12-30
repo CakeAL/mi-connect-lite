@@ -1,10 +1,16 @@
 # mi-connect-lite
 
+**简体中文** · [English](README.en.md) · [下载](#下载) · [平台与构建](#平台与构建) · [文档](#文档)
+
+> **Windows + HyperOS 2**　[兼容版中文指南](hyperos2-compat/README.md) · [English guide](hyperos2-compat/README.en.md) · [MacBook 兼容互传](hyperos2-compat/README.md#macbook-兼容互传)
+>
+> 若手机的「小米互传」里找不到 Windows 电脑，请先查看兼容模式的使用条件。兼容版在 `hyperos2-compat/` 下独立构建，支持文件互传、剪贴板、投屏、独立应用和接力。
+
 > 非官方项目，与小米公司无隶属、合作、授权或背书关系。相关产品名称与商标归各自权利人所有。
 
 mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS 和 Windows 电脑与 HyperOS 手机互传文件、共享剪贴板、同步通知，并通过「妙享桌面」操作手机。手机无需安装伴侣 App，电脑无需运行 Electron 或官方「小米互联服务.app」。
 
-[下载](#下载) · [Windows 使用指南](docs/windows-port.md) · [macOS 功能清单](docs/macos-features.md) · [从源码构建](#平台与构建) · [更新日志](CHANGELOG.md)
+[Windows 使用指南](docs/windows-port.md) · [macOS 功能清单](docs/macos-features.md) · [更新日志](CHANGELOG.md)
 
 ![MiConnectLite 界面展示](pic/展示.jpg)
 
@@ -88,8 +94,9 @@ mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS �
 | macOS 14+ | Intel（x86_64） | `MiConnectLite-<version>-macos-x86_64.zip` |
 | Windows 11 | x86_64 | `MiConnectLite-<version>-windows-x86_64.zip` |
 | Windows 11 | ARM64（arm64，实验构建） | `MiConnectLite-<version>-windows-arm64.zip` |
+| [HyperOS 2 兼容版](hyperos2-compat/README.md) | Windows 11 x64 | `MiConnectLite-hyperOS2_Windows.exe`（仅限包含该附件的版本） |
 
-macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。Release 同时提供 `SHA256SUMS.txt`，用于校验全部压缩包。
+macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。Release 同时提供 `SHA256SUMS.txt`，用于校验发布文件。若没有兼容版附件，可按[独立构建步骤](hyperos2-compat/README.md#从源码构建)生成 EXE。
 
 ## 平台与构建
 
@@ -148,6 +155,8 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 [MIT](LICENSE)
 
 ---
+
+<a name="legal-notice"></a>
 
 ## 免责声明与法律声明 / Disclaimer & Legal Notice
 

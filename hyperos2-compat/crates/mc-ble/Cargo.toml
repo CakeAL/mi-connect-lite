@@ -1,0 +1,13 @@
+[package]
+name = "mc-ble"
+description = "Cross-platform decoding of Xiaomi FC66 advertisements."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

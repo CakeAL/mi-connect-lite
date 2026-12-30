@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mc-proto",
+    "crates/mc-discovery",
+    "crates/mc-identity",
+    "crates/mc-transport",
+    "crates/mc-express",
+    "crates/mc-clipboard",
+    "crates/mc-ble",
+    "crates/mc-core",
+    "crates/mc-mirror",
+    "crates/mc-daemon",
+    "crates/mc-ffi",
+]
+
+[workspace.package]
+version = "0.3.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/cakeal/mi-connect-lite"
+
+[workspace.dependencies]
+# Internal crates
+mc-proto = { path = "crates/mc-proto" }
+mc-discovery = { path = "crates/mc-discovery" }
+mc-identity = { path = "crates/mc-identity" }
+mc-transport = { path = "crates/mc-transport" }
+mc-express = { path = "crates/mc-express" }
+mc-clipboard = { path = "crates/mc-clipboard" }
+mc-ble = { path = "crates/mc-ble" }
+mc-core = { path = "crates/mc-core" }
+mc-mirror = { path = "crates/mc-mirror" }
+mc-daemon = { path = "crates/mc-daemon" }
+
+# Shared third-party dependencies. Crates opt in to what they need; entries
+# are added per milestone as the protocol surface grows.
+aes = "0.9"
+base64 = "0.23"
+cbc = { version = "0.2", features = ["alloc"] }
+p256 = { version = "0.14", features = ["ecdsa", "arithmetic", "ecdh"] }
+rand = "0.10"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+hkdf = "0.13"
+hmac = "0.13"
+x25519-dalek = "3"
+sha2 = "0.11"
+self-replace = "1.5"
+signal-hook = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+webpki-roots = "1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+url = "2"
+sha1 = "0.11"
+hickory-proto = "0.26"
+if-addrs = "0.16"
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
