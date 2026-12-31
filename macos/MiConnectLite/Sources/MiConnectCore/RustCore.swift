@@ -2144,6 +2144,45 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         }
     }
 
+    public func sendWheelScroll(
+        x: Int32,
+        y: Int32,
+        deltaX: Float,
+        deltaY: Float,
+        videoWidth: UInt32,
+        videoHeight: UInt32,
+        hasPreciseDeltas: Bool,
+        viewWidth: Float,
+        pixelsPerLine: Float = 0
+    ) -> Bool {
+        var event = McMirrorWheelScroll(
+            x: x,
+            y: y,
+            delta_x: deltaX,
+            delta_y: deltaY,
+            video_w: videoWidth,
+            video_h: videoHeight,
+            has_precise_deltas: hasPreciseDeltas,
+            view_w: viewWidth,
+            pixels_per_line: pixelsPerLine
+        )
+        return withHandle(default: false) { ptr in
+            mc_mirror_send_wheel_scroll(ptr, &event) > 0
+        }
+    }
+
+    public func advanceWheelRelease(dtMs: UInt32) -> Bool {
+        withHandle(default: false) { ptr in
+            mc_mirror_advance_wheel_release(ptr, dtMs) > 0
+        }
+    }
+
+    public func cancelWheelScroll() {
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_cancel_wheel_scroll(ptr)
+        }
+    }
+
     public func sendTouchFrame(action: UInt32, points: [MirrorTouchPoint]) {
         let coords = points.map { McMirrorTouchPoint(x: $0.x, y: $0.y, pointer_id: $0.id) }
         withHandle(default: ()) { ptr in

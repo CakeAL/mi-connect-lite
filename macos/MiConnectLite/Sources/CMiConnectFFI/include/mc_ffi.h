@@ -344,6 +344,39 @@ int32_t mc_mirror_send_mouse(McMirrorHandle *handle, int32_t action, int32_t x, 
  */
 int32_t mc_mirror_send_touch(McMirrorHandle *handle, int32_t action, int32_t x, int32_t y);
 
+typedef struct McMirrorWheelScroll {
+    int32_t x;
+    int32_t y;
+    float delta_x;
+    float delta_y;
+    uint32_t video_w;
+    uint32_t video_h;
+    bool has_precise_deltas;
+    float view_w;
+    float pixels_per_line;
+} McMirrorWheelScroll;
+
+/**
+ * Sends a mouse-wheel scroll as a WebView-compatible touch drag via the shared
+ * Rust `WheelScrollController`.
+ * Returns 1 if a wheel finger remains held pending release, 0 if idle, or -1 on error.
+ */
+int32_t mc_mirror_send_wheel_scroll(
+    const McMirrorHandle *handle,
+    const McMirrorWheelScroll *event);
+
+/**
+ * Advances the stationary wheel-release hold timer by `dt_ms` milliseconds.
+ * Returns 1 if still held, 0 if finished/idle, or -1 on error.
+ */
+int32_t mc_mirror_advance_wheel_release(const McMirrorHandle *handle, uint32_t dt_ms);
+
+/**
+ * Cancels any active synthetic wheel touch immediately.
+ * Returns 0 on success or -1 if `handle` is NULL.
+ */
+int32_t mc_mirror_cancel_wheel_scroll(const McMirrorHandle *handle);
+
 typedef struct McMirrorTouchPoint {
     int32_t x;
     int32_t y;

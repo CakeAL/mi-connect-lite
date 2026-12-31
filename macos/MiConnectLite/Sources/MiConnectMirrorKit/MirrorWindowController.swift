@@ -201,6 +201,9 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     var onDirectTouch: ((Int32, UInt64, Int32, Int32) -> Void)?
     var onReconcileDirectTouches: (([UInt64]) -> Void)?
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
+    var onWheelScroll: ((Int32, Int32, Float, Float, UInt32, UInt32, Bool, Float) -> Bool)?
+    var onAdvanceWheelRelease: ((UInt32) -> Bool)?
+    var onCancelWheelScroll: (() -> Void)?
     var onCommand: ((MirrorCommandType, Bool) -> Void)?
     var onKey: ((Int32, Int32, Bool, String?) -> Void)?
     var onDrag: ((UInt64, MirrorDragAction, Int32, Int32, [MirrorDragFile], String?) -> Void)?
@@ -234,7 +237,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private weak var activeTransformRecognizer: NSGestureRecognizer?
     private var trackpadTransform: MirrorTrackpadTransform?
     private var lastTransformPoints: [MirrorTouchPoint] = []
-    private var wheelRemainder = NSPoint.zero
+    private var wheelReleaseTimer: Timer?
     private let directTouchRecognizer = MirrorDirectTouchGestureRecognizer(target: nil, action: nil)
     private var lastDirectTouchEnd: (time: TimeInterval, location: NSPoint)?
 
@@ -355,6 +358,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             onMouse?(.leftUp, previous.x, previous.y, 0)
             mousePoint = nil
         }
+        cancelWheelScroll()
         finishTrackpadTouch(.cancel)
         finishTrackpadTransform(cancelled: true)
         window?.makeFirstResponder(self)
@@ -565,22 +569,51 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         let location = convert(event.locationInWindow, from: nil)
         if event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
             guard trackpadTransform == nil, !capturesDockSwipe, !trackpadNavigation.isTracking else { return }
+            cancelWheelScroll()
             handleTrackpadScroll(event, location: location)
             return
         }
-        guard let point = phonePoint(location) else { return }
-        wheelRemainder.x += event.scrollingDeltaX
-        wheelRemainder.y += event.scrollingDeltaY
-        let dx = Int32(wheelRemainder.x.rounded(.towardZero))
-        let dy = Int32(wheelRemainder.y.rounded(.towardZero))
-        wheelRemainder.x -= CGFloat(dx)
-        wheelRemainder.y -= CGFloat(dy)
-        if dx != 0 {
-            onMouse?(dx > 0 ? .wheelLeft : .wheelRight, point.x, point.y, dx)
+        guard let point = phonePoint(location), phoneSize.width > 0, phoneSize.height > 0 else { return }
+        let videoWidth = UInt32(max(phoneSize.width.rounded(), 0))
+        let videoHeight = UInt32(max(phoneSize.height.rounded(), 0))
+        let active = onWheelScroll?(
+            point.x,
+            point.y,
+            Float(event.scrollingDeltaX),
+            Float(event.scrollingDeltaY),
+            videoWidth,
+            videoHeight,
+            event.hasPreciseScrollingDeltas,
+            Float(videoRect.width)
+        ) ?? false
+        if active {
+            ensureWheelReleaseTimer()
         }
-        if dy != 0 {
-            onMouse?(dy > 0 ? .wheelForward : .wheelBackward, point.x, point.y, dy)
+    }
+
+    private func ensureWheelReleaseTimer() {
+        guard wheelReleaseTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.032, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            MainActor.assumeIsolated {
+                let stillActive = self.onAdvanceWheelRelease?(32) ?? false
+                if !stillActive {
+                    self.wheelReleaseTimer?.invalidate()
+                    self.wheelReleaseTimer = nil
+                }
+            }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        wheelReleaseTimer = timer
+    }
+
+    private func cancelWheelScroll() {
+        wheelReleaseTimer?.invalidate()
+        wheelReleaseTimer = nil
+        onCancelWheelScroll?()
     }
 
     private func handleTrackpadScroll(_ event: NSEvent, location: NSPoint) {
@@ -791,7 +824,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         if includeDirectTouches {
             directTouchRecognizer.cancelAll()
         }
-        wheelRemainder = .zero
+        cancelWheelScroll()
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -1637,6 +1670,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             canvasView.onMouse = { [weak newSession] action, x, y, delta in
                 newSession?.sendMouse(action: action, x: x, y: y, scrollDelta: delta)
             }
+            canvasView.onWheelScroll = { [weak newSession] x, y, dx, dy, videoW, videoH, precise, viewW in
+                newSession?.sendWheelScroll(
+                    x: x,
+                    y: y,
+                    deltaX: dx,
+                    deltaY: dy,
+                    videoWidth: videoW,
+                    videoHeight: videoH,
+                    hasPreciseDeltas: precise,
+                    viewWidth: viewW
+                ) ?? false
+            }
+            canvasView.onAdvanceWheelRelease = { [weak newSession] dtMs in
+                newSession?.advanceWheelRelease(dtMs: dtMs) ?? false
+            }
+            canvasView.onCancelWheelScroll = { [weak newSession] in
+                newSession?.cancelWheelScroll()
+            }
             canvasView.onCommand = { [weak newSession] cmd, down in
                 newSession?.sendCommand(cmd, down: down)
             }
@@ -1704,6 +1755,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         canvasView.onDirectTouch = nil
         canvasView.onReconcileDirectTouches = nil
         canvasView.onMouse = nil
+        canvasView.onWheelScroll = nil
+        canvasView.onAdvanceWheelRelease = nil
+        canvasView.onCancelWheelScroll = nil
         canvasView.onCommand = nil
         canvasView.onKey = nil
         renderer.reset()

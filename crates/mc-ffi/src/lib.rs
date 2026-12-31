@@ -55,6 +55,7 @@ pub struct McServiceHandle {
 pub struct McMirrorHandle {
     controller: MirrorController,
     touch_tracker: Mutex<mc_mirror::input::TouchTracker>,
+    wheel_scroll: Mutex<mc_mirror::input::WheelScrollController>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2940,6 +2941,9 @@ mod capi {
                 Box::into_raw(Box::new(McMirrorHandle {
                     controller,
                     touch_tracker: std::sync::Mutex::new(mc_mirror::input::TouchTracker::new()),
+                    wheel_scroll: std::sync::Mutex::new(
+                        mc_mirror::input::WheelScrollController::new(),
+                    ),
                 }))
             }
             Err(err) => {
@@ -2949,6 +2953,21 @@ mod capi {
                 }
                 std::ptr::null_mut()
             }
+        }
+    }
+
+    fn cancel_pending_wheel_scroll(handle: &McMirrorHandle) {
+        let cancelled = handle
+            .wheel_scroll
+            .lock()
+            .ok()
+            .and_then(|mut ctrl| ctrl.cancel());
+        if let Some(event) = cancelled {
+            let _ = handle.controller.send_input(MirrorInputCommand::Touch {
+                action: event.action,
+                x: event.x,
+                y: event.y,
+            });
         }
     }
 
@@ -2968,6 +2987,7 @@ mod capi {
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return -1;
         };
+        cancel_pending_wheel_scroll(handle);
         let Some(action) = map_mouse_action(action) else {
             return -1;
         };
@@ -2998,6 +3018,7 @@ mod capi {
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return -1;
         };
+        cancel_pending_wheel_scroll(handle);
         let Some(action) = map_touch_action(action) else {
             return -1;
         };
@@ -3028,6 +3049,7 @@ mod capi {
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return -1;
         };
+        cancel_pending_wheel_scroll(handle);
         if points.is_null() || !(1..=ProtoFinger::MAX_POINTERS).contains(&count) {
             return -1;
         }
@@ -3065,6 +3087,7 @@ mod capi {
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return -1;
         };
+        cancel_pending_wheel_scroll(handle);
         let frame = {
             let Ok(mut tracker) = handle.touch_tracker.lock() else {
                 return -1;
@@ -3088,6 +3111,136 @@ mod capi {
         } else {
             -1
         }
+    }
+
+    /// Wheel scroll payload passed to [`mc_mirror_send_wheel_scroll`].
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct McMirrorWheelScroll {
+        /// Phone pixel X coordinate under the pointer.
+        pub x: i32,
+        /// Phone pixel Y coordinate under the pointer.
+        pub y: i32,
+        /// Horizontal scroll delta reported by the host event.
+        pub delta_x: f32,
+        /// Vertical scroll delta reported by the host event.
+        pub delta_y: f32,
+        /// Phone video width in pixels.
+        pub video_w: u32,
+        /// Phone video height in pixels.
+        pub video_h: u32,
+        /// Whether the deltas are precise pixel deltas instead of wheel lines.
+        pub has_precise_deltas: bool,
+        /// Fitted video rectangle width in view points.
+        pub view_w: f32,
+        /// Phone pixels travelled per scroll line (defaults when non-positive).
+        pub pixels_per_line: f32,
+    }
+
+    /// Sends a mouse-wheel scroll as a WebView-compatible touch drag via the
+    /// shared Rust [`mc_mirror::input::WheelScrollController`].
+    ///
+    /// Returns `1` if a wheel finger remains held pending release, `0` if idle,
+    /// or `-1` if `handle` or `event` is null or disconnected.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    /// `event` must be null or point to an initialized [`McMirrorWheelScroll`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_send_wheel_scroll(
+        handle: *const McMirrorHandle,
+        event: *const McMirrorWheelScroll,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle/event pointer or NULL.
+        let (Some(handle), Some(input)) = (unsafe { handle.as_ref() }, unsafe { event.as_ref() })
+        else {
+            return -1;
+        };
+        let (lines_x, lines_y) = mc_mirror::input::macos_wheel_scroll_lines(
+            input.delta_x,
+            input.delta_y,
+            input.has_precise_deltas,
+            input.video_w,
+            input.view_w,
+        );
+        let (events, active) = {
+            let Ok(mut ctrl) = handle.wheel_scroll.lock() else {
+                return -1;
+            };
+            let events = ctrl.scroll(mc_mirror::input::WheelScrollInput {
+                pointer: mc_mirror::input::PhonePoint {
+                    x: input.x,
+                    y: input.y,
+                },
+                delta_x: lines_x,
+                delta_y: lines_y,
+                video_w: input.video_w,
+                video_h: input.video_h,
+                pixels_per_line: input.pixels_per_line,
+            });
+            (events, ctrl.is_active())
+        };
+        for event in events {
+            if !handle.controller.send_input(MirrorInputCommand::Touch {
+                action: event.action,
+                x: event.x,
+                y: event.y,
+            }) {
+                return -1;
+            }
+        }
+        i32::from(active)
+    }
+
+    /// Advances the stationary wheel-release hold timer by `dt_ms` milliseconds.
+    ///
+    /// Returns `1` if the synthetic finger is still held, `0` if finished/idle,
+    /// or `-1` if `handle` is null or disconnected.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_advance_wheel_release(
+        handle: *const McMirrorHandle,
+        dt_ms: u32,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let (events, active) = {
+            let Ok(mut ctrl) = handle.wheel_scroll.lock() else {
+                return -1;
+            };
+            let events = ctrl.advance(dt_ms);
+            (events, ctrl.is_active())
+        };
+        for event in events {
+            if !handle.controller.send_input(MirrorInputCommand::Touch {
+                action: event.action,
+                x: event.x,
+                y: event.y,
+            }) {
+                return -1;
+            }
+        }
+        i32::from(active)
+    }
+
+    /// Cancels any active synthetic wheel touch immediately.
+    ///
+    /// Returns `0` on success or `-1` if `handle` is null.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_cancel_wheel_scroll(handle: *const McMirrorHandle) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        cancel_pending_wheel_scroll(handle);
+        0
     }
 
     /// Lifts every tracked direct touch contact absent from `live_host_ids`.
@@ -4015,6 +4168,38 @@ mod tests {
         assert_eq!(hi_json["ok"]["scale"], "high_res");
 
         unsafe { mc_mirror_stop(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_wheel_scroll_null_safety() {
+        let sample = McMirrorWheelScroll {
+            x: 540,
+            y: 1200,
+            delta_x: 0.0,
+            delta_y: -1.0,
+            video_w: 1080,
+            video_h: 2400,
+            has_precise_deltas: false,
+            view_w: 420.0,
+            pixels_per_line: 0.0,
+        };
+        assert_eq!(
+            unsafe { mc_mirror_send_wheel_scroll(std::ptr::null(), &raw const sample) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_send_wheel_scroll(std::ptr::null(), std::ptr::null()) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_advance_wheel_release(std::ptr::null(), 32) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_cancel_wheel_scroll(std::ptr::null()) },
+            -1
+        );
     }
 
     #[test]

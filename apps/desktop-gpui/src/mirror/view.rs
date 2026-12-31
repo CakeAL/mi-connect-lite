@@ -23,9 +23,9 @@ use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
 use mc_core::mirror::{AppDisplayScale, app_viewport_for_logical_size};
 use mc_daemon::native_mirror::{DragFileEntry, MirrorInputCommand, MirrorStateEvent};
 use mc_mirror::input::{
-    FitRect, PhonePoint, PinchTransform, android_key, escape_command, fit_rect, to_phone_point,
-    touchpad_scroll_pixels, trackpad_pinch_scale, trackpad_scroll_anchor,
-    wheel_swipe_path_with_density,
+    FitRect, PhonePoint, PinchTransform, WheelScrollController, WheelScrollInput, android_key,
+    escape_command, fit_rect, to_phone_point, touchpad_scroll_pixels, trackpad_pinch_scale,
+    trackpad_scroll_anchor,
 };
 use mc_mirror::wire::{
     CommandType, DragAction, FingerCoord, MouseAction, ProtoFinger, TouchAction,
@@ -44,11 +44,6 @@ use super::{MirrorLink, MirrorSession, SubscreenSession};
 /// 60 Hz display and keeps the extra queueing delay small. The poll is cheap
 /// when there is nothing new (it only locks the frame slot / event queue).
 const TICK_MS: u64 = 4;
-/// Wheel Moves are sent synchronously so the page reaches its target at once.
-/// Only lifting is delayed: hold the endpoint for 128ms (> Android
-/// VelocityTracker's ~100ms horizon) and re-send stationary Moves every 32ms.
-const WHEEL_RELEASE_HOLD_TICKS: u32 = 32;
-const WHEEL_RELEASE_STILL_TICKS: u32 = 8;
 /// Height of the navigation strip, in logical pixels.
 const MIRROR_CHROME_H: f32 = 46.0;
 /// Match macOS's standalone canvas exactly (1080×720, 3:2). Device logs show
@@ -59,13 +54,6 @@ pub(crate) const APP_WINDOW_WIDTH: f32 = 1080.0;
 pub(crate) const APP_WINDOW_CANVAS_HEIGHT: f32 = 720.0;
 pub(crate) const APP_WINDOW_HEIGHT: f32 = APP_WINDOW_CANVAS_HEIGHT + MIRROR_CHROME_H;
 static NEXT_DRAG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
-/// State for the already-positioned wheel drag whose finger is still resting
-/// on the endpoint waiting for zero velocity before a fling-free Up.
-struct WheelRelease {
-    endpoint: PhonePoint,
-    hold_ticks: u32,
-}
 
 /// Live geometry for a continuous Windows Precision Touchpad pinch.
 struct TrackpadPinchState {
@@ -346,7 +334,7 @@ pub struct MirrorView {
     pressed: bool,
     /// Mouse-wheel touch whose movement finished synchronously; only its
     /// stationary release tail is driven by the ticker.
-    wheel_release: Option<WheelRelease>,
+    wheel_scroll: WheelScrollController,
     /// Continuous precision-touchpad scroll finger while GPUI reports Pixels.
     trackpad_scroll: Option<TrackpadScrollState>,
     /// Active native touchpad pinch transform, or `None` outside a gesture.
@@ -503,7 +491,7 @@ impl MirrorView {
             painted: Rc::new(Cell::new(None)),
             painted_seq: Rc::new(Cell::new(0)),
             pressed: false,
-            wheel_release: None,
+            wheel_scroll: WheelScrollController::new(),
             trackpad_scroll: None,
             trackpad_pinch: None,
             trackpad_scroll_finished_early: false,
@@ -682,7 +670,7 @@ impl MirrorView {
         self.trust = TrustUiState::default();
         self.trust_dismissed = false;
         self.pressed = false;
-        self.wheel_release = None;
+        self.wheel_scroll.reset();
         self.trackpad_scroll = None;
         self.trackpad_pinch = None;
         self.active_drag = None;
@@ -977,121 +965,47 @@ impl MirrorView {
         }
     }
 
-    /// Maps raw wheel lines to a touch drag that Android WebViews accept, but
-    /// sends **every Move synchronously**. The page therefore jumps to its final
-    /// offset during this call; no ticker animation moves it afterwards.
-    ///
-    /// Only the finger lift is deferred: Android would otherwise derive a fling
-    /// from the just-finished movement. The endpoint stays down while stationary
-    /// samples clear VelocityTracker, then Up releases without momentum.
+    /// Maps raw wheel lines to a touch drag via the shared Rust
+    /// [`WheelScrollController`]. Every `Move` is sent synchronously while
+    /// lifting waits for zero velocity so no fling follows.
     fn queue_wheel_scroll(&mut self, x: i32, y: i32, delta_x: f32, delta_y: f32) {
-        if !delta_x.is_finite() || !delta_y.is_finite() || (delta_x == 0.0 && delta_y == 0.0) {
-            return;
-        }
-        let active = self.wheel_release.as_ref().map(|state| state.endpoint);
-        let anchor = active.unwrap_or(PhonePoint { x, y });
         let pixels_per_line = self.config.wheel_pixels_per_line.load(Ordering::Relaxed) as f32;
-        let raw = wheel_swipe_path_with_density(
-            anchor.x,
-            anchor.y,
+        let events = self.wheel_scroll.scroll(WheelScrollInput {
+            pointer: PhonePoint { x, y },
             delta_x,
             delta_y,
-            self.video.width,
-            self.video.height,
+            video_w: self.video.width,
+            video_h: self.video.height,
             pixels_per_line,
-        );
-        let Some((&entered, rest)) = raw.split_first() else {
-            return;
-        };
-        if active.is_none() {
-            self.send(MirrorInputCommand::Touch {
-                action: TouchAction::Down,
-                x: entered.x,
-                y: entered.y,
-            });
-        }
-        // For an already-down finger translate the new path so its first
-        // sample is the current endpoint; for a new gesture raw already starts
-        // at Down. Everything after the entered sample is moved right now.
-        let offset_x = if active.is_some() {
-            anchor.x - entered.x
-        } else {
-            0
-        };
-        let offset_y = if active.is_some() {
-            anchor.y - entered.y
-        } else {
-            0
-        };
-        let mut endpoint = anchor;
-        let mut moves = Vec::with_capacity(rest.len());
-        for point in rest {
-            let next = PhonePoint {
-                x: point.x.saturating_add(offset_x),
-                y: point.y.saturating_add(offset_y),
-            };
-            if next.x < 0
-                || next.y < 0
-                || next.x >= self.video.width as i32
-                || next.y >= self.video.height as i32
-            {
-                // The endpoint reached the screen edge. Keep what was already
-                // applied; further same-direction ticks cannot move content.
-                break;
-            }
-            moves.push(next);
-            endpoint = next;
-        }
-        if moves.is_empty() {
-            return;
-        }
-        for point in moves {
-            self.send(MirrorInputCommand::Touch {
-                action: TouchAction::Move,
-                x: point.x,
-                y: point.y,
-            });
-        }
-        self.wheel_release = Some(WheelRelease {
-            endpoint,
-            hold_ticks: 0,
         });
+        for event in events {
+            self.send(MirrorInputCommand::Touch {
+                action: event.action,
+                x: event.x,
+                y: event.y,
+            });
+        }
     }
 
     fn advance_wheel_release(&mut self) {
-        let mut outgoing = Vec::new();
-        let mut finished = false;
-        if let Some(state) = self.wheel_release.as_mut() {
-            state.hold_ticks += 1;
-            if state.hold_ticks >= WHEEL_RELEASE_HOLD_TICKS {
-                outgoing.push(MirrorInputCommand::Touch {
-                    action: TouchAction::Up,
-                    x: state.endpoint.x,
-                    y: state.endpoint.y,
-                });
-                finished = true;
-            } else if state.hold_ticks.is_multiple_of(WHEEL_RELEASE_STILL_TICKS) {
-                outgoing.push(MirrorInputCommand::Touch {
-                    action: TouchAction::Move,
-                    x: state.endpoint.x,
-                    y: state.endpoint.y,
-                });
-            }
-        }
-        for command in outgoing {
-            self.send(command);
-        }
-        if finished {
-            self.wheel_release = None;
+        let events = self
+            .wheel_scroll
+            .advance(u32::try_from(TICK_MS).unwrap_or(4));
+        for event in events {
+            self.send(MirrorInputCommand::Touch {
+                action: event.action,
+                x: event.x,
+                y: event.y,
+            });
         }
     }
 
     fn cancel_wheel_release(&mut self) {
-        if let Some(state) = self.wheel_release.take() {
+        if let Some(event) = self.wheel_scroll.cancel() {
             self.send(MirrorInputCommand::Touch {
-                action: TouchAction::Cancel,
-                x: state.endpoint.x,
-                y: state.endpoint.y,
+                action: event.action,
+                x: event.x,
+                y: event.y,
             });
         }
     }
@@ -2965,7 +2879,7 @@ mod tests {
             let mut ticks = 0;
             while self
                 .cx
-                .read(|app| self.view.read(app).wheel_release.is_some())
+                .read(|app| self.view.read(app).wheel_scroll.is_active())
                 && ticks < 200
             {
                 self.tick();
@@ -2973,7 +2887,7 @@ mod tests {
             }
             assert!(
                 self.cx
-                    .read(|app| self.view.read(app).wheel_release.is_none()),
+                    .read(|app| !self.view.read(app).wheel_scroll.is_active()),
                 "wheel release tail did not finish"
             );
             ticks

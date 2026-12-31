@@ -136,6 +136,257 @@ pub const DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE: u32 = 96;
 pub const MIN_WHEEL_SWIPE_PIXELS_PER_LINE: u32 = 1;
 /// Inclusive maximum user-facing wheel sensitivity.
 pub const MAX_WHEEL_SWIPE_PIXELS_PER_LINE: u32 = 1024;
+/// Stationary hold duration before lifting a synthetic wheel touch (`> 100ms`
+/// Android `VelocityTracker` window) so scrolling stops without inertial fling.
+pub const WHEEL_RELEASE_HOLD_MS: u32 = 128;
+/// Interval between stationary `Move` refreshes while holding the endpoint.
+pub const WHEEL_RELEASE_STILL_MS: u32 = 32;
+/// Minimum synthetic wheel drag displacement before lifting with `Up`; shorter
+/// gestures release with `Cancel` so Android never registers an accidental tap.
+const WHEEL_MIN_SCROLL_TRAVEL_PX: i32 = 24;
+
+/// Single synthetic touch event emitted by [`WheelScrollController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WheelTouchEvent {
+    /// Touch action (`Down`, `Move`, `Up`, or `Cancel`).
+    pub action: TouchAction,
+    /// Phone pixel X coordinate.
+    pub x: i32,
+    /// Phone pixel Y coordinate.
+    pub y: i32,
+}
+
+/// Input parameters for a single wheel scroll step processed by
+/// [`WheelScrollController::scroll`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelScrollInput {
+    /// Phone pixel under the host cursor when the scroll starts.
+    pub pointer: PhonePoint,
+    /// Horizontal scroll delta in line-equivalent units.
+    pub delta_x: f32,
+    /// Vertical scroll delta in line-equivalent units.
+    pub delta_y: f32,
+    /// Active phone video width in pixels.
+    pub video_w: u32,
+    /// Active phone video height in pixels.
+    pub video_h: u32,
+    /// Phone pixels travelled per scroll line (defaults when non-positive).
+    pub pixels_per_line: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveWheelTouch {
+    endpoint: PhonePoint,
+    elapsed_ms: u32,
+    last_still_ms: u32,
+    total_travel_px: i32,
+}
+
+/// Shared wheel-to-touch drag state machine for both Windows and macOS mirror
+/// windows.
+///
+/// Many Android `WebView` and nested scroll pages (such as note detail views)
+/// ignore raw injected `ProtoMouse` wheel events and only scroll on touch
+/// drags. Every `Move` is emitted synchronously so the page lands immediately,
+/// while lifting waits [`WHEEL_RELEASE_HOLD_MS`] with stationary refreshes every
+/// [`WHEEL_RELEASE_STILL_MS`] to clear `VelocityTracker` and prevent fling.
+#[derive(Debug, Default, Clone)]
+pub struct WheelScrollController {
+    active: Option<ActiveWheelTouch>,
+}
+
+impl WheelScrollController {
+    /// Creates an idle wheel scroll controller.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { active: None }
+    }
+
+    /// Whether a synthetic wheel finger is currently resting on the screen.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Clears internal state silently (for session reset or reconnect).
+    pub fn reset(&mut self) {
+        self.active = None;
+    }
+
+    /// Processes a line-based wheel delta and returns synchronous touch events.
+    ///
+    /// When a previous wheel finger is still down, the new swipe continues from
+    /// its resting endpoint without lifting or pressing again. If no movement
+    /// can be emitted (for example at a screen edge), returns an empty vector
+    /// without emitting a dangling `Down`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn scroll(&mut self, input: WheelScrollInput) -> Vec<WheelTouchEvent> {
+        let WheelScrollInput {
+            pointer,
+            delta_x,
+            delta_y,
+            video_w,
+            video_h,
+            pixels_per_line,
+        } = input;
+        if !delta_x.is_finite()
+            || !delta_y.is_finite()
+            || (delta_x == 0.0 && delta_y == 0.0)
+            || video_w == 0
+            || video_h == 0
+        {
+            return Vec::new();
+        }
+        let density = if pixels_per_line.is_finite() && pixels_per_line > 0.0 {
+            pixels_per_line
+        } else {
+            WHEEL_SWIPE_PIXELS_PER_LINE
+        };
+        let prev_endpoint = self.active.map(|state| state.endpoint);
+        let anchor = prev_endpoint.unwrap_or(pointer);
+        let raw = wheel_swipe_path_with_density(
+            anchor.x, anchor.y, delta_x, delta_y, video_w, video_h, density,
+        );
+        let Some((&entered, rest)) = raw.split_first() else {
+            return Vec::new();
+        };
+        let (offset_x, offset_y) = if prev_endpoint.is_some() {
+            (anchor.x - entered.x, anchor.y - entered.y)
+        } else {
+            (0, 0)
+        };
+        let max_x = video_w.min(i32::MAX as u32) as i32;
+        let max_y = video_h.min(i32::MAX as u32) as i32;
+        let mut endpoint = anchor;
+        let mut travel = 0_i32;
+        let mut prev = if prev_endpoint.is_some() {
+            anchor
+        } else {
+            entered
+        };
+        let mut moves = Vec::with_capacity(rest.len());
+        for point in rest {
+            let next = PhonePoint {
+                x: point.x.saturating_add(offset_x),
+                y: point.y.saturating_add(offset_y),
+            };
+            if next.x < 0 || next.y < 0 || next.x >= max_x || next.y >= max_y {
+                break;
+            }
+            travel = travel.saturating_add((next.x - prev.x).abs().max((next.y - prev.y).abs()));
+            moves.push(next);
+            endpoint = next;
+            prev = next;
+        }
+        if moves.is_empty() {
+            return Vec::new();
+        }
+        let mut events = Vec::with_capacity(moves.len() + usize::from(prev_endpoint.is_none()));
+        if prev_endpoint.is_none() {
+            events.push(WheelTouchEvent {
+                action: TouchAction::Down,
+                x: entered.x,
+                y: entered.y,
+            });
+        }
+        for point in moves {
+            events.push(WheelTouchEvent {
+                action: TouchAction::Move,
+                x: point.x,
+                y: point.y,
+            });
+        }
+        let total_travel_px = self
+            .active
+            .map_or(0, |state| state.total_travel_px)
+            .saturating_add(travel);
+        self.active = Some(ActiveWheelTouch {
+            endpoint,
+            elapsed_ms: 0,
+            last_still_ms: 0,
+            total_travel_px,
+        });
+        events
+    }
+
+    /// Advances the stationary hold timer by `dt_ms` milliseconds.
+    ///
+    /// Emits stationary `Move` refreshes every [`WHEEL_RELEASE_STILL_MS`] and
+    /// releases with `Up` (or `Cancel` if total travel stayed below touch slop)
+    /// once [`WHEEL_RELEASE_HOLD_MS`] has elapsed.
+    pub fn advance(&mut self, dt_ms: u32) -> Vec<WheelTouchEvent> {
+        if dt_ms == 0 {
+            return Vec::new();
+        }
+        let Some(state) = self.active.as_mut() else {
+            return Vec::new();
+        };
+        state.elapsed_ms = state.elapsed_ms.saturating_add(dt_ms);
+        if state.elapsed_ms >= WHEEL_RELEASE_HOLD_MS {
+            let endpoint = state.endpoint;
+            let action = if state.total_travel_px >= WHEEL_MIN_SCROLL_TRAVEL_PX {
+                TouchAction::Up
+            } else {
+                TouchAction::Cancel
+            };
+            self.active = None;
+            return vec![WheelTouchEvent {
+                action,
+                x: endpoint.x,
+                y: endpoint.y,
+            }];
+        }
+        if state.elapsed_ms.saturating_sub(state.last_still_ms) >= WHEEL_RELEASE_STILL_MS {
+            state.last_still_ms = state.elapsed_ms;
+            return vec![WheelTouchEvent {
+                action: TouchAction::Move,
+                x: state.endpoint.x,
+                y: state.endpoint.y,
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Immediately cancels an active wheel touch at its resting endpoint.
+    pub fn cancel(&mut self) -> Option<WheelTouchEvent> {
+        self.active.take().map(|state| WheelTouchEvent {
+            action: TouchAction::Cancel,
+            x: state.endpoint.x,
+            y: state.endpoint.y,
+        })
+    }
+}
+
+/// Converts a macOS `NSEvent` wheel delta (without trackpad phase) into
+/// line-equivalent deltas for [`WheelScrollController::scroll`].
+///
+/// Precise pixel deltas (smooth-scroll mouse drivers) scale by
+/// `video_w / view_w`. Discrete notched wheel ticks preserve sign and clamp
+/// non-zero magnitudes to at least `1.0` line so slow `±0.1` notches always
+/// clear Android's touch slop.
+#[must_use]
+pub fn macos_wheel_scroll_lines(
+    delta_x: f32,
+    delta_y: f32,
+    has_precise_deltas: bool,
+    video_w: u32,
+    view_w: f32,
+) -> (f32, f32) {
+    if !delta_x.is_finite() || !delta_y.is_finite() {
+        return (0.0, 0.0);
+    }
+    if has_precise_deltas {
+        return touchpad_scroll_lines(delta_x, delta_y, video_w, view_w);
+    }
+    let normalize = |delta: f32| {
+        if delta == 0.0 {
+            0.0
+        } else {
+            delta.signum() * delta.abs().max(1.0)
+        }
+    };
+    (normalize(delta_x), normalize(delta_y))
+}
 
 /// Builds a touch-drag path that scrolls the same direction as a mouse wheel.
 ///
@@ -1392,5 +1643,140 @@ mod tests {
         );
         scroller.cancel(Some(10));
         assert_eq!(scroller.up(10), TouchScrollEnd::Ignored);
+    }
+
+    #[test]
+    fn wheel_scroll_controller_holds_and_releases_without_fling() {
+        let mut ctrl = WheelScrollController::new();
+        let events = ctrl.scroll(WheelScrollInput {
+            pointer: PhonePoint { x: 540, y: 1200 },
+            delta_x: 0.0,
+            delta_y: -2.0,
+            video_w: 1080,
+            video_h: 2400,
+            pixels_per_line: 96.0,
+        });
+        assert!(ctrl.is_active());
+        assert_eq!(events.first().map(|e| e.action), Some(TouchAction::Down));
+        assert!(
+            events[1..]
+                .iter()
+                .all(|e| e.action == TouchAction::Move && e.x == 540)
+        );
+        assert_eq!(events.first().map(|e| e.y), Some(1296));
+        assert_eq!(events.last().map(|e| e.y), Some(1104));
+
+        // 4ms cadence (Windows): stationary Moves at ticks 8/16/24, Up at 32.
+        let mut still_ticks = Vec::new();
+        let mut release = None;
+        for tick in 1..=32 {
+            for ev in ctrl.advance(4) {
+                match ev.action {
+                    TouchAction::Move => still_ticks.push(tick),
+                    TouchAction::Up => release = Some((tick, ev)),
+                    other => panic!("unexpected event at tick {tick}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(still_ticks, vec![8, 16, 24]);
+        assert_eq!(
+            release,
+            Some((
+                32,
+                WheelTouchEvent {
+                    action: TouchAction::Up,
+                    x: 540,
+                    y: 1104,
+                }
+            ))
+        );
+        assert!(!ctrl.is_active());
+
+        // 32ms cadence (macOS): stationary Moves at 32/64/96ms, Up at 128ms.
+        let _ = ctrl.scroll(WheelScrollInput {
+            pointer: PhonePoint { x: 540, y: 1200 },
+            delta_x: 0.0,
+            delta_y: 2.0,
+            video_w: 1080,
+            video_h: 2400,
+            pixels_per_line: 0.0,
+        });
+        assert_eq!(ctrl.advance(32).len(), 1);
+        assert_eq!(ctrl.advance(32).len(), 1);
+        assert_eq!(ctrl.advance(32).len(), 1);
+        let up = ctrl.advance(32);
+        assert_eq!(up.first().map(|e| e.action), Some(TouchAction::Up));
+        assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn wheel_scroll_controller_extends_rapid_notches_and_cancels_subslop() {
+        let mut ctrl = WheelScrollController::new();
+        let first = ctrl.scroll(WheelScrollInput {
+            pointer: PhonePoint { x: 540, y: 1200 },
+            delta_x: 0.0,
+            delta_y: 2.0,
+            video_w: 1080,
+            video_h: 2400,
+            pixels_per_line: 96.0,
+        });
+        let second = ctrl.scroll(WheelScrollInput {
+            pointer: PhonePoint { x: 540, y: 1200 },
+            delta_x: 0.0,
+            delta_y: 2.0,
+            video_w: 1080,
+            video_h: 2400,
+            pixels_per_line: 96.0,
+        });
+        assert_eq!(first.first().map(|e| e.action), Some(TouchAction::Down));
+        assert!(second.iter().all(|e| e.action == TouchAction::Move));
+        assert_eq!(
+            ctrl.cancel(),
+            Some(WheelTouchEvent {
+                action: TouchAction::Cancel,
+                x: 540,
+                y: 1488,
+            })
+        );
+        assert!(!ctrl.is_active());
+
+        // Sub-slop (< 24px) drag cancels instead of tapping.
+        let tiny = ctrl.scroll(WheelScrollInput {
+            pointer: PhonePoint { x: 540, y: 1200 },
+            delta_x: 0.0,
+            delta_y: 1.0,
+            video_w: 1080,
+            video_h: 2400,
+            pixels_per_line: 10.0,
+        });
+        assert_eq!(tiny.first().map(|e| e.action), Some(TouchAction::Down));
+        let mut end = None;
+        for _ in 0..4 {
+            for ev in ctrl.advance(32) {
+                if ev.action != TouchAction::Move {
+                    end = Some(ev.action);
+                }
+            }
+        }
+        assert_eq!(end, Some(TouchAction::Cancel));
+    }
+
+    #[test]
+    fn macos_wheel_scroll_lines_handles_notches_and_precise_deltas() {
+        assert_eq!(
+            macos_wheel_scroll_lines(0.0, -0.1, false, 1080, 420.0),
+            (0.0, -1.0)
+        );
+        assert_eq!(
+            macos_wheel_scroll_lines(0.1, -3.0, false, 1080, 420.0),
+            (1.0, -3.0)
+        );
+        assert_eq!(
+            macos_wheel_scroll_lines(f32::NAN, 1.0, false, 1080, 420.0),
+            (0.0, 0.0)
+        );
+        let (px_x, px_y) = macos_wheel_scroll_lines(0.0, -24.0, true, 1080, 540.0);
+        assert!((px_x - 0.0).abs() < 1e-4);
+        assert!((px_y - (-0.5)).abs() < 1e-4);
     }
 }
