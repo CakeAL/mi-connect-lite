@@ -585,6 +585,8 @@ pub struct RootView {
     sound_picker_open: bool,
     /// Short-window deduplication state for peer connect/disconnect notices: `(did, connected, at)`.
     last_conn_notice: Option<(String, bool, Instant)>,
+    /// Most recent peer count written to the log for background discovery scans.
+    last_discovered_log_count: Option<usize>,
     /// Monotonic clock epoch used by [`clipboard_retry`] and [`file_notifications`].
     clock_origin: Instant,
     /// Whether a clipboard mesh connect attempt is currently in flight.
@@ -868,6 +870,7 @@ impl RootView {
             notifications_settings_open: false,
             sound_picker_open: false,
             last_conn_notice: None,
+            last_discovered_log_count: None,
             clock_origin: Instant::now(),
             clipboard_connecting: false,
             clipboard_connect_started: None,
@@ -992,7 +995,7 @@ impl RootView {
         if !self.service.send(&peer, files) {
             return Err("发送失败：接收服务未启动或正忙".to_owned());
         }
-        self.log.push(LogEntry::info(format!(
+        self.push_log(LogEntry::info(format!(
             "正在发送 {label} 到 {}…",
             peer.name
         )));
@@ -3191,7 +3194,7 @@ impl RootView {
                     changed = true;
                 }
                 Some(None) => {
-                    self.log.push(LogEntry::warn("已取消选择接收目录"));
+                    self.push_log(LogEntry::warn("已取消选择接收目录"));
                     changed = true;
                 }
                 None => {}
@@ -3203,7 +3206,7 @@ impl RootView {
                 && !picked.is_empty()
             {
                 self.picked = picked;
-                self.log.push(LogEntry::info(format!(
+                self.push_log(LogEntry::info(format!(
                     "已选择 {} 个文件，点击附近设备发送",
                     self.picked.len()
                 )));
@@ -3286,8 +3289,7 @@ impl RootView {
                         self.discovering = true;
                     }
                     self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
-                    self.log
-                        .push(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
+                    self.push_log(LogEntry::success(format!("服务已启动，UDP 端口 {port}")));
                 }
                 ServiceEvent::Stopped => {
                     self.reset_service_runtime();
@@ -3469,11 +3471,11 @@ impl RootView {
                             toast_tag: None,
                             toast_group: None,
                         });
+                        self.push_log(LogEntry::info(format!(
+                            "设备已连接：{did}（{addr}{}）",
+                            if same_account { "，同账号" } else { "" }
+                        )));
                     }
-                    self.push_log(LogEntry::info(format!(
-                        "设备已连接：{did}{}",
-                        if same_account { "（同账号）" } else { "" }
-                    )));
                 }
                 ServiceEvent::PeerDisconnected { did } => {
                     // Discovery can report unrelated devices (including this
@@ -3598,12 +3600,20 @@ impl RootView {
                     self.peers = peers;
                     self.sort_peers_with_pin();
                     self.discovering = false;
-                    self.push_log(LogEntry::info(format!("发现 {count} 台附近设备")));
+                    if strict || count > 0 || self.last_discovered_log_count != Some(0) {
+                        self.push_log(LogEntry::info(format!("发现 {count} 台附近设备")));
+                    }
+                    self.last_discovered_log_count = Some(count);
                     self.maybe_auto_connect_clipboard();
                     self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
                 }
                 ServiceEvent::ManualPeerProbed { peer, error } => {
                     if let Some(peer) = peer {
+                        if peer.same_account
+                            && let Ok(ip) = peer.ip.parse::<std::net::IpAddr>()
+                        {
+                            let _ = self.service.allow_peer_ip(ip);
+                        }
                         let addr = format!("{}:{}", peer.ip, peer.port);
                         let label = peer.name.clone();
                         if let Some(existing) = self
@@ -3933,7 +3943,7 @@ impl RootView {
                         self.settings.effective_device_type(),
                     )
                     .map_or("新设备类型", |opt| opt.label);
-                    self.log.push(LogEntry::success(format!(
+                    self.push_log(LogEntry::success(format!(
                         "设备证书已签发为「{label}」：{user}，设备号 {did}"
                     )));
                     self.banner = Some(Banner::transient(
@@ -3945,7 +3955,7 @@ impl RootView {
                 LoginEvent::MigrationFailed(error) => {
                     self.login_in_flight = false;
                     self.banner = Some(Banner::error(format!("更新设备证书失败：{error}")));
-                    self.log.push(LogEntry::warn(format!(
+                    self.push_log(LogEntry::warn(format!(
                         "更新设备标识符证书失败：{error}；可稍后重试或在登录页重新登录"
                     )));
                 }
@@ -3953,7 +3963,7 @@ impl RootView {
                     self.login = LoginView::Failed;
                     self.login_in_flight = false;
                     self.banner = Some(Banner::error(format!("登录失败：{error}")));
-                    self.log.push(LogEntry::error(format!("登录失败：{error}")));
+                    self.push_log(LogEntry::error(format!("登录失败：{error}")));
                 }
             }
         }
@@ -4047,7 +4057,7 @@ impl RootView {
         if self.status != Status::Stopped {
             self.service.stop();
             self.status = Status::Stopped;
-            self.log.push(LogEntry::info("正在停止服务…"));
+            self.push_log(LogEntry::info("正在停止服务…"));
         } else {
             // The button is showing "启动", so it must always create a fresh
             // worker. `restart_service` also tears down a leftover worker in
@@ -4072,7 +4082,7 @@ impl RootView {
             self.clipboard_user_disconnected = false;
         }
         self.settings.save();
-        self.log.push(LogEntry::info(format!(
+        self.push_log(LogEntry::info(format!(
             "跨设备剪贴板已{}",
             if self.settings.clipboard {
                 "开启"
@@ -4096,17 +4106,15 @@ impl RootView {
             // Keep media's TYPE_COMPUTER registration intact until the last
             // media window closes; then reconcile_media_windows applies this.
             self.media_notifications_suspended = enabled;
-            self.log.push(LogEntry::info(if enabled {
+            self.push_log(LogEntry::info(if enabled {
                 "通知同步将在投屏/相机窗口关闭后生效"
             } else {
                 "通知同步已关闭"
             }));
         } else if self.service.is_running() && !self.service.set_notification_sync(enabled) {
-            self.log
-                .push(LogEntry::warn("通知同步设置未能即时生效，请重启服务"));
+            self.push_log(LogEntry::warn("通知同步设置未能即时生效，请重启服务"));
         } else if !self.service.is_running() {
-            self.log
-                .push(LogEntry::info("通知同步设置将在服务启动后生效"));
+            self.push_log(LogEntry::info("通知同步设置将在服务启动后生效"));
         }
         self.notification_sync = NotificationSync {
             state: if !enabled {
@@ -4119,7 +4127,7 @@ impl RootView {
             .to_owned(),
             ..NotificationSync::default()
         };
-        self.log.push(LogEntry::info(format!(
+        self.push_log(LogEntry::info(format!(
             "手机锁屏通知同步已{}",
             if enabled { "开启" } else { "关闭" }
         )));
@@ -4265,7 +4273,7 @@ impl RootView {
         let path = mc_daemon::receive_probe::notification_config_path();
         let _ = mc_core::notification::ensure_config_file(&path);
         if !path.exists() {
-            self.log.push(LogEntry::warn(
+            self.push_log(LogEntry::warn(
                 "无法创建订阅名单文件，请检查 %APPDATA%\\mcl 目录权限",
             ));
             return;
@@ -4276,10 +4284,9 @@ impl RootView {
     /// Asks the receiver to re-read the subscription list.
     fn reload_notification_config(&mut self) {
         if self.service.reload_notification_config() {
-            self.log.push(LogEntry::info("已重新加载通知订阅名单"));
+            self.push_log(LogEntry::info("已重新加载通知订阅名单"));
         } else {
-            self.log
-                .push(LogEntry::warn("服务未运行，重新加载名单未生效"));
+            self.push_log(LogEntry::warn("服务未运行，重新加载名单未生效"));
         }
     }
 
@@ -4288,14 +4295,13 @@ impl RootView {
         self.settings.launch_at_login = enabled;
         self.settings.save();
         match crate::autostart::set_launch_at_login(enabled) {
-            Ok(()) => self.log.push(LogEntry::info(if enabled {
+            Ok(()) => self.push_log(LogEntry::info(if enabled {
                 "已设置登录时自动启动"
             } else {
                 "已取消登录时自动启动"
             })),
             Err(error) => {
-                self.log
-                    .push(LogEntry::error(format!("设置自动启动失败：{error}")));
+                self.push_log(LogEntry::error(format!("设置自动启动失败：{error}")));
             }
         }
     }
@@ -5037,7 +5043,7 @@ impl RootView {
     /// box empties immediately; a failure is reported through the log.
     fn send_to(&mut self, peer: Peer, cx: &mut Context<Self>) {
         if self.picked.is_empty() {
-            self.log.push(LogEntry::warn("请先选择要发送的文件"));
+            self.push_log(LogEntry::warn("请先选择要发送的文件"));
             cx.notify();
             return;
         }

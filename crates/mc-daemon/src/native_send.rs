@@ -1552,6 +1552,13 @@ pub(crate) fn build_mesh_sync_frame_with_options(
     payload
 }
 
+fn effective_bundle_device_type(bundle: &IdentityCertBundle) -> u8 {
+    u8::try_from(bundle.device_type)
+        .ok()
+        .filter(|&dt| mc_proto::discovery::is_computer_device_type(dt))
+        .unwrap_or_else(mc_proto::platform::lyra_device_type)
+}
+
 /// Builds a `00150323` `module_id = 0` `ChangeNotifyFrame` (`cmd = 3`, `field 7`)
 /// with `change_type = 7` (`DEVICE_OFFLINE`) so the peer's `lyra-net-repo` removes
 /// any cached `TrustedDeviceInfoInner` (whose `device_type` is immutable while online)
@@ -1560,10 +1567,12 @@ pub(crate) fn build_mesh_offline_notify_frame(
     local_name: &str,
     bundle: &IdentityCertBundle,
 ) -> Vec<u8> {
+    let device_type = effective_bundle_device_type(bundle);
     let dev = encode_trusted_device_info(local_name, bundle, false);
     let mut notify = mc_proto::pb::Encoder::new();
     notify
         .varint(1, 7) // change_type = DEVICE_OFFLINE
+        .varint(2, u64::from(device_type))
         .text(3, &bundle.did_short)
         .bytes(4, &dev);
 
@@ -1608,7 +1617,9 @@ pub(crate) fn build_mesh_reply_sync_frame_with_options(
 ) -> Vec<u8> {
     let dev = encode_trusted_device_info(local_name, bundle, notification_sync);
     let mut reply_sync = mc_proto::pb::Encoder::new();
-    reply_sync.varint(1, 1).varint(2, 1).bytes(3, &dev);
+    // HyperOS `ReplySyncFrame`: field 1 = ret_code (0 = OK, omitted in proto3),
+    // field 2 = sync_type (1 = SYNC_TYPE_DEVICE_INFO), field 3 = TrustedDeviceInfoFrame.
+    reply_sync.varint(2, 1).bytes(3, &dev);
 
     let mut outer = mc_proto::pb::Encoder::new();
     outer.varint(1, 2).bytes(6, reply_sync.as_slice());
@@ -1660,10 +1671,7 @@ fn encode_trusted_device_info(
     let mut full_did = format!("{:0<64}", bundle.did_short);
     full_did.truncate(64);
 
-    let bundle_device_type = u8::try_from(bundle.device_type)
-        .ok()
-        .filter(|&dt| mc_proto::discovery::is_computer_device_type(dt))
-        .unwrap_or_else(mc_proto::platform::lyra_device_type);
+    let bundle_device_type = effective_bundle_device_type(bundle);
     let device_type = if notification_sync {
         u64::from(mc_proto::discovery::TYPE_PAD)
     } else {
@@ -1710,13 +1718,15 @@ fn encode_trusted_device_info(
 }
 
 fn encode_local_services(dev: &mut mc_proto::pb::Encoder, notification_sync: bool) {
+    // Advertise universalClipboard v1.0 (`service_data = [0x00]`: text/file/image/HTML).
+    // `[0x01]` advertises v2.0 history/thumbnail pull, which is not implemented yet.
     dev.bytes(
         14,
-        &encode_service_info_with_data("com.milink.service", "universalClipboard", Some(&[1])),
+        &encode_service_info_with_data("com.milink.service", "universalClipboard", Some(&[0])),
     )
     .bytes(
         14,
-        &encode_service_info_with_data("pcmanager", "universalClipboard", Some(&[1])),
+        &encode_service_info_with_data("pcmanager", "universalClipboard", Some(&[0])),
     )
     .bytes(
         14,
@@ -3585,6 +3595,10 @@ mod tests {
             mc_proto::pb::decode(mc_proto::pb::bytes(&outer, 7).expect("ChangeNotifyFrame field"))
                 .expect("decode notify");
         assert_eq!(mc_proto::pb::varint(&notify, 1), Some(7));
+        assert_eq!(
+            mc_proto::pb::varint(&notify, 2),
+            Some(u64::from(mc_proto::platform::lyra_device_type()))
+        );
         let offline_device =
             mc_proto::pb::decode(mc_proto::pb::bytes(&notify, 4).expect("offline device info"))
                 .expect("decode offline device");
@@ -3594,8 +3608,7 @@ mod tests {
         );
         assert!(device_type_reset_needed());
 
-        // Verify universalClipboard advertises capability bit [1] and core PC
-        // services (publicMetadataVersion, miLyraShareTransfer, cameraP2P) match HyperClix.
+        // Verify universalClipboard advertises v1.0 (`[0x00]`), and core PC services remain present.
         let services: Vec<(String, String, Option<Vec<u8>>)> = fields
             .iter()
             .filter(|f| f.number == 14)
@@ -3614,9 +3627,9 @@ mod tests {
         for app in ["com.milink.service", "pcmanager"] {
             assert!(
                 services.iter().any(|(a, n, d)| {
-                    a == app && n == "universalClipboard" && d.as_deref() == Some(&[1][..])
+                    a == app && n == "universalClipboard" && d.as_deref() == Some(&[0][..])
                 }),
-                "missing universalClipboard capability bit for {app}"
+                "missing universalClipboard v1.0 service_data for {app}"
             );
         }
         assert!(services.iter().any(|(a, n, d)| {
@@ -3633,6 +3646,36 @@ mod tests {
             services
                 .iter()
                 .any(|(a, n, _)| a == "com.milink.service" && n == "cameraP2P")
+        );
+    }
+
+    #[test]
+    fn reply_sync_frame_sets_ok_ret_code_and_sync_type_1() {
+        let bundle = test_identity_bundle();
+        let payload = build_mesh_reply_sync_frame("Test Computer", &bundle);
+        assert_eq!(payload[0], 0);
+        let outer = mc_proto::pb::decode(&payload[1..]).expect("decode outer SyncNetworkingFrame");
+        assert_eq!(mc_proto::pb::varint(&outer, 1), Some(2));
+        let reply =
+            mc_proto::pb::decode(mc_proto::pb::bytes(&outer, 6).expect("ReplySyncFrame field 6"))
+                .expect("decode ReplySyncFrame");
+        assert_eq!(
+            mc_proto::pb::varint(&reply, 1),
+            None,
+            "ReplySyncFrame field 1 is ret_code and must be 0 (omitted in proto3)"
+        );
+        assert_eq!(
+            mc_proto::pb::varint(&reply, 2),
+            Some(1),
+            "ReplySyncFrame field 2 must be sync_type = 1 (SYNC_TYPE_DEVICE_INFO)"
+        );
+        let dev = mc_proto::pb::decode(
+            mc_proto::pb::bytes(&reply, 3).expect("TrustedDeviceInfoFrame field 3"),
+        )
+        .expect("decode TrustedDeviceInfoFrame");
+        assert_eq!(
+            mc_proto::pb::varint(&dev, 2),
+            Some(u64::from(mc_proto::platform::lyra_device_type()))
         );
     }
 

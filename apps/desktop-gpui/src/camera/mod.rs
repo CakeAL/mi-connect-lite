@@ -132,7 +132,12 @@ impl CameraSession {
                 let event_decoder = Arc::clone(&worker_decoder);
                 let event_transform = Arc::clone(&worker_transform);
                 let event_queue = Arc::clone(&worker_events);
+                let error_emitted = Arc::new(AtomicBool::new(false));
+                let event_error_emitted = Arc::clone(&error_emitted);
                 let on_event = move |event: CameraStreamEvent| {
+                    if matches!(event, CameraStreamEvent::Error { .. }) {
+                        event_error_emitted.store(true, Ordering::Release);
+                    }
                     if let CameraStreamEvent::OrientationChanged { presentation, .. } = &event {
                         apply_presentation(&event_transform, &event_decoder, *presentation);
                     }
@@ -150,7 +155,8 @@ impl CameraSession {
                     &cmd_rx,
                     on_video,
                     on_event,
-                ) && let Ok(mut q) = worker_events.lock()
+                ) && !error_emitted.load(Ordering::Acquire)
+                    && let Ok(mut q) = worker_events.lock()
                 {
                     q.push(CameraStreamEvent::Error {
                         message: err.to_string(),

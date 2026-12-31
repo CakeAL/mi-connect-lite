@@ -91,8 +91,10 @@ pub fn static_topic_name(topic_id: u8) -> Option<&'static str> {
 }
 
 fn encode_topic_len(len: usize, out: &mut Vec<u8>) {
-    if len < 0x80 {
-        out.push(u8::try_from(len).unwrap_or(0x7f));
+    // TopicProtocol length encoding: lengths `< 0x7f` use 1 byte, while
+    // `len >= 0x7f` (including 127) use the 2-byte form.
+    if len < 0x7f {
+        out.push(u8::try_from(len).unwrap_or(0x7e));
     } else {
         let clamped = len.min(0x3fff);
         out.push(u8::try_from((clamped & 0x7f) | 0x80).unwrap_or(0xff));
@@ -358,5 +360,28 @@ mod tests {
         assert_eq!(decoded[0].seq, 0x0a);
         assert_eq!(decoded[0].base, vec![0x00, 236]);
         assert_eq!(decoded[0].extend, b"hello");
+    }
+
+    #[test]
+    fn topic_length_encoding_uses_0x7f_threshold() {
+        let mut buf_126 = Vec::new();
+        encode_topic_len(126, &mut buf_126);
+        assert_eq!(buf_126, vec![0x7e]);
+
+        let mut buf_127 = Vec::new();
+        encode_topic_len(127, &mut buf_127);
+        assert_eq!(buf_127, vec![0xff, 0x00]);
+
+        let mut buf_128 = Vec::new();
+        encode_topic_len(128, &mut buf_128);
+        assert_eq!(buf_128, vec![0x80, 0x01]);
+
+        for len in [126, 127, 128] {
+            let extend = vec![b'a'; len];
+            let wire = encode_static_topic(STATIC_TOPIC_ID_CLIPBOARD, 3, &[0x00, 236], &extend);
+            let decoded = decode_topics(&wire).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].extend, extend);
+        }
     }
 }

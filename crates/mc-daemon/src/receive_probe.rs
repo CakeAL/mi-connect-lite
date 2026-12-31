@@ -467,6 +467,53 @@ fn build_receiver_txt_record(
     ))
 }
 
+fn bind_receiver_udp_socket(requested_port: u16) -> std::io::Result<(UdpSocket, Option<String>)> {
+    match UdpSocket::bind(("0.0.0.0", requested_port)) {
+        Ok(socket) => Ok((socket, None)),
+        Err(err)
+            if requested_port != 0
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
+                ) =>
+        {
+            let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+            let actual_port = socket.local_addr()?.port();
+            let note = format!(
+                "UDP 端口 {requested_port} 被系统保留或占用（{err}），已自动改用端口 {actual_port}"
+            );
+            Ok((socket, Some(note)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn start_receiver_responder(
+    options: &ReceiveOptions<'_>,
+    port: u16,
+    on_event: Option<&dyn Fn(crate::NativeEvent)>,
+) -> Result<Responder, Box<dyn std::error::Error>> {
+    let record = build_receiver_txt_record(options, port)?;
+    let mut responder = Responder::with_timeout(options.identity, record, MDNS_POLL_TIMEOUT)
+        .map_err(|error| format!("无法绑定 mDNS 发现端口 (UDP 5353)：{error}"))?;
+    responder.set_visibility(if options.discoverable_by_everyone {
+        Visibility::Everyone
+    } else {
+        Visibility::SameAccountOnly {
+            account_hash: options
+                .identity_bundle
+                .as_ref()
+                .map(IdentityCertBundle::uid_hash_bytes),
+        }
+    });
+    if let Err(error) = responder.announce() {
+        let warning = format!("<- mDNS initial announce warning: {error}");
+        eprintln!("{warning}");
+        emit_diagnostic(on_event, warning);
+    }
+    Ok(responder)
+}
+
 /// Runs the independent native Lyra receiver with an explicit stop flag, optional control
 /// command receiver, and optional event callback.
 pub fn run_with_stop_and_commands(
@@ -480,24 +527,14 @@ pub fn run_with_stop_and_commands(
     // real computer name when the caller left it blank; macOS keeps the input.
     let effective_name = crate::platform::effective_device_name(options.name);
     let options = with_effective_name(options, &effective_name);
-    let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
+    let (socket, fallback_note) = bind_receiver_udp_socket(options.port)?;
+    if let Some(note) = fallback_note {
+        eprintln!("<- {note}");
+        emit_diagnostic(on_event, note);
+    }
     socket.set_read_timeout(Some(IDLE_POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
-    let record = build_receiver_txt_record(&options, port)?;
-    let mut responder = Responder::with_timeout(options.identity, record, MDNS_POLL_TIMEOUT)?;
-    responder.set_visibility(if options.discoverable_by_everyone {
-        Visibility::Everyone
-    } else {
-        Visibility::SameAccountOnly {
-            account_hash: options
-                .identity_bundle
-                .as_ref()
-                .map(IdentityCertBundle::uid_hash_bytes),
-        }
-    });
-    if let Err(error) = responder.announce() {
-        eprintln!("<- mDNS initial announce warning: {error}");
-    }
+    let mut responder = start_receiver_responder(&options, port, on_event)?;
     let peer = options
         .phone
         .map_or_else(|| "any Xiaomi device".to_owned(), |phone| phone.to_string());
@@ -1547,10 +1584,12 @@ fn run_receiver<P: Pasteboard>(
                     .eq_ignore_ascii_case(&bundle.uid_hash_hex)
             });
             if !options.discoverable_by_everyone && !same_account {
-                println!(
+                let message = format!(
                     "<- ignored non-same-account hello from {from} (id {}, account {}, visibility same-account-only)",
                     hello.device.device_id, hello.device.account_hash
                 );
+                println!("{message}");
+                emit_diagnostic(on_event, message);
                 continue;
             }
             if same_account && let Some(resp) = responder.as_deref_mut() {
@@ -1565,7 +1604,13 @@ fn run_receiver<P: Pasteboard>(
                 .identity_bundle
                 .as_ref()
                 .map_or("0000", |b| b.uid_hash_hex.as_str());
-            if let Some(cb) = on_event {
+            let duplicate_recent_hello = links.get(&from).is_some_and(|existing| {
+                existing
+                    .peer_did
+                    .eq_ignore_ascii_case(&hello.device.device_id)
+                    && existing.last_seen.elapsed() < Duration::from_secs(5)
+            });
+            if !duplicate_recent_hello && let Some(cb) = on_event {
                 cb(crate::NativeEvent::PeerConnected {
                     peer_did: hello.device.device_id.clone(),
                     peer_addr: from.to_string(),
@@ -3933,10 +3978,12 @@ impl Link {
             super::native_send::decode_kind41_payload(&mesh.key, &env.body).ok()
         });
         let Some(plain) = decoded else {
-            println!(
-                "<- kind 41 encrypted control, {} bytes",
+            let message = format!(
+                "<- kind 41 encrypted control decode failed ({} bytes)",
                 message.bytes.len()
             );
+            println!("{message}");
+            emit_diagnostic(ctx.on_event, message);
             return Ok(false);
         };
         let module_id = plain.first().copied().unwrap_or(0xff);
@@ -4908,29 +4955,46 @@ impl Link {
                 Err(error) => {
                     eprintln!("<- channel socket: {error}");
                     let channel = self.channel_sockets.remove(idx);
-                    if let Some(cb) = on_event {
-                        let error = error.to_string();
-                        match channel.service_kind {
-                            ServiceKind::FileTransfer => {
-                                cb(crate::NativeEvent::FileReceiveFailed {
-                                    stream_id: 0,
-                                    error,
-                                });
+                    let error = error.to_string();
+                    match channel.service_kind {
+                        ServiceKind::FileTransfer => {
+                            if should_report_file_channel_error(&channel) {
+                                if let Some(cb) = on_event {
+                                    cb(crate::NativeEvent::FileReceiveFailed {
+                                        stream_id: 0,
+                                        error,
+                                    });
+                                }
+                            } else {
+                                emit_diagnostic(
+                                    on_event,
+                                    format!(
+                                        "<- file transfer channel closed after completion: {error}"
+                                    ),
+                                );
                             }
-                            ServiceKind::Clipboard | ServiceKind::Mesh => {
+                        }
+                        ServiceKind::Clipboard | ServiceKind::Mesh => {
+                            if let Some(cb) = on_event {
                                 cb(crate::NativeEvent::ClipboardFailed { error });
                             }
-                            ServiceKind::TrustService
-                            | ServiceKind::CameraP2p
-                            | ServiceKind::DistributedHardware
-                            | ServiceKind::Synergy => {}
                         }
+                        ServiceKind::TrustService
+                        | ServiceKind::CameraP2p
+                        | ServiceKind::DistributedHardware
+                        | ServiceKind::Synergy => {}
                     }
                 }
             }
         }
         any_active
     }
+}
+
+fn should_report_file_channel_error(channel: &ChannelSocket) -> bool {
+    !channel.active_transfer_streams.is_empty()
+        || channel.pending_file_offer.is_some()
+        || (channel.completed_transfer_streams.is_empty() && channel.completed_tasks == 0)
 }
 
 pub(crate) struct MirrorPrimaryBridge {
@@ -7619,6 +7683,16 @@ mod tests {
         );
         let reply_inner =
             mc_proto::pb::decode(mc_proto::pb::bytes(&reply_outer, 6).unwrap()).unwrap();
+        assert_eq!(
+            mc_proto::pb::varint(&reply_inner, 1),
+            None,
+            "ReplySyncFrame field 1 (ret_code) must be 0 (omitted in proto3)"
+        );
+        assert_eq!(
+            mc_proto::pb::varint(&reply_inner, 2),
+            Some(1),
+            "ReplySyncFrame field 2 (sync_type) must be 1"
+        );
         let reply_dev =
             mc_proto::pb::decode(mc_proto::pb::bytes(&reply_inner, 3).unwrap()).unwrap();
         assert_eq!(
@@ -8169,5 +8243,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(summary.greeted, 0);
+    }
+
+    #[test]
+    fn bind_receiver_udp_socket_falls_back_when_port_is_in_use() {
+        let occupied = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let (fallback, note) = bind_receiver_udp_socket(occupied_port).unwrap();
+        let fallback_port = fallback.local_addr().unwrap().port();
+        assert_ne!(fallback_port, 0);
+        if fallback_port != occupied_port {
+            let note = note.expect("expected fallback diagnostic message");
+            assert!(note.contains(&occupied_port.to_string()));
+            assert!(note.contains(&fallback_port.to_string()));
+        }
+    }
+
+    #[test]
+    fn completed_file_channel_error_is_suppressed_after_transfer() {
+        let inbox = std::env::temp_dir().join(format!("mcl-channel-err-{}", std::process::id()));
+        std::fs::create_dir_all(&inbox).unwrap();
+        let key = generate_transfer_key().unwrap();
+        let server = ExpressDataServer::start("127.0.0.1:0", &key, inbox.clone()).unwrap();
+        let mut channel = test_file_transfer_channel(
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            inbox.clone(),
+            server,
+        );
+        // No transfer started or completed yet -> genuine channel failure.
+        assert!(should_report_file_channel_error(&channel));
+
+        // Transfer completed and no active stream or pending offer -> benign close.
+        channel.completed_transfer_streams.insert(1, Some(0));
+        assert!(!should_report_file_channel_error(&channel));
+
+        // Active stream still running -> must report failure.
+        channel.active_transfer_streams.insert(2, Some(1));
+        assert!(should_report_file_channel_error(&channel));
+        channel.active_transfer_streams.clear();
+
+        // Pending file offer awaiting approval -> must report failure.
+        channel.pending_file_offer = Some(PendingFileOffer {
+            offer_id: 1,
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            request: FileSendRequest::default(),
+        });
+        assert!(should_report_file_channel_error(&channel));
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn duplicate_recent_hello_emits_peer_connected_once() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let hello = HelloRole::Initiator.build(
+            DidShort::parse("12345678").unwrap(),
+            "Repeat Phone",
+            "0000",
+        );
+        // Each phone retry starts a fresh KCP Endpoint (sn = 0), which hits `incoming_hello`.
+        for _ in 0..2 {
+            let mut client_ep = Endpoint::new();
+            for d in client_ep.send_datagrams(&hello.to_bytes(), 1).unwrap() {
+                client_sock.send_to(&d, server_addr).unwrap();
+            }
+        }
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let on_event = |ev: crate::NativeEvent| events.borrow_mut().push(ev);
+        let options = ReceiveOptions {
+            template: None,
+            identity: DidShort::parse("0F1E2D3C").unwrap(),
+            name: "Dedup PC",
+            phone: None,
+            port: 0,
+            duration: Some(Duration::from_millis(120)),
+            offer_mode: OfferMode::ReceiveFiles,
+            inbox_dir: std::env::temp_dir(),
+            auto_accept: true,
+            clipboard: false,
+            external_clipboard: false,
+            notification_sync: false,
+            discoverable_by_everyone: true,
+            identity_bundle: None,
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let summary = run_udp_loop_with_clipboard_and_events::<NoopPasteboard>(
+            &server_sock,
+            None,
+            &options,
+            None,
+            &stop,
+            None,
+            Some(&on_event),
+        )
+        .unwrap();
+        assert_eq!(summary.greeted, 2);
+        let peer_connected = events
+            .borrow()
+            .iter()
+            .filter(|ev| matches!(ev, crate::NativeEvent::PeerConnected { .. }))
+            .count();
+        assert_eq!(peer_connected, 1);
     }
 }
