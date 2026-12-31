@@ -1552,6 +1552,14 @@ pub(crate) fn build_mesh_sync_frame_with_options(
     payload
 }
 
+fn is_mesh_reply_sync_frame(plain: &[u8]) -> bool {
+    plain.first().copied() == Some(0)
+        && mc_proto::pb::decode(&plain[1..])
+            .ok()
+            .and_then(|fields| mc_proto::pb::varint(&fields, 1))
+            == Some(2)
+}
+
 fn effective_bundle_device_type(bundle: &IdentityCertBundle) -> u8 {
     u8::try_from(bundle.device_type)
         .ok()
@@ -2203,7 +2211,7 @@ fn sync_computer_device_info_on_primary(
         }
         let (env, _) = Envelope::parse(&msg.bytes).ok()?;
         let plain = decode_kind41_payload(&record_key, &env.body).ok()?;
-        (plain.first().copied() == Some(0)).then_some(())
+        is_mesh_reply_sync_frame(&plain).then_some(())
     });
     Ok(MeshSession {
         stage: MeshStage::Protected {
@@ -3874,5 +3882,17 @@ mod tests {
         );
         // Peer KCP must have received ACK so flush never returns SessionError::Unreachable.
         assert!(peer_ep.flush_datagrams(30_000).is_ok());
+    }
+
+    #[test]
+    fn mesh_reply_sync_matcher_ignores_inbound_sync_and_offline_notify() {
+        let bundle = test_identity_bundle();
+        let reply = build_mesh_reply_sync_frame_with_options("TestMac", &bundle, false);
+        let sync = build_mesh_sync_frame_with_options("TestMac", &bundle, false);
+        let offline = build_mesh_offline_notify_frame("TestMac", &bundle);
+        assert!(is_mesh_reply_sync_frame(&reply));
+        assert!(!is_mesh_reply_sync_frame(&sync));
+        assert!(!is_mesh_reply_sync_frame(&offline));
+        assert!(!is_mesh_reply_sync_frame(&[]));
     }
 }

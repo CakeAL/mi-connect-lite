@@ -16,3 +16,34 @@ public enum MirrorGesturePreference {
         )
     }
 }
+
+/// Cross-process notification emitted by `MiConnectMirror` when a phone file
+/// share completes over the active mirror primary link.
+public enum MirrorFileTransferNotice {
+    public static let didReceive = Notification.Name("com.cakeal.miconnectlite.mirrorFileReceived")
+
+    public static func post(filename: String, path: String, bytes: UInt64) {
+        let userInfo: [String: Any] = [
+            "filename": filename,
+            "path": path,
+            "bytes": NSNumber(value: bytes),
+        ]
+        DistributedNotificationCenter.default().postNotificationName(
+            didReceive,
+            object: Bundle.main.bundleIdentifier,
+            userInfo: userInfo,
+            deliverImmediately: true
+        )
+    }
+
+    public static func parse(_ notification: Notification) -> (filename: String, path: String, bytes: UInt64)? {
+        guard let info = notification.userInfo,
+              let filename = info["filename"] as? String,
+              let path = info["path"] as? String,
+              let bytes = (info["bytes"] as? NSNumber)?.uint64Value
+        else {
+            return nil
+        }
+        return (filename, path, bytes)
+    }
+}

@@ -242,7 +242,7 @@ void mc_service_stop(McServiceHandle *handle);
 
 /**
  * Starts a native PhoneMirror (秒享桌面) session to a peer.
- * `options_json`: `{ target?: string, device_name?: string, width?: number, height?: number, use_account?: boolean, trust_rsa_pub_pkcs1_hex?: string, touch_id_available?: boolean }`.
+ * `options_json`: `{ target?: string, device_name?: string, width?: number, height?: number, use_account?: boolean, trust_rsa_pub_pkcs1_hex?: string, touch_id_available?: boolean, inbox_dir?: string }`.
  * On failure returns NULL and writes `{"error": "..."}` into `*out_error_json`.
  */
 McMirrorHandle *mc_mirror_start(

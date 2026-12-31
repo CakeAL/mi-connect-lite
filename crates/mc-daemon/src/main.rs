@@ -2390,7 +2390,7 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             duration,
             trust_rsa_pub_pkcs1: None,
             touch_id_available: false,
-            inbox_dir: None,
+            inbox_dir: Some(config.receive_directory()),
             on_file_received: None,
             sync_clipboard: false,
             external_clipboard: false,

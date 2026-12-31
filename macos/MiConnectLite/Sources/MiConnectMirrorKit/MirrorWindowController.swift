@@ -1581,6 +1581,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             width: options.width, height: options.height, useAccount: options.useAccount,
             trustRsaPubPKCS1Hex: capability.publicKeyPKCS1Hex,
             touchIdAvailable: capability.touchIdAvailable,
+            inboxDir: options.inboxDir,
             syncClipboard: options.syncClipboard,
             externalClipboard: options.syncClipboard
         )))
@@ -1874,6 +1875,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
                 filename: filename,
                 path: path
             )
+        case let .fileReceived(filename, path, bytes):
+            MirrorFileTransferNotice.post(filename: filename, path: path, bytes: bytes)
+            showDragToast(phase: "received", message: "已接收 \(filename)")
         case let .stopped(reason):
             phoneDragCoordinator?.cancel()
             phoneDragCoordinator = nil

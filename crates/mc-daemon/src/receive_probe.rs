@@ -2335,7 +2335,12 @@ impl ChannelSocket {
         loop {
             let (len, peer) = match self.socket.recv_from(&mut buffer) {
                 Ok(packet) => packet,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    break;
+                }
+                Err(error) if crate::udp_recv_error_is_benign(&error) => continue,
                 Err(error) => return Err(error.into()),
             };
             if peer.ip() != allowed_peer || self.remote.is_some_and(|remote| peer != remote) {
@@ -5176,7 +5181,12 @@ impl MirrorPrimaryBridge {
                     }
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    break;
+                }
+                Err(error) if crate::udp_recv_error_is_benign(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }

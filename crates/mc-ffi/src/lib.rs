@@ -132,6 +132,8 @@ struct MirrorStartRequest {
     trust_rsa_pub_pkcs1_hex: Option<String>,
     #[serde(default)]
     touch_id_available: bool,
+    #[serde(default)]
+    inbox_dir: Option<String>,
     #[serde(flatten)]
     clipboard: MirrorClipboardOptions,
 }
@@ -1602,6 +1604,18 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| mc_identity::trust::hex_to_bytes(s).ok())
         .filter(|b| b.len() == 270);
+    let inbox_dir = req
+        .inbox_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            Config::load(&Config::default_path())
+                .ok()
+                .map(|c| c.receive_directory())
+        })
+        .unwrap_or_else(|| Config::default().receive_directory());
     Ok(MirrorOptions {
         identity,
         name: req.device_name,
@@ -1612,7 +1626,7 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         duration: None,
         trust_rsa_pub_pkcs1,
         touch_id_available: req.touch_id_available,
-        inbox_dir: None,
+        inbox_dir: Some(inbox_dir),
         on_file_received: None,
         sync_clipboard: req.clipboard.sync_clipboard,
         external_clipboard: req.clipboard.external_clipboard,
@@ -2890,9 +2904,29 @@ mod capi {
             };
 
             match display {
-                Display::Main(options) => Ok(MirrorController::start_with_audio(
-                    *options, video, audio, state,
-                )),
+                Display::Main(mut options) => {
+                    if let Some(cb) = state_cb {
+                        options.on_file_received = Some(std::sync::Arc::new(
+                            move |path: std::path::PathBuf, filename: String, bytes: u64| {
+                                let payload = serde_json::json!({
+                                    "kind": "file_received",
+                                    "filename": filename,
+                                    "path": path.display().to_string(),
+                                    "bytes": bytes,
+                                });
+                                if let Ok(json_str) = serde_json::to_string(&payload)
+                                    && let Ok(cstr) = CString::new(json_str)
+                                {
+                                    // SAFETY: `ud` outlives `mc_mirror_stop` and `cstr` is NUL-terminated.
+                                    unsafe { cb(cstr.as_ptr(), ud.as_ptr()) };
+                                }
+                            },
+                        ));
+                    }
+                    Ok(MirrorController::start_with_audio(
+                        *options, video, audio, state,
+                    ))
+                }
                 Display::Window(parent, package, viewport) => {
                     parent.open_window_with_viewport(package, viewport, video, audio, state)
                 }
@@ -3897,12 +3931,17 @@ mod tests {
         assert_eq!(opts.width, 1200);
         assert_eq!(opts.height, 2600);
         assert!(!opts.sync_clipboard);
+        assert!(opts.inbox_dir.is_some());
 
         let clipboard_opts = parse_mirror_options(
-            r#"{"target":"127.0.0.1:38912","device_name":"TestMac","sync_clipboard":true}"#,
+            r#"{"target":"127.0.0.1:38912","device_name":"TestMac","sync_clipboard":true,"inbox_dir":"/tmp/mcl-mirror-inbox"}"#,
         )
         .expect("parse mirror options with clipboard");
         assert!(clipboard_opts.sync_clipboard);
+        assert_eq!(
+            clipboard_opts.inbox_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/mcl-mirror-inbox"))
+        );
 
         assert_eq!(
             unsafe { mc_mirror_send_mouse(std::ptr::null_mut(), 0, 10, 20, 0) },

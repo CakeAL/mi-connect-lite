@@ -460,8 +460,7 @@ fn run_mirror_with_audio(
     let mut last_clipboard_poll = Instant::now();
     // Keep the mirror/cast primary able to finish a phone share when HyperOS
     // routes it onto this newer `00150323` registration instead of the
-    // receiver socket. Files stay in the staging directory until the window
-    // publishes them into the user's inbox.
+    // receiver socket. Ordinary shares are written directly into `inbox_dir`.
     if let Some(inbox_dir) = options.inbox_dir.clone() {
         primary_bridge.enable_file_receive(inbox_dir);
     }
@@ -559,6 +558,11 @@ fn run_mirror_with_audio(
                     if let Some(callback) = &on_file_received {
                         callback(PathBuf::from(path), filename, bytes);
                     }
+                }
+                crate::NativeEvent::FileReceiveFailed { stream_id, error } => {
+                    eprintln!(
+                        "<- mirror primary file receive failed (stream {stream_id}): {error}"
+                    );
                 }
                 _ => {}
             }

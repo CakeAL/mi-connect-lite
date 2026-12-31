@@ -11,6 +11,7 @@ private struct MirrorLaunchArgs {
     let useAccount: Bool
     let launchCamera: Bool
     let cameraId: UInt32?
+    let inboxDir: String?
     let syncClipboard: Bool
 
     static func parse(_ args: [String]) -> MirrorLaunchArgs {
@@ -20,6 +21,7 @@ private struct MirrorLaunchArgs {
         var useAccount = true
         var launchCamera = false
         var cameraId: UInt32?
+        var inboxDir: String?
         var syncClipboard = false
 
         var idx = 1
@@ -33,6 +35,9 @@ private struct MirrorLaunchArgs {
                 idx += 2
             case "--label" where idx + 1 < args.count:
                 peerLabel = args[idx + 1]
+                idx += 2
+            case "--inbox-dir" where idx + 1 < args.count:
+                inboxDir = args[idx + 1]
                 idx += 2
             case "--camera" where idx + 1 < args.count:
                 launchCamera = true
@@ -56,6 +61,7 @@ private struct MirrorLaunchArgs {
             useAccount: useAccount,
             launchCamera: launchCamera,
             cameraId: cameraId,
+            inboxDir: inboxDir,
             syncClipboard: syncClipboard
         )
     }
@@ -145,6 +151,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
                 target: parsed.target,
                 deviceName: parsed.deviceName,
                 useAccount: parsed.useAccount,
+                inboxDir: parsed.inboxDir,
                 syncClipboard: parsed.syncClipboard
             ), initialCommand: initialCommand
         )

@@ -1724,6 +1724,9 @@ public struct MirrorStartOptions: Encodable, Sendable {
     public let useAccount: Bool
     public let trustRsaPubPKCS1Hex: String?
     public let touchIdAvailable: Bool
+    /// Optional receive directory for ordinary phone shares arriving over this
+    /// mirror primary link. When omitted, Rust falls back to the default config inbox.
+    public let inboxDir: String?
     /// Whether this cast primary should also carry UniversalClipboard over its
     /// own same-account `00150323` Mesh.
     public let syncClipboard: Bool
@@ -1740,6 +1743,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         case useAccount = "use_account"
         case trustRsaPubPKCS1Hex = "trust_rsa_pub_pkcs1_hex"
         case touchIdAvailable = "touch_id_available"
+        case inboxDir = "inbox_dir"
         case syncClipboard = "sync_clipboard"
         case externalClipboard = "external_clipboard"
     }
@@ -1752,6 +1756,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         useAccount: Bool = true,
         trustRsaPubPKCS1Hex: String? = nil,
         touchIdAvailable: Bool = false,
+        inboxDir: String? = nil,
         syncClipboard: Bool = false,
         externalClipboard: Bool = false
     ) {
@@ -1762,6 +1767,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         self.useAccount = useAccount
         self.trustRsaPubPKCS1Hex = trustRsaPubPKCS1Hex
         self.touchIdAvailable = touchIdAvailable
+        self.inboxDir = inboxDir
         self.syncClipboard = syncClipboard
         self.externalClipboard = externalClipboard
     }
@@ -1846,6 +1852,7 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
     case dragStatus(sessionId: UInt64, phase: String, message: String)
     case dragFromPhone(sessionId: UInt64, screenId: UInt32, action: String, files: [MirrorDragFile], text: String?, shadowBase64: String?)
     case dragFileReceived(sessionId: UInt64, filename: String, path: String, bytes: UInt64)
+    case fileReceived(filename: String, path: String, bytes: UInt64)
     case stopped(reason: String)
 
     enum CodingKeys: String, CodingKey {
@@ -1939,6 +1946,12 @@ public enum MirrorStateEvent: Decodable, Sendable, Equatable {
         case "drag_file_received":
             self = .dragFileReceived(
                 sessionId: try container.decode(UInt64.self, forKey: .sessionId),
+                filename: try container.decode(String.self, forKey: .filename),
+                path: try container.decode(String.self, forKey: .path),
+                bytes: try container.decode(UInt64.self, forKey: .bytes)
+            )
+        case "file_received":
+            self = .fileReceived(
                 filename: try container.decode(String.self, forKey: .filename),
                 path: try container.decode(String.self, forKey: .path),
                 bytes: try container.decode(UInt64.self, forKey: .bytes)

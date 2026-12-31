@@ -1200,3 +1200,21 @@ func rustUpdaterBridgeParsesAssetsAndMapsLifecycleSnapshots() throws {
     )
     #expect(UpdateChecker.formatBytes(10 * 1024 * 1024) == "10.0 MB")
 }
+
+@Test
+func mirrorOptionsEncodeInboxDirAndDecodeFileReceived() throws {
+    let options = MirrorStartOptions(
+        target: "127.0.0.1:38911",
+        deviceName: "TestMac",
+        inboxDir: "/tmp/mcl-mirror-inbox",
+        syncClipboard: true
+    )
+    let encoded = try JSONEncoder().encode(options)
+    let json = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    #expect(json?["inbox_dir"] as? String == "/tmp/mcl-mirror-inbox")
+    #expect(json?["sync_clipboard"] as? Bool == true)
+
+    let eventJSON = #"{"kind":"file_received","filename":"a.jpg","path":"/tmp/mcl-mirror-inbox/a.jpg","bytes":1234}"#
+    let event = try JSONDecoder().decode(MirrorStateEvent.self, from: Data(eventJSON.utf8))
+    #expect(event == .fileReceived(filename: "a.jpg", path: "/tmp/mcl-mirror-inbox/a.jpg", bytes: 1234))
+}

@@ -443,6 +443,7 @@ public final class AppModel: ObservableObject {
     private var lastObservedEventSeq: UInt64 = .max
     private var lastBackgroundPeerRefreshAt = Date.distantPast
     private var wakeObserver: NSObjectProtocol?
+    private var mirrorFileObserver: NSObjectProtocol?
     private var peerLastSeen: [String: Date] = [:]
     private var lastObservedServiceError: String?
     private var clipboardRetry = ClipboardRetryState()
@@ -604,6 +605,38 @@ public final class AppModel: ObservableObject {
                 }
             }
         }
+        if mirrorFileObserver == nil {
+            mirrorFileObserver = DistributedNotificationCenter.default().addObserver(
+                forName: MirrorFileTransferNotice.didReceive,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                guard let payload = MirrorFileTransferNotice.parse(notification) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.transfers.insert(
+                        TransferItem(
+                            direction: .incoming,
+                            title: payload.filename,
+                            detail: "已保存至接收目录",
+                            bytes: payload.bytes,
+                            path: payload.path,
+                            timestamp: Date(),
+                            status: .success
+                        ),
+                        at: 0
+                    )
+                    self.trimHistory()
+                    if self.evaluateNotificationPrefs(category: .fileReceive).categoryEnabled {
+                        self.enqueueFileReceiveNotification(
+                            path: payload.path,
+                            filename: payload.filename,
+                            bytes: payload.bytes
+                        )
+                    }
+                }
+            }
+        }
         let openPhoneAppFromNotification: (PhoneApplication) -> Void = { [weak self] target in
             guard let self, self.notificationSync, self.useAccount else { return }
             guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
@@ -660,6 +693,10 @@ public final class AppModel: ObservableObject {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let mirrorFileObserver {
+            DistributedNotificationCenter.default().removeObserver(mirrorFileObserver)
+            self.mirrorFileObserver = nil
         }
         closeMirror()
         fileNotificationFlushTask?.cancel()
@@ -1409,7 +1446,7 @@ public final class AppModel: ObservableObject {
         }
         let proc = Process()
         proc.executableURL = helperURL
-        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions", command.line]
+        var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--inbox-dir", inboxDir, "--actions", command.line]
         if !useAccount { args.append("--no-account") }
         // The mirror helper owns the only `00150323` registration while cast
         // is open and carries clipboard traffic inside that same session.
