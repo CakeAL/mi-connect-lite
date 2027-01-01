@@ -2205,9 +2205,11 @@ impl ChannelSocket {
             let handshake =
                 ExpressHandshake::server(data_port, trans_key, EXPRESS_DATA_CONNECTIONS);
             self.send_express_frame(peer, now, &handshake.encode())?;
-            println!(
-                "-> express handshake (TCP data port {data_port}, {EXPRESS_DATA_CONNECTIONS} connections)"
+            let msg = format!(
+                "-> express handshake (TCP data port {data_port}, {EXPRESS_DATA_CONNECTIONS} connections, peer {peer})"
             );
+            println!("{msg}");
+            emit_diagnostic(on_event, msg);
             self.express_server = Some(server);
             activity = true;
         }
@@ -2218,6 +2220,9 @@ impl ChannelSocket {
             if let Some(server) = &self.express_server {
                 while let Some(event) = server.try_recv_event() {
                     events.push(event);
+                }
+                for msg in server.drain_diagnostics() {
+                    emit_diagnostic(on_event, msg);
                 }
             }
             for event in events {
@@ -2318,7 +2323,10 @@ impl ChannelSocket {
                     }
                     StreamEvent::Failed { stream_id, error } => {
                         self.active_transfer_streams.remove(&stream_id);
-                        eprintln!("<- express stream {stream_id} failed: {error}");
+                        emit_diagnostic(
+                            on_event,
+                            format!("<- express stream {stream_id} failed: {error}"),
+                        );
                         if let Some(cb) = on_event {
                             cb(crate::NativeEvent::FileReceiveFailed { stream_id, error });
                         }
@@ -2354,7 +2362,9 @@ impl ChannelSocket {
                 {
                     continue;
                 }
-                println!("<- phone started KCP on the negotiated UDP port");
+                let msg = format!("<- phone started KCP on the negotiated UDP port from {peer}");
+                println!("{msg}");
+                emit_diagnostic(on_event, msg);
                 self.remote = Some(peer);
             }
             activity = true;
@@ -2396,10 +2406,12 @@ impl ChannelSocket {
             self.peer_mtu = usize::try_from(negotiation.mtu)
                 .unwrap_or(65_280)
                 .clamp(1024, 65_000);
-            println!(
-                "<- channel {} negotiation, MTU {}, synchronous send {}",
+            let msg = format!(
+                "<- channel {} negotiation from {peer}, MTU {}, synchronous send {}",
                 negotiation.target_channel, negotiation.mtu, negotiation.sync_send
             );
+            println!("{msg}");
+            emit_diagnostic(on_event, msg);
             let reply = SocketNegotiationResponse {
                 channel_id: PROBE_CHANNEL_ID,
                 mtu: DEFAULT_CHANNEL_MTU,
@@ -2682,10 +2694,12 @@ impl ChannelSocket {
                 } else {
                     send.filename.as_str()
                 };
-                println!(
+                let msg = format!(
                     "<- express stream {} ({:?}, {} bytes, mime {:?})",
                     send.stream_id, filename, send.content_length, send.mime_type
                 );
+                println!("{msg}");
+                emit_diagnostic(on_event, msg);
                 if self
                     .completed_transfer_streams
                     .contains_key(&send.stream_id)

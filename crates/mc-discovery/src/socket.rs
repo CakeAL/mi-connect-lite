@@ -95,16 +95,30 @@ impl MdnsSocket {
 
     /// Sends a message to the mDNS group across each joined IPv4 interface.
     pub fn send_multicast(&self, payload: &[u8]) -> io::Result<usize> {
+        self.send_multicast_per_interface(|_| Ok(payload.to_vec()))
+    }
+
+    /// Sends an interface-specific message to the mDNS group across each joined IPv4 interface.
+    ///
+    /// Letting callers build the payload per outbound address ensures a host
+    /// with multiple LAN/tethering NICs does not leak an unreachable subnet's
+    /// A record onto the wrong link.
+    pub fn send_multicast_per_interface<F>(&self, mut build: F) -> io::Result<usize>
+    where
+        F: FnMut(Ipv4Addr) -> io::Result<Vec<u8>>,
+    {
         let target = SocketAddrV4::new(MDNS_GROUP, MDNS_PORT);
         if self.interfaces.is_empty() {
-            return self.socket.send_to(payload, target);
+            let payload = build(Ipv4Addr::UNSPECIFIED)?;
+            return self.socket.send_to(&payload, target);
         }
         let mut last_ok = None;
         let mut last_err = None;
         let sock_ref = socket2::SockRef::from(&self.socket);
         for &iface in &self.interfaces {
+            let payload = build(iface)?;
             let _ = sock_ref.set_multicast_if_v4(&iface);
-            match self.socket.send_to(payload, target) {
+            match self.socket.send_to(&payload, target) {
                 Ok(n) => last_ok = Some(n),
                 Err(error) => last_err = Some(error),
             }
@@ -176,9 +190,10 @@ fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
     {
         return false;
     }
-    // RFC 2544 benchmarking / proxy TUN fake-IP pool (198.18.0.0/15).
+    // RFC 2544 benchmarking / proxy TUN fake-IP pool (198.18.0.0/15) and
+    // RFC 6598 CGNAT / renamed mesh-VPN range (100.64.0.0/10).
     let [a, b, ..] = ip.octets();
-    !(a == 198 && (b == 18 || b == 19))
+    !(a == 198 && (b == 18 || b == 19)) && !(a == 100 && (64..=127).contains(&b))
 }
 
 fn is_usable_lan_interface(name: &str, ip: Ipv4Addr) -> bool {
@@ -192,24 +207,57 @@ fn is_usable_lan_interface(name: &str, ip: Ipv4Addr) -> bool {
             .any(|prefix| lower.starts_with(prefix))
 }
 
-/// Every reachable non-loopback, non-virtual IPv4 address this host has.
+/// Every reachable non-loopback, non-virtual IPv4 address this host has, paired
+/// with its subnet mask.
 #[must_use]
-pub fn local_ipv4() -> Vec<Ipv4Addr> {
+pub fn local_ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let mut addresses: Vec<Ipv4Addr> = interfaces
+    let mut entries: Vec<(Ipv4Addr, Ipv4Addr)> = interfaces
         .into_iter()
         .filter_map(|interface| match interface.addr {
             if_addrs::IfAddr::V4(v4) if is_usable_lan_interface(&interface.name, v4.ip) => {
-                Some(v4.ip)
+                Some((v4.ip, v4.netmask))
             }
             _ => None,
         })
         .collect();
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+/// Every reachable non-loopback, non-virtual IPv4 address this host has.
+#[must_use]
+pub fn local_ipv4() -> Vec<Ipv4Addr> {
+    let mut addresses: Vec<Ipv4Addr> = local_ipv4_interfaces()
+        .into_iter()
+        .map(|(ip, _)| ip)
+        .collect();
     addresses.sort();
     addresses.dedup();
     addresses
+}
+
+/// Returns the local IPv4 address(es) sharing a subnet with `peer`, or all
+/// unique addresses from `interfaces` if none share a subnet.
+#[must_use]
+pub fn select_reply_ipv4s(peer: Ipv4Addr, interfaces: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<Ipv4Addr> {
+    let peer_bits = u32::from(peer);
+    let mut matched: Vec<Ipv4Addr> = interfaces
+        .iter()
+        .filter_map(|&(ip, mask)| {
+            let mask_bits = u32::from(mask);
+            (mask_bits != 0 && (u32::from(ip) & mask_bits) == (peer_bits & mask_bits)).then_some(ip)
+        })
+        .collect();
+    if matched.is_empty() {
+        matched = interfaces.iter().map(|&(ip, _)| ip).collect();
+    }
+    matched.sort();
+    matched.dedup();
+    matched
 }
 
 #[cfg(test)]
@@ -251,6 +299,35 @@ mod tests {
             Ipv4Addr::new(169, 254, 1, 2)
         ));
         assert!(!is_usable_lan_interface("en0", Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn select_reply_ipv4s_prefers_matching_subnet_over_usb_tethering() {
+        let interfaces = [
+            (
+                Ipv4Addr::new(10, 150, 233, 235),
+                Ipv4Addr::new(255, 255, 255, 0),
+            ),
+            (
+                Ipv4Addr::new(192, 168, 0, 102),
+                Ipv4Addr::new(255, 255, 255, 0),
+            ),
+        ];
+        assert_eq!(
+            select_reply_ipv4s(Ipv4Addr::new(192, 168, 0, 106), &interfaces),
+            vec![Ipv4Addr::new(192, 168, 0, 102)]
+        );
+        assert_eq!(
+            select_reply_ipv4s(Ipv4Addr::new(10, 150, 233, 252), &interfaces),
+            vec![Ipv4Addr::new(10, 150, 233, 235)]
+        );
+        assert_eq!(
+            select_reply_ipv4s(Ipv4Addr::new(172, 16, 1, 5), &interfaces),
+            vec![
+                Ipv4Addr::new(10, 150, 233, 235),
+                Ipv4Addr::new(192, 168, 0, 102),
+            ]
+        );
     }
 
     #[test]

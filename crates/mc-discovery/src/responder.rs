@@ -65,6 +65,7 @@ pub struct Responder {
     instance: Name,
     host: Name,
     addresses: Vec<std::net::Ipv4Addr>,
+    interfaces: Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
     txt: TxtRecord,
     visibility: Visibility,
     allowed_ips: HashSet<IpAddr>,
@@ -82,8 +83,10 @@ impl Responder {
     /// Publishes a device with a custom socket read timeout for shared event loops.
     pub fn with_timeout(did: DidShort, txt: TxtRecord, timeout: Duration) -> io::Result<Self> {
         let socket = MdnsSocket::bind_with_timeout(timeout)?;
-        let addresses = crate::socket::local_ipv4();
+        let interfaces = crate::socket::local_ipv4_interfaces();
+        let addresses = interfaces.iter().map(|&(ip, _)| ip).collect();
         let mut responder = Self::with_socket(socket, did, txt, addresses)?;
+        responder.interfaces = interfaces;
         responder.refresh_addresses = true;
         Ok(responder)
     }
@@ -104,6 +107,7 @@ impl Responder {
             instance,
             host,
             addresses,
+            interfaces: Vec::new(),
             txt,
             visibility: Visibility::Everyone,
             allowed_ips: HashSet::new(),
@@ -151,6 +155,13 @@ impl Responder {
     /// The records this responder is authoritative for.
     #[must_use]
     pub fn records(&self) -> Vec<hickory_proto::rr::Record> {
+        self.records_for_addresses(&self.addresses)
+    }
+
+    fn records_for_addresses(
+        &self,
+        addresses: &[std::net::Ipv4Addr],
+    ) -> Vec<hickory_proto::rr::Record> {
         let mut records = vec![
             wire::ptr_record(self.instance.clone(), wire::RECORD_TTL),
             wire::srv_record(
@@ -161,7 +172,7 @@ impl Responder {
             ),
             wire::txt_record(self.instance.clone(), &self.txt, wire::RECORD_TTL),
         ];
-        for address in &self.addresses {
+        for address in addresses {
             records.push(wire::a_record(
                 self.host.clone(),
                 *address,
@@ -171,18 +182,51 @@ impl Responder {
         records
     }
 
+    fn addresses_for_peer(&self, peer: IpAddr) -> Vec<std::net::Ipv4Addr> {
+        if self.addresses.len() <= 1 {
+            return self.addresses.clone();
+        }
+        if let IpAddr::V4(peer_v4) = peer {
+            if !self.interfaces.is_empty() {
+                let matched = crate::socket::select_reply_ipv4s(peer_v4, &self.interfaces);
+                if !matched.is_empty() && matched.len() < self.addresses.len() {
+                    return matched;
+                }
+            }
+            if self.refresh_addresses
+                && let Ok(Some((_, routed))) = route_addresses(SocketAddr::new(peer, MDNS_PORT))
+            {
+                let v4s: Vec<std::net::Ipv4Addr> = routed
+                    .into_iter()
+                    .filter_map(|ip| match ip {
+                        IpAddr::V4(v4) => Some(v4),
+                        IpAddr::V6(_) => None,
+                    })
+                    .collect();
+                if !v4s.is_empty() {
+                    return v4s;
+                }
+            }
+        }
+        self.addresses.clone()
+    }
+
     /// Sends an unsolicited announcement of every record.
     pub fn announce(&mut self) -> io::Result<()> {
         if self.refresh_addresses {
-            let fresh = crate::socket::local_ipv4();
-            if !fresh.is_empty() {
-                self.addresses = fresh;
+            let fresh_ifaces = crate::socket::local_ipv4_interfaces();
+            if !fresh_ifaces.is_empty() {
+                self.addresses = fresh_ifaces.iter().map(|&(ip, _)| ip).collect();
+                self.interfaces = fresh_ifaces;
             }
         }
         self.last_announce = Some(Instant::now());
         match self.visibility {
             Visibility::Everyone => self.multicast_records(wire::RECORD_TTL),
-            Visibility::SameAccountOnly { .. } => self.unicast_records_to_allowed(wire::RECORD_TTL),
+            Visibility::SameAccountOnly { .. } => {
+                self.unicast_records_to_allowed(wire::RECORD_TTL);
+                Ok(())
+            }
         }
     }
 
@@ -190,7 +234,10 @@ impl Responder {
     pub fn withdraw(self) -> io::Result<()> {
         let result = match self.visibility {
             Visibility::Everyone => self.multicast_records(0),
-            Visibility::SameAccountOnly { .. } => self.unicast_records_to_allowed(0),
+            Visibility::SameAccountOnly { .. } => {
+                self.unicast_records_to_allowed(0);
+                Ok(())
+            }
         };
         // macOS can block close(2) for a second after multicast. Only the
         // socket outlives shutdown, never the responder loop or its callbacks.
@@ -201,10 +248,14 @@ impl Responder {
         result
     }
 
-    fn build_announcement_bytes(&self, ttl: u32) -> io::Result<Vec<u8>> {
+    fn build_announcement_bytes_for(
+        &self,
+        addresses: &[std::net::Ipv4Addr],
+        ttl: u32,
+    ) -> io::Result<Vec<u8>> {
         let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
         message.metadata.authoritative = true;
-        let records = self.records();
+        let records = self.records_for_addresses(addresses);
         for mut record in records {
             record.ttl = ttl;
             message.add_answer(record);
@@ -213,27 +264,34 @@ impl Responder {
     }
 
     fn multicast_records(&self, ttl: u32) -> io::Result<()> {
-        self.socket
-            .send_multicast(&self.build_announcement_bytes(ttl)?)?;
+        self.socket.send_multicast_per_interface(|iface| {
+            if self.refresh_addresses && !iface.is_unspecified() {
+                self.build_announcement_bytes_for(&[iface], ttl)
+            } else {
+                self.build_announcement_bytes_for(&self.addresses, ttl)
+            }
+        })?;
         Ok(())
     }
 
     fn unicast_records_to(&self, ip: IpAddr, ttl: u32) -> io::Result<()> {
-        let bytes = self.build_announcement_bytes(ttl)?;
+        let addresses = self.addresses_for_peer(ip);
+        let bytes = self.build_announcement_bytes_for(&addresses, ttl)?;
         self.socket
             .send_to(&bytes, SocketAddr::new(ip, MDNS_PORT))?;
         Ok(())
     }
 
-    fn unicast_records_to_allowed(&self, ttl: u32) -> io::Result<()> {
+    fn unicast_records_to_allowed(&self, ttl: u32) {
         if self.allowed_ips.is_empty() {
-            return Ok(());
+            return;
         }
-        let bytes = self.build_announcement_bytes(ttl)?;
         for &ip in &self.allowed_ips {
-            let _ = self.socket.send_to(&bytes, SocketAddr::new(ip, MDNS_PORT));
+            let addresses = self.addresses_for_peer(ip);
+            if let Ok(bytes) = self.build_announcement_bytes_for(&addresses, ttl) {
+                let _ = self.socket.send_to(&bytes, SocketAddr::new(ip, MDNS_PORT));
+            }
         }
-        Ok(())
     }
 
     /// Announces if the interval has elapsed.
@@ -254,12 +312,22 @@ impl Responder {
     /// without a socket.
     #[must_use]
     pub fn reply_for(&self, message: &Message) -> Message {
+        self.reply_for_addresses(message, &self.addresses)
+    }
+
+    fn reply_for_peer(&self, message: &Message, peer: IpAddr) -> Message {
+        let addresses = self.addresses_for_peer(peer);
+        self.reply_for_addresses(message, &addresses)
+    }
+
+    fn reply_for_addresses(&self, message: &Message, addresses: &[std::net::Ipv4Addr]) -> Message {
         let mut reply = Message::response(message.metadata.id, hickory_proto::op::OpCode::Query);
         reply.metadata.authoritative = true;
 
         let service = wire::normalise(&wire::service_name());
         let instance = wire::normalise(&self.instance);
         let host = wire::normalise(&self.host);
+        let records = self.records_for_addresses(addresses);
 
         for question in &message.queries {
             let name = wire::normalise(question.name());
@@ -267,24 +335,24 @@ impl Responder {
             let any = wanted == RecordType::ANY;
 
             if name == service && (any || wanted == RecordType::PTR) {
-                for record in self.records() {
-                    reply.add_answer(record);
+                for record in &records {
+                    reply.add_answer(record.clone());
                 }
             } else if name == instance {
-                for record in self.records() {
+                for record in &records {
                     let record_type = record.record_type();
                     let serves = any
                         || record_type == wanted
                         // An SRV answer is only useful with the target address.
                         || (wanted == RecordType::SRV && record_type == RecordType::A);
                     if serves {
-                        reply.add_answer(record);
+                        reply.add_answer(record.clone());
                     }
                 }
             } else if name == host && (any || wanted == RecordType::A) {
-                for record in self.records() {
+                for record in &records {
                     if record.record_type() == RecordType::A {
-                        reply.add_answer(record);
+                        reply.add_answer(record.clone());
                     }
                 }
             }
@@ -381,28 +449,42 @@ impl Responder {
                 return Ok(sent);
             }
 
-            let mut reply = self.reply_for(&message);
-            if reply.answers.is_empty() {
-                return Ok(0);
-            }
-            let sent = reply.answers.len();
             let legacy = from.port() != MDNS_PORT;
-            if legacy {
-                format_legacy_reply(&message, &mut reply);
-            }
-            let bytes = encode(&reply)?;
             let unicast_only = matches!(self.visibility, Visibility::SameAccountOnly { .. });
-            if unicast_only
+            let send_unicast = unicast_only
                 || legacy
                 || message
                     .queries
                     .iter()
-                    .all(hickory_proto::op::Query::mdns_unicast_response)
-            {
+                    .all(hickory_proto::op::Query::mdns_unicast_response);
+            let sent = if send_unicast {
+                let mut reply = self.reply_for_peer(&message, from.ip());
+                if reply.answers.is_empty() {
+                    return Ok(0);
+                }
+                if legacy {
+                    format_legacy_reply(&message, &mut reply);
+                }
+                let sent = reply.answers.len();
+                let bytes = encode(&reply)?;
                 self.socket.send_to(&bytes, from)?;
+                sent
             } else {
-                self.socket.send_multicast(&bytes)?;
-            }
+                let reply = self.reply_for(&message);
+                if reply.answers.is_empty() {
+                    return Ok(0);
+                }
+                let sent = reply.answers.len();
+                self.socket.send_multicast_per_interface(|iface| {
+                    let per_iface = if self.refresh_addresses && !iface.is_unspecified() {
+                        self.reply_for_addresses(&message, &[iface])
+                    } else {
+                        reply.clone()
+                    };
+                    encode(&per_iface)
+                })?;
+                sent
+            };
             return Ok(sent);
         }
         Ok(0)

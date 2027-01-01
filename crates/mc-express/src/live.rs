@@ -41,6 +41,7 @@ const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
 const MAX_PENDING_STREAMS: usize = 16;
+const MAX_DIAGNOSTICS: usize = 32;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -205,9 +206,21 @@ struct ServerState {
     writers: Vec<(u64, Arc<Mutex<TcpStream>>)>,
     next_writer_id: u64,
     next_send_index: usize,
+    diagnostics: VecDeque<String>,
 }
 
 impl ServerState {
+    fn push_diagnostic(&mut self, msg: String) {
+        if self.diagnostics.len() >= MAX_DIAGNOSTICS {
+            self.diagnostics.pop_front();
+        }
+        self.diagnostics.push_back(msg);
+    }
+
+    fn drain_diagnostics(&mut self) -> Vec<String> {
+        self.diagnostics.drain(..).collect()
+    }
+
     fn register_writer(&mut self, stream: TcpStream) -> u64 {
         let id = self.next_writer_id;
         self.next_writer_id = self.next_writer_id.wrapping_add(1);
@@ -391,6 +404,7 @@ impl ExpressDataServer {
             writers: Vec::new(),
             next_writer_id: 1,
             next_send_index: 0,
+            diagnostics: VecDeque::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -466,6 +480,14 @@ impl ExpressDataServer {
     #[must_use]
     pub fn try_recv_event(&self) -> Option<StreamEvent> {
         self.events_rx.try_recv().ok()
+    }
+
+    /// Drains bounded diagnostic messages emitted by the TCP accept/worker threads.
+    #[must_use]
+    pub fn drain_diagnostics(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut guard| guard.drain_diagnostics())
     }
 
     /// Waits up to `timeout` for the next stream event.
@@ -620,7 +642,10 @@ fn accept_loop(
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
+                if let Ok(mut guard) = state.lock() {
+                    guard.push_diagnostic(format!("<- express TCP accepted from {peer}"));
+                }
                 let worker_decoder = decoder.clone();
                 let worker_state = Arc::clone(state);
                 let worker_stop = Arc::clone(stop);
@@ -681,18 +706,26 @@ fn connection_worker(
                 break;
             }
             Err(error) => {
-                eprintln!("<- express TCP record read error: {error}");
+                let msg = format!("<- express TCP record read error: {error}");
+                eprintln!("{msg}");
+                if let Ok(mut guard) = state.lock() {
+                    guard.push_diagnostic(msg);
+                }
                 break;
             }
         };
         let plaintext = match decoder.decode(&record.payload) {
             Ok(plaintext) => plaintext,
             Err(error) => {
-                eprintln!(
+                let msg = format!(
                     "<- express TCP decrypt error ({} bytes, hdr {:02x?}): {error}",
                     record.payload.len(),
                     record.header
                 );
+                eprintln!("{msg}");
+                if let Ok(mut guard) = state.lock() {
+                    guard.push_diagnostic(msg);
+                }
                 continue;
             }
         };
@@ -700,11 +733,15 @@ fn connection_worker(
             Ok(Some(streamlet)) => streamlet,
             Ok(None) => continue,
             Err(error) => {
-                eprintln!(
+                let msg = format!(
                     "<- express TCP streamlet decode error ({} bytes, head {:02x?}): {error}",
                     plaintext.len(),
                     plaintext.get(..16)
                 );
+                eprintln!("{msg}");
+                if let Ok(mut guard) = state.lock() {
+                    guard.push_diagnostic(msg);
+                }
                 continue;
             }
         };

@@ -315,15 +315,19 @@ struct Camera {
 struct NoAssociation;
 
 fn check_camera_result(method: &str, result: &Value) -> Result<()> {
+    let extra = result
+        .as_object()
+        .filter(|obj| obj.len() > 1)
+        .map_or_default(|_| format!("（返回：{result}）"));
     match result["code"].as_i64() {
         Some(0) => Ok(()),
         Some(-20006) if method == "open" => Err(NoAssociation.into()),
-        Some(-10087) if method == "configure" => Err(
-            "手机拒绝相机 configure 请求（-10087）：请确认手机已解锁、同意跨设备相机授权且相机未被其他应用占用后重试"
-                .into(),
-        ),
-        Some(code) => Err(format!("手机拒绝相机 {method} 请求（{code}）").into()),
-        None => Err(format!("相机 {method} 未返回状态码").into()),
+        Some(-10087) if method == "configure" => Err(format!(
+            "手机拒绝相机 configure 请求（-10087）{extra}：请确认手机已解锁、同意跨设备相机授权且相机未被其他应用占用后重试"
+        )
+        .into()),
+        Some(code) => Err(format!("手机拒绝相机 {method} 请求（{code}）{extra}").into()),
+        None => Err(format!("相机 {method} 未返回状态码{extra}").into()),
     }
 }
 
@@ -634,7 +638,10 @@ impl Camera {
                 "origin_height": 0,
             }]
         ]);
-        let reply = self.call_with_hardware("configure", &params, Some(hardware))?;
+        let started = Instant::now();
+        let reply = self
+            .call_with_hardware("configure", &params, Some(hardware))
+            .map_err(|err| format!("{err}（耗时 {:.1}s）", started.elapsed().as_secs_f32()))?;
         parse_configure_endpoint(&reply, fallback_ip, (width, height))
     }
 }
