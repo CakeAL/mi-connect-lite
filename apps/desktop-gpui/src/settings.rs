@@ -116,7 +116,8 @@ pub struct Settings {
     pub drop_shelf_enabled: bool,
     /// Whether dragging from any unknown application into the bottom-right
     /// corner hotzone pops the quick-send shelf (covers deferred-OLE managers).
-    #[serde(default = "default_true")]
+    /// Off by default to avoid false triggers when dragging seekbars or scrollbars.
+    #[serde(default)]
     pub drop_shelf_hotzone_enabled: bool,
     /// Extra window class names or executable names (e.g. `ArkeWindow`,
     /// `TotalCmd.exe`) allowed to pop the quick-send shelf immediately on drag.
@@ -224,7 +225,7 @@ impl Default for Settings {
             listen_port: default_listen_port(),
             notification_sync: false,
             drop_shelf_enabled: true,
-            drop_shelf_hotzone_enabled: true,
+            drop_shelf_hotzone_enabled: false,
             extra_drag_sources: Vec::new(),
             hide_panel_on_blur: true,
             pinned_did: None,
@@ -457,18 +458,18 @@ mod tests {
     #[test]
     fn drop_shelf_hotzone_and_extra_sources_default_and_roundtrip() {
         let defaults = Settings::default();
-        assert!(defaults.drop_shelf_hotzone_enabled);
+        assert!(!defaults.drop_shelf_hotzone_enabled);
         assert!(defaults.extra_drag_sources.is_empty());
 
         let legacy: Settings = serde_json::from_str(r#"{"device_name":"old"}"#).unwrap();
-        assert!(legacy.drop_shelf_hotzone_enabled);
+        assert!(!legacy.drop_shelf_hotzone_enabled);
         assert!(legacy.extra_drag_sources.is_empty());
 
         let custom: Settings = serde_json::from_str(
-            r#"{"drop_shelf_hotzone_enabled":false,"extra_drag_sources":["ArkeWindow","TotalCmd.exe"]}"#,
+            r#"{"drop_shelf_hotzone_enabled":true,"extra_drag_sources":["ArkeWindow","TotalCmd.exe"]}"#,
         )
         .unwrap();
-        assert!(!custom.drop_shelf_hotzone_enabled);
+        assert!(custom.drop_shelf_hotzone_enabled);
         assert_eq!(
             custom.extra_drag_sources,
             vec!["ArkeWindow", "TotalCmd.exe"]

@@ -272,7 +272,7 @@ impl GlobalDragStateMachine {
             start_x: 0,
             start_y: 0,
             initial_top_rect: None,
-            hotzone_enabled: true,
+            hotzone_enabled: false,
         }
     }
 
@@ -340,8 +340,8 @@ impl GlobalDragStateMachine {
         }
 
         let should_show = match kind {
-            DragSourceKind::Explorer | DragSourceKind::ThirdPartyFileManager => true,
-            DragSourceKind::Other => {
+            DragSourceKind::ThirdPartyFileManager => true,
+            DragSourceKind::Explorer | DragSourceKind::Other => {
                 sys_drag_image_visible
                     || (self.hotzone_enabled
                         && work_area.is_some_and(|area| is_in_shelf_hotzone(x, y, area, dpi_scale)))
@@ -550,5 +550,67 @@ mod tests {
         );
         assert!(!sm.on_move(1850, 960, Some(rect), false, Some(area), 1.0));
         assert!(!sm.on_button_up());
+    }
+
+    #[test]
+    fn explorer_and_desktop_marquee_do_not_trigger_without_sys_drag_image() {
+        let mut sm = GlobalDragStateMachine::new();
+        let desktop_rect = sample_work_area();
+
+        // Desktop selection marquee (Progman/SHELLDLL_DefView) without SysDragImage
+        // must NOT pop the shelf, even when hotzone is off.
+        sm.on_button_down(
+            &DragSourceProbe {
+                class_names: &["SysListView32", "SHELLDLL_DefView", "Progman"],
+                process_name: Some("explorer.exe"),
+                top_rect: Some(desktop_rect),
+                cursor_x: 500,
+                cursor_y: 400,
+                dpi_scale: 1.0,
+            },
+            &[],
+            false,
+        );
+        assert!(!sm.on_move(800, 600, Some(desktop_rect), false, Some(desktop_rect), 1.0));
+        assert!(!sm.on_move(
+            1850,
+            960,
+            Some(desktop_rect),
+            false,
+            Some(desktop_rect),
+            1.0
+        ));
+        assert!(!sm.on_button_up());
+
+        // Real file drag on the desktop or in Explorer shows SysDragImage and triggers.
+        sm.on_button_down(
+            &DragSourceProbe {
+                class_names: &["DirectUIHWND", "CabinetWClass"],
+                process_name: Some("explorer.exe"),
+                top_rect: Some(sample_window_rect()),
+                cursor_x: 500,
+                cursor_y: 400,
+                dpi_scale: 1.0,
+            },
+            &[],
+            false,
+        );
+        assert!(!sm.on_move(
+            540,
+            420,
+            Some(sample_window_rect()),
+            false,
+            Some(desktop_rect),
+            1.0
+        ));
+        assert!(sm.on_move(
+            560,
+            430,
+            Some(sample_window_rect()),
+            true,
+            Some(desktop_rect),
+            1.0
+        ));
+        assert!(sm.on_button_up());
     }
 }

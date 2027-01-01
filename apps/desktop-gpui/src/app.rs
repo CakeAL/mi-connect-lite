@@ -6574,7 +6574,7 @@ impl RootView {
                                     "drop-shelf-hotzone",
                                     (
                                         "拖至屏幕右下角通用呼出",
-                                        "任意软件内拖动文件并滑到屏幕右下角热区时自动弹起快传小窗，无需白名单",
+                                        "默认关闭，避免视频进度条或滚动条误触；仅在需要兼容延迟 OLE 拖拽的软件时开启",
                                     ),
                                     self.settings.drop_shelf_hotzone_enabled,
                                     p,

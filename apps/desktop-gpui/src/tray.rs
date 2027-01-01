@@ -92,7 +92,7 @@ struct DropShelfHookConfig {
 impl Default for DropShelfHookConfig {
     fn default() -> Self {
         Self {
-            hotzone_enabled: true,
+            hotzone_enabled: false,
             extra_sources: Vec::new(),
         }
     }
