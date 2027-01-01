@@ -1988,6 +1988,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             }
         } else if operation == "auth" {
             Task.detached {
+                await MainActor.run {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
                 let reason = "解锁 \(targetName) 以便开启妙享桌面"
                 let result = await store.authenticateAndSign(payloadHex: payloadHex, reason: reason)
                 switch result {

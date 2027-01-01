@@ -56,26 +56,37 @@ pub fn is_windows_hello_available() -> bool {
     matches!(op.join(), Ok(UserConsentVerifierAvailability::Available))
 }
 
-/// Finds a visible top-level window belonging to the current process (or the
-/// current foreground window) to anchor the desktop Windows Hello prompt.
+/// Finds a visible top-level window belonging to the current process to anchor
+/// the desktop Windows Hello prompt. Never returns another process's `HWND`.
 fn find_prompt_owner_hwnd() -> windows::Win32::Foundation::HWND {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
     use windows::core::BOOL;
 
+    struct SearchState {
+        pid: u32,
+        best_visible: HWND,
+        any_visible: HWND,
+    }
+
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let state = unsafe { &mut *(lparam.0 as *mut (u32, HWND)) };
+        let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
             let mut pid = 0_u32;
             unsafe {
                 let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
-            if pid == state.0 {
-                state.1 = hwnd;
-                return BOOL(0);
+            if pid == state.pid {
+                if state.any_visible.0.is_null() {
+                    state.any_visible = hwnd;
+                }
+                if unsafe { !IsIconic(hwnd).as_bool() } {
+                    state.best_visible = hwnd;
+                    return BOOL(0);
+                }
             }
         }
         BOOL(1)
@@ -84,22 +95,60 @@ fn find_prompt_owner_hwnd() -> windows::Win32::Foundation::HWND {
     unsafe {
         let current_pid = GetCurrentProcessId();
         let fg = GetForegroundWindow();
-        if !fg.0.is_null() && IsWindowVisible(fg).as_bool() {
+        if !fg.0.is_null() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() {
             let mut fg_pid = 0_u32;
             let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
             if fg_pid == current_pid {
                 return fg;
             }
         }
-        let mut state = (current_pid, HWND::default());
+        let mut state = SearchState {
+            pid: current_pid,
+            best_visible: HWND::default(),
+            any_visible: HWND::default(),
+        };
         let _ = EnumWindows(
             Some(enum_proc),
-            LPARAM((&mut state as *mut (u32, HWND)) as isize),
+            LPARAM((&mut state as *mut SearchState) as isize),
         );
-        if !state.1.0.is_null() {
-            return state.1;
+        if !state.best_visible.0.is_null() {
+            state.best_visible
+        } else {
+            state.any_visible
         }
-        fg
+    }
+}
+
+/// Temporarily attaches thread input to the current foreground window's thread
+/// so `SetForegroundWindow` can hand focus to our window from a background
+/// thread before launching Windows Hello.
+unsafe fn bring_window_to_front(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+        GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let fg_thread = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let cur_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != cur_thread
+            && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
+        }
     }
 }
 
@@ -175,9 +224,6 @@ fn request_verification_for_window(
 fn verify_windows_hello(message: &str) -> bool {
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, SetForegroundWindow,
-    };
     use windows::core::HSTRING;
 
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
@@ -185,26 +231,40 @@ fn verify_windows_hello(message: &str) -> bool {
     let hwnd = find_prompt_owner_hwnd();
     if !hwnd.0.is_null() {
         unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = SetForegroundWindow(hwnd);
+            bring_window_to_front(hwnd);
         }
         match request_verification_for_window(hwnd, &hmsg) {
             Ok(result) => {
-                eprintln!("<- Windows Hello interop verification result: {result:?}");
+                crate::logger::write_line(
+                    "INFO",
+                    &format!("Windows Hello interop 验证结果：{result:?}"),
+                );
                 return result == UserConsentVerificationResult::Verified;
             }
             Err(err) => {
-                eprintln!(
-                    "<- Windows Hello RequestVerificationForWindowAsync failed ({err}), falling back"
+                crate::logger::write_line(
+                    "WARN",
+                    &format!("Windows Hello 窗口验证失败（{err}），回退到通用验证弹窗"),
                 );
             }
         }
+    } else {
+        crate::logger::write_line(
+            "INFO",
+            "Windows Hello 未找到本进程可见窗口，使用通用验证弹窗",
+        );
     }
 
-    let Ok(op) = UserConsentVerifier::RequestVerificationAsync(&hmsg) else {
-        return false;
-    };
-    matches!(op.join(), Ok(UserConsentVerificationResult::Verified))
+    match UserConsentVerifier::RequestVerificationAsync(&hmsg).and_then(|op| op.join()) {
+        Ok(result) => {
+            crate::logger::write_line("INFO", &format!("Windows Hello 通用验证结果：{result:?}"));
+            result == UserConsentVerificationResult::Verified
+        }
+        Err(err) => {
+            crate::logger::write_line("WARN", &format!("Windows Hello 通用验证失败：{err}"));
+            false
+        }
+    }
 }
 
 /// Loads the cached 270-byte PKCS#1 RSAPublicKey DER if a trust key already exists.
