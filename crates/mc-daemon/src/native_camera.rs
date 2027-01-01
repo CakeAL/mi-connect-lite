@@ -319,9 +319,17 @@ fn check_camera_result(method: &str, result: &Value) -> Result<()> {
         .as_object()
         .filter(|obj| obj.len() > 1)
         .map_or_default(|_| format!("（返回：{result}）"));
+    let is_server_timeout = result["message"]
+        .as_str()
+        .is_some_and(|msg| msg.eq_ignore_ascii_case("server timeout"))
+        || result["port"].as_i64() == Some(0);
     match result["code"].as_i64() {
         Some(0) => Ok(()),
         Some(-20006) if method == "open" => Err(NoAssociation.into()),
+        Some(-10087) if method == "configure" && is_server_timeout => Err(format!(
+            "手机相机流服务启动超时（-10087，server timeout）{extra}：请确认手机与电脑处于同一 Wi-Fi 子网（USB 共享网络或跨网段单向路由下手机端系统服务无法回连），或关闭重连后重试"
+        )
+        .into()),
         Some(-10087) if method == "configure" => Err(format!(
             "手机拒绝相机 configure 请求（-10087）{extra}：请确认手机已解锁、同意跨设备相机授权且相机未被其他应用占用后重试"
         )
@@ -1855,5 +1863,23 @@ mod tests {
         assert_eq!(hardware_query_retry_delay(1), Duration::from_millis(600));
         assert_eq!(hardware_query_retry_delay(2), Duration::from_millis(1000));
         assert_eq!(hardware_query_retry_delay(9), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn configure_server_timeout_gives_network_hint_instead_of_permission_hint() {
+        let timeout_err = check_camera_result(
+            "configure",
+            &json!({"cameraId": 0, "disableCropRotateScale": false, "port": 0, "code": -10087, "message": "server timeout"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(timeout_err.contains("server timeout"));
+        assert!(timeout_err.contains("同一 Wi-Fi 子网"));
+        assert!(!timeout_err.contains("未被其他应用占用"));
+
+        let generic_err = check_camera_result("configure", &json!({"code": -10087}))
+            .unwrap_err()
+            .to_string();
+        assert!(generic_err.contains("跨设备相机授权"));
     }
 }

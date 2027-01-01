@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write as _};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
@@ -1610,15 +1610,21 @@ fn run_receiver<P: Pasteboard>(
                     .eq_ignore_ascii_case(&hello.device.device_id)
                     && existing.last_seen.elapsed() < Duration::from_secs(5)
             });
-            if !duplicate_recent_hello && let Some(cb) = on_event {
-                cb(crate::NativeEvent::PeerConnected {
-                    peer_did: hello.device.device_id.clone(),
-                    peer_addr: from.to_string(),
-                    same_account,
-                    device_type: u8::try_from(hello.device.device_type)
-                        .ok()
-                        .filter(|&dt| dt != 0),
-                });
+            if !duplicate_recent_hello {
+                let local_ifaces = mc_discovery::socket::local_ipv4_interfaces();
+                if let Some(warning) = cross_subnet_warning(from.ip(), &local_ifaces) {
+                    emit_diagnostic(on_event, warning);
+                }
+                if let Some(cb) = on_event {
+                    cb(crate::NativeEvent::PeerConnected {
+                        peer_did: hello.device.device_id.clone(),
+                        peer_addr: from.to_string(),
+                        same_account,
+                        device_type: u8::try_from(hello.device.device_type)
+                            .ok()
+                            .filter(|&dt| dt != 0),
+                    });
+                }
             }
             let response = HelloRole::Responder.build_for_bundle(
                 options.identity,
@@ -5447,6 +5453,31 @@ impl MirrorPrimaryBridge {
     }
 }
 
+fn cross_subnet_warning(peer: IpAddr, interfaces: &[(Ipv4Addr, Ipv4Addr)]) -> Option<String> {
+    let IpAddr::V4(peer_v4) = peer else {
+        return None;
+    };
+    if peer_v4.is_loopback() || interfaces.is_empty() {
+        return None;
+    }
+    let peer_bits = u32::from(peer_v4);
+    let same_subnet = interfaces.iter().any(|&(ip, mask)| {
+        let mask_bits = u32::from(mask);
+        mask_bits != 0 && (u32::from(ip) & mask_bits) == (peer_bits & mask_bits)
+    });
+    if same_subnet {
+        return None;
+    }
+    let local_list = interfaces
+        .iter()
+        .map(|(ip, _)| ip.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "<- 注意：对端 {peer_v4} 与本机可用网卡（{local_list}）不在同一子网，若正在使用 USB 共享网络，手机→电脑传文件与相机回连可能会超时，请让双方连接同一 Wi-Fi"
+    ))
+}
+
 fn emit_diagnostic(on_event: Option<&dyn Fn(crate::NativeEvent)>, message: String) {
     eprintln!("{message}");
     if let Some(cb) = on_event {
@@ -8374,5 +8405,23 @@ mod tests {
             .filter(|ev| matches!(ev, crate::NativeEvent::PeerConnected { .. }))
             .count();
         assert_eq!(peer_connected, 1);
+    }
+
+    #[test]
+    fn cross_subnet_warning_flags_usb_tethering_mismatch_only() {
+        let ifaces = [(
+            Ipv4Addr::new(10, 150, 233, 235),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )];
+        let warn = cross_subnet_warning(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 106)), &ifaces)
+            .expect("expected cross-subnet warning");
+        assert!(warn.contains("192.168.0.106"));
+        assert!(warn.contains("10.150.233.235"));
+        assert!(warn.contains("同一 Wi-Fi"));
+
+        assert!(
+            cross_subnet_warning(IpAddr::V4(Ipv4Addr::new(10, 150, 233, 252)), &ifaces).is_none()
+        );
+        assert!(cross_subnet_warning(IpAddr::V4(Ipv4Addr::LOCALHOST), &ifaces).is_none());
     }
 }
