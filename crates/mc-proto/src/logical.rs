@@ -125,9 +125,103 @@ pub fn response_ack_status(plaintext: &[u8]) -> Result<u32, RequestError> {
     u32::try_from(pb::varint(&ack, 1).unwrap_or_default()).map_err(|_| RequestError::WrongFrame)
 }
 
+/// `LogiConnInnerFrame` type value for `LOGI_CONN_DISCONNECT` (`category = 4`).
+pub const INNER_TYPE_DISCONNECT: u64 = 4;
+/// `LogiConnInnerFrame` type value for `LogiConnUpgradeFrame` (`category = 7`).
+pub const INNER_TYPE_LINK_UPGRADE: u64 = 7;
+
+/// Encodes a [`crate::link_upgrade::LinkUpgradeFrame`] inside a `LogiConnInnerFrame`
+/// (`field 1 = 7`, `field 8` / tag `0x42` = serialized upgrade frame).
+#[must_use]
+pub fn encode_link_upgrade(frame: &crate::link_upgrade::LinkUpgradeFrame) -> Vec<u8> {
+    let mut inner = Encoder::new();
+    inner
+        .varint(1, INNER_TYPE_LINK_UPGRADE)
+        .bytes(8, &frame.encode());
+    inner.into_vec()
+}
+
+/// Decodes a [`crate::link_upgrade::LinkUpgradeFrame`] from a decrypted `LogiConnInnerFrame`.
+pub fn decode_link_upgrade(
+    plaintext: &[u8],
+) -> Result<crate::link_upgrade::LinkUpgradeFrame, RequestError> {
+    let fields = pb::decode(plaintext)?;
+    let frame_bytes = pb::bytes(&fields, 8).ok_or(RequestError::WrongFrame)?;
+    let inner_type = pb::varint(&fields, 1);
+    if inner_type.is_some() && inner_type != Some(INNER_TYPE_LINK_UPGRADE) {
+        return Err(RequestError::WrongFrame);
+    }
+    Ok(crate::link_upgrade::LinkUpgradeFrame::decode(frame_bytes)?)
+}
+
+/// Extracts `LogicalClose.reason` from a decrypted `LOGI_CONN_DISCONNECT` inner frame.
+#[must_use]
+pub fn decode_disconnect_reason(plaintext: &[u8]) -> Option<u64> {
+    let fields = pb::decode(plaintext).ok()?;
+    if pb::varint(&fields, 1) != Some(INNER_TYPE_DISCONNECT) {
+        return None;
+    }
+    let close = pb::decode(pb::bytes(&fields, 5)?).ok()?;
+    pb::varint(&close, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_upgrade_and_disconnect_inner_frames_round_trip() {
+        use crate::link_upgrade::{
+            ConnectMediumClientConfig, ConnectMediumServerConfig, ConnectMediumServerDetail,
+            KcpConfig, LinkUpgradeFrame, MEDIUM_P2P, ServerAvailableFrame, ServerQueryFrame,
+            WifiP2pConfig,
+        };
+        let query = LinkUpgradeFrame::ServerQuery(ServerQueryFrame {
+            client_config: Some(ConnectMediumClientConfig {
+                medium_type: MEDIUM_P2P,
+                p2p_mac_address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                ..ConnectMediumClientConfig::default()
+            }),
+            can_be_server: true,
+            can_be_client: false,
+            ..ServerQueryFrame::default()
+        });
+        let encoded = encode_link_upgrade(&query);
+        assert_eq!(&encoded[..3], &[0x08, 0x07, 0x42]);
+        assert_eq!(decode_link_upgrade(&encoded).unwrap(), query);
+
+        let avail = LinkUpgradeFrame::ServerAvailable(ServerAvailableFrame {
+            server_config: Some(ConnectMediumServerConfig {
+                medium_type: MEDIUM_P2P,
+                detail: Some(ConnectMediumServerDetail::WifiP2p(WifiP2pConfig {
+                    ssid: "DIRECT-TEST".to_owned(),
+                    password: "secret".to_owned(),
+                    kcp_config: Some(KcpConfig {
+                        ip: "192.168.137.1".to_owned(),
+                        port: 37_977,
+                    }),
+                    ..WifiP2pConfig::default()
+                })),
+            }),
+            available: true,
+            ..ServerAvailableFrame::default()
+        });
+        let encoded_avail = encode_link_upgrade(&avail);
+        assert_eq!(&encoded_avail[..3], &[0x08, 0x07, 0x42]);
+        assert_eq!(decode_link_upgrade(&encoded_avail).unwrap(), avail);
+
+        let mut close = Encoder::new();
+        close.varint(1, 36_018);
+        let mut disconnect = Encoder::new();
+        disconnect
+            .varint(1, INNER_TYPE_DISCONNECT)
+            .bytes(5, close.as_slice());
+        assert_eq!(
+            decode_disconnect_reason(disconnect.as_slice()),
+            Some(36_018)
+        );
+        assert_eq!(decode_disconnect_reason(&encoded), None);
+    }
 
     #[test]
     fn decodes_service_and_private_data_from_the_sdk_request() {

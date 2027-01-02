@@ -224,6 +224,53 @@ pub fn parse_xiaomi_mfg(data: &[u8]) -> XiaomiMfgAdvert {
     XiaomiMfgAdvert::Unknown
 }
 
+/// Encodes a Xiaomi `0x038F` type `0x13` `LyraDiscovery` manufacturer payload
+/// (excluding the 2-byte company ID `0x038F`).
+///
+/// `device_name` is truncated safely on a UTF-8 character boundary to at most
+/// 15 bytes (`0x20 | len` TLV limit). When both `ip` and `port` are provided,
+/// bit `0x80` of `flags_token[1]` is set and the 6-byte big-endian endpoint is
+/// inserted before the name TLV.
+#[must_use]
+pub fn encode_xiaomi_mfg_lyra_discovery(
+    flags_token: [u8; 4],
+    ip: Option<Ipv4Addr>,
+    port: Option<u16>,
+    device_name: &str,
+    trailer: &[u8],
+) -> Vec<u8> {
+    let mut name_end = device_name.len().min(15);
+    while name_end > 0 && !device_name.is_char_boundary(name_end) {
+        name_end -= 1;
+    }
+    let name_bytes = &device_name.as_bytes()[..name_end];
+    let has_endpoint = ip.is_some() && port.is_some();
+
+    let mut body = Vec::with_capacity(4 + 6 + 1 + name_bytes.len() + trailer.len());
+    body.push(flags_token[0]);
+    body.push(if has_endpoint {
+        flags_token[1] | 0x80
+    } else {
+        flags_token[1] & 0x7F
+    });
+    body.push(flags_token[2]);
+    body.push(flags_token[3]);
+    if let (Some(addr), Some(p)) = (ip, port) {
+        body.extend_from_slice(&addr.octets());
+        body.extend_from_slice(&p.to_be_bytes());
+    }
+    let name_len = u8::try_from(name_bytes.len()).unwrap_or(15);
+    body.push(0x20 | name_len);
+    body.extend_from_slice(name_bytes);
+    body.extend_from_slice(trailer);
+
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.push(u8::try_from(body.len()).unwrap_or(u8::MAX));
+    out.push(0x13);
+    out.extend_from_slice(&body);
+    out
+}
+
 /// Encodes a [`BleAdvertInfo`] into a 24-byte `FC66` payload (`0.0.0.0:0` allowed).
 #[must_use]
 pub fn encode_fc66_relaxed(info: &BleAdvertInfo) -> Option<[u8; 24]> {
@@ -481,6 +528,48 @@ mod tests {
         // Unrelated Xiaomi IoT packet
         let iot = vec![0x0A, 0x10, 0x1C, 0x00, 0x00, 0x03, 0x82, 0x40];
         assert_eq!(parse_xiaomi_mfg(&iot), XiaomiMfgAdvert::Unknown);
+    }
+
+    #[test]
+    fn encodes_and_round_trips_xiaomi_mfg_lyra_discovery() {
+        let trailer = [0xBC, 0x21, 0x01, 0x36];
+        let offline = encode_xiaomi_mfg_lyra_discovery(
+            [0xA3, 0x20, 0x54, 0xBD],
+            None,
+            None,
+            "TestPC",
+            &trailer,
+        );
+        assert_eq!(offline.len(), 17);
+        assert_eq!(
+            parse_xiaomi_mfg(&offline),
+            XiaomiMfgAdvert::LyraDiscovery {
+                flags_token: [0xA3, 0x20, 0x54, 0xBD],
+                ip: None,
+                port: None,
+                device_name: "TestPC".to_owned(),
+                trailer: trailer.to_vec(),
+            }
+        );
+
+        let online = encode_xiaomi_mfg_lyra_discovery(
+            [0xA3, 0x20, 0x54, 0xBD],
+            Some(Ipv4Addr::new(192, 0, 2, 20)),
+            Some(45_678),
+            "TestPC",
+            &trailer,
+        );
+        assert_eq!(online.len(), 23);
+        assert_eq!(
+            parse_xiaomi_mfg(&online),
+            XiaomiMfgAdvert::LyraDiscovery {
+                flags_token: [0xA3, 0xA0, 0x54, 0xBD],
+                ip: Some(Ipv4Addr::new(192, 0, 2, 20)),
+                port: Some(45_678),
+                device_name: "TestPC".to_owned(),
+                trailer: trailer.to_vec(),
+            }
+        );
     }
 
     #[test]

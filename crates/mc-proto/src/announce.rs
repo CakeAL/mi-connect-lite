@@ -428,6 +428,8 @@ pub struct Announcement {
     pub file_auth_response: Option<FileAuthResponse>,
     /// A recognized same-account `AccountPairHandshake` message.
     pub account_pair: Option<AccountPairMessage>,
+    /// A recognized plaintext `LogiConnUpgradeFrame` (`category = 7`, inner field `8`).
+    pub link_upgrade: Option<crate::link_upgrade::LinkUpgradeFrame>,
     /// Opaque body field 5 when wrapper field 4 marks it protected.
     pub protected_body: Option<Vec<u8>>,
     /// The message as received, for the parts that are not decoded into fields.
@@ -578,6 +580,13 @@ impl Announcement {
                                     announcement.file_auth_request = req;
                                     announcement.file_auth_response = resp;
                                     announcement.account_pair = pair;
+                                }
+                                8 => {
+                                    announcement.link_upgrade =
+                                        crate::link_upgrade::LinkUpgradeFrame::decode(&as_bytes(
+                                            &entry.value,
+                                        ))
+                                        .ok();
                                 }
                                 _ => {}
                             }
@@ -1094,6 +1103,18 @@ pub fn build_account_server_finished_with_seq(
     wrap_account_pair_with_seq(&pair_frame.into_vec(), transaction, local_seq, peer_seq)
 }
 
+/// Builds a plaintext `LogiConnUpgradeFrame` (`category = 7`) envelope with explicit logical net IDs.
+#[must_use]
+pub fn build_link_upgrade_plain_with_seq(
+    frame: &crate::link_upgrade::LinkUpgradeFrame,
+    transaction: u64,
+    local_seq: u64,
+    peer_seq: u64,
+) -> Vec<u8> {
+    let inner = crate::logical::encode_link_upgrade(frame);
+    encode_envelope_with_seq(transaction, &inner, false, local_seq, peer_seq)
+}
+
 /// Builds a plaintext initiator `LOGI_CONN_DISCONNECT` (`category = 4`) for `transaction`.
 #[must_use]
 pub fn build_disconnect(transaction: u64) -> Vec<u8> {
@@ -1223,6 +1244,23 @@ mod tests {
         bytes.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
         bytes.extend_from_slice(&body);
         bytes
+    }
+
+    #[test]
+    fn parses_plain_link_upgrade_announcement() {
+        use crate::link_upgrade::{LinkUpgradeFrame, ServerQueryFrame};
+        let frame = LinkUpgradeFrame::ServerQuery(ServerQueryFrame {
+            can_be_server: true,
+            can_be_client: false,
+            ..ServerQueryFrame::default()
+        });
+        let raw = build_link_upgrade_plain_with_seq(&frame, 12_345, 1, 2);
+        let parsed = Announcement::parse(&raw).expect("parse plain link upgrade");
+        assert_eq!(parsed.category, 7);
+        assert_eq!(parsed.sent_at, 12_345);
+        assert_eq!(parsed.sequence, 1);
+        assert_eq!(parsed.dest_sequence, 2);
+        assert_eq!(parsed.link_upgrade, Some(frame));
     }
 
     #[test]

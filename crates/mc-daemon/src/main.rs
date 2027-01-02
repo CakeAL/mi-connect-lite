@@ -447,7 +447,7 @@ fn print_help() {
     println!("    p2p-probe [--seconds N] [--port P]");
     println!("                probe Windows Wi-Fi Direct Autonomous GO and virtual adapter IP");
     println!(
-        "    ble-probe [--seconds N] [--mode both|scan|server|connect|auto-connect] [--ble-addr MAC] [--send-hello] [--send-query] [--no-crc] [--offline]"
+        "    ble-probe [--seconds N] [--mode both|scan|server|connect|auto-connect|p2p-upgrade] [--ble-addr MAC] [--send-hello] [--send-query] [--no-crc] [--offline] [--service NAME] [--proactive-go] [--send-conn-req]"
     );
     println!("                probe Windows WinRT BLE 0xFC66 adv, 0xFCC0 GATT server and client");
     println!("    plan        print the milestone roadmap");

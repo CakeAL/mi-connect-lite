@@ -290,9 +290,26 @@ impl WindowsP2pBackend {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        let after = list_local_ipv4_interfaces();
-        let diff = analyze_p2p_interface_diff(&before, &after);
-        let go_ip = diff.new_p2p_ip.map_or_default(|ip| ip.to_string());
+        // Poll briefly for the virtual adapter IPv4 to appear after publisher starts.
+        let mut diff = analyze_p2p_interface_diff(&before, &list_local_ipv4_interfaces());
+        let ip_deadline = Instant::now() + Duration::from_millis(800);
+        while diff.new_p2p_ip.is_none()
+            && diff.preexisting_hotspot_ip.is_none()
+            && Instant::now() < ip_deadline
+        {
+            std::thread::sleep(Duration::from_millis(100));
+            diff = analyze_p2p_interface_diff(&before, &list_local_ipv4_interfaces());
+        }
+        let go_ip = diff.new_p2p_ip.map_or_else(
+            || {
+                if diff.preexisting_hotspot_ip.is_none() {
+                    "192.168.137.1".to_owned()
+                } else {
+                    String::new()
+                }
+            },
+            |ip| ip.to_string(),
+        );
         self.last_diff = Some(diff);
 
         let cfg = WifiP2pConfig {

@@ -40,6 +40,8 @@ pub enum BleProbeMode {
     Connect,
     /// Scan for the first same-account device matching local `uid_hash` and connect to its `0xFCC0` GATT server.
     AutoConnect,
+    /// Run full Stage 3a BLE `Hello(MEDIUM_P2P)` -> `ServiceOffer` -> `AccountPair` -> `LinkUpgradeFrame` probe.
+    P2pUpgrade,
 }
 
 /// Parsed CLI options for `mcl ble-probe`.
@@ -60,6 +62,12 @@ pub struct BleProbeOptions {
     pub no_crc: bool,
     /// Forces `0xFC66` advertised IPv4/port to `0.0.0.0:0` to simulate no-Wi-Fi discovery.
     pub offline: bool,
+    /// Optional service name override for `--mode p2p-upgrade`.
+    pub service_override: Option<String>,
+    /// Starts Autonomous GO immediately after `AccountPair` and sends `ServerAvailable`.
+    pub proactive_go: bool,
+    /// Sends a protected `ConnectionRequest` immediately after `AccountPair`.
+    pub send_conn_req: bool,
     /// Explicit short DID override (8 uppercase hex chars).
     pub did_override: Option<String>,
     /// Explicit account hash override (4 uppercase hex chars).
@@ -80,6 +88,9 @@ impl Default for BleProbeOptions {
             send_hello: false,
             no_crc: false,
             offline: false,
+            service_override: None,
+            proactive_go: false,
+            send_conn_req: false,
             did_override: None,
             uid_hash_override: None,
             device_type_override: None,
@@ -108,7 +119,7 @@ pub fn parse_ble_probe_args(args: &[String]) -> Result<BleProbeOptions, String> 
             }
             "--mode" => {
                 let raw = args.get(idx + 1).ok_or_else(|| {
-                    "--mode requires both|scan|server|connect|auto-connect".to_owned()
+                    "--mode requires both|scan|server|connect|auto-connect|p2p-upgrade".to_owned()
                 })?;
                 opts.mode = match raw.to_ascii_lowercase().as_str() {
                     "both" => BleProbeMode::Both,
@@ -116,9 +127,10 @@ pub fn parse_ble_probe_args(args: &[String]) -> Result<BleProbeOptions, String> 
                     "server" => BleProbeMode::Server,
                     "connect" => BleProbeMode::Connect,
                     "auto-connect" => BleProbeMode::AutoConnect,
+                    "p2p-upgrade" => BleProbeMode::P2pUpgrade,
                     other => {
                         return Err(format!(
-                            "invalid --mode `{other}` (expected both|scan|server|connect|auto-connect)"
+                            "invalid --mode `{other}` (expected both|scan|server|connect|auto-connect|p2p-upgrade)"
                         ));
                     }
                 };
@@ -147,6 +159,21 @@ pub fn parse_ble_probe_args(args: &[String]) -> Result<BleProbeOptions, String> 
             }
             "--offline" => {
                 opts.offline = true;
+                idx += 1;
+            }
+            "--service" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "--service requires a service name".to_owned())?;
+                opts.service_override = Some(raw.trim().to_owned());
+                idx += 2;
+            }
+            "--proactive-go" => {
+                opts.proactive_go = true;
+                idx += 1;
+            }
+            "--send-conn-req" => {
+                opts.send_conn_req = true;
                 idx += 1;
             }
             "--did" => {
@@ -345,6 +372,26 @@ mod tests {
         assert!(auto_opts.send_hello);
         assert!(auto_opts.no_crc);
         assert!(auto_opts.ble_addr.is_none());
+
+        let p2p_args: Vec<String> = [
+            "--mode",
+            "p2p-upgrade",
+            "--service",
+            "pcmanager:miLyraShareTransfer",
+            "--proactive-go",
+            "--send-conn-req",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let p2p_opts = parse_ble_probe_args(&p2p_args).expect("parse p2p-upgrade args");
+        assert_eq!(p2p_opts.mode, BleProbeMode::P2pUpgrade);
+        assert_eq!(
+            p2p_opts.service_override.as_deref(),
+            Some("pcmanager:miLyraShareTransfer")
+        );
+        assert!(p2p_opts.proactive_go);
+        assert!(p2p_opts.send_conn_req);
     }
 
     #[test]

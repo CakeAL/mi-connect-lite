@@ -332,6 +332,24 @@ pub(crate) fn build_initiator_hello(
     HelloRole::Initiator.build_with_device_type(did, name, account_hash, u64::from(device_type))
 }
 
+/// Builds an initiator `Hello` advertising `MEDIUM_P2P` (`field 9`) and
+/// `WifiCapabilities(0x1007)` (`field 10`) for BLE-to-P2P link upgrade probing.
+#[allow(dead_code)]
+pub(crate) fn build_initiator_hello_for_p2p(
+    did_hex: &str,
+    name: &str,
+    account_hash: &str,
+    device_type: u8,
+) -> Hello {
+    let mut hello = build_initiator_hello(did_hex, name, account_hash, device_type);
+    let mediums = 0x0004_0082_u64 | u64::from(mc_proto::link_upgrade::MEDIUM_P2P);
+    let caps = mc_proto::link_upgrade::WifiCapabilities::from_bits(0x0000_1007).encode();
+    hello.device.extras.retain(|(f, _)| *f != 9 && *f != 10);
+    hello.device.extras.push((9, Field::Varint(mediums)));
+    hello.device.extras.push((10, Field::Bytes(caps)));
+    hello
+}
+
 /// Builds a computer TXT record from a captured template and local identity/port.
 pub fn computer_txt(
     path: &std::path::Path,
