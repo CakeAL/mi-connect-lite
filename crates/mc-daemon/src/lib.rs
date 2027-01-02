@@ -16,6 +16,9 @@ use mc_proto::pb::Field;
 use serde::Serialize;
 
 pub mod ap_probe;
+pub mod ble_probe;
+#[cfg(windows)]
+pub mod ble_winrt;
 pub mod config;
 pub mod control;
 mod mesh_initiator;

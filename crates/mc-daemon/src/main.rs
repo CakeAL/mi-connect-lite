@@ -330,6 +330,12 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "ble-probe" => {
+            if let Err(error) = mc_daemon::ble_probe::run_ble_probe(&args[1..]) {
+                eprintln!("mcl: ble-probe failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "discover" => {
             let seconds = match flag_seconds(args) {
                 Ok(seconds) => seconds,
@@ -440,6 +446,10 @@ fn print_help() {
     println!("                run sanitized LyraAccountApService discovery probe");
     println!("    p2p-probe [--seconds N] [--port P]");
     println!("                probe Windows Wi-Fi Direct Autonomous GO and virtual adapter IP");
+    println!(
+        "    ble-probe [--seconds N] [--mode both|scan|server|connect] [--ble-addr MAC] [--send-query] [--offline]"
+    );
+    println!("                probe Windows WinRT BLE 0xFC66 adv, 0xFCC0 GATT server and client");
     println!("    plan        print the milestone roadmap");
     println!("    version     print the version");
     println!("    help        print this message");

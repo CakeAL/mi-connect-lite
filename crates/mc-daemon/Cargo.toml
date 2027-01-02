@@ -33,11 +33,16 @@ tempfile = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.101", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
     "Devices_Enumeration",
     "Devices_WiFiDirect",
     "Foundation",
+    "Foundation_Collections",
     "Networking_Connectivity",
     "Security_Credentials",
+    "Storage_Streams",
 ] }
 
 [lints]

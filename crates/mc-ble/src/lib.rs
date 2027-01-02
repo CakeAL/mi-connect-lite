@@ -9,6 +9,8 @@ pub mod transport;
 
 /// Default TTL (in seconds) for cached `FC66` discovery hints.
 pub const DEFAULT_HINT_TTL_SECS: f64 = 120.0;
+/// Xiaomi Bluetooth SIG company identifier (`0x038F`).
+pub const XIAOMI_BLE_COMPANY_ID: u16 = 0x038F;
 
 /// Crate name for the CLI inventory.
 pub const CRATE: &str = "mc-ble";
@@ -71,6 +73,107 @@ pub fn encode_fc66(hint: &BleHint) -> Option<[u8; 24]> {
     out[18..22].copy_from_slice(&octets);
     out[22..24].copy_from_slice(&hint.port.to_be_bytes());
     Some(out)
+}
+
+/// Relaxed representation of a version-2 24-byte Xiaomi `FC66` payload that
+/// permits missing IPv4/port (`0.0.0.0:0`) for offline / no-Wi-Fi discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BleAdvertInfo {
+    /// Protocol version byte (`data[0]`, currently `2`).
+    pub version: u8,
+    /// Flags byte (`data[1]`).
+    pub flags: u8,
+    /// Lyra device type byte (`data[2]`).
+    pub device_type: u8,
+    /// Four-byte short DID in uppercase hex (`data[3..7]`).
+    pub did: String,
+    /// Two-byte account hash in uppercase hex (`data[7..9]`).
+    pub uid_hash_hex: String,
+    /// Reserved capability/extension bytes (`data[9..18]`).
+    pub extra_bytes: [u8; 9],
+    /// Optional advertised LAN IPv4 (`None` for `0.0.0.0`, loopback, or multicast).
+    pub ip: Option<Ipv4Addr>,
+    /// Optional advertised UDP/KCP port (`None` when zero).
+    pub port: Option<u16>,
+}
+
+/// Decodes a version-2 24-byte `FC66` payload without requiring a valid LAN IPv4/port.
+#[must_use]
+pub fn parse_fc66_relaxed(data: &[u8]) -> Option<BleAdvertInfo> {
+    let data = data.get(..24)?;
+    if data[0] != 2 {
+        return None;
+    }
+    let did = u32::from_be_bytes(data[3..7].try_into().ok()?);
+    if did == 0 {
+        return None;
+    }
+    let account = u16::from_be_bytes([data[7], data[8]]);
+    let mut extra_bytes = [0_u8; 9];
+    extra_bytes.copy_from_slice(&data[9..18]);
+    let raw_ip = Ipv4Addr::new(data[18], data[19], data[20], data[21]);
+    let ip = (!matches!(data[18], 0 | 127 | 224..=255)).then_some(raw_ip);
+    let raw_port = u16::from_be_bytes([data[22], data[23]]);
+    let port = (raw_port != 0).then_some(raw_port);
+    Some(BleAdvertInfo {
+        version: data[0],
+        flags: data[1],
+        device_type: data[2],
+        did: format!("{did:08X}"),
+        uid_hash_hex: format!("{account:04X}"),
+        extra_bytes,
+        ip,
+        port,
+    })
+}
+
+/// Encodes a [`BleAdvertInfo`] into a 24-byte `FC66` payload (`0.0.0.0:0` allowed).
+#[must_use]
+pub fn encode_fc66_relaxed(info: &BleAdvertInfo) -> Option<[u8; 24]> {
+    let did = u32::from_str_radix(info.did.trim(), 16).ok()?;
+    let account = u16::from_str_radix(info.uid_hash_hex.trim(), 16).ok()?;
+    if did == 0 {
+        return None;
+    }
+    let mut out = [0_u8; 24];
+    out[0] = info.version;
+    out[1] = info.flags;
+    out[2] = info.device_type;
+    out[3..7].copy_from_slice(&did.to_be_bytes());
+    out[7..9].copy_from_slice(&account.to_be_bytes());
+    out[9..18].copy_from_slice(&info.extra_bytes);
+    if let Some(ip) = info.ip {
+        out[18..22].copy_from_slice(&ip.octets());
+    }
+    if let Some(port) = info.port {
+        out[22..24].copy_from_slice(&port.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// Formats a 48-bit Bluetooth address as uppercase colon-separated hex (`AA:BB:CC:DD:EE:FF`).
+#[must_use]
+pub fn format_ble_address(addr: u64) -> String {
+    let b = addr.to_be_bytes();
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        b[2], b[3], b[4], b[5], b[6], b[7]
+    )
+}
+
+/// Parses a 48-bit Bluetooth address accepting `:`, `-`, or contiguous 12-hex-digit strings.
+#[must_use]
+pub fn parse_ble_address(text: &str) -> Option<u64> {
+    let cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|c| *c != ':' && *c != '-')
+        .collect();
+    if cleaned.len() != 12 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(&cleaned, 16).ok()
 }
 
 /// Cross-platform TTL cache for passive `FC66` discovery hints (shared by macOS & Windows).
@@ -176,5 +279,43 @@ mod tests {
         cache.upsert(hint_a.clone(), 100.0);
         assert_eq!(cache.valid_sorted(50.0), vec![hint_a.clone(), hint.clone()]);
         assert_eq!(cache.valid_sorted(131.0), vec![hint_a]);
+    }
+
+    #[test]
+    fn relaxed_fc66_supports_offline_and_online_round_trips() {
+        let offline = BleAdvertInfo {
+            version: 2,
+            flags: 0x01,
+            device_type: 21,
+            did: "C01FDDF5".to_owned(),
+            uid_hash_hex: "AF5F".to_owned(),
+            extra_bytes: [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            ip: None,
+            port: None,
+        };
+        let raw = encode_fc66_relaxed(&offline).expect("encode offline");
+        assert_eq!(&raw[18..24], &[0, 0, 0, 0, 0, 0]);
+        assert!(parse_fc66(&raw).is_none());
+        assert_eq!(parse_fc66_relaxed(&raw), Some(offline.clone()));
+
+        let online = BleAdvertInfo {
+            ip: Some(Ipv4Addr::new(192, 168, 0, 102)),
+            port: Some(60_562),
+            ..offline
+        };
+        let raw_online = encode_fc66_relaxed(&online).expect("encode online");
+        assert_eq!(parse_fc66_relaxed(&raw_online), Some(online));
+        assert!(parse_fc66(&raw_online).is_some());
+    }
+
+    #[test]
+    fn formats_and_parses_ble_addresses() {
+        let addr = 0xAA_BB_CC_DD_EE_FF_u64;
+        assert_eq!(format_ble_address(addr), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(parse_ble_address("aa:bb:cc:dd:ee:ff"), Some(addr));
+        assert_eq!(parse_ble_address("AA-BB-CC-DD-EE-FF"), Some(addr));
+        assert_eq!(parse_ble_address("aabbccddeeff"), Some(addr));
+        assert_eq!(parse_ble_address("AA:BB:CC"), None);
+        assert_eq!(parse_ble_address("ZZ:BB:CC:DD:EE:FF"), None);
     }
 }
