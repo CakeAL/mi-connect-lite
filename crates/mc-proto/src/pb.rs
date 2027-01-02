@@ -19,6 +19,8 @@ pub enum Field {
     Bytes(Vec<u8>),
     /// Wire type 2 holding UTF-8 text.
     Text(String),
+    /// Wire type 5: a 32-bit little-endian fixed integer.
+    Fixed32(u32),
 }
 
 /// Something that went wrong reading a protobuf message.
@@ -30,7 +32,7 @@ pub enum PbError {
     /// A varint used more than ten bytes, which cannot be a `u64`.
     #[error("varint is too long")]
     VarintTooLong,
-    /// A wire type other than 0 or 2 was encountered.
+    /// A wire type other than 0, 2, or 5 was encountered.
     #[error("unsupported wire type {0}")]
     UnsupportedWireType(u8),
     /// A length-delimited field claimed more bytes than remain.
@@ -66,6 +68,14 @@ impl Encoder {
         self.buffer
             .extend_from_slice(&encode_varint(value.len() as u64));
         self.buffer.extend_from_slice(value);
+        self
+    }
+
+    /// Appends a wire-type-5 little-endian `fixed32` field.
+    pub fn fixed32(&mut self, field: u32, value: u32) -> &mut Self {
+        self.buffer
+            .extend_from_slice(&encode_varint((u64::from(field) << 3) | 5));
+        self.buffer.extend_from_slice(&value.to_le_bytes());
         self
     }
 
@@ -139,6 +149,20 @@ pub fn decode(input: &[u8]) -> Result<Vec<DecodedField>, PbError> {
                 });
                 offset = end;
             }
+            5 => {
+                let end = offset.checked_add(4).ok_or(PbError::Truncated)?;
+                if end > input.len() {
+                    return Err(PbError::Truncated);
+                }
+                let raw: [u8; 4] = input[offset..end]
+                    .try_into()
+                    .map_err(|_| PbError::Truncated)?;
+                fields.push(DecodedField {
+                    number,
+                    value: Field::Fixed32(u32::from_le_bytes(raw)),
+                });
+                offset = end;
+            }
             other => return Err(PbError::UnsupportedWireType(other)),
         }
     }
@@ -179,6 +203,18 @@ pub fn text(fields: &[DecodedField], number: u32) -> Option<String> {
 #[must_use]
 pub fn boolean(fields: &[DecodedField], number: u32) -> Option<bool> {
     varint(fields, number).map(|value| value != 0)
+}
+
+/// Returns the last `fixed32` field with this number.
+#[must_use]
+pub fn fixed32(fields: &[DecodedField], number: u32) -> Option<u32> {
+    fields.iter().rev().find_map(|field| match field {
+        DecodedField {
+            number: n,
+            value: Field::Fixed32(value),
+        } if *n == number => Some(*value),
+        _ => None,
+    })
 }
 
 /// Encodes an unsigned integer as a protobuf varint.
@@ -295,11 +331,21 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_wire_types() {
-        // field 1, wire type 5 (fixed32) is not supported.
-        assert_eq!(
-            decode(&[0x0D, 0, 0, 0, 0]),
-            Err(PbError::UnsupportedWireType(5))
-        );
+        // field 1, wire type 3 (legacy start group) is not supported.
+        assert_eq!(decode(&[0x0B]), Err(PbError::UnsupportedWireType(3)));
+    }
+
+    #[test]
+    fn fixed32_round_trips_and_matches_captured_vector() {
+        let captured = [0x0D_u8, 0x01, 0x10, 0x00, 0x00];
+        let fields = decode(&captured).expect("decode captured fixed32");
+        assert_eq!(fixed32(&fields, 1), Some(0x0000_1001));
+
+        let mut encoder = Encoder::new();
+        encoder.fixed32(1, 0x0000_1001);
+        assert_eq!(encoder.as_slice(), &captured);
+
+        assert_eq!(decode(&[0x0D, 0x01, 0x02]), Err(PbError::Truncated));
     }
 
     #[test]

@@ -142,6 +142,9 @@ fn push_raw(out: &mut Vec<u8>, field: u32, value: &pb::Field) {
         pb::Field::Text(text) => {
             encoder.text(field, text);
         }
+        pb::Field::Fixed32(number) => {
+            encoder.fixed32(field, *number);
+        }
     }
     out.extend_from_slice(encoder.as_slice());
 }
@@ -168,7 +171,7 @@ fn as_text(value: &pb::Field) -> String {
     match value {
         pb::Field::Text(text) => text.clone(),
         pb::Field::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        pb::Field::Varint(_) => String::new(),
+        pb::Field::Varint(_) | pb::Field::Fixed32(_) => String::new(),
     }
 }
 
@@ -185,7 +188,7 @@ fn as_bytes(value: &pb::Field) -> Vec<u8> {
     match value {
         pb::Field::Bytes(bytes) => bytes.clone(),
         pb::Field::Text(text) => text.clone().into_bytes(),
-        pb::Field::Varint(_) => Vec::new(),
+        pb::Field::Varint(_) | pb::Field::Fixed32(_) => Vec::new(),
     }
 }
 

@@ -3643,7 +3643,9 @@ mod tests {
                         mc_proto::pb::bytes(&svc, 3).map(<[u8]>::to_vec),
                     ))
                 }
-                mc_proto::pb::Field::Varint(_) | mc_proto::pb::Field::Text(_) => None,
+                mc_proto::pb::Field::Varint(_)
+                | mc_proto::pb::Field::Text(_)
+                | mc_proto::pb::Field::Fixed32(_) => None,
             })
             .collect();
         for app in ["com.milink.service", "pcmanager"] {

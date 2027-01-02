@@ -169,7 +169,7 @@ impl FileSendRequest {
                 let raw = match &field.value {
                     pb::Field::Bytes(b) => b.as_slice(),
                     pb::Field::Text(t) => t.as_bytes(),
-                    pb::Field::Varint(_) => continue,
+                    pb::Field::Varint(_) | pb::Field::Fixed32(_) => continue,
                 };
                 if let Ok(info) = FileInfo::decode(raw) {
                     files.push(info);

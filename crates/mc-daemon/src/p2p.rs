@@ -12,7 +12,10 @@
 use serde::{Deserialize, Serialize};
 
 use mc_core::peers::PeerLinkMedium;
-use mc_proto::link_upgrade::{LinkUpgradeFrame, MEDIUM_P2P, WifiCapabilities, WifiP2pConfig};
+use mc_proto::link_upgrade::{
+    ClientIntroductionFrame, ConnectMediumServerConfig, ConnectMediumServerDetail,
+    LinkUpgradeFrame, MEDIUM_P2P, ServerAvailableFrame, WifiCapabilities, WifiP2pConfig,
+};
 
 /// Supported local Wi-Fi Direct / P2P role capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,11 +210,18 @@ impl<B: P2pBackend> P2pUpgradeCoordinator<B> {
         }
         let cfg = self.backend.start_go(service_port)?;
         self.active_medium = PeerLinkMedium::P2pDirect;
-        Ok(Some(LinkUpgradeFrame::ServerAvailable {
-            medium: MEDIUM_P2P,
-            wifi_p2p: Some(cfg),
-            ble_gatt: None,
-        }))
+        Ok(Some(LinkUpgradeFrame::ServerAvailable(
+            ServerAvailableFrame {
+                server_config: Some(ConnectMediumServerConfig {
+                    medium_type: MEDIUM_P2P,
+                    detail: Some(ConnectMediumServerDetail::WifiP2p(cfg)),
+                }),
+                available: true,
+                extra_data: Vec::new(),
+                status: 0,
+                available_p2p_role_pair: None,
+            },
+        )))
     }
 
     /// Handles an inbound `ServerAvailable` frame and joins the peer GO when authorized.
@@ -224,19 +234,17 @@ impl<B: P2pBackend> P2pUpgradeCoordinator<B> {
         if !decision.should_upgrade {
             return Ok(None);
         }
-        let LinkUpgradeFrame::ServerAvailable {
-            wifi_p2p: Some(cfg),
-            ..
-        } = frame
-        else {
+        let LinkUpgradeFrame::ServerAvailable(avail) = frame else {
+            return Err("expected ServerAvailable frame".to_owned());
+        };
+        let Some(cfg) = avail.wifi_p2p() else {
             return Err("ServerAvailable frame lacked WifiP2pConfig".to_owned());
         };
         self.backend.join_group(cfg)?;
         self.active_medium = PeerLinkMedium::P2pDirect;
-        Ok(Some(LinkUpgradeFrame::ClientIntroduction {
-            mac_addr: String::new(),
-            device_id: String::new(),
-        }))
+        Ok(Some(LinkUpgradeFrame::ClientIntroduction(
+            ClientIntroductionFrame::default(),
+        )))
     }
 
     /// Tears down any active P2P group and returns to idle LAN mode.
@@ -265,10 +273,14 @@ mod tests {
             let cfg = WifiP2pConfig {
                 ssid: "DIRECT-MCL-TEST".to_owned(),
                 password: "mock-password-123".to_owned(),
-                server_mac_address: "02:00:00:00:00:01".to_owned(),
-                static_client_ipv4: "192.168.49.2".to_owned(),
                 frequency_mhz: 5180,
-                port: u32::from(port),
+                kcp_config: Some(mc_proto::link_upgrade::KcpConfig {
+                    ip: "192.168.49.1".to_owned(),
+                    port: u32::from(port),
+                }),
+                static_client_ipv4: "192.168.49.2".to_owned(),
+                server_mac_address: "02:00:00:00:00:01".to_owned(),
+                ..WifiP2pConfig::default()
             };
             self.go_active = Some(cfg.clone());
             Ok(cfg)
@@ -384,7 +396,7 @@ mod tests {
             .handle_server_available(&isolated, &avail)
             .unwrap()
             .expect("gc joined");
-        assert!(matches!(intro, LinkUpgradeFrame::ClientIntroduction { .. }));
+        assert!(matches!(intro, LinkUpgradeFrame::ClientIntroduction(_)));
         assert_eq!(gc.active_medium(), PeerLinkMedium::P2pDirect);
         gc.reset();
         assert_eq!(gc.active_medium(), PeerLinkMedium::Lan);

@@ -1248,7 +1248,7 @@ fn decode_trust_status_event(bytes: &[u8]) -> Result<TrustStatusEvent, PbError> 
                                 }
                             }
                         }
-                        Field::Text(_) => {}
+                        Field::Text(_) | Field::Fixed32(_) => {}
                     }
                 }
             }

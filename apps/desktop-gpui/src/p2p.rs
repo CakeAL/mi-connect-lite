@@ -96,10 +96,11 @@ impl WindowsP2pBackend {
         let cfg = WifiP2pConfig {
             ssid,
             password,
-            server_mac_address: String::new(),
-            static_client_ipv4: String::new(),
-            frequency_mhz: 0,
-            port: u32::from(port),
+            kcp_config: Some(mc_proto::link_upgrade::KcpConfig {
+                ip: String::new(),
+                port: u32::from(port),
+            }),
+            ..WifiP2pConfig::default()
         };
         self.publisher = Some(publisher);
         self.active_config = Some(cfg.clone());
