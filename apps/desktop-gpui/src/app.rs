@@ -1434,8 +1434,17 @@ impl RootView {
     /// a test clock can advance it.
     fn spawn_poller(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            let mut idle_sleep = false;
             loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
+                if idle_sleep && cfg!(not(test)) {
+                    let wait = cx
+                        .background_executor()
+                        .spawn(async { crate::tray::wait_ui_wake(Duration::from_secs(30)) });
+                    wait.await;
+                } else {
+                    cx.background_executor().timer(POLL_INTERVAL).await;
+                }
+                let next_idle = std::cell::Cell::new(false);
                 let _ = this.update(cx, |view, cx| {
                     if crate::tray::take_app_quit_request() {
                         crate::QUITTING.store(true, Ordering::SeqCst);
@@ -1612,7 +1621,19 @@ impl RootView {
                     if changed {
                         cx.notify();
                     }
+                    let can_sleep = !changed
+                        && !view.revealed
+                        && !view.closing
+                        && !view.shelf_visible
+                        && MEDIA_ACTIVE.load(Ordering::Acquire) == 0
+                        && !view.discovering
+                        && !view.sending
+                        && !view.login_in_flight
+                        && view.auto_close_at.is_none()
+                        && view.shelf_hide_at.is_none();
+                    next_idle.set(can_sleep);
                 });
+                idle_sleep = next_idle.get();
             }
         })
         .detach();
@@ -4707,6 +4728,7 @@ impl RootView {
                             addr: &format!("{}:{}", peer.ip, peer.port),
                             same_account: peer.same_account,
                             is_computer,
+                            link_medium: peer.link_medium.label(),
                             pinned,
                             enabled: has_files && !busy,
                             on_pin: Some(Box::new(on_pin) as ui::ClickHandler),
@@ -7776,6 +7798,33 @@ impl Render for RootView {
             .flex_col()
             .bg(argb(p.bg))
             .text_color(argb(p.text))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                let key = event.keystroke.key.as_str();
+                let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                if ctrl {
+                    let target = match key {
+                        "1" => Some(Tab::Share),
+                        "2" => Some(Tab::Clipboard),
+                        "3" => Some(Tab::Notifications),
+                        "4" => Some(Tab::Account),
+                        "5" => Some(Tab::Settings),
+                        _ => None,
+                    };
+                    if let Some(tab) = target {
+                        this.switch_tab(tab);
+                        cx.notify();
+                    } else if key.eq_ignore_ascii_case("r")
+                        && !this.discovering
+                        && this.service.is_running()
+                        && this.service.discover()
+                    {
+                        this.discovering = true;
+                        cx.notify();
+                    }
+                } else if key == "escape" && this.revealed {
+                    this.request_close(cx);
+                }
+            }))
             .child(self.render_titlebar(p, cx))
             .child(div().h(px(1.)).w_full().flex_shrink_0().bg(argb(p.divider)))
             .child(

@@ -260,6 +260,8 @@ fn main() {
     gpui_platform::application()
         .with_assets(Icons)
         .run(|cx: &mut App| {
+            // Stay resident in the tray even when all GPUI windows are closed.
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
             // Create the panel already at its resting place (bottom-right of the
             // work area) so the very first show does not jump across the screen.
             let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));

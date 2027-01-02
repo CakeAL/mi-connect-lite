@@ -74,6 +74,21 @@ public struct PopoverRootView: View {
         }
         .frame(width: 380, height: 540)
         .miGlassPanel(cornerRadius: 22)
+        .background {
+            // Keyboard shortcuts: ⌘1..5 tabs, ⌘R refresh peers, ⌘, settings.
+            Group {
+                Button("") { appModel.selectedTab = .transfer }.keyboardShortcut("1", modifiers: .command)
+                Button("") { appModel.selectedTab = .clipboard }.keyboardShortcut("2", modifiers: .command)
+                Button("") { appModel.selectedTab = .notifications }.keyboardShortcut("3", modifiers: .command)
+                Button("") { appModel.selectedTab = .account }.keyboardShortcut("4", modifiers: .command)
+                Button("") { appModel.selectedTab = .settings }.keyboardShortcut("5", modifiers: .command)
+                Button("") { appModel.selectedTab = .settings }.keyboardShortcut(",", modifiers: .command)
+                Button("") { appModel.refreshPeers(strict: true) }.keyboardShortcut("r", modifiers: .command)
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
     }
 
     private var headerBar: some View {
@@ -264,6 +279,14 @@ public struct PopoverRootView: View {
                                                 .padding(.vertical, 1)
                                                 .background(Color.green.opacity(0.16), in: Capsule())
                                                 .foregroundStyle(.green)
+                                        }
+                                        if let badge = peer.linkMediumBadge {
+                                            Text(badge)
+                                                .font(.system(size: 9, weight: .medium))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(.secondary)
                                         }
                                     }
                                     Text("\(peer.did) · \(peer.socketAddress)")

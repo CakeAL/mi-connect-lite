@@ -1306,6 +1306,8 @@ pub struct PeerCardInfo<'a> {
     pub same_account: bool,
     /// Whether this peer is another computer rather than a phone or tablet.
     pub is_computer: bool,
+    /// Optional short label for the active link medium (e.g. `"局域网"`, `"P2P 直连"`).
+    pub link_medium: Option<&'a str>,
     /// Whether this device is pinned as the preferred target.
     pub pinned: bool,
     /// Whether clicking would send (files staged, nothing in flight).
@@ -1343,6 +1345,7 @@ pub fn peer_card(
         addr,
         same_account,
         is_computer,
+        link_medium,
         pinned,
         enabled,
         on_pin,
@@ -1363,6 +1366,9 @@ pub fn peer_card(
     }
     if is_computer {
         title = title.child(info_badge("电脑", p.control_hover, p.text_secondary));
+    }
+    if let Some(medium) = link_medium {
+        title = title.child(info_badge(medium, p.control_hover, p.text_secondary));
     }
     if pinned {
         title = title.child(info_badge("首选", p.accent_tint(0x18), p.accent_text));

@@ -333,6 +333,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     };
                     if triggered {
                         SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
+                        notify_ui_wake();
                     }
                 }
                 WM_LBUTTONUP => {
@@ -345,6 +346,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     };
                     if released {
                         SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
+                        notify_ui_wake();
                     }
                 }
                 _ => {}
@@ -376,6 +378,7 @@ pub fn quit_requested() -> bool {
 pub(crate) fn request_app_quit() {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
     APP_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    notify_ui_wake();
 }
 
 /// Consumes a tray-initiated application quit request on the GPUI thread.
@@ -386,6 +389,7 @@ pub fn take_app_quit_request() -> bool {
 /// Requests the main-thread poller to hide the quick-send shelf.
 pub(crate) fn request_shelf_close() {
     SHELF_CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+    notify_ui_wake();
 }
 
 /// Consumes a pending shelf close request.
@@ -403,14 +407,72 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
+static UI_WAKE: OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+
+fn ui_wake_pair() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
+    UI_WAKE.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()))
+}
+
+/// Wakes the main GPUI poller immediately when tray input or worker events arrive.
+pub fn notify_ui_wake() {
+    let (lock, cv) = ui_wake_pair();
+    if let Ok(mut pending) = lock.lock() {
+        *pending = true;
+        cv.notify_all();
+    }
+}
+
+/// Blocks on the background executor thread until [`notify_ui_wake`] fires or `timeout` elapses.
+pub fn wait_ui_wake(timeout: std::time::Duration) {
+    let (lock, cv) = ui_wake_pair();
+    if let Ok(mut pending) = lock.lock() {
+        if !*pending {
+            let result = cv.wait_timeout(pending, timeout);
+            if let Ok((guard, _)) = result {
+                pending = guard;
+            } else {
+                return;
+            }
+        }
+        *pending = false;
+    }
+}
+
+/// Applies Win11 rounded corners and transient Mica/Acrylic backdrop safely
+/// (older Windows builds ignore unsupported DWM attributes gracefully).
+fn apply_win11_panel_chrome(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    let corner = DWMWCP_ROUND;
+    let backdrop = DWMSBT_TRANSIENTWINDOW;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            u32::try_from(std::mem::size_of_val(&corner)).unwrap_or(4),
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const backdrop).cast(),
+            u32::try_from(std::mem::size_of_val(&backdrop)).unwrap_or(4),
+        );
+    }
+}
+
 /// Bind the main window once, before the tray thread starts.
 pub fn bind_panel(window: &gpui::Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(handle) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(raw) = handle.as_raw()
     {
-        let _ = PANEL_HWND.set(raw.hwnd.get());
-        crate::touch::install_touch_scroll(raw.hwnd.get());
+        let hwnd = raw.hwnd.get();
+        let _ = PANEL_HWND.set(hwnd);
+        apply_win11_panel_chrome(HWND(hwnd as *mut core::ffi::c_void));
+        crate::touch::install_touch_scroll(hwnd);
     }
 }
 
@@ -697,15 +759,18 @@ unsafe extern "system" fn tray_wndproc(
 ) -> LRESULT {
     if msg == WM_SHELF_SHOW {
         SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
+        notify_ui_wake();
         return LRESULT(0);
     }
     if msg == WM_SHELF_HIDE {
         SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
+        notify_ui_wake();
         return LRESULT(0);
     }
     if msg == WM_POWERBROADCAST && matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
     {
         WAKE_REQUESTED.store(true, Ordering::SeqCst);
+        notify_ui_wake();
         return LRESULT(1);
     }
     if msg == WM_TRAY_CALLBACK {
@@ -729,6 +794,7 @@ unsafe extern "system" fn tray_wndproc(
 /// the view plays its open animation on that first visible frame.
 pub(crate) fn show_panel() {
     SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    notify_ui_wake();
 }
 
 /// Consumes a pending show request (polled from the gpui main loop).
@@ -1269,6 +1335,7 @@ pub(crate) fn toggle_panel() {
     CLICK_X.store(point.x, Ordering::SeqCst);
     CLICK_Y.store(point.y, Ordering::SeqCst);
     TOGGLE_REQUESTED.fetch_xor(true, Ordering::SeqCst);
+    notify_ui_wake();
 }
 
 /// Hides the panel window (used by the close interceptor).
@@ -1776,6 +1843,7 @@ unsafe fn show_menu(tray_hwnd: HWND) {
                     request_shelf_close();
                 } else {
                     SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
+                    notify_ui_wake();
                 }
             }
             CMD_QUIT => {

@@ -284,6 +284,7 @@ fn queue_event(events: &Mutex<Vec<QueuedEvent>>, generation: Option<u64>, event:
     if let Ok(mut queue) = events.lock() {
         queue.push(QueuedEvent { generation, event });
     }
+    crate::tray::notify_ui_wake();
 }
 
 /// Whether `ip` belongs to this host and therefore cannot be a remote peer.

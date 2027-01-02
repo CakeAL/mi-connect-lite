@@ -431,6 +431,8 @@ public final class AppModel: ObservableObject {
     private var service: ManagedNativeService?
     private let bleScanner = BlePeerScanner()
     private var pollTask: Task<Void, Never>?
+    private var clipboardWatchTask: Task<Void, Never>?
+    private var eventDrainScheduled = false
     private var updatePollTask: Task<Void, Never>?
     private var isApplyingUpdate = false
     private lazy var nextUpdateCheck: Date = {
@@ -757,7 +759,7 @@ public final class AppModel: ObservableObject {
         service = nil
         isConnectingClipboard = false
 
-        Task.detached {
+        Task.detached { [weak self] in
             oldService?.stop()
             let cap = TrustKeyStore.default.currentCapability()
             let started = Result { try ManagedNativeService(config: config) }
@@ -767,11 +769,17 @@ public final class AppModel: ObservableObject {
                     touchIdAvailable: cap.touchIdAvailable
                 )
             }
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self else { return }
                 self.isServiceTransitioning = false
                 switch started {
                 case let .success(handle):
                     self.service = handle
+                    handle.setWakeCallback { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.scheduleEventDrain()
+                        }
+                    }
                     do {
                         self.serviceStatus = try handle.status()
                     } catch {
@@ -787,6 +795,7 @@ public final class AppModel: ObservableObject {
                     if self.notificationPrefs.requireTransferApproval {
                         handle.setTransferApproval(true)
                     }
+                    self.updateClipboardWatchLoop()
                     self.maybeAutoConnectClipboard()
                 case let .failure(error):
                     self.serviceStatus = nil
@@ -801,6 +810,11 @@ public final class AppModel: ObservableObject {
         isServiceTransitioning = true
         let current = service
         service = nil
+        pollTask?.cancel()
+        pollTask = nil
+        clipboardWatchTask?.cancel()
+        clipboardWatchTask = nil
+        current?.setWakeCallback(nil)
         Task.detached {
             current?.stop()
             await MainActor.run {
@@ -1471,11 +1485,7 @@ public final class AppModel: ObservableObject {
             // media session and let this primary be the only Mesh.
             if let service = self?.service {
                 await Task.detached {
-                    do {
-                        _ = try service.disconnectClipboard()
-                    } catch {
-                        logSwiftFailure("disconnect clipboard before mirror", error)
-                    }
+                    _ = service.setMediaActive(true)
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
                 self?.isConnectingClipboard = false
@@ -1582,11 +1592,7 @@ public final class AppModel: ObservableObject {
             // expire while both primaries compete for the same route.
             if let service = self?.service {
                 await Task.detached {
-                    do {
-                        _ = try service.disconnectClipboard()
-                    } catch {
-                        logSwiftFailure("disconnect clipboard before camera", error)
-                    }
+                    _ = service.setMediaActive(true)
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
             }
@@ -1634,6 +1640,7 @@ public final class AppModel: ObservableObject {
                 if applyDeferredNotificationMode {
                     _ = service.setNotificationSync(desiredNotificationSync)
                 }
+                _ = service.setMediaActive(false)
                 // The media primary has just disappeared. Give the phone a
                 // moment to persist its offline transition and for the
                 // receiver's old connection status to settle before creating
@@ -1932,29 +1939,57 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func startPollingLoop() {
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
+    private func scheduleEventDrain() {
+        guard !eventDrainScheduled else { return }
+        eventDrainScheduled = true
+        Task { @MainActor [weak self] in
+            defer { self?.eventDrainScheduled = false }
+            await self?.pollServiceTick(forceSnapshot: false)
+            self?.updateClipboardWatchLoop()
+        }
+    }
+
+    /// Runs a lightweight `NSPasteboard.changeCount` check ONLY while clipboard
+    /// sync is enabled and a peer Mesh/clipboard session is connected. When
+    /// idle or disconnected, the task is cancelled for zero idle CPU wakeups.
+    private func updateClipboardWatchLoop() {
+        let shouldWatch = clipboardEnabled
+            && !isMediaOpen
+            && service != nil
+            && (serviceStatus?.running == true)
+            && (serviceStatus?.meshSynced == true || serviceStatus?.peerConnected == true)
+        if !shouldWatch {
+            clipboardWatchTask?.cancel()
+            clipboardWatchTask = nil
+            return
+        }
+        guard clipboardWatchTask == nil else { return }
+        clipboardWatchTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                let delayMs: Int
-                if self.isMediaOpen {
-                    delayMs = 100
-                } else if self.isPopoverVisible || self.isSending || self.isConnectingClipboard {
-                    delayMs = 400
-                } else if (self.clipboardEnabled || self.notificationSync)
-                    && (self.serviceStatus?.meshSynced == true || self.serviceStatus?.peerConnected == true)
-                {
-                    delayMs = 1500
-                } else {
-                    delayMs = 4000
-                }
-                try? await Task.sleep(for: .milliseconds(delayMs))
+                try? await Task.sleep(for: .milliseconds(600))
                 if Task.isCancelled { return }
-                self.checkForUpdatesIfDue()
-                await self.pollServiceTick(forceSnapshot: false)
+                guard let self, let activeService = self.service, let status = self.serviceStatus else {
+                    self?.clipboardWatchTask = nil
+                    return
+                }
+                guard self.clipboardEnabled, !self.isMediaOpen,
+                      status.running, status.meshSynced || status.peerConnected
+                else {
+                    self.clipboardWatchTask = nil
+                    return
+                }
+                self.pollLocalPasteboardIfNeeded(service: activeService, status: status)
             }
         }
+    }
+
+    private func startPollingLoop() {
+        // Service events are now pushed via `mc_service_set_wake_callback`.
+        // Perform one immediate sync and update the conditional pasteboard watch.
+        pollTask?.cancel()
+        pollTask = nil
+        scheduleEventDrain()
+        updateClipboardWatchLoop()
     }
 
     private func pollServiceTick(forceSnapshot: Bool) async {

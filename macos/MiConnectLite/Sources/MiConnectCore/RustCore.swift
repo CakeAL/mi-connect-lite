@@ -1447,8 +1447,16 @@ public enum RustCore {
 }
 
 public final class ManagedNativeService: @unchecked Sendable {
+    private final class WakeCallbackBox: @unchecked Sendable {
+        let handler: @Sendable (UInt64) -> Void
+        init(_ handler: @escaping @Sendable (UInt64) -> Void) {
+            self.handler = handler
+        }
+    }
+
     private let condition = NSCondition()
     private var handle: OpaquePointer?
+    private var wakeBox: Unmanaged<WakeCallbackBox>?
     private var activeCalls: Int = 0
     private var isStopping = false
 
@@ -1524,6 +1532,32 @@ public final class ManagedNativeService: @unchecked Sendable {
         withHandleOptional(default: 0) { ptr in
             mc_service_event_seq(ptr)
         }
+    }
+
+    /// Registers a push wake callback fired by Rust whenever the service event
+    /// sequence advances. Pass `nil` to clear. Automatically cleared on `stop()`.
+    public func setWakeCallback(_ callback: (@Sendable (UInt64) -> Void)?) {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            return
+        }
+        let previous = wakeBox
+        if let callback {
+            let box = Unmanaged.passRetained(WakeCallbackBox(callback))
+            wakeBox = box
+            let rawPtr = box.toOpaque()
+            _ = mc_service_set_wake_callback(ptr, { seq, userData in
+                guard let userData else { return }
+                let instance = Unmanaged<WakeCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                instance.handler(seq)
+            }, rawPtr)
+        } else {
+            wakeBox = nil
+            _ = mc_service_set_wake_callback(ptr, nil, nil)
+        }
+        condition.unlock()
+        previous?.release()
     }
 
     public func status() throws -> ServiceStatus {
@@ -1666,12 +1700,16 @@ public final class ManagedNativeService: @unchecked Sendable {
             condition.wait()
         }
         let taken = handle
+        let previousWake = wakeBox
         handle = nil
+        wakeBox = nil
         condition.unlock()
 
         if let taken {
+            _ = mc_service_set_wake_callback(taken, nil, nil)
             mc_service_stop(taken)
         }
+        previousWake?.release()
     }
 }
 
