@@ -15,8 +15,7 @@ use std::io;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::Message;
-use hickory_proto::rr::{Name, RecordType};
+use crate::dns::{Message, Name, RecordType};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::DEFAULT_DISCOVERY_FREQUENCY_MS;
 
@@ -242,8 +241,10 @@ mod tests {
         let host = Name::from_str("1a2b3c4d.local.").expect("valid host");
 
         // Bare PTR leaves the peer unresolved, so an ANY resolve must be queued.
-        let mut ptr_only = Message::response(0, hickory_proto::op::OpCode::Query);
-        ptr_only.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+        let mut ptr_only = Message::response(0);
+        ptr_only
+            .answers
+            .push(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
         browser.process_datagram(&encode(&ptr_only).expect("encode ptr"));
         assert_eq!(browser.pending.len(), 1);
         browser.pending.clear();
@@ -255,16 +256,18 @@ mod tests {
             advert: Some(advert),
             ..Default::default()
         };
-        let mut full = Message::response(0, hickory_proto::op::OpCode::Query);
-        full.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
-        full.add_additional(wire::srv_record(
+        let mut full = Message::response(0);
+        full.answers
+            .push(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+        full.additionals.push(wire::srv_record(
             instance.clone(),
             host.clone(),
             5353,
             wire::RECORD_TTL,
         ));
-        full.add_additional(wire::txt_record(instance, &txt, wire::RECORD_TTL));
-        full.add_additional(wire::a_record(
+        full.additionals
+            .push(wire::txt_record(instance, &txt, wire::RECORD_TTL));
+        full.additionals.push(wire::a_record(
             host,
             std::net::Ipv4Addr::new(192, 168, 1, 3),
             wire::RECORD_TTL,
@@ -300,16 +303,18 @@ mod tests {
             advert: Some(advert),
             ..Default::default()
         };
-        let mut full = Message::response(0, hickory_proto::op::OpCode::Query);
-        full.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
-        full.add_additional(wire::srv_record(
+        let mut full = Message::response(0);
+        full.answers
+            .push(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+        full.additionals.push(wire::srv_record(
             instance.clone(),
             host.clone(),
             5353,
             wire::RECORD_TTL,
         ));
-        full.add_additional(wire::txt_record(instance, &txt, wire::RECORD_TTL));
-        full.add_additional(wire::a_record(
+        full.additionals
+            .push(wire::txt_record(instance, &txt, wire::RECORD_TTL));
+        full.additionals.push(wire::a_record(
             host,
             std::net::Ipv4Addr::new(192, 168, 1, 13),
             wire::RECORD_TTL,

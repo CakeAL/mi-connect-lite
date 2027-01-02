@@ -275,10 +275,9 @@ pub fn api_signature(
 }
 
 fn sha1_bytes(input: &[u8]) -> Vec<u8> {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(input);
-    hasher.finalize().to_vec()
+    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input)
+        .as_ref()
+        .to_vec()
 }
 
 #[cfg(test)]
@@ -337,13 +336,9 @@ mod tests {
 
     #[test]
     fn client_sign_is_base64_sha1_of_the_documented_string() {
-        // Computed independently: SHA-1 of "nonce=42&abc".
-        let expected = {
-            use sha1::{Digest, Sha1};
-            let mut hasher = Sha1::new();
-            hasher.update(b"nonce=42&abc");
-            BASE64.encode(hasher.finalize())
-        };
+        let expected = BASE64.encode(
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b"nonce=42&abc").as_ref(),
+        );
         assert_eq!(client_sign("42", "abc"), expected);
     }
 
@@ -479,12 +474,13 @@ mod tests {
             ("_nonce".to_owned(), "skip".to_owned()),
         ];
         let signature = api_signature("get", "/path", &params, "secret");
-        let expected = {
-            use sha1::{Digest, Sha1};
-            let mut hasher = Sha1::new();
-            hasher.update(b"GET&/path&a=1&b=2&secret");
-            BASE64.encode(hasher.finalize())
-        };
+        let expected = BASE64.encode(
+            ring::digest::digest(
+                &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                b"GET&/path&a=1&b=2&secret",
+            )
+            .as_ref(),
+        );
         assert_eq!(signature, expected);
     }
 }

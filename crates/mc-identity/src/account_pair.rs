@@ -19,7 +19,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hkdf::Hkdf;
 use mc_proto::announce::{AccountCredMessage, EC_POINT_LEN, EC_UNCOMPRESSED, FileKeyMaterial};
 use rand::Rng as _;
 use sha2::{Digest as _, Sha256};
@@ -355,9 +354,12 @@ pub fn derive_account_pair_key(
     info[..32].copy_from_slice(client_random);
     info[32..].copy_from_slice(server_random);
     let mut out = [0_u8; 32];
-    Hkdf::<Sha256>::new(Some(salt), ecdh_secret)
-        .expand(&info, &mut out)
-        .expect("32-byte HKDF output");
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt).extract(ecdh_secret);
+    let info_slices = [info.as_slice()];
+    prk.expand(&info_slices, ring::hkdf::HKDF_SHA256)
+        .expect("32-byte HKDF output")
+        .fill(&mut out)
+        .expect("32-byte HKDF fill");
     out
 }
 

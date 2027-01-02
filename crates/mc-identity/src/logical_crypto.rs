@@ -3,10 +3,8 @@
 //! The wire carries a 12-byte nonce, ciphertext, and a 16-byte tag, with
 //! empty associated data. The callers supply the negotiated AES key.
 
-use hkdf::Hkdf;
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use sha2::Sha256;
 
 use crate::device_key::DeviceKey;
 use mc_proto::announce::FileKeyMaterial;
@@ -87,9 +85,12 @@ impl RecordKey {
         context[..32].copy_from_slice(initiator);
         context[32..].copy_from_slice(responder);
         let mut key = [0; 32];
-        Hkdf::<Sha256>::new(Some(&KEY_AGREEMENT_SALT), shared)
-            .expand(&context, &mut key)
-            .expect("valid HKDF output length");
+        let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &KEY_AGREEMENT_SALT).extract(shared);
+        let info_slices = [context.as_slice()];
+        prk.expand(&info_slices, ring::hkdf::HKDF_SHA256)
+            .expect("valid HKDF output length")
+            .fill(&mut key)
+            .expect("valid HKDF fill");
         Self::new(&key)
     }
 

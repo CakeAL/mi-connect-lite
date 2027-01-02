@@ -17,13 +17,16 @@ pub mod cloud_cert;
 pub mod device_key;
 pub mod dm;
 pub mod logical_crypto;
+#[cfg(feature = "experimental-pake")]
 pub mod pake;
+#[cfg(feature = "experimental-pake")]
 pub mod pake_message;
 pub mod passport;
 pub mod socket_crypto;
 pub mod storage;
 pub mod tokens;
 pub mod trust;
+#[cfg(feature = "experimental-pake")]
 pub mod weaver;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.

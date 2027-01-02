@@ -1445,40 +1445,113 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
     }
 }
 
+/// Opens a native Win32 `IFileOpenDialog` on a fresh STA apartment.
+///
+/// Must be called off the GPUI main thread (it is modal). Returns `None` when
+/// the user cancels or if the dialog cannot be created.
+fn open_file_dialog(
+    title: &str,
+    pick_folders: bool,
+    multi_select: bool,
+    filter: Option<(&str, &str)>,
+) -> Option<Vec<PathBuf>> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        SIGDN_FILESYSPATH,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = init_hr.is_ok();
+        let result = (|| -> Option<Vec<PathBuf>> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
+            if pick_folders {
+                opts |= FOS_PICKFOLDERS;
+            }
+            if multi_select {
+                opts |= FOS_ALLOWMULTISELECT;
+            }
+            dialog.SetOptions(opts).ok()?;
+            let title_w = to_wide(title);
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            let _filter_keep = if let Some((label, spec)) = filter {
+                let label_w = to_wide(label);
+                let spec_w = to_wide(spec);
+                let specs = [COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(label_w.as_ptr()),
+                    pszSpec: PCWSTR(spec_w.as_ptr()),
+                }];
+                let _ = dialog.SetFileTypes(&specs);
+                Some((label_w, spec_w))
+            } else {
+                None
+            };
+            if dialog.Show(None).is_err() {
+                return None;
+            }
+            let items = dialog.GetResults().ok()?;
+            let count = items.GetCount().ok()?;
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(item) = items.GetItemAt(i) else {
+                    continue;
+                };
+                let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
+                    continue;
+                };
+                if !pwstr.is_null() {
+                    if let Ok(text) = pwstr.to_string() {
+                        paths.push(PathBuf::from(text));
+                    }
+                    CoTaskMemFree(Some(pwstr.0.cast()));
+                }
+            }
+            (!paths.is_empty()).then_some(paths)
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 /// Opens the native folder picker and returns the chosen directory.
 ///
-/// Backed by `rfd` (native IFileDialog on Windows). The dialog is modal, so
-/// call this off the gpui main thread; rfd brings up its own STA apartment on
-/// the calling thread — do NOT pre-initialise COM as MTA here, or its
-/// `CoInitializeEx(APARTMENTTHREADED)` fails with RPC_E_CHANGED_MODE and the
-/// picker silently returns None.
+/// Backed directly by Win32 `IFileOpenDialog` (no `rfd` dependency). The dialog
+/// is modal, so call this off the GPUI main thread.
 #[must_use]
 pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new().set_title(title).pick_folder()
+    open_file_dialog(title, true, false, None).and_then(|mut v| v.pop())
 }
 
 /// Opens the native multi-file picker and returns the chosen files.
 ///
 /// Empty when the user cancels. Same threading rule as [`pick_folder`]:
-/// call it off the gpui main thread.
+/// call it off the GPUI main thread.
 #[must_use]
 pub fn pick_files(title: &str) -> Option<Vec<std::path::PathBuf>> {
-    rfd::FileDialog::new().set_title(title).pick_files()
+    open_file_dialog(title, false, true, None)
 }
 
 /// Opens the native multi-folder picker and returns the chosen directories.
 #[must_use]
 pub fn pick_folders(title: &str) -> Option<Vec<std::path::PathBuf>> {
-    rfd::FileDialog::new().set_title(title).pick_folders()
+    open_file_dialog(title, true, true, None)
 }
 
 /// Opens a file picker filtered to `.wav` files for custom notification sounds.
 #[must_use]
 pub fn pick_sound_file(title: &str) -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new()
-        .set_title(title)
-        .add_filter("音频文件 (WAV)", &["wav"])
-        .pick_file()
+    open_file_dialog(title, false, false, Some(("音频文件 (WAV)", "*.wav")))
+        .and_then(|mut v| v.pop())
 }
 
 /// Opens Windows Explorer with `path` selected, falling back to opening `fallback_dir`

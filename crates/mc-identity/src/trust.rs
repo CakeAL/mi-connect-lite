@@ -11,7 +11,6 @@ use std::fmt::Write as _;
 use aes::Aes128;
 use aes::Aes256;
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
-use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -426,12 +425,12 @@ pub fn aes_ecb_pkcs7_encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, Tr
 
 /// Computes lowercase hex `HMAC-SHA256(key, data)` matching `MiTrustService::hmacSha256`.
 pub fn hmac_sha256_hex(data: &[u8], key: &[u8]) -> Result<String, TrustError> {
-    type HmacSha256 = Hmac<Sha256>;
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key)
-        .map_err(|_| TrustError::InvalidAesKeyLen(key.len()))?;
-    mac.update(data);
-    let result = mac.finalize().into_bytes();
-    Ok(bytes_to_hex_lower(&result))
+    if key.is_empty() {
+        return Err(TrustError::InvalidAesKeyLen(0));
+    }
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&hmac_key, data);
+    Ok(bytes_to_hex_lower(tag.as_ref()))
 }
 
 /// Parses `auth_token_B` hex string from `MiTrustService::startAuth` and extracts tag `0x12` (`challenge`).

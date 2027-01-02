@@ -8,9 +8,7 @@
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
-use hickory_proto::op::{Message, Query};
-use hickory_proto::rr::rdata::{PTR, SRV, TXT};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use crate::dns::{Message, Name, Query, RData, Record, RecordType};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::{SERVICE_TYPE, TxtRecord};
 
@@ -58,8 +56,7 @@ pub enum Found {
 #[must_use]
 pub fn query(name: &Name, record_type: RecordType) -> Message {
     let mut message = Message::query();
-    message.metadata.id = 0;
-    message.add_query(Query::query(name.clone(), record_type));
+    message.queries.push(Query::new(name.clone(), record_type));
     message
 }
 
@@ -70,10 +67,9 @@ pub fn query(name: &Name, record_type: RecordType) -> Message {
 #[must_use]
 pub fn unicast_query(name: &Name, record_type: RecordType) -> Message {
     let mut message = Message::query();
-    message.metadata.id = 0;
-    let mut q = Query::query(name.clone(), record_type);
-    q.set_mdns_unicast_response(true);
-    message.add_query(q);
+    let mut q = Query::new(name.clone(), record_type);
+    q.mdns_unicast_response = true;
+    message.queries.push(q);
     message
 }
 
@@ -105,17 +101,17 @@ pub fn read(message: &Message) -> Vec<Found> {
             RData::PTR(target) => {
                 if owner == service {
                     found.push(Found::Service {
-                        instance: normalise(&target.0),
+                        instance: normalise(target),
                     });
                 }
             }
-            RData::SRV(srv) => found.push(Found::Target {
+            RData::SRV { target, port, .. } => found.push(Found::Target {
                 instance: owner,
-                host: normalise(&srv.target),
-                port: srv.port,
+                host: normalise(target),
+                port: *port,
             }),
-            RData::TXT(txt) => {
-                let parsed = txt_from_record(txt);
+            RData::TXT(entries) => {
+                let parsed = txt_from_record(entries);
                 if parsed != TxtRecord::default() {
                     found.push(Found::Txt {
                         instance: owner,
@@ -123,9 +119,9 @@ pub fn read(message: &Message) -> Vec<Found> {
                     });
                 }
             }
-            RData::A(a) => found.push(Found::Address {
+            RData::A(address) => found.push(Found::Address {
                 host: owner,
-                address: a.0,
+                address: *address,
             }),
             _ => {}
         }
@@ -134,9 +130,9 @@ pub fn read(message: &Message) -> Vec<Found> {
 }
 
 /// Folds a TXT record's `key=value` entries into a [`TxtRecord`].
-fn txt_from_record(txt: &TXT) -> TxtRecord {
+fn txt_from_record(entries: &[Vec<u8>]) -> TxtRecord {
     let mut record = TxtRecord::default();
-    for entry in &txt.txt_data {
+    for entry in entries {
         let Some(separator) = entry.iter().position(|byte| *byte == b'=') else {
             continue;
         };
@@ -155,35 +151,39 @@ fn txt_from_record(txt: &TXT) -> TxtRecord {
 /// Builds the TXT record carrying the metadata entries.
 #[must_use]
 pub fn txt_record(name: Name, txt: &TxtRecord, ttl: u32) -> Record {
-    let owned: Vec<String> = txt
+    let owned: Vec<Vec<u8>> = txt
         .entries()
         .into_iter()
-        .map(|(key, value)| format!("{key}={value}"))
+        .map(|(key, value)| format!("{key}={value}").into_bytes())
         .collect();
-    // hickory 0.26 deprecates both TXT constructors while shipping no
-    // replacement (try_new/try_from arrive in a later release); silence the
-    // lint until the dependency upgrade provides one.
-    #[allow(deprecated)]
-    let txt = TXT::new(owned);
-    Record::from_rdata(name, ttl, RData::TXT(txt))
+    Record::from_rdata(name, ttl, RData::TXT(owned))
 }
 
 /// Builds the PTR record that says "this instance publishes the lyra service".
 #[must_use]
 pub fn ptr_record(instance: Name, ttl: u32) -> Record {
-    Record::from_rdata(service_name(), ttl, RData::PTR(PTR(instance)))
+    Record::from_rdata(service_name(), ttl, RData::PTR(instance))
 }
 
 /// Builds the SRV record that ties an instance to a host and port.
 #[must_use]
 pub fn srv_record(instance: Name, host: Name, port: u16, ttl: u32) -> Record {
-    Record::from_rdata(instance, ttl, RData::SRV(SRV::new(0, 0, port, host)))
+    Record::from_rdata(
+        instance,
+        ttl,
+        RData::SRV {
+            priority: 0,
+            weight: 0,
+            port,
+            target: host,
+        },
+    )
 }
 
 /// Builds the A record for a host.
 #[must_use]
 pub fn a_record(host: Name, address: Ipv4Addr, ttl: u32) -> Record {
-    Record::from_rdata(host, ttl, RData::A(hickory_proto::rr::rdata::A(address)))
+    Record::from_rdata(host, ttl, RData::A(address))
 }
 
 /// Parses an instance name back into the device id it encodes.
@@ -206,14 +206,13 @@ pub fn did_from_instance(instance: &str) -> Option<DidShort> {
 /// Lowercases a name and drops the trailing dot so labels compare cleanly.
 #[must_use]
 pub fn normalise(name: &Name) -> String {
-    let text = name.to_utf8();
-    text.strip_suffix('.').unwrap_or(&text).to_ascii_lowercase()
+    name.normalise()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, OpCode};
+    use crate::dns::MessageType;
     use mc_proto::discovery::{
         TXT_KEY_APP_DATA, TXT_KEY_CAPABILITY_HASH, TXT_KEY_DEBUG_INFO, TXT_KEY_MEDIUM_TYPE,
         TXT_KEY_TIMESTAMP,
@@ -289,7 +288,7 @@ mod tests {
     }
 
     fn response() -> Message {
-        Message::new(0, MessageType::Response, OpCode::Query)
+        Message::response(0)
     }
 
     fn sample_txt() -> TxtRecord {
@@ -310,20 +309,20 @@ mod tests {
     #[test]
     fn queries_are_mdns_shaped() {
         let message = any_query(&instance_name());
-        assert_eq!(message.metadata.id, 0);
-        assert_eq!(message.metadata.message_type, MessageType::Query);
+        assert_eq!(message.id, 0);
+        assert_eq!(message.message_type, MessageType::Query);
         assert_eq!(message.queries.len(), 1);
-        assert_eq!(message.queries[0].query_type(), RecordType::ANY);
-        assert!(!message.queries[0].mdns_unicast_response());
+        assert_eq!(message.queries[0].query_type, RecordType::ANY);
+        assert!(!message.queries[0].mdns_unicast_response);
     }
 
     #[test]
     fn unicast_queries_set_the_qu_bit() {
         let message = unicast_query(&service_name(), RecordType::PTR);
-        assert_eq!(message.metadata.id, 0);
+        assert_eq!(message.id, 0);
         assert_eq!(message.queries.len(), 1);
-        assert_eq!(message.queries[0].query_type(), RecordType::PTR);
-        assert!(message.queries[0].mdns_unicast_response());
+        assert_eq!(message.queries[0].query_type, RecordType::PTR);
+        assert!(message.queries[0].mdns_unicast_response);
     }
 
     #[test]
@@ -331,11 +330,8 @@ mod tests {
         let message = query(&service_name(), RecordType::PTR);
         let bytes = message.to_vec().expect("encode");
         let decoded = Message::from_vec(&bytes).expect("decode");
-        assert_eq!(decoded.queries[0].query_type(), RecordType::PTR);
-        assert_eq!(
-            normalise(decoded.queries[0].name()),
-            normalise(&service_name())
-        );
+        assert_eq!(decoded.queries[0].query_type, RecordType::PTR);
+        assert_eq!(normalise(&decoded.queries[0].name), normalise(&service_name()));
     }
 
     #[test]
@@ -343,10 +339,14 @@ mod tests {
         let instance = instance_name();
         let host = Name::from_str("1A2B3C4D.local.").unwrap();
         let mut message = response();
-        message.add_answer(ptr_record(instance.clone(), RECORD_TTL));
-        message.add_additional(srv_record(instance.clone(), host.clone(), 5353, RECORD_TTL));
-        message.add_additional(txt_record(instance.clone(), &sample_txt(), RECORD_TTL));
-        message.add_additional(a_record(
+        message.answers.push(ptr_record(instance.clone(), RECORD_TTL));
+        message
+            .additionals
+            .push(srv_record(instance.clone(), host.clone(), 5353, RECORD_TTL));
+        message
+            .additionals
+            .push(txt_record(instance.clone(), &sample_txt(), RECORD_TTL));
+        message.additionals.push(a_record(
             host.clone(),
             Ipv4Addr::new(192, 168, 1, 6),
             RECORD_TTL,
@@ -426,7 +426,9 @@ mod tests {
     #[test]
     fn txt_records_round_trip_through_the_wire() {
         let mut message = response();
-        message.add_answer(txt_record(instance_name(), &sample_txt(), RECORD_TTL));
+        message
+            .answers
+            .push(txt_record(instance_name(), &sample_txt(), RECORD_TTL));
         let bytes = message.to_vec().expect("encode");
         let decoded = Message::from_vec(&bytes).expect("decode");
         let parsed = read(&decoded)
@@ -441,7 +443,7 @@ mod tests {
 
     #[test]
     fn ignores_txt_records_without_known_keys() {
-        let txt = TXT::try_new([b"other=value".as_slice()].into_iter()).expect("valid TXT");
+        let txt = vec![b"other=value".to_vec()];
         assert_eq!(txt_from_record(&txt), TxtRecord::default());
     }
 

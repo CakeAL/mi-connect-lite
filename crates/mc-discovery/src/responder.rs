@@ -25,8 +25,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Message, MessageType};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use crate::dns::{DnsError, Message, MessageType, Name, RData, Record, RecordType};
 use mc_proto::did::DidShort;
 use mc_proto::discovery::{ADVERTISED_PORT, Advert, SERVICE_TYPE, TxtRecord};
 
@@ -154,14 +153,11 @@ impl Responder {
 
     /// The records this responder is authoritative for.
     #[must_use]
-    pub fn records(&self) -> Vec<hickory_proto::rr::Record> {
+    pub fn records(&self) -> Vec<Record> {
         self.records_for_addresses(&self.addresses)
     }
 
-    fn records_for_addresses(
-        &self,
-        addresses: &[std::net::Ipv4Addr],
-    ) -> Vec<hickory_proto::rr::Record> {
+    fn records_for_addresses(&self, addresses: &[std::net::Ipv4Addr]) -> Vec<Record> {
         let mut records = vec![
             wire::ptr_record(self.instance.clone(), wire::RECORD_TTL),
             wire::srv_record(
@@ -253,12 +249,12 @@ impl Responder {
         addresses: &[std::net::Ipv4Addr],
         ttl: u32,
     ) -> io::Result<Vec<u8>> {
-        let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
-        message.metadata.authoritative = true;
+        let mut message = Message::response(0);
+        message.authoritative = true;
         let records = self.records_for_addresses(addresses);
         for mut record in records {
             record.ttl = ttl;
-            message.add_answer(record);
+            message.answers.push(record);
         }
         encode(&message)
     }
@@ -321,8 +317,8 @@ impl Responder {
     }
 
     fn reply_for_addresses(&self, message: &Message, addresses: &[std::net::Ipv4Addr]) -> Message {
-        let mut reply = Message::response(message.metadata.id, hickory_proto::op::OpCode::Query);
-        reply.metadata.authoritative = true;
+        let mut reply = Message::response(message.id);
+        reply.authoritative = true;
 
         let service = wire::normalise(&wire::service_name());
         let instance = wire::normalise(&self.instance);
@@ -330,13 +326,13 @@ impl Responder {
         let records = self.records_for_addresses(addresses);
 
         for question in &message.queries {
-            let name = wire::normalise(question.name());
-            let wanted = question.query_type();
+            let name = wire::normalise(&question.name);
+            let wanted = question.query_type;
             let any = wanted == RecordType::ANY;
 
             if name == service && (any || wanted == RecordType::PTR) {
                 for record in &records {
-                    reply.add_answer(record.clone());
+                    reply.answers.push(record.clone());
                 }
             } else if name == instance {
                 for record in &records {
@@ -346,13 +342,13 @@ impl Responder {
                         // An SRV answer is only useful with the target address.
                         || (wanted == RecordType::SRV && record_type == RecordType::A);
                     if serves {
-                        reply.add_answer(record.clone());
+                        reply.answers.push(record.clone());
                     }
                 }
             } else if name == host && (any || wanted == RecordType::A) {
                 for record in &records {
                     if record.record_type() == RecordType::A {
-                        reply.add_answer(record.clone());
+                        reply.answers.push(record.clone());
                     }
                 }
             }
@@ -364,9 +360,11 @@ impl Responder {
         let id = self.did.to_text();
         let instance = Name::from_str(&format!("{id}.{SERVICE_TYPE}.")).map_err(to_io)?;
         let host = Name::from_str(&format!("{id}.local.")).map_err(to_io)?;
-        let mut reply = Message::response(0, hickory_proto::op::OpCode::Query);
-        reply.metadata.authoritative = true;
-        reply.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+        let mut reply = Message::response(0);
+        reply.authoritative = true;
+        reply
+            .answers
+            .push(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
 
         let mut txt = self.txt.clone();
         txt.capability_hash.get_or_insert(0);
@@ -387,11 +385,9 @@ impl Responder {
             for address in addresses {
                 records.push(match address {
                     IpAddr::V4(v4) => wire::a_record(host.clone(), v4, wire::RECORD_TTL),
-                    IpAddr::V6(v6) => Record::from_rdata(
-                        host.clone(),
-                        wire::RECORD_TTL,
-                        RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)),
-                    ),
+                    IpAddr::V6(v6) => {
+                        Record::from_rdata(host.clone(), wire::RECORD_TTL, RData::AAAA(v6))
+                    }
                 });
             }
         } else {
@@ -403,7 +399,7 @@ impl Responder {
         }
         for mut record in records {
             record.mdns_cache_flush = true;
-            reply.add_additional(record);
+            reply.additionals.push(record);
         }
         Ok(reply)
     }
@@ -420,7 +416,7 @@ impl Responder {
             let Ok(message) = Message::from_vec(&self.buffer[..length]) else {
                 continue;
             };
-            if message.metadata.message_type == MessageType::Response {
+            if message.message_type == MessageType::Response {
                 if let Visibility::SameAccountOnly {
                     account_hash: Some(expected_hash),
                 } = self.visibility
@@ -433,7 +429,7 @@ impl Responder {
                 }
                 continue;
             }
-            if message.metadata.message_type != MessageType::Query {
+            if message.message_type != MessageType::Query {
                 continue;
             }
             if !self.allows_query_from(from.ip()) {
@@ -453,10 +449,7 @@ impl Responder {
             let unicast_only = matches!(self.visibility, Visibility::SameAccountOnly { .. });
             let send_unicast = unicast_only
                 || legacy
-                || message
-                    .queries
-                    .iter()
-                    .all(hickory_proto::op::Query::mdns_unicast_response);
+                || message.queries.iter().all(|q| q.mdns_unicast_response);
             let sent = if send_unicast {
                 let mut reply = self.reply_for_peer(&message, from.ip());
                 if reply.answers.is_empty() {
@@ -528,11 +521,11 @@ fn matching_same_account_ips(
 }
 
 fn is_lyra_browse(message: &Message) -> bool {
-    message.metadata.id == 0
+    message.id == 0
         && message.queries.len() == 1
-        && message.queries[0].mdns_unicast_response()
-        && message.queries[0].query_type() == RecordType::PTR
-        && wire::normalise(message.queries[0].name()) == SERVICE_TYPE
+        && message.queries[0].mdns_unicast_response
+        && message.queries[0].query_type == RecordType::PTR
+        && wire::normalise(&message.queries[0].name) == SERVICE_TYPE
 }
 
 fn route_addresses(peer: SocketAddr) -> io::Result<Option<(String, Vec<IpAddr>)>> {
@@ -562,7 +555,7 @@ fn format_legacy_reply(query: &Message, reply: &mut Message) {
     }
 }
 
-fn to_io(error: hickory_proto::ProtoError) -> io::Error {
+fn to_io(error: DnsError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 
@@ -601,10 +594,7 @@ mod tests {
     fn publishes_the_expected_record_set() {
         let Some(responder) = responder() else { return };
         let records = responder.records();
-        let types: Vec<RecordType> = records
-            .iter()
-            .map(hickory_proto::rr::Record::record_type)
-            .collect();
+        let types: Vec<RecordType> = records.iter().map(Record::record_type).collect();
         assert!(types.contains(&RecordType::PTR));
         assert!(types.contains(&RecordType::SRV));
         assert!(types.contains(&RecordType::TXT));
@@ -636,12 +626,12 @@ mod tests {
         let mut instance = responder.instance.clone();
         instance.set_fqdn(true);
         let mut question = wire::query(&instance, RecordType::TXT);
-        question.metadata.id = 1729;
+        question.id = 1729;
         let mut reply = responder.reply_for(&question);
         format_legacy_reply(&question, &mut reply);
 
         let response = Message::from_vec(&encode(&reply).unwrap()).unwrap();
-        assert_eq!(response.metadata.id, 1729);
+        assert_eq!(response.id, 1729);
         assert_eq!(response.queries, question.queries);
         assert_eq!(response.answers.len(), 1);
         assert_eq!(response.answers[0].ttl, 10);
@@ -652,15 +642,15 @@ mod tests {
     fn a_lyra_qu_browse_reply_has_target_records_in_the_additional_section() {
         let Some(responder) = responder() else { return };
         let mut query = wire::query(&wire::service_name(), RecordType::PTR);
-        query.metadata.id = 0;
-        query.queries[0].set_mdns_unicast_response(true);
+        query.id = 0;
+        query.queries[0].mdns_unicast_response = true;
         let query = Message::from_vec(&encode(&query).unwrap()).unwrap();
         assert!(is_lyra_browse(&query));
         let reply = responder
             .lyra_browse_reply("127.0.0.1:35500".parse().unwrap())
             .unwrap();
         let reply = Message::from_vec(&encode(&reply).unwrap()).unwrap();
-        assert_eq!(reply.metadata.id, 0);
+        assert_eq!(reply.id, 0);
         assert_eq!(reply.queries.len(), 0);
         assert_eq!(reply.answers.len(), 1);
         assert_eq!(reply.answers[0].record_type(), RecordType::PTR);
@@ -723,11 +713,13 @@ mod tests {
         assert!(!responder.allows_query_from(stranger_ip));
 
         // Build a synthetic mDNS Response carrying `sample_txt()` + A record.
-        let mut response = Message::response(0, hickory_proto::op::OpCode::Query);
+        let mut response = Message::response(0);
         let inst = Name::from_str("1A2B3C4D._lyra-mdns._udp.local.").unwrap();
         let host = Name::from_str("1A2B3C4D.local.").unwrap();
-        response.add_answer(wire::txt_record(inst, &sample_txt(), wire::RECORD_TTL));
-        response.add_additional(wire::a_record(
+        response
+            .answers
+            .push(wire::txt_record(inst, &sample_txt(), wire::RECORD_TTL));
+        response.additionals.push(wire::a_record(
             host,
             std::net::Ipv4Addr::new(192, 168, 1, 50),
             wire::RECORD_TTL,

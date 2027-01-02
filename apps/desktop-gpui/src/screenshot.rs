@@ -124,6 +124,13 @@ unsafe fn show(hwnd: windows::Win32::Foundation::HWND, visible: bool) -> Result<
 }
 
 /// Captures the window into a PNG; returns the pixel size written.
+#[cfg(not(feature = "screenshots"))]
+fn capture(_hwnd: windows::Win32::Foundation::HWND, _path: &Path) -> Result<(u32, u32), String> {
+    Err("screenshot PNG encoding requires building with `--features screenshots`".to_owned())
+}
+
+/// Captures the window into a PNG; returns the pixel size written.
+#[cfg(feature = "screenshots")]
 fn capture(hwnd: windows::Win32::Foundation::HWND, path: &Path) -> Result<(u32, u32), String> {
     use image::{ImageBuffer, Rgba};
     use windows::Win32::Foundation::RECT;

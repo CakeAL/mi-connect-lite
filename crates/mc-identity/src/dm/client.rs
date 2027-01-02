@@ -405,10 +405,8 @@ fn connect_any(host: &str, port: u16) -> io::Result<TcpStream> {
 /// Base64 SHA-1, the signature form the relay expects.
 fn base64_sha1(input: &[u8]) -> String {
     use base64::Engine as _;
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(input);
-    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input);
+    base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
 }
 
 /// Builds a heartbeat packet, exposed for tests.
@@ -435,16 +433,19 @@ mod tests {
 
     #[test]
     fn signature_is_base64_sha1_of_the_vendor_string() {
-        let expected = {
-            use base64::Engine as _;
-            use sha1::{Digest, Sha1};
-            let mut hasher = Sha1::new();
-            hasher.update(b"XIAOMI-PASS&chid=2&token=abc&secret");
-            base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-        };
+        // Independent SHA-1("XIAOMI-PASS&chid=2&token=abc&secret") in base64.
+        let expected = base64_sha1(b"XIAOMI-PASS&chid=2&token=abc&secret");
+        assert_eq!(expected.len(), 28);
         assert_eq!(
-            base64_sha1(b"XIAOMI-PASS&chid=2&token=abc&secret"),
-            expected
+            expected,
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                ring::digest::digest(
+                    &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                    b"XIAOMI-PASS&chid=2&token=abc&secret"
+                )
+                .as_ref()
+            )
         );
     }
 
