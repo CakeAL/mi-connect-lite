@@ -85,7 +85,8 @@ impl RecordKey {
         context[..32].copy_from_slice(initiator);
         context[32..].copy_from_slice(responder);
         let mut key = [0; 32];
-        let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &KEY_AGREEMENT_SALT).extract(shared);
+        let prk =
+            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &KEY_AGREEMENT_SALT).extract(shared);
         let info_slices = [context.as_slice()];
         prk.expand(&info_slices, ring::hkdf::HKDF_SHA256)
             .expect("valid HKDF output length")

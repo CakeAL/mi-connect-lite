@@ -53,6 +53,12 @@ pub trait Pasteboard {
     fn sequence_number(&self) -> Option<u32> {
         None
     }
+
+    /// Returns `false` when changes are pushed into the bridge via OS events or
+    /// host callbacks (so the background loop must NOT wake up on a poll timer).
+    fn needs_polling(&self) -> bool {
+        true
+    }
 }
 
 /// Live macOS pasteboard backed by `pbpaste`, `pbcopy`, and `osascript` (JXA).
@@ -210,6 +216,10 @@ impl Pasteboard for NoopPasteboard {
     fn is_sensitive(&self) -> bool {
         false
     }
+
+    fn needs_polling(&self) -> bool {
+        false
+    }
 }
 
 /// The live system pasteboard for the current platform: the macOS pbpaste/
@@ -344,6 +354,171 @@ impl Pasteboard for WindowsPasteboard {
 
     fn sequence_number(&self) -> Option<u32> {
         clipboard_win::seq_num().map(std::num::NonZeroU32::get)
+    }
+
+    fn needs_polling(&self) -> bool {
+        true
+    }
+}
+
+/// Event-driven Windows clipboard watcher backed by `AddClipboardFormatListener`
+/// on a hidden message-only window (`HWND_MESSAGE`).
+///
+/// Calls the registered callback whenever Windows delivers `WM_CLIPBOARDUPDATE`,
+/// eliminating periodic 300ms clipboard polling in the daemon loop.
+#[cfg(windows)]
+pub struct WinClipboardWatcher {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl WinClipboardWatcher {
+    /// Spawns a lightweight message-only thread invoking `on_change` on every
+    /// `WM_CLIPBOARDUPDATE` notification. Returns `None` if registration fails.
+    #[must_use]
+    pub fn spawn(on_change: impl Fn() + Send + 'static) -> Option<Self> {
+        use std::sync::mpsc;
+
+        const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+        const WM_QUIT: u32 = 0x0012;
+        const HWND_MESSAGE: isize = -3;
+
+        type Hwnd = isize;
+        type Hinstance = isize;
+        type Lresult = isize;
+        type Wparam = usize;
+        type Lparam = isize;
+
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        #[repr(C)]
+        struct Msg {
+            hwnd: Hwnd,
+            message: u32,
+            w_param: Wparam,
+            l_param: Lparam,
+            time: u32,
+            pt: Point,
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateWindowExW(
+                ex_style: u32,
+                class_name: *const u16,
+                window_name: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: Hwnd,
+                menu: isize,
+                instance: Hinstance,
+                param: *mut std::ffi::c_void,
+            ) -> Hwnd;
+            fn DestroyWindow(hwnd: Hwnd) -> i32;
+            fn AddClipboardFormatListener(hwnd: Hwnd) -> i32;
+            fn RemoveClipboardFormatListener(hwnd: Hwnd) -> i32;
+            fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+            fn PostThreadMessageW(
+                id_thread: u32,
+                msg: u32,
+                w_param: Wparam,
+                l_param: Lparam,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("mcl-clip-watch".to_owned())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                let class: [u16; 7] = [
+                    b'S' as u16,
+                    b'T' as u16,
+                    b'A' as u16,
+                    b'T' as u16,
+                    b'I' as u16,
+                    b'C' as u16,
+                    0,
+                ];
+                let hwnd = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if hwnd == 0 || AddClipboardFormatListener(hwnd) == 0 {
+                    if hwnd != 0 {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    let _ = ready_tx.send(None);
+                    return;
+                }
+                let _ = ready_tx.send(Some(tid));
+                let mut msg = Msg {
+                    hwnd: 0,
+                    message: 0,
+                    w_param: 0,
+                    l_param: 0,
+                    time: 0,
+                    pt: Point { x: 0, y: 0 },
+                };
+                while GetMessageW(&raw mut msg, 0, 0, 0) > 0 {
+                    if msg.message == WM_CLIPBOARDUPDATE {
+                        on_change();
+                    } else if msg.message == WM_QUIT {
+                        break;
+                    }
+                }
+                let _ = RemoveClipboardFormatListener(hwnd);
+                let _ = DestroyWindow(hwnd);
+            })
+            .ok()?;
+
+        let _ = core::mem::size_of::<Lresult>();
+        let thread_id = ready_rx.recv().ok().flatten()?;
+        Some(Self {
+            thread_id,
+            join: Some(join),
+        })
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl Drop for WinClipboardWatcher {
+    fn drop(&mut self) {
+        const WM_QUIT: u32 = 0x0012;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+        }
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 

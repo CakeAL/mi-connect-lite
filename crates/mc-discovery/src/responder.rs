@@ -151,6 +151,27 @@ impl Responder {
         self.did
     }
 
+    /// Borrows the underlying mDNS UDP socket for multiplexed readiness waits.
+    #[must_use]
+    pub const fn udp_socket(&self) -> &UdpSocket {
+        self.socket.as_udp_socket()
+    }
+
+    /// Returns how long until the next unsolicited announcement is due, or `None`
+    /// when in [`Visibility::SameAccountOnly`] mode with no allowlisted peers.
+    #[must_use]
+    pub fn next_announce_in(&self) -> Option<Duration> {
+        if matches!(self.visibility, Visibility::SameAccountOnly { .. })
+            && self.allowed_ips.is_empty()
+        {
+            return None;
+        }
+        let Some(last) = self.last_announce else {
+            return Some(Duration::ZERO);
+        };
+        Some(ANNOUNCE_INTERVAL.saturating_sub(last.elapsed()))
+    }
+
     /// The records this responder is authoritative for.
     #[must_use]
     pub fn records(&self) -> Vec<Record> {
@@ -447,9 +468,8 @@ impl Responder {
 
             let legacy = from.port() != MDNS_PORT;
             let unicast_only = matches!(self.visibility, Visibility::SameAccountOnly { .. });
-            let send_unicast = unicast_only
-                || legacy
-                || message.queries.iter().all(|q| q.mdns_unicast_response);
+            let send_unicast =
+                unicast_only || legacy || message.queries.iter().all(|q| q.mdns_unicast_response);
             let sent = if send_unicast {
                 let mut reply = self.reply_for_peer(&message, from.ip());
                 if reply.answers.is_empty() {

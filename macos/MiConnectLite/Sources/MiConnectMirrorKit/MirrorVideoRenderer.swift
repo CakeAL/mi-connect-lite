@@ -52,61 +52,15 @@ public enum MirrorVideoParser {
     }
 
     /// Separates H.264/HEVC parameter sets (VPS/SPS/PPS) from frame slices and builds a
-    /// 4-byte big-endian length-prefixed AVCC/HVCC sample payload for VideoToolbox.
+    /// 4-byte big-endian length-prefixed AVCC/HVCC sample payload via the shared Rust parser.
     public static func parseAccessUnit(_ annexB: Data, codec: MirrorCodec) -> ParsedAccessUnit {
-        var vpsList: [Data] = []
-        var spsList: [Data] = []
-        var ppsList: [Data] = []
-        var payload = Data()
-        var containsMediaSlice = false
-        payload.reserveCapacity(annexB.count)
-
-        annexB.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            for range in nalUnitRanges(in: bytes) {
-                let header = bytes[range.lowerBound]
-                switch codec {
-                case .h264:
-                    switch header & 0x1F {
-                    case 7:
-                        spsList.append(Data(bytes[range]))
-                        continue
-                    case 8:
-                        ppsList.append(Data(bytes[range]))
-                        continue
-                    case 9: continue // AUD
-                    case 1...5, 19...21: containsMediaSlice = true
-                    default: break
-                    }
-                case .hevc:
-                    switch (header >> 1) & 0x3F {
-                    case 32:
-                        vpsList.append(Data(bytes[range]))
-                        continue
-                    case 33:
-                        spsList.append(Data(bytes[range]))
-                        continue
-                    case 34:
-                        ppsList.append(Data(bytes[range]))
-                        continue
-                    case 35: continue // AUD
-                    case 0...31: containsMediaSlice = true
-                    default: break
-                    }
-                }
-
-                var lengthBE = UInt32(range.count).bigEndian
-                withUnsafeBytes(of: &lengthBE) { payload.append(contentsOf: $0) }
-                payload.append(contentsOf: UnsafeBufferPointer(rebasing: bytes[range]))
-            }
-        }
-
+        let parsed = RustCore.parseAccessUnit(annexB, codec: codec)
         return ParsedAccessUnit(
-            vpsList: vpsList,
-            spsList: spsList,
-            ppsList: ppsList,
-            samplePayload: payload,
-            containsMediaSlice: containsMediaSlice
+            vpsList: parsed.vpsList,
+            spsList: parsed.spsList,
+            ppsList: parsed.ppsList,
+            samplePayload: parsed.samplePayload,
+            containsMediaSlice: parsed.containsMediaSlice
         )
     }
 }

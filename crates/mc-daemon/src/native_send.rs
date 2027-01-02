@@ -232,6 +232,7 @@ pub fn discover_peers(
             same_account,
             device_type,
             source: PeerSource::Discovery,
+            link_medium: mc_core::peers::PeerLinkMedium::Lan,
         });
     }
     for peer in browser.peers().iter().filter_map(|peer| {
@@ -357,6 +358,7 @@ pub fn probe_peer_hello(
         same_account,
         device_type,
         source: PeerSource::Discovery,
+        link_medium: mc_core::peers::PeerLinkMedium::Lan,
     })
 }
 
@@ -3747,6 +3749,7 @@ mod tests {
             same_account: true,
             device_type: None,
             source: PeerSource::Discovery,
+            link_medium: mc_core::peers::PeerLinkMedium::Lan,
         };
         let other = DiscoveredPeer {
             did: "11223344".to_owned(),
@@ -3757,6 +3760,7 @@ mod tests {
             same_account: false,
             device_type: None,
             source: PeerSource::Discovery,
+            link_medium: mc_core::peers::PeerLinkMedium::Lan,
         };
         save_cached_peers(&cache_path, &[stale, other.clone()]).unwrap();
 
@@ -3769,6 +3773,7 @@ mod tests {
             same_account: true,
             device_type: None,
             source: PeerSource::Discovery,
+            link_medium: mc_core::peers::PeerLinkMedium::Lan,
         };
         save_cached_peers(&cache_path, std::slice::from_ref(&fresh)).unwrap();
 

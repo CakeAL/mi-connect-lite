@@ -9,6 +9,7 @@
 //! * [`input`] maps a host window's pointer events onto phone coordinates and
 //!   Android keys, shared by every client UI.
 
+pub mod access_unit;
 pub mod audio;
 pub mod input;
 pub mod ts_demux;

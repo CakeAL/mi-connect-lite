@@ -6,11 +6,10 @@
 //! for [`mc_core::peers::plan_probes`]. Never pairs or connects over BLE; if
 //! the host has no Bluetooth radio or BLE is disabled, returns an empty list.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use mc_ble::BleHint;
+use mc_ble::{BleHint, BleHintCache, DEFAULT_HINT_TTL_SECS};
 
 /// BLE AD Type for "Service Data - 16-bit UUID".
 const AD_TYPE_SERVICE_DATA_16: u8 = 0x16;
@@ -45,7 +44,9 @@ fn scan_fc66_winrt(duration: Duration) -> windows::core::Result<Vec<BleHint>> {
     let watcher = BluetoothLEAdvertisementWatcher::new()?;
     let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Passive);
 
-    let found: Arc<Mutex<HashMap<String, BleHint>>> = Arc::new(Mutex::new(HashMap::new()));
+    let found: Arc<Mutex<BleHintCache>> =
+        Arc::new(Mutex::new(BleHintCache::new(DEFAULT_HINT_TTL_SECS)));
+    let started = Instant::now();
     let found_cb = Arc::clone(&found);
 
     let handler = TypedEventHandler::<
@@ -84,9 +85,9 @@ fn scan_fc66_winrt(duration: Duration) -> windows::core::Result<Vec<BleHint>> {
                 continue;
             }
             if let Some(hint) = parse_service_data_section(&bytes)
-                && let Ok(mut map) = found_cb.lock()
+                && let Ok(mut cache) = found_cb.lock()
             {
-                map.insert(hint.did.clone(), hint);
+                cache.upsert(hint, started.elapsed().as_secs_f64());
             }
         }
         Ok(())
@@ -100,7 +101,7 @@ fn scan_fc66_winrt(duration: Duration) -> windows::core::Result<Vec<BleHint>> {
 
     let hints = found
         .lock()
-        .map(|map| map.values().cloned().collect())
+        .map(|mut cache| cache.valid_sorted(started.elapsed().as_secs_f64()))
         .unwrap_or_default();
     Ok(hints)
 }

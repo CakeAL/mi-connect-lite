@@ -23,6 +23,7 @@ pub mod native_mirror;
 pub mod native_send;
 pub mod platform;
 pub mod receive_probe;
+pub(crate) mod socket_wait;
 
 /// Registry Run key that launches user processes at logon (Windows).
 ///

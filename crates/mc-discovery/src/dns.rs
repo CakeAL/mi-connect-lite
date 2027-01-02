@@ -407,7 +407,7 @@ impl Message {
         let qdcount = usize::from(read_u16(packet, 4)?);
         let ancount = usize::from(read_u16(packet, 6)?);
         let nscount = usize::from(read_u16(packet, 8)?);
-        let arcount = usize::from(read_u16(packet, 10)?);
+        let additional_count = usize::from(read_u16(packet, 10)?);
 
         let message_type = if flags & 0x8000 != 0 {
             MessageType::Response
@@ -438,7 +438,7 @@ impl Message {
 
         let answers = read_records(packet, &mut cursor, ancount)?;
         let authorities = read_records(packet, &mut cursor, nscount)?;
-        let additionals = read_records(packet, &mut cursor, arcount)?;
+        let additionals = read_records(packet, &mut cursor, additional_count)?;
 
         Ok(Self {
             id,
@@ -457,7 +457,8 @@ impl Message {
         let qdcount = u16::try_from(self.queries.len()).map_err(|_| DnsError::CountOverflow)?;
         let ancount = u16::try_from(self.answers.len()).map_err(|_| DnsError::CountOverflow)?;
         let nscount = u16::try_from(self.authorities.len()).map_err(|_| DnsError::CountOverflow)?;
-        let arcount = u16::try_from(self.additionals.len()).map_err(|_| DnsError::CountOverflow)?;
+        let additional_count =
+            u16::try_from(self.additionals.len()).map_err(|_| DnsError::CountOverflow)?;
 
         let mut flags = 0_u16;
         if self.message_type == MessageType::Response {
@@ -478,7 +479,7 @@ impl Message {
         out.extend_from_slice(&qdcount.to_be_bytes());
         out.extend_from_slice(&ancount.to_be_bytes());
         out.extend_from_slice(&nscount.to_be_bytes());
-        out.extend_from_slice(&arcount.to_be_bytes());
+        out.extend_from_slice(&additional_count.to_be_bytes());
 
         let mut compress = HashMap::new();
         for q in &self.queries {
@@ -513,7 +514,9 @@ fn read_records(packet: &[u8], cursor: &mut usize, count: usize) -> Result<Vec<R
         let ttl = read_u32_adv(packet, cursor)?;
         let rdlength = usize::from(read_u16_adv(packet, cursor)?);
         let rdata_start = *cursor;
-        let rdata_end = rdata_start.checked_add(rdlength).ok_or(DnsError::Truncated)?;
+        let rdata_end = rdata_start
+            .checked_add(rdlength)
+            .ok_or(DnsError::Truncated)?;
         if rdata_end > packet.len() {
             return Err(DnsError::Truncated);
         }
@@ -686,13 +689,18 @@ fn read_name(packet: &[u8], cursor: &mut usize) -> Result<Name, DnsError> {
         }
         total_len = total_len.saturating_add(1 + label_len);
         if total_len > MAX_NAME_LEN {
-            return Err(DnsError::InvalidName("decoded name exceeds 255 bytes".to_owned()));
+            return Err(DnsError::InvalidName(
+                "decoded name exceeds 255 bytes".to_owned(),
+            ));
         }
         labels.push(packet[start..end].to_vec());
         pos = end;
     }
 
-    Ok(Name { labels, fqdn: false })
+    Ok(Name {
+        labels,
+        fqdn: false,
+    })
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, DnsError> {
@@ -746,7 +754,8 @@ mod tests {
         let svc = Name::from_str("_lyra-mdns._udp.local.").unwrap();
         let inst = Name::from_str("1A2B3C4D._lyra-mdns._udp.local.").unwrap();
         let host = Name::from_str("1A2B3C4D.local.").unwrap();
-        msg.answers.push(Record::from_rdata(svc, 120, RData::PTR(inst.clone())));
+        msg.answers
+            .push(Record::from_rdata(svc, 120, RData::PTR(inst.clone())));
         let mut srv = Record::from_rdata(
             inst.clone(),
             120,

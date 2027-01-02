@@ -1,7 +1,12 @@
 //! Platform-independent Xiaomi BLE service data. The host owns the radio.
 
-use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
+
+use serde::{Deserialize, Serialize};
+
+/// Default TTL (in seconds) for cached `FC66` discovery hints.
+pub const DEFAULT_HINT_TTL_SECS: f64 = 120.0;
 
 /// Crate name for the CLI inventory.
 pub const CRATE: &str = "mc-ble";
@@ -47,6 +52,71 @@ pub fn parse_fc66(data: &[u8]) -> Option<BleHint> {
     })
 }
 
+/// Encode a version-2 24-byte Xiaomi `FC66` service data payload (excluding UUID `0xFC66`).
+#[must_use]
+pub fn encode_fc66(hint: &BleHint) -> Option<[u8; 24]> {
+    let did = u32::from_str_radix(hint.did.trim(), 16).ok()?;
+    let account = u16::from_str_radix(hint.uid_hash_hex.trim(), 16).ok()?;
+    let octets = hint.ip.octets();
+    if did == 0 || matches!(octets[0], 0 | 127 | 224..=255) || hint.port == 0 {
+        return None;
+    }
+    let mut out = [0_u8; 24];
+    out[0] = 2;
+    out[2] = hint.device_type;
+    out[3..7].copy_from_slice(&did.to_be_bytes());
+    out[7..9].copy_from_slice(&account.to_be_bytes());
+    out[18..22].copy_from_slice(&octets);
+    out[22..24].copy_from_slice(&hint.port.to_be_bytes());
+    Some(out)
+}
+
+/// Cross-platform TTL cache for passive `FC66` discovery hints (shared by macOS & Windows).
+#[derive(Debug, Clone)]
+pub struct BleHintCache {
+    ttl_secs: f64,
+    entries: HashMap<String, (BleHint, f64)>,
+}
+
+impl Default for BleHintCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_HINT_TTL_SECS)
+    }
+}
+
+impl BleHintCache {
+    /// Creates a hint cache retaining entries for `ttl_secs`.
+    #[must_use]
+    pub fn new(ttl_secs: f64) -> Self {
+        Self {
+            ttl_secs: ttl_secs.max(1.0),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Inserts or refreshes a hint observed at monotonic timestamp `now_secs`.
+    pub fn upsert(&mut self, hint: BleHint, now_secs: f64) {
+        self.entries.insert(hint.did.clone(), (hint, now_secs));
+    }
+
+    /// Prunes expired hints and returns remaining entries sorted deterministically
+    /// by short DID and then socket endpoint.
+    #[must_use]
+    pub fn valid_sorted(&mut self, now_secs: f64) -> Vec<BleHint> {
+        let ttl = self.ttl_secs;
+        self.entries
+            .retain(|_, (_, seen_at)| (now_secs - *seen_at) <= ttl);
+        let mut hints: Vec<BleHint> = self.entries.values().map(|(h, _)| h.clone()).collect();
+        hints.sort_by(|a, b| {
+            a.did
+                .cmp(&b.did)
+                .then_with(|| a.ip.cmp(&b.ip))
+                .then_with(|| a.port.cmp(&b.port))
+        });
+        hints
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +151,28 @@ mod tests {
         data[3] = 1;
         data[22..].fill(0);
         assert!(parse_fc66(&data).is_none());
+    }
+
+    #[test]
+    fn encodes_fc66_round_trip_and_caches_with_ttl_sorting() {
+        let hint = BleHint {
+            did: "28DD5FF0".to_owned(),
+            uid_hash_hex: "AF5F".to_owned(),
+            ip: Ipv4Addr::new(192, 168, 1, 42),
+            port: 35863,
+            device_type: 21,
+        };
+        let raw = encode_fc66(&hint).expect("valid encode");
+        assert_eq!(parse_fc66(&raw), Some(hint.clone()));
+
+        let mut cache = BleHintCache::new(120.0);
+        let hint_a = BleHint {
+            did: "0000000A".to_owned(),
+            ..hint.clone()
+        };
+        cache.upsert(hint.clone(), 10.0);
+        cache.upsert(hint_a.clone(), 100.0);
+        assert_eq!(cache.valid_sorted(50.0), vec![hint_a.clone(), hint.clone()]);
+        assert_eq!(cache.valid_sorted(131.0), vec![hint_a]);
     }
 }

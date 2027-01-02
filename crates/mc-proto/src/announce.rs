@@ -358,6 +358,54 @@ fn parse_file_auth(
     }
 }
 
+/// Known Xiaomi `LOGI_CONN_DISCONNECT` (`category = 4`) close reason codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    /// Normal logical connection close (`52011`) observed after a finished transfer.
+    NormalClose,
+    /// Remote peer closed the logical channel (`15001`).
+    RemoteClosed,
+    /// `HyperOS` rejected an inbound `TYPE_PC (4)` transfer without concurrent P2P (`36018`).
+    MishareP2pConflict,
+    /// Any other wire reason code preserved verbatim.
+    Other(u64),
+}
+
+impl DisconnectReason {
+    /// Classifies a raw `LogicalClose.reason` varint from `LOGI_CONN_DISCONNECT`.
+    #[must_use]
+    pub const fn from_raw(code: u64) -> Self {
+        match code {
+            52_011 => Self::NormalClose,
+            15_001 => Self::RemoteClosed,
+            36_018 => Self::MishareP2pConflict,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the raw numeric wire code.
+    #[must_use]
+    pub const fn raw_code(self) -> u64 {
+        match self {
+            Self::NormalClose => 52_011,
+            Self::RemoteClosed => 15_001,
+            Self::MishareP2pConflict => 36_018,
+            Self::Other(code) => code,
+        }
+    }
+
+    /// Short human-readable label for diagnostics and logs.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NormalClose => "NORMAL_CLOSE",
+            Self::RemoteClosed => "REMOTE_CLOSED",
+            Self::MishareP2pConflict => "MISHARE_P2P_CONFLICT",
+            Self::Other(_) => "UNKNOWN",
+        }
+    }
+}
+
 /// A parsed announcement message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Announcement {
@@ -384,6 +432,14 @@ pub struct Announcement {
     pub protected_body: Option<Vec<u8>>,
     /// The message as received, for the parts that are not decoded into fields.
     pub raw: Vec<u8>,
+}
+
+impl Announcement {
+    /// Returns the classified [`DisconnectReason`] when `close_reason` is present.
+    #[must_use]
+    pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.close_reason.map(DisconnectReason::from_raw)
+    }
 }
 
 /// Something in an announcement did not match what the capture shows.
@@ -1461,6 +1517,20 @@ mod tests {
         five.varint(1, 4).bytes(5, &close.into_vec());
         let with_reason = Announcement::parse(&wrap(tx, &five.into_vec())).unwrap();
         assert_eq!(with_reason.close_reason, Some(15_001));
+        assert_eq!(
+            with_reason.disconnect_reason(),
+            Some(DisconnectReason::RemoteClosed)
+        );
+        assert_eq!(
+            DisconnectReason::from_raw(36_018),
+            DisconnectReason::MishareP2pConflict
+        );
+        assert_eq!(
+            DisconnectReason::from_raw(52_011),
+            DisconnectReason::NormalClose
+        );
+        assert_eq!(DisconnectReason::from_raw(52_011).label(), "NORMAL_CLOSE");
+        assert_eq!(DisconnectReason::from_raw(999).raw_code(), 999);
     }
 
     #[test]

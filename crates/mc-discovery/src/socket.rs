@@ -93,6 +93,12 @@ impl MdnsSocket {
         &self.interfaces
     }
 
+    /// Borrows the underlying UDP socket for multiplexed readiness waits (`poll` / `WSAPoll`).
+    #[must_use]
+    pub const fn as_udp_socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
     /// Sends a message to the mDNS group across each joined IPv4 interface.
     pub fn send_multicast(&self, payload: &[u8]) -> io::Result<usize> {
         self.send_multicast_per_interface(|_| Ok(payload.to_vec()))

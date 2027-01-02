@@ -40,6 +40,29 @@ use serde_json::{Value, json};
 const PASSPORT_UA: &str = "HyperConnect/1.0";
 const MAX_QUEUED_EVENTS: usize = 256;
 
+/// Thread-safe holder for the optional host wake callback notified on event bumps.
+#[derive(Default)]
+struct WakeCallbackSlot {
+    cb: Option<(usize, usize)>, // (fn_ptr as usize, user_data as usize)
+}
+
+#[allow(unsafe_code)]
+impl WakeCallbackSlot {
+    fn invoke(&self, seq: u64) {
+        let Some((fn_ptr, user_data)) = self.cb else {
+            return;
+        };
+        if fn_ptr == 0 {
+            return;
+        }
+        // SAFETY: host registered a valid `extern "C" fn(u64, *mut c_void)` and
+        // clears it (or calls `mc_service_stop`) before `user_data` is invalidated.
+        let callback: unsafe extern "C" fn(u64, *mut std::ffi::c_void) =
+            unsafe { std::mem::transmute(fn_ptr) };
+        unsafe { callback(seq, user_data as *mut std::ffi::c_void) };
+    }
+}
+
 /// Opaque handle owning the single native receiver/mesh/clipboard worker thread.
 pub struct McServiceHandle {
     stop: Arc<AtomicBool>,
@@ -47,8 +70,92 @@ pub struct McServiceHandle {
     state: Arc<Mutex<ServiceState>>,
     events: Arc<Mutex<VecDeque<NativeEvent>>>,
     event_seq: Arc<AtomicU64>,
+    wake_cb: Arc<Mutex<WakeCallbackSlot>>,
     cmd_tx: Mutex<Sender<ServiceCommand>>,
     wake_socket: Option<UdpSocket>,
+}
+
+/// Opaque handle owning a cross-platform [`mc_ble::BleHintCache`].
+pub struct McBleHintCache {
+    inner: Mutex<mc_ble::BleHintCache>,
+}
+
+/// Flattened H.264/HEVC access unit returned by `mc_mirror_parse_access_unit`.
+///
+/// Each parameter-set group (`vps`/`sps`/`pps`) stores concatenated NAL bytes
+/// in `*_buf` with individual NAL lengths in `*_lens[0..*_count]`. Release with
+/// `mc_mirror_parsed_access_unit_free`.
+#[repr(C)]
+pub struct McParsedAccessUnit {
+    /// Concatenated HEVC VPS NAL bytes (null when empty).
+    pub vps_buf: *mut u8,
+    /// Total byte length of `vps_buf`.
+    pub vps_buf_len: usize,
+    /// Individual VPS NAL lengths (null when empty).
+    pub vps_lens: *mut usize,
+    /// Number of VPS NAL units.
+    pub vps_count: usize,
+    /// Concatenated SPS NAL bytes (null when empty).
+    pub sps_buf: *mut u8,
+    /// Total byte length of `sps_buf`.
+    pub sps_buf_len: usize,
+    /// Individual SPS NAL lengths (null when empty).
+    pub sps_lens: *mut usize,
+    /// Number of SPS NAL units.
+    pub sps_count: usize,
+    /// Concatenated PPS NAL bytes (null when empty).
+    pub pps_buf: *mut u8,
+    /// Total byte length of `pps_buf`.
+    pub pps_buf_len: usize,
+    /// Individual PPS NAL lengths (null when empty).
+    pub pps_lens: *mut usize,
+    /// Number of PPS NAL units.
+    pub pps_count: usize,
+    /// 4-byte length-prefixed AVCC/HVCC sample payload (null when empty).
+    pub sample_payload: *mut u8,
+    /// Byte length of `sample_payload`.
+    pub sample_payload_len: usize,
+    /// Whether the access unit contains at least one coded video slice.
+    pub contains_media_slice: bool,
+    /// Whether SPS VUI color metadata was parsed.
+    pub has_color_info: bool,
+    /// Matrix coefficient enum (`1`=BT.709, `6`=BT.601, `9`=BT.2020).
+    pub color_matrix: u8,
+    /// Whether `video_full_range_flag == 1`.
+    pub full_range: bool,
+    /// Raw `colour_primaries` (`0` when absent).
+    pub colour_primaries: u8,
+    /// Raw `transfer_characteristics` (`0` when absent).
+    pub transfer_characteristics: u8,
+}
+
+fn flatten_nal_list(list: Vec<Vec<u8>>) -> (*mut u8, usize, *mut usize, usize) {
+    if list.is_empty() {
+        return (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
+    }
+    let total: usize = list.iter().map(Vec::len).sum();
+    let mut flat = Vec::with_capacity(total);
+    let mut lens = Vec::with_capacity(list.len());
+    for nal in list {
+        lens.push(nal.len());
+        flat.extend_from_slice(&nal);
+    }
+    let buf_box = flat.into_boxed_slice();
+    let buf_len = buf_box.len();
+    let buf_ptr = Box::into_raw(buf_box).cast::<u8>();
+    let len_box = lens.into_boxed_slice();
+    let len_count = len_box.len();
+    let len_ptr = Box::into_raw(len_box).cast::<usize>();
+    (buf_ptr, buf_len, len_ptr, len_count)
+}
+
+#[allow(unsafe_code)]
+unsafe fn free_boxed_slice<T>(ptr: *mut T, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        // SAFETY: `ptr` and `len` originate from `Box::into_raw(vec.into_boxed_slice())`.
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(unsafe { Box::from_raw(slice_ptr) });
+    }
 }
 
 /// Opaque handle owning a native `PhoneMirror` (秒享桌面) worker session.
@@ -1030,6 +1137,7 @@ type ActiveServiceSink = (
     std::sync::Weak<Mutex<VecDeque<NativeEvent>>>,
     std::sync::Weak<Mutex<ServiceState>>,
     std::sync::Weak<AtomicU64>,
+    std::sync::Weak<Mutex<WakeCallbackSlot>>,
 );
 
 static ACTIVE_SERVICE_SINK: Mutex<Option<ActiveServiceSink>> = Mutex::new(None);
@@ -1038,12 +1146,14 @@ fn register_active_service_sink(
     events: &Arc<Mutex<VecDeque<NativeEvent>>>,
     state: &Arc<Mutex<ServiceState>>,
     event_seq: &Arc<AtomicU64>,
+    wake_cb: &Arc<Mutex<WakeCallbackSlot>>,
 ) {
     if let Ok(mut guard) = ACTIVE_SERVICE_SINK.lock() {
         *guard = Some((
             Arc::downgrade(events),
             Arc::downgrade(state),
             Arc::downgrade(event_seq),
+            Arc::downgrade(wake_cb),
         ));
     }
 }
@@ -1053,11 +1163,15 @@ fn emit_to_active_service(event: NativeEvent) {
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
-    if let Some((events, state, seq)) = sink
-        && let (Some(events), Some(state), Some(seq)) =
-            (events.upgrade(), state.upgrade(), seq.upgrade())
+    if let Some((events, state, seq, wake_cb)) = sink
+        && let (Some(events), Some(state), Some(seq), Some(wake_cb)) = (
+            events.upgrade(),
+            state.upgrade(),
+            seq.upgrade(),
+            wake_cb.upgrade(),
+        )
     {
-        push_event(&events, &state, &seq, event);
+        push_event(&events, &state, &seq, &wake_cb, event);
     }
 }
 
@@ -1152,10 +1266,19 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
     }))
 }
 
+fn bump_event_seq(event_seq: &Arc<AtomicU64>, wake_cb: &Arc<Mutex<WakeCallbackSlot>>) {
+    let seq = event_seq.fetch_add(1, Ordering::Release) + 1;
+    let slot = wake_cb.lock().ok().and_then(|guard| guard.cb);
+    if let Some(cb) = slot {
+        WakeCallbackSlot { cb: Some(cb) }.invoke(seq);
+    }
+}
+
 fn push_event(
     events: &Arc<Mutex<VecDeque<NativeEvent>>>,
     state: &Arc<Mutex<ServiceState>>,
     event_seq: &Arc<AtomicU64>,
+    wake_cb: &Arc<Mutex<WakeCallbackSlot>>,
     event: NativeEvent,
 ) {
     if let Ok(mut guard) = state.lock() {
@@ -1216,7 +1339,7 @@ fn push_event(
     } else {
         eprintln!("mc-ffi: event queue lock poisoned; event dropped");
     }
-    event_seq.fetch_add(1, Ordering::Release);
+    bump_event_seq(event_seq, wake_cb);
 }
 
 /// Appends an event while keeping one spare queue slot for an [`NativeEvent::EventsDropped`]
@@ -1262,6 +1385,23 @@ fn nudge_service_socket(handle: &McServiceHandle) {
     }
 }
 
+fn initial_service_state(did_short: String, uid_hash_hex: String) -> ServiceState {
+    ServiceState {
+        running: true,
+        listen_port: 0,
+        did_short,
+        uid_hash_hex,
+        peer_did: None,
+        peer_connected: false,
+        mesh_synced: false,
+        received_count: 0,
+        clipboard_active: false,
+        clipboard_peer_addr: None,
+        last_error: None,
+        clipboard_error: None,
+    }
+}
+
 fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String> {
     let cfg: ServiceConfigRequest = if config_json.trim().is_empty() {
         serde_json::from_str("{}").map_err(|e| e.to_string())?
@@ -1289,27 +1429,19 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
         .as_ref()
         .map_or_else(|| "0000".to_owned(), |b| b.uid_hash_hex.clone());
     let stop = Arc::new(AtomicBool::new(false));
-    let state = Arc::new(Mutex::new(ServiceState {
-        running: true,
-        listen_port: 0,
-        did_short: identity.to_text(),
-        uid_hash_hex: uid_hash,
-        peer_did: None,
-        peer_connected: false,
-        mesh_synced: false,
-        received_count: 0,
-        clipboard_active: false,
-        clipboard_peer_addr: None,
-        last_error: None,
-        clipboard_error: None,
-    }));
+    let state = Arc::new(Mutex::new(initial_service_state(
+        identity.to_text(),
+        uid_hash,
+    )));
     let events = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
     let event_seq = Arc::new(AtomicU64::new(0));
+    let wake_cb = Arc::new(Mutex::new(WakeCallbackSlot::default()));
 
     let stop_worker = Arc::clone(&stop);
     let state_worker = Arc::clone(&state);
     let events_worker = Arc::clone(&events);
     let seq_worker = Arc::clone(&event_seq);
+    let wake_worker = Arc::clone(&wake_cb);
     let worker_name = cfg.device_name;
     let bundle_clone = identity_bundle.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1333,13 +1465,16 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 discoverable_by_everyone: cfg.discoverable_by_everyone,
                 identity_bundle: bundle_clone,
             };
-            let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, &seq_worker, ev);
+            let cb = |ev: NativeEvent| {
+                push_event(&events_worker, &state_worker, &seq_worker, &wake_worker, ev);
+            };
             if let Err(error) =
                 run_with_stop_and_commands(&options, &stop_worker, Some(&cmd_rx), Some(&cb))
                 && let Ok(mut guard) = state_worker.lock()
             {
                 guard.last_error = Some(error.to_string());
-                seq_worker.fetch_add(1, Ordering::Release);
+                drop(guard);
+                bump_event_seq(&seq_worker, &wake_worker);
             }
             if let Ok(mut guard) = state_worker.lock() {
                 guard.running = false;
@@ -1347,7 +1482,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 guard.clipboard_peer_addr = None;
                 guard.mesh_synced = false;
             }
-            seq_worker.fetch_add(1, Ordering::Release);
+            bump_event_seq(&seq_worker, &wake_worker);
         })
         .map_err(|e| format!("failed to spawn service thread: {e}"))?;
 
@@ -1355,13 +1490,14 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
     wait_for_service_ready(&state, &stop, &mut worker_slot)?;
 
     let wake_socket = UdpSocket::bind("127.0.0.1:0").ok();
-    register_active_service_sink(&events, &state, &event_seq);
+    register_active_service_sink(&events, &state, &event_seq, &wake_cb);
     Ok(Box::new(McServiceHandle {
         stop,
         worker: worker_slot,
         state,
         events,
         event_seq,
+        wake_cb,
         cmd_tx: Mutex::new(cmd_tx),
         wake_socket,
     }))
@@ -1716,18 +1852,24 @@ pub fn next_trace_id() -> u64 {
 mod capi {
     use mc_mirror::wire::{FingerCoord, ProtoFinger};
     use std::ffi::{CStr, CString, c_char, c_void};
+    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
     use super::{
-        McMirrorHandle, McServiceHandle, MirrorController, MirrorDragPayloadDto,
-        MirrorInputCommand, account_logout_value, account_status_value, cert_enroll_value,
-        discover_peers_value, map_command_type, map_drag_action, map_mouse_action,
-        map_touch_action, notification_config_path_value, nudge_service_socket,
-        parse_mirror_options, probe_peer_value, qr_login_poll_value, qr_login_start_value,
-        run_json, send_files_value, service_connect_clipboard_value, service_poll_events_value,
+        McBleHintCache, McMirrorHandle, McParsedAccessUnit, McServiceHandle, MirrorController,
+        MirrorDragPayloadDto, MirrorInputCommand, account_logout_value, account_status_value,
+        cert_enroll_value, discover_peers_value, flatten_nal_list, free_boxed_slice,
+        map_command_type, map_drag_action, map_mouse_action, map_touch_action,
+        notification_config_path_value, nudge_service_socket, parse_mirror_options,
+        probe_peer_value, qr_login_poll_value, qr_login_start_value, run_json, send_files_value,
+        service_connect_clipboard_value, service_poll_events_value,
         service_push_clipboard_text_value, service_status_value, service_submit_trust_response,
         service_update_trust_capability, start_service_inner, stop_outbound_clipboard, wrap_err,
     };
+
+    /// Callback invoked on event/status sequence updates so hosts can wake without polling.
+    pub type McServiceWakeCallback =
+        Option<unsafe extern "C" fn(event_seq: u64, user_data: *mut c_void)>;
 
     /// Callback receiving Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access units.
     pub type McMirrorVideoCallback = Option<
@@ -1939,6 +2081,110 @@ mod capi {
         }))
     }
 
+    /// Encodes a JSON-serialized `BleHint` into the 24-byte `FC66` service payload.
+    /// Writes up to `out_cap` bytes into `out_buf` and returns bytes written (0 on error).
+    ///
+    /// # Safety
+    /// `hint_json` must be a valid NUL-terminated UTF-8 string and `out_buf` writable for `out_cap` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_ble_encode_fc66(
+        hint_json: *const c_char,
+        out_buf: *mut u8,
+        out_cap: usize,
+    ) -> usize {
+        if hint_json.is_null() || out_buf.is_null() || out_cap < 24 {
+            return 0;
+        }
+        // SAFETY: caller passes a valid NUL-terminated C string.
+        let Ok(raw) = (unsafe { read_c_str(hint_json, "hint_json") }) else {
+            return 0;
+        };
+        let Ok(hint) = serde_json::from_str::<mc_ble::BleHint>(raw) else {
+            return 0;
+        };
+        let Some(encoded) = mc_ble::encode_fc66(&hint) else {
+            return 0;
+        };
+        // SAFETY: caller guarantees `out_buf` is writable for at least 24 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(encoded.as_ptr(), out_buf, encoded.len()) };
+        encoded.len()
+    }
+
+    /// Creates a new cross-platform `FC66` BLE hint cache with the given TTL in seconds.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_ble_hint_cache_new(ttl_secs: f64) -> *mut McBleHintCache {
+        let ttl = if ttl_secs.is_finite() && ttl_secs > 0.0 {
+            ttl_secs
+        } else {
+            mc_ble::DEFAULT_HINT_TTL_SECS
+        };
+        Box::into_raw(Box::new(McBleHintCache {
+            inner: Mutex::new(mc_ble::BleHintCache::new(ttl)),
+        }))
+    }
+
+    /// Frees a handle allocated by [`mc_ble_hint_cache_new`]. Passing NULL is a no-op.
+    ///
+    /// # Safety
+    /// `cache` must be null or a live pointer returned by [`mc_ble_hint_cache_new`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_ble_hint_cache_free(cache: *mut McBleHintCache) {
+        if !cache.is_null() {
+            // SAFETY: allocated by `Box::into_raw` in `mc_ble_hint_cache_new`.
+            drop(unsafe { Box::from_raw(cache) });
+        }
+    }
+
+    /// Decodes a raw `FC66` advertisement payload and upserts it into `cache`.
+    /// Returns `true` when the payload was valid and cached.
+    ///
+    /// # Safety
+    /// `cache` must be null or valid; `data` must be readable for `len` bytes when non-null.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_ble_hint_cache_insert_fc66(
+        cache: *mut McBleHintCache,
+        data: *const u8,
+        len: usize,
+        now_secs: f64,
+    ) -> bool {
+        if cache.is_null() || data.is_null() || len > isize::MAX as usize {
+            return false;
+        }
+        // SAFETY: caller supplies a valid cache pointer and readable byte slice.
+        let cache = unsafe { &*cache };
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let Some(hint) = mc_ble::parse_fc66(bytes) else {
+            return false;
+        };
+        let Ok(mut guard) = cache.inner.lock() else {
+            return false;
+        };
+        guard.upsert(hint, now_secs);
+        true
+    }
+
+    /// Prunes expired hints and returns a deterministically sorted JSON array of live `BleHint`s.
+    ///
+    /// # Safety
+    /// `cache` must be null or a live pointer returned by [`mc_ble_hint_cache_new`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_ble_hint_cache_snapshot_json(
+        cache: *mut McBleHintCache,
+        now_secs: f64,
+    ) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: caller supplies a valid cache pointer or NULL.
+            let cache =
+                unsafe { cache.as_ref() }.ok_or_else(|| "null ble hint cache".to_owned())?;
+            let mut guard = cache
+                .inner
+                .lock()
+                .map_err(|_| "ble hint cache poisoned".to_owned())?;
+            let hints = guard.valid_sorted(now_secs);
+            serde_json::to_value(hints).map_err(|e| e.to_string())
+        }))
+    }
+
     /// Discovers nearby Xiaomi / Lyra devices on `_lyra-mdns._udp`.
     #[unsafe(no_mangle)]
     pub extern "C" fn mc_discover_peers(timeout_ms: u32) -> *mut c_char {
@@ -2016,6 +2262,29 @@ mod capi {
                 std::ptr::null_mut()
             }
         }
+    }
+
+    /// Registers (or clears when `callback` is NULL) a push wake callback fired
+    /// whenever the service event sequence advances.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`].
+    /// `user_data` must remain valid until cleared or [`mc_service_stop`] completes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_set_wake_callback(
+        handle: *mut McServiceHandle,
+        callback: McServiceWakeCallback,
+        user_data: *mut c_void,
+    ) -> bool {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let Ok(mut slot) = handle.wake_cb.lock() else {
+            return false;
+        };
+        slot.cb = callback.map(|cb| (cb as usize, user_data as usize));
+        true
     }
 
     /// Returns a monotonically increasing atomic sequence counter for status/event changes.
@@ -2166,6 +2435,23 @@ mod capi {
         })
     }
 
+    /// Pauses or resumes the same-account `00150323` Mesh around active mirror/camera
+    /// sessions inside the shared Rust core.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_service_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_set_media_active(
+        handle: *const McServiceHandle,
+        active: bool,
+    ) -> bool {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        super::send_command(handle, super::ServiceCommand::SetMediaActive(active)).is_ok()
+    }
+
     /// Adds a verified same-account peer IP (or `ip:port`) to the running
     /// receiver's unicast mDNS allowlist when `discoverable_by_everyone` is off.
     ///
@@ -2307,6 +2593,9 @@ mod capi {
         }
         // SAFETY: `handle` was created by `Box::into_raw` in `mc_service_start`.
         let mut boxed = unsafe { Box::from_raw(handle) };
+        if let Ok(mut slot) = boxed.wake_cb.lock() {
+            slot.cb = None;
+        }
         stop_outbound_clipboard(&boxed);
         boxed.stop.store(true, Ordering::SeqCst);
         nudge_service_socket(&boxed);
@@ -3570,6 +3859,96 @@ mod capi {
         let slice = unsafe { std::slice::from_raw_parts_mut(samples, count) };
         mc_mirror::audio::soft_limit_f32_in_place(slice);
     }
+
+    /// Parses an Annex-B H.264 (`codec = 0`) or HEVC (`codec = 1`) access unit into
+    /// flattened parameter sets, 4-byte length-prefixed AVCC/HVCC payload, and VUI color info.
+    /// Free with [`mc_mirror_parsed_access_unit_free`].
+    ///
+    /// # Safety
+    /// `data` must be null or readable for `len` bytes during this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_parse_access_unit(
+        data: *const u8,
+        len: usize,
+        codec: u8,
+    ) -> *mut McParsedAccessUnit {
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
+            return std::ptr::null_mut();
+        }
+        let video_codec = match codec {
+            0 => mc_mirror::ts_demux::VideoCodec::H264,
+            1 => mc_mirror::ts_demux::VideoCodec::Hevc,
+            _ => return std::ptr::null_mut(),
+        };
+        // SAFETY: caller guarantees `data` is readable for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let parsed = mc_mirror::access_unit::parse_access_unit(bytes, video_codec);
+        let (vps_buf, vps_buf_len, vps_lens, vps_count) = flatten_nal_list(parsed.vps_list);
+        let (sps_buf, sps_buf_len, sps_lens, sps_count) = flatten_nal_list(parsed.sps_list);
+        let (pps_buf, pps_buf_len, pps_lens, pps_count) = flatten_nal_list(parsed.pps_list);
+        let (sample_payload, sample_payload_len) = if parsed.sample_payload.is_empty() {
+            (std::ptr::null_mut(), 0)
+        } else {
+            let boxed = parsed.sample_payload.into_boxed_slice();
+            let payload_len = boxed.len();
+            (Box::into_raw(boxed).cast::<u8>(), payload_len)
+        };
+        let (has_color_info, color_matrix, full_range, colour_primaries, transfer_characteristics) =
+            parsed.color_info.map_or((false, 1, false, 0, 0), |info| {
+                (
+                    true,
+                    info.matrix as u8,
+                    info.full_range,
+                    info.colour_primaries.unwrap_or(0),
+                    info.transfer_characteristics.unwrap_or(0),
+                )
+            });
+        Box::into_raw(Box::new(McParsedAccessUnit {
+            vps_buf,
+            vps_buf_len,
+            vps_lens,
+            vps_count,
+            sps_buf,
+            sps_buf_len,
+            sps_lens,
+            sps_count,
+            pps_buf,
+            pps_buf_len,
+            pps_lens,
+            pps_count,
+            sample_payload,
+            sample_payload_len,
+            contains_media_slice: parsed.contains_media_slice,
+            has_color_info,
+            color_matrix,
+            full_range,
+            colour_primaries,
+            transfer_characteristics,
+        }))
+    }
+
+    /// Releases a [`McParsedAccessUnit`] returned by [`mc_mirror_parse_access_unit`].
+    /// Passing NULL is a safe no-op.
+    ///
+    /// # Safety
+    /// `unit` must be null or a live pointer returned by [`mc_mirror_parse_access_unit`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_parsed_access_unit_free(unit: *mut McParsedAccessUnit) {
+        if unit.is_null() {
+            return;
+        }
+        // SAFETY: `unit` and its buffers were allocated in `mc_mirror_parse_access_unit`.
+        let boxed = unsafe { Box::from_raw(unit) };
+        unsafe {
+            free_boxed_slice(boxed.vps_buf, boxed.vps_buf_len);
+            free_boxed_slice(boxed.vps_lens, boxed.vps_count);
+            free_boxed_slice(boxed.sps_buf, boxed.sps_buf_len);
+            free_boxed_slice(boxed.sps_lens, boxed.sps_count);
+            free_boxed_slice(boxed.pps_buf, boxed.pps_buf_len);
+            free_boxed_slice(boxed.pps_lens, boxed.pps_count);
+            free_boxed_slice(boxed.sample_payload, boxed.sample_payload_len);
+        }
+    }
 }
 
 pub use capi::*;
@@ -4225,6 +4604,7 @@ mod tests {
             state: Arc::clone(&state),
             events: Arc::new(Mutex::new(VecDeque::new())),
             event_seq: Arc::new(AtomicU64::new(0)),
+            wake_cb: Arc::new(Mutex::new(WakeCallbackSlot::default())),
             cmd_tx: Mutex::new(cmd_tx),
             wake_socket: None,
         };
@@ -4276,6 +4656,7 @@ mod tests {
             state: Arc::clone(&state),
             events: Arc::new(Mutex::new(VecDeque::new())),
             event_seq: Arc::new(AtomicU64::new(0)),
+            wake_cb: Arc::new(Mutex::new(WakeCallbackSlot::default())),
             cmd_tx: Mutex::new(cmd_tx),
             wake_socket: None,
         };
@@ -4301,5 +4682,127 @@ mod tests {
         assert_eq!(value["mesh_synced"], json!(true));
         assert_eq!(value["clipboard_active"], json!(true));
         assert_eq!(value["peer_did"], json!("9160C327"));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wake_callback_fires_on_push_clears_on_null_and_stops_cleanly() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        unsafe extern "C" fn on_wake(seq: u64, user_data: *mut std::ffi::c_void) {
+            let pair = unsafe { &*(user_data as *const (AtomicUsize, AtomicU64)) };
+            pair.0.fetch_add(1, Ordering::SeqCst);
+            pair.1.store(seq, Ordering::SeqCst);
+        }
+
+        let state = Arc::new(Mutex::new(ServiceState {
+            running: true,
+            listen_port: 0,
+            did_short: "02F72D77".to_owned(),
+            uid_hash_hex: "AF5F".to_owned(),
+            peer_did: None,
+            peer_connected: false,
+            mesh_synced: false,
+            received_count: 0,
+            clipboard_active: false,
+            clipboard_peer_addr: None,
+            last_error: None,
+            clipboard_error: None,
+        }));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let event_seq = Arc::new(AtomicU64::new(0));
+        let wake_cb = Arc::new(Mutex::new(WakeCallbackSlot::default()));
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let handle = Box::into_raw(Box::new(McServiceHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            state: Arc::clone(&state),
+            events: Arc::clone(&events),
+            event_seq: Arc::clone(&event_seq),
+            wake_cb: Arc::clone(&wake_cb),
+            cmd_tx: Mutex::new(cmd_tx),
+            wake_socket: None,
+        }));
+
+        let counter = Box::new((AtomicUsize::new(0), AtomicU64::new(0)));
+        let user_data = (&raw const *counter).cast_mut().cast::<std::ffi::c_void>();
+        assert!(unsafe { mc_service_set_wake_callback(handle, Some(on_wake), user_data) });
+
+        push_event(
+            &events,
+            &state,
+            &event_seq,
+            &wake_cb,
+            NativeEvent::DiagnosticLog {
+                message: "hello".to_owned(),
+            },
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(counter.1.load(Ordering::SeqCst), 1);
+
+        assert!(unsafe { mc_service_set_wake_callback(handle, None, std::ptr::null_mut()) });
+        push_event(
+            &events,
+            &state,
+            &event_seq,
+            &wake_cb,
+            NativeEvent::DiagnosticLog {
+                message: "silent".to_owned(),
+            },
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        assert!(unsafe { mc_service_set_wake_callback(handle, Some(on_wake), user_data) });
+        unsafe { mc_service_stop(handle) };
+        push_event(
+            &events,
+            &state,
+            &event_seq,
+            &wake_cb,
+            NativeEvent::DiagnosticLog {
+                message: "after-stop".to_owned(),
+            },
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn ffi_mirror_parse_access_unit_and_ble_hint_cache_round_trip() {
+        let mut annex_b = Vec::new();
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28]);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0xB0]);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xAA, 0xBB]);
+        let unit = unsafe { mc_mirror_parse_access_unit(annex_b.as_ptr(), annex_b.len(), 0) };
+        assert!(!unit.is_null());
+        unsafe {
+            assert_eq!((*unit).sps_count, 1);
+            assert_eq!((*unit).pps_count, 1);
+            assert_eq!((*unit).vps_count, 0);
+            assert!((*unit).contains_media_slice);
+            assert_eq!((*unit).sample_payload_len, 7);
+            mc_mirror_parsed_access_unit_free(unit);
+        }
+
+        let cache = mc_ble_hint_cache_new(120.0);
+        assert!(!cache.is_null());
+        let hint_json = CString::new(
+            r#"{"did":"28DD5FF0","uidHashHex":"AF5F","ip":"192.168.1.42","port":35863,"deviceType":21}"#,
+        )
+        .unwrap();
+        let mut raw = [0_u8; 24];
+        assert_eq!(
+            unsafe { mc_ble_encode_fc66(hint_json.as_ptr(), raw.as_mut_ptr(), raw.len()) },
+            24
+        );
+        assert!(unsafe { mc_ble_hint_cache_insert_fc66(cache, raw.as_ptr(), raw.len(), 10.0) });
+        let snap = unsafe { mc_ble_hint_cache_snapshot_json(cache, 20.0) };
+        let parsed: Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(snap) }.to_str().unwrap()).unwrap();
+        assert_eq!(parsed["ok"].as_array().map(Vec::len), Some(1));
+        unsafe {
+            mc_string_free(snap);
+            mc_ble_hint_cache_free(cache);
+        }
     }
 }

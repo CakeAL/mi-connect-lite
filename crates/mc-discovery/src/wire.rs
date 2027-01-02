@@ -331,7 +331,10 @@ mod tests {
         let bytes = message.to_vec().expect("encode");
         let decoded = Message::from_vec(&bytes).expect("decode");
         assert_eq!(decoded.queries[0].query_type, RecordType::PTR);
-        assert_eq!(normalise(&decoded.queries[0].name), normalise(&service_name()));
+        assert_eq!(
+            normalise(&decoded.queries[0].name),
+            normalise(&service_name())
+        );
     }
 
     #[test]
@@ -339,7 +342,9 @@ mod tests {
         let instance = instance_name();
         let host = Name::from_str("1A2B3C4D.local.").unwrap();
         let mut message = response();
-        message.answers.push(ptr_record(instance.clone(), RECORD_TTL));
+        message
+            .answers
+            .push(ptr_record(instance.clone(), RECORD_TTL));
         message
             .additionals
             .push(srv_record(instance.clone(), host.clone(), 5353, RECORD_TTL));

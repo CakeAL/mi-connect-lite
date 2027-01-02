@@ -10,6 +10,46 @@ pub const CACHE_LIMIT: usize = 8;
 /// Retain a peer across missed scans for 30 minutes.
 pub const LIVE_TTL_SECS: f64 = 1800.0;
 
+/// Active or discovered transport medium displayed as a peer card badge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerLinkMedium {
+    /// Medium not yet classified.
+    #[default]
+    Unknown,
+    /// Same-subnet LAN (`_lyra-mdns._udp` or direct UDP/KCP).
+    Lan,
+    /// Wi-Fi Direct P2P direct subnet (cross-network or AP-isolated fallback).
+    P2pDirect,
+    /// USB tethering point-to-point subnet.
+    Usb,
+    /// Discovered via Bluetooth LE (`FC66`) awaiting LAN probe or P2P upgrade.
+    Ble,
+    /// Connected through the phone's portable Wi-Fi hotspot (experimental).
+    Hotspot,
+}
+
+impl PeerLinkMedium {
+    /// Whether the medium is [`Self::Unknown`] (omitted from legacy JSON caches).
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Short localized badge label shared across Windows and macOS UIs.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Lan => "局域网",
+            Self::P2pDirect => "P2P 直连",
+            Self::Usb => "USB",
+            Self::Ble => "BLE",
+            Self::Hotspot => "热点",
+        }
+    }
+}
+
 /// How an endpoint was obtained, ordered by trust.
 ///
 /// A manually entered address that answered a `Hello` probe, or a peer that
@@ -106,6 +146,9 @@ pub struct DiscoveredPeer {
     /// so old readers keep working.
     #[serde(default, skip_serializing_if = "PeerSource::is_discovered")]
     pub source: PeerSource,
+    /// Active or inferred transport medium for display badges.
+    #[serde(default, skip_serializing_if = "PeerLinkMedium::is_unknown")]
+    pub link_medium: PeerLinkMedium,
 }
 
 impl DiscoveredPeer {
@@ -526,6 +569,7 @@ mod tests {
             same_account: false,
             device_type: None,
             source: PeerSource::Discovery,
+            link_medium: PeerLinkMedium::Lan,
         }
     }
 

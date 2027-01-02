@@ -33,7 +33,7 @@ public final class BlePeerScanner: NSObject, CBCentralManagerDelegate, @unchecke
     private let fc66Uuid = CBUUID(string: XiaomiBleAdvertParser.serviceUuidString)
     private let queue = DispatchQueue(label: "com.cakeal.miconnectlite.ble")
     private var centralManager: CBCentralManager?
-    private var recentHints: [String: (hint: BleLyraHint, seenAt: Date)] = [:]
+    private let hintCache = RustCore.BleHintCache(ttlSecs: hintTtl)
     private var pendingContinuation: CheckedContinuation<[BleLyraHint], Never>?
     private var scanTimer: DispatchSourceTimer?
     private var pendingScan = false
@@ -145,13 +145,7 @@ public final class BlePeerScanner: NSObject, CBCentralManagerDelegate, @unchecke
     }
 
     private func sortedValidHints(now: Date = Date()) -> [BleLyraHint] {
-        recentHints = recentHints.filter { now.timeIntervalSince($0.value.seenAt) <= Self.hintTtl }
-        return recentHints.values
-            .map(\.hint)
-            .sorted { lhs, rhs in
-                if lhs.did != rhs.did { return lhs.did < rhs.did }
-                return lhs.socketAddress < rhs.socketAddress
-            }
+        hintCache.validSorted(nowSecs: now.timeIntervalSince1970)
     }
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -186,11 +180,10 @@ public final class BlePeerScanner: NSObject, CBCentralManagerDelegate, @unchecke
         rssi RSSI: NSNumber
     ) {
         guard let svcData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
-              let payload = svcData[fc66Uuid],
-              let hint = XiaomiBleAdvertParser.parseFC66(payload)
+              let payload = svcData[fc66Uuid]
         else {
             return
         }
-        recentHints[hint.did] = (hint: hint, seenAt: Date())
+        hintCache.insertFC66(payload, nowSecs: Date().timeIntervalSince1970)
     }
 }

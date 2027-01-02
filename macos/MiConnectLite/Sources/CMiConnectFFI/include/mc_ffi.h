@@ -26,6 +26,46 @@ typedef struct McMirrorHandle McMirrorHandle;
 typedef struct McCameraHandle McCameraHandle;
 
 /**
+ * Opaque handle owning a cross-platform FC66 BLE hint TTL cache.
+ */
+typedef struct McBleHintCache McBleHintCache;
+
+/**
+ * Flattened H.264/HEVC access unit returned by `mc_mirror_parse_access_unit`.
+ * Free with `mc_mirror_parsed_access_unit_free`.
+ */
+typedef struct McParsedAccessUnit {
+    uint8_t *vps_buf;
+    size_t vps_buf_len;
+    size_t *vps_lens;
+    size_t vps_count;
+    uint8_t *sps_buf;
+    size_t sps_buf_len;
+    size_t *sps_lens;
+    size_t sps_count;
+    uint8_t *pps_buf;
+    size_t pps_buf_len;
+    size_t *pps_lens;
+    size_t pps_count;
+    uint8_t *sample_payload;
+    size_t sample_payload_len;
+    bool contains_media_slice;
+    bool has_color_info;
+    uint8_t color_matrix;
+    bool full_range;
+    uint8_t colour_primaries;
+    uint8_t transfer_characteristics;
+} McParsedAccessUnit;
+
+/**
+ * Callback invoked whenever the service event sequence advances, allowing
+ * hosts (e.g. macOS SwiftUI) to wake on demand instead of polling on a timer.
+ */
+typedef void (*McServiceWakeCallback)(
+    uint64_t event_seq,
+    void *user_data);
+
+/**
  * Callback receiving Annex-B H.264 (codec=0) or HEVC (codec=1) video access units.
  */
 typedef void (*McMirrorVideoCallback)(
@@ -159,6 +199,16 @@ char *mc_send_files(const char *request_json);
 McServiceHandle *mc_service_start(const char *config_json, char **out_error_json);
 
 /**
+ * Registers (or clears when callback is NULL) a push wake callback fired whenever
+ * `mc_service_event_seq` advances. `user_data` must remain valid until cleared or
+ * `mc_service_stop` returns.
+ */
+bool mc_service_set_wake_callback(
+    McServiceHandle *handle,
+    McServiceWakeCallback callback,
+    void *user_data);
+
+/**
  * Returns a monotonically increasing sequence number whenever status or queued events change.
  * Returning `0` indicates a NULL handle. Allows UI pollers to skip JSON work when idle.
  */
@@ -208,6 +258,9 @@ bool mc_service_respond_file_offer(const McServiceHandle *handle, uint64_t offer
 
 /** Adds a verified same-account peer IP (or `ip:port`) to the unicast mDNS allowlist. */
 bool mc_service_allow_peer_ip(const McServiceHandle *handle, const char *peer_ip);
+
+/** Pauses or resumes the same-account `00150323` Mesh around active mirror/camera sessions. */
+bool mc_service_set_media_active(const McServiceHandle *handle, bool active);
 
 /**
  * Pushes locally observed UTF-8 clipboard text into the running service without
@@ -482,6 +535,28 @@ uint32_t mc_mirror_audio_max_submissions(void);
 
 /** Smoothly soft-limits normalized float PCM samples into (-1.0, 1.0) in place. */
 void mc_mirror_audio_soft_limit_f32(float *samples, size_t count);
+
+/** Parses an Annex-B H.264 (codec=0) or HEVC (codec=1) access unit in Rust. */
+McParsedAccessUnit *mc_mirror_parse_access_unit(const uint8_t *data, size_t len, uint8_t codec);
+
+/** Frees a `McParsedAccessUnit` returned by `mc_mirror_parse_access_unit`. */
+void mc_mirror_parsed_access_unit_free(McParsedAccessUnit *unit);
+
+/** Encodes a JSON `BleHint` into a 24-byte `FC66` payload; returns bytes written (0 on error). */
+size_t mc_ble_encode_fc66(const char *hint_json, uint8_t *out_buf, size_t out_cap);
+
+/** Creates a cross-platform `FC66` BLE hint cache retaining entries for `ttl_secs`. */
+McBleHintCache *mc_ble_hint_cache_new(double ttl_secs);
+
+/** Frees a handle returned by `mc_ble_hint_cache_new`. Passing NULL is a no-op. */
+void mc_ble_hint_cache_free(McBleHintCache *cache);
+
+/** Decodes raw `FC66` service data and inserts/refreshes it in `cache`. */
+bool mc_ble_hint_cache_insert_fc66(
+    McBleHintCache *cache, const uint8_t *data, size_t len, double now_secs);
+
+/** Returns a JSON envelope containing sorted unexpired `BleHint` entries. */
+char *mc_ble_hint_cache_snapshot_json(McBleHintCache *cache, double now_secs);
 
 #ifdef __cplusplus
 }

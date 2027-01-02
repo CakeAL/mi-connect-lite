@@ -101,9 +101,23 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
     public var deviceType: UInt8?
     /// Where this endpoint came from. Discovery peers decode to `.discovery`.
     public var source: PeerSource
+    /// Transport medium reported by Rust `mc_core::peers::PeerLinkMedium`.
+    public var linkMedium: String
 
     public var id: String { "\(did)-\(ip)-\(port)" }
     public var socketAddress: String { "\(ip):\(port)" }
+
+    /// Human-readable short badge for the active link medium, or `nil` if unknown.
+    public var linkMediumBadge: String? {
+        switch linkMedium {
+        case "lan": return "局域网"
+        case "p2p_direct": return "P2P 直连"
+        case "usb": return "USB"
+        case "ble": return "蓝牙发现"
+        case "hotspot": return "手机热点"
+        default: return nil
+        }
+    }
 
     /// Whether this peer advertises a computer Lyra `device_type` (matches `mc_core::peers::is_computer_device_type`).
     public var isComputer: Bool {
@@ -119,7 +133,8 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         uidHashHex: String,
         sameAccount: Bool,
         deviceType: UInt8? = nil,
-        source: PeerSource = .discovery
+        source: PeerSource = .discovery,
+        linkMedium: String = "unknown"
     ) {
         self.did = did
         self.name = name
@@ -129,6 +144,7 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         self.sameAccount = sameAccount
         self.deviceType = deviceType
         self.source = source
+        self.linkMedium = linkMedium
     }
 
     enum CodingKeys: String, CodingKey {
@@ -140,6 +156,7 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         case sameAccount = "same_account"
         case deviceType = "device_type"
         case source
+        case linkMedium = "link_medium"
     }
 
     public init(from decoder: Decoder) throws {
@@ -151,8 +168,9 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         uidHashHex = try values.decode(String.self, forKey: .uidHashHex)
         sameAccount = try values.decode(Bool.self, forKey: .sameAccount)
         deviceType = try values.decodeIfPresent(UInt8.self, forKey: .deviceType)
-        // Older caches predate the source field.
+        // Older caches predate the source and link_medium fields.
         source = try values.decodeIfPresent(PeerSource.self, forKey: .source) ?? .discovery
+        linkMedium = try values.decodeIfPresent(String.self, forKey: .linkMedium) ?? "unknown"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -170,6 +188,9 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         // older builds; keep verified sources visible to the Rust merger.
         if source != .discovery {
             try values.encode(source, forKey: .source)
+        }
+        if linkMedium != "unknown" {
+            try values.encode(linkMedium, forKey: .linkMedium)
         }
     }
 
@@ -1257,6 +1278,100 @@ public enum RustCore {
         }
     }
 
+    public struct ParsedVideoAccessUnitData: Sendable, Equatable {
+        public let vpsList: [Data]
+        public let spsList: [Data]
+        public let ppsList: [Data]
+        public let samplePayload: Data
+        public let containsMediaSlice: Bool
+        public let colorMatrix: UInt8?
+        public let fullRange: Bool
+    }
+
+    /// Parses an Annex-B H.264/HEVC access unit in Rust (`mc_mirror_parse_access_unit`).
+    public static func parseAccessUnit(_ annexB: Data, codec: MirrorCodec) -> ParsedVideoAccessUnitData {
+        let codecTag: UInt8 = codec == .h264 ? 0 : 1
+        return annexB.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress,
+                  let unitPtr = mc_mirror_parse_access_unit(base, raw.count, codecTag)
+            else {
+                return ParsedVideoAccessUnitData(
+                    vpsList: [],
+                    spsList: [],
+                    ppsList: [],
+                    samplePayload: Data(),
+                    containsMediaSlice: false,
+                    colorMatrix: nil,
+                    fullRange: false
+                )
+            }
+            defer { mc_mirror_parsed_access_unit_free(unitPtr) }
+            let unit = unitPtr.pointee
+
+            func unpack(_ buf: UnsafeMutablePointer<UInt8>?, _ bufLen: Int, _ lens: UnsafeMutablePointer<Int>?, _ count: Int) -> [Data] {
+                guard let buf, let lens, count > 0 else { return [] }
+                var result: [Data] = []
+                result.reserveCapacity(count)
+                var offset = 0
+                for idx in 0..<count {
+                    let nalLen = lens[idx]
+                    guard offset + nalLen <= bufLen else { break }
+                    result.append(Data(bytes: buf.advanced(by: offset), count: nalLen))
+                    offset += nalLen
+                }
+                return result
+            }
+
+            let sample: Data
+            if let payload = unit.sample_payload, unit.sample_payload_len > 0 {
+                sample = Data(bytes: payload, count: unit.sample_payload_len)
+            } else {
+                sample = Data()
+            }
+            return ParsedVideoAccessUnitData(
+                vpsList: unpack(unit.vps_buf, unit.vps_buf_len, unit.vps_lens, unit.vps_count),
+                spsList: unpack(unit.sps_buf, unit.sps_buf_len, unit.sps_lens, unit.sps_count),
+                ppsList: unpack(unit.pps_buf, unit.pps_buf_len, unit.pps_lens, unit.pps_count),
+                samplePayload: sample,
+                containsMediaSlice: unit.contains_media_slice,
+                colorMatrix: unit.has_color_info ? unit.color_matrix : nil,
+                fullRange: unit.full_range
+            )
+        }
+    }
+
+    final class BleHintCache: @unchecked Sendable {
+        private let handle: OpaquePointer?
+
+        init(ttlSecs: TimeInterval = 120) {
+            self.handle = mc_ble_hint_cache_new(ttlSecs)
+        }
+
+        deinit {
+            if let handle {
+                mc_ble_hint_cache_free(handle)
+            }
+        }
+
+        @discardableResult
+        func insertFC66(_ data: Data, nowSecs: TimeInterval) -> Bool {
+            guard let handle else { return false }
+            return data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                return mc_ble_hint_cache_insert_fc66(handle, base, raw.count, nowSecs)
+            }
+        }
+
+        func validSorted(nowSecs: TimeInterval) -> [BleLyraHint] {
+            guard let handle,
+                  let ptr = mc_ble_hint_cache_snapshot_json(handle, nowSecs)
+            else {
+                return []
+            }
+            return (try? RustCore.decodeResult(ptr, as: [BleLyraHint].self)) ?? []
+        }
+    }
+
     static func cameraLenses(_ options: MirrorStartOptions) throws -> [PhoneLens] {
         let json = String(decoding: try JSONEncoder().encode(options), as: UTF8.self)
         return try json.withCString { try decodeResult(mc_camera_capabilities($0), as: [PhoneLens].self) }
@@ -1484,6 +1599,13 @@ public final class ManagedNativeService: @unchecked Sendable {
             peerIP.withCString { cStr in
                 mc_service_allow_peer_ip(ptr, cStr)
             }
+        }
+    }
+
+    @discardableResult
+    public func setMediaActive(_ active: Bool) -> Bool {
+        withHandleOptional(default: false) { ptr in
+            mc_service_set_media_active(ptr, active)
         }
     }
 
