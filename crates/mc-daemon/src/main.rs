@@ -320,6 +320,16 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "p2p-probe" => {
+            let seconds = flag_seconds(args).unwrap_or(30);
+            let port = flag_value(args, "--port")
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(37_977);
+            if let Err(error) = mc_daemon::p2p::run_p2p_probe(seconds, port) {
+                eprintln!("mcl: p2p-probe failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "discover" => {
             let seconds = match flag_seconds(args) {
                 Ok(seconds) => seconds,
@@ -428,6 +438,8 @@ fn print_help() {
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
     println!("    ap-probe [--seconds N] [--peer <did|ip:port>]");
     println!("                run sanitized LyraAccountApService discovery probe");
+    println!("    p2p-probe [--seconds N] [--port P]");
+    println!("                probe Windows Wi-Fi Direct Autonomous GO and virtual adapter IP");
     println!("    plan        print the milestone roadmap");
     println!("    version     print the version");
     println!("    help        print this message");

@@ -9,6 +9,8 @@
 //! - Sole documented exception: Windows user explicitly opted into `TYPE_PC (4)`
 //!   and an inbound phone transfer returned `MISHARE_P2P_CONFLICT (36018)`.
 
+use std::net::Ipv4Addr;
+
 use serde::{Deserialize, Serialize};
 
 use mc_core::peers::PeerLinkMedium;
@@ -16,6 +18,197 @@ use mc_proto::link_upgrade::{
     ClientIntroductionFrame, ConnectMediumServerConfig, ConnectMediumServerDetail,
     LinkUpgradeFrame, MEDIUM_P2P, ServerAvailableFrame, WifiCapabilities, WifiP2pConfig,
 };
+
+#[cfg(windows)]
+pub use crate::p2p_winrt::WindowsP2pBackend;
+
+/// Snapshot of a local non-loopback IPv4 interface used for P2P adapter diffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalIpv4Interface {
+    /// Operating-system interface name.
+    pub name: String,
+    /// Assigned IPv4 address.
+    pub ip: Ipv4Addr,
+}
+
+/// Result of comparing local IPv4 interfaces before and after starting Autonomous GO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceDiff {
+    /// Newly appeared virtual adapter IPv4 (prefers common Windows P2P/Hotspot subnets).
+    pub new_p2p_ip: Option<Ipv4Addr>,
+    /// Pre-existing `192.168.137.1` address indicative of an active Windows Mobile Hotspot.
+    pub preexisting_hotspot_ip: Option<Ipv4Addr>,
+    /// Non-hotspot IPv4 addresses observed before starting Autonomous GO.
+    pub primary_ips_before: Vec<Ipv4Addr>,
+    /// Whether every primary IPv4 address stayed online after starting Autonomous GO.
+    pub primary_ips_intact: bool,
+}
+
+/// Diagnostic snapshot returned by Windows Autonomous GO probing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2pGoDiagnostics {
+    /// Current `WinRT` publisher status (`Idle`, `Created`, `Started`, `Stopped`, `Aborted`).
+    pub publisher_status: String,
+    /// Actionable conflict/error explanation derived from `WiFiDirectError`, if any.
+    pub publisher_error: Option<String>,
+    /// Active legacy Wi-Fi Direct SSID (e.g. `DIRECT-...`).
+    pub ssid: Option<String>,
+    /// Active legacy Wi-Fi Direct WPA2 passphrase.
+    pub password: Option<String>,
+    /// Detected virtual-adapter IPv4 address, if assigned.
+    pub go_ipv4: Option<Ipv4Addr>,
+    /// Pre-existing `192.168.137.1` address suggesting a Mobile Hotspot conflict.
+    pub preexisting_hotspot_ip: Option<Ipv4Addr>,
+    /// Host primary IPv4 addresses observed before starting GO.
+    pub primary_ips_before: Vec<Ipv4Addr>,
+    /// Whether all primary host IPv4 addresses remained intact.
+    pub primary_ips_intact: bool,
+    /// Count of inbound `ConnectionRequested` events observed during the probe.
+    pub incoming_requests: u32,
+    /// Last remote device name seen in `ConnectionRequested`, if any.
+    pub last_peer_name: Option<String>,
+    /// Last fatal backend error, if any.
+    pub last_error: Option<String>,
+}
+
+/// Returns `true` when `ip` matches typical Windows P2P / Mobile Hotspot subnets.
+fn is_typical_p2p_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 192 && o[1] == 168 && matches!(o[2], 137 | 173 | 49)
+}
+
+/// Diffs local IPv4 interfaces before and after Autonomous GO startup.
+#[must_use]
+pub fn analyze_p2p_interface_diff(
+    before: &[LocalIpv4Interface],
+    after: &[LocalIpv4Interface],
+) -> InterfaceDiff {
+    let hotspot = Ipv4Addr::new(192, 168, 137, 1);
+    let preexisting_hotspot_ip = before
+        .iter()
+        .find(|iface| iface.ip == hotspot)
+        .map(|iface| iface.ip);
+
+    let mut primary_ips_before = Vec::new();
+    for iface in before {
+        if iface.ip != hotspot && !primary_ips_before.contains(&iface.ip) {
+            primary_ips_before.push(iface.ip);
+        }
+    }
+
+    let primary_ips_intact = primary_ips_before
+        .iter()
+        .all(|ip| after.iter().any(|iface| iface.ip == *ip));
+
+    let added: Vec<Ipv4Addr> = after
+        .iter()
+        .map(|iface| iface.ip)
+        .filter(|ip| !before.iter().any(|b| b.ip == *ip))
+        .collect();
+    let new_p2p_ip = added
+        .iter()
+        .copied()
+        .find(|ip| is_typical_p2p_ip(*ip))
+        .or_else(|| added.iter().copied().find(Ipv4Addr::is_private))
+        .or_else(|| added.first().copied());
+
+    InterfaceDiff {
+        new_p2p_ip,
+        preexisting_hotspot_ip,
+        primary_ips_before,
+        primary_ips_intact,
+    }
+}
+
+/// Runs the Stage 1 `mcl p2p-probe` diagnostic for Autonomous GO verification.
+pub fn run_p2p_probe(seconds: u64, port: u16) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        println!("[p2p-probe] 正在检测 Windows Wi-Fi Direct Autonomous GO 能力...");
+        let before = crate::p2p_winrt::list_local_ipv4_interfaces();
+        println!("[p2p-probe] 启动前本机 IPv4 接口：");
+        for iface in &before {
+            println!("  - {} : {}", iface.name, iface.ip);
+        }
+        let supported = WindowsP2pBackend::supports_autonomous_go();
+        println!("[p2p-probe] WinRT Autonomous GO 可初始化: {supported}");
+        if !supported {
+            return Err("当前设备不支持 WinRT Wi-Fi Direct Autonomous GO".to_owned());
+        }
+
+        let mut backend = WindowsP2pBackend::new();
+        let cfg = backend.start_go(port)?;
+        let initial = backend.probe_snapshot();
+        println!("[p2p-probe] GO 状态: {}", initial.publisher_status);
+        println!("[p2p-probe] SSID: {}", cfg.ssid);
+        println!("[p2p-probe] Passphrase: {}", cfg.password);
+        println!(
+            "[p2p-probe] 目标服务端口: {} (GO IPv4: {})",
+            cfg.service_port(),
+            initial.go_ipv4.map_or_else(
+                || "尚未分配（待对端连接或驱动延迟）".to_owned(),
+                |ip| ip.to_string()
+            )
+        );
+        println!(
+            "[p2p-probe] 主网卡 IPv4 保持在线: {}",
+            if initial.primary_ips_intact {
+                "是"
+            } else {
+                "否（请检查）"
+            }
+        );
+        if let Some(err) = initial.publisher_error {
+            println!("[p2p-probe] 警告: {err}");
+        }
+        if initial.preexisting_hotspot_ip.is_some() {
+            println!(
+                "[p2p-probe] 提示: 启动前已存在 192.168.137.1，若手机无法搜到/连上请先关闭 Windows 移动热点"
+            );
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop));
+
+        println!("[p2p-probe] 持续观察 {seconds}s（按 Ctrl-C 提前结束并清理 GO）...");
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut last_ip = initial.go_ipv4;
+        let mut last_reqs = initial.incoming_requests;
+        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(500));
+            let snap = backend.probe_snapshot();
+            if snap.go_ipv4 != last_ip {
+                last_ip = snap.go_ipv4;
+                if let Some(ip) = last_ip {
+                    println!("[p2p-probe] 检测到新增虚拟网卡 IPv4: {ip}");
+                }
+            }
+            if snap.incoming_requests != last_reqs {
+                last_reqs = snap.incoming_requests;
+                println!(
+                    "[p2p-probe] 收到入站直连请求 #{last_reqs} (peer={})",
+                    snap.last_peer_name.as_deref().unwrap_or("unknown")
+                );
+            }
+        }
+        backend.stop_go();
+        println!("[p2p-probe] 已停止 Autonomous GO 并完成清理。");
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (seconds, port);
+        println!(
+            "[p2p-probe] 当前平台不支持 Windows WinRT Autonomous GO（macOS 仅作为 GC 客户端加入）。"
+        );
+        Ok(())
+    }
+}
 
 /// Supported local Wi-Fi Direct / P2P role capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,5 +593,48 @@ mod tests {
         assert_eq!(gc.active_medium(), PeerLinkMedium::P2pDirect);
         gc.reset();
         assert_eq!(gc.active_medium(), PeerLinkMedium::Lan);
+    }
+
+    #[test]
+    fn analyzes_p2p_interface_diff_and_hotspot_conflict() {
+        let before = vec![LocalIpv4Interface {
+            name: "WLAN".to_owned(),
+            ip: Ipv4Addr::new(192, 168, 0, 102),
+        }];
+        let after = vec![
+            LocalIpv4Interface {
+                name: "WLAN".to_owned(),
+                ip: Ipv4Addr::new(192, 168, 0, 102),
+            },
+            LocalIpv4Interface {
+                name: "Wi-Fi Direct Virtual Adapter".to_owned(),
+                ip: Ipv4Addr::new(192, 168, 137, 1),
+            },
+        ];
+        let diff = analyze_p2p_interface_diff(&before, &after);
+        assert_eq!(diff.new_p2p_ip, Some(Ipv4Addr::new(192, 168, 137, 1)));
+        assert_eq!(diff.preexisting_hotspot_ip, None);
+        assert!(diff.primary_ips_intact);
+
+        let conflict_before = vec![
+            LocalIpv4Interface {
+                name: "WLAN".to_owned(),
+                ip: Ipv4Addr::new(192, 168, 0, 102),
+            },
+            LocalIpv4Interface {
+                name: "Local Area Connection* 2".to_owned(),
+                ip: Ipv4Addr::new(192, 168, 137, 1),
+            },
+        ];
+        let conflict = analyze_p2p_interface_diff(&conflict_before, &conflict_before);
+        assert_eq!(
+            conflict.preexisting_hotspot_ip,
+            Some(Ipv4Addr::new(192, 168, 137, 1))
+        );
+        assert_eq!(conflict.new_p2p_ip, None);
+        assert!(conflict.primary_ips_intact);
+
+        let dropped = analyze_p2p_interface_diff(&before, &[]);
+        assert!(!dropped.primary_ips_intact);
     }
 }

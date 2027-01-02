@@ -28,7 +28,17 @@ mc-mirror.workspace = true
 sha2.workspace = true
 ring.workspace = true
 signal-hook.workspace = true
+if-addrs.workspace = true
 tempfile = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.101", features = [
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Networking_Connectivity",
+    "Security_Credentials",
+] }
 
 [lints]
 workspace = true
