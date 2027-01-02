@@ -106,6 +106,7 @@ fn wait_readable_impl(sockets: &[&UdpSocket], timeout_ms: i32) -> io::Result<u64
     let mut fds: Vec<WsaPollFd> = sockets
         .iter()
         .map(|s| WsaPollFd {
+            #[allow(clippy::cast_possible_truncation)]
             fd: s.as_raw_socket() as usize,
             events: POLLRDNORM,
             revents: 0,

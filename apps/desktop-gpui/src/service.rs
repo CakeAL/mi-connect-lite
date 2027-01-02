@@ -195,6 +195,8 @@ pub struct Discovered {
     /// How this endpoint was obtained; `Manual`/`Connected` outrank discovery
     /// when results are merged.
     pub source: mc_core::peers::PeerSource,
+    /// Active or discovered transport medium (LAN, P2P, USB, BLE, Hotspot).
+    pub link_medium: mc_core::peers::PeerLinkMedium,
 }
 
 impl Discovered {
@@ -792,6 +794,7 @@ impl Service {
                         same_account: peer.same_account,
                         device_type: peer.device_type,
                         source: peer.source,
+                        link_medium: peer.link_medium,
                     })
                     .collect();
                 queue_event(
@@ -893,6 +896,7 @@ impl Service {
                                     same_account: peer.same_account,
                                     device_type: peer.device_type,
                                     source: verified,
+                                    link_medium: peer.link_medium,
                                 }),
                                 error: None,
                             },

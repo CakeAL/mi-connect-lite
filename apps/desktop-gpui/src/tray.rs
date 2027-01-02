@@ -83,19 +83,10 @@ static SHELF_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHELF_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Configuration controlling global file-drag detection for the quick-send shelf.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct DropShelfHookConfig {
     hotzone_enabled: bool,
     extra_sources: Vec<String>,
-}
-
-impl Default for DropShelfHookConfig {
-    fn default() -> Self {
-        Self {
-            hotzone_enabled: false,
-            extra_sources: Vec::new(),
-        }
-    }
 }
 
 static DROP_SHELF_CONFIG: OnceLock<std::sync::Mutex<DropShelfHookConfig>> = OnceLock::new();
@@ -442,7 +433,7 @@ pub fn wait_ui_wake(timeout: std::time::Duration) {
 /// (older Windows builds ignore unsupported DWM attributes gracefully).
 fn apply_win11_panel_chrome(hwnd: HWND) {
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW,
+        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     let corner = DWMWCP_ROUND;
@@ -1528,8 +1519,8 @@ fn open_file_dialog(
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-        SIGDN_FILESYSPATH,
+        FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
+        IFileOpenDialog, SIGDN_FILESYSPATH,
     };
     use windows::core::PCWSTR;
 

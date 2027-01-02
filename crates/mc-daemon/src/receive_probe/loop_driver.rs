@@ -77,12 +77,29 @@ fn run_receiver<P: Pasteboard>(
     #[cfg(windows)]
     let win_clip_dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(windows)]
-    let _win_clip_watcher = if !options.external_clipboard && clipboard.is_some() {
-        let local_addr = socket.local_addr().ok();
+    let win_clip_watcher = if !options.external_clipboard
+        && clipboard
+            .as_deref()
+            .is_some_and(|b| b.pasteboard().supports_os_watcher())
+    {
+        let local_addr = socket.local_addr().ok().map(|addr| {
+            if addr.ip().is_unspecified() {
+                match addr {
+                    SocketAddr::V4(v4) => {
+                        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port()))
+                    }
+                    SocketAddr::V6(v6) => {
+                        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()))
+                    }
+                }
+            } else {
+                addr
+            }
+        });
         let nudge_sock = UdpSocket::bind("127.0.0.1:0").ok();
         if let (Some(target), Some(nudge)) = (local_addr, nudge_sock) {
             let dirty = std::sync::Arc::clone(&win_clip_dirty);
-            mc_clipboard::pasteboard::WinClipboardWatcher::start(move || {
+            mc_clipboard::pasteboard::WinClipboardWatcher::spawn(move || {
                 dirty.store(true, Ordering::Release);
                 let _ = nudge.send_to(&[0_u8], target);
             })
@@ -93,7 +110,7 @@ fn run_receiver<P: Pasteboard>(
         None
     };
     #[cfg(windows)]
-    let win_clip_event_driven = _win_clip_watcher.is_some();
+    let win_clip_event_driven = win_clip_watcher.is_some();
     #[cfg(not(windows))]
     let win_clip_event_driven = false;
     let _ = socket.set_read_timeout(Some(POLL_INTERVAL));

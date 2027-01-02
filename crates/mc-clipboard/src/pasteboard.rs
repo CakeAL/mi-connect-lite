@@ -60,6 +60,13 @@ pub trait Pasteboard {
         true
     }
 
+    /// Returns `true` when this pasteboard reads from the live OS clipboard
+    /// and can be driven by [`WinClipboardWatcher`] (`WM_CLIPBOARDUPDATE`)
+    /// rather than periodic polling.
+    fn supports_os_watcher(&self) -> bool {
+        false
+    }
+
     /// Reads an optional `(mime, bytes)` image payload from the clipboard.
     fn read_image(&self) -> io::Result<Option<(String, Vec<u8>)>> {
         Ok(None)
@@ -327,15 +334,30 @@ impl WindowsPasteboard {
 #[cfg(windows)]
 impl Pasteboard for WindowsPasteboard {
     fn read_text(&self) -> io::Result<Option<String>> {
-        use clipboard_win::{Getter, formats};
-        let _clip = Self::open_with_retry()?;
-        let mut text = String::new();
-        match formats::Unicode.read_clipboard(&mut text) {
-            Ok(_) if text.is_empty() => Ok(None),
-            Ok(_) => Ok(Some(text)),
-            // A non-text clipboard (image, file list) reads as empty.
-            Err(_) => Ok(None),
+        use clipboard_win::{Getter, formats, raw};
+        use std::time::Duration;
+        let mut last_err = None;
+        for attempt in 0..3_u32 {
+            let _clip = Self::open_with_retry()?;
+            if !raw::is_format_avail(formats::CF_UNICODETEXT) {
+                return Ok(None);
+            }
+            let mut text = String::new();
+            match formats::Unicode.read_clipboard(&mut text) {
+                Ok(_) if text.is_empty() => return Ok(None),
+                Ok(_) => return Ok(Some(text)),
+                Err(error) => {
+                    last_err = Some(error);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
         }
+        Err(io::Error::other(format!(
+            "cannot read clipboard unicode text: {}",
+            last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
+        )))
     }
 
     fn write_text(&self, text: &str) -> io::Result<()> {
@@ -401,6 +423,10 @@ impl Pasteboard for WindowsPasteboard {
     fn needs_polling(&self) -> bool {
         true
     }
+
+    fn supports_os_watcher(&self) -> bool {
+        true
+    }
 }
 
 /// Event-driven Windows clipboard watcher backed by `AddClipboardFormatListener`
@@ -420,6 +446,7 @@ impl WinClipboardWatcher {
     /// Spawns a lightweight message-only thread invoking `on_change` on every
     /// `WM_CLIPBOARDUPDATE` notification. Returns `None` if registration fails.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn spawn(on_change: impl Fn() + Send + 'static) -> Option<Self> {
         use std::sync::mpsc;
 
@@ -469,12 +496,6 @@ impl WinClipboardWatcher {
             fn AddClipboardFormatListener(hwnd: Hwnd) -> i32;
             fn RemoveClipboardFormatListener(hwnd: Hwnd) -> i32;
             fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
-            fn PostThreadMessageW(
-                id_thread: u32,
-                msg: u32,
-                w_param: Wparam,
-                l_param: Lparam,
-            ) -> i32;
         }
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -487,12 +508,12 @@ impl WinClipboardWatcher {
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
                 let class: [u16; 7] = [
-                    b'S' as u16,
-                    b'T' as u16,
-                    b'A' as u16,
-                    b'T' as u16,
-                    b'I' as u16,
-                    b'C' as u16,
+                    u16::from(b'S'),
+                    u16::from(b'T'),
+                    u16::from(b'A'),
+                    u16::from(b'T'),
+                    u16::from(b'I'),
+                    u16::from(b'C'),
                     0,
                 ];
                 let hwnd = CreateWindowExW(

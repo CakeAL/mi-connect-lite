@@ -17,6 +17,7 @@ use windows::Devices::WiFiDirect::{
 };
 
 /// Windows Wi-Fi Direct Autonomous GO backend driven by WinRT.
+#[allow(dead_code)]
 pub struct WindowsP2pBackend {
     publisher: Option<WiFiDirectAdvertisementPublisher>,
     active_config: Option<WifiP2pConfig>,
@@ -29,6 +30,7 @@ impl Default for WindowsP2pBackend {
     }
 }
 
+#[allow(dead_code)]
 impl WindowsP2pBackend {
     /// Creates an idle Windows Wi-Fi Direct backend.
     #[must_use]
@@ -67,18 +69,17 @@ impl WindowsP2pBackend {
 
         let ssid = legacy
             .Ssid()
-            .map(|s| s.to_string())
+            .map(|s| s.to_string_lossy())
             .unwrap_or_default();
         let password = legacy
             .Passphrase()
             .and_then(|cred| cred.Password())
-            .map(|p| p.to_string())
+            .map(|p| p.to_string_lossy())
             .unwrap_or_default();
 
         publisher.Start().map_err(|e| {
-            let msg = format!(
-                "启动 Wi-Fi Direct GO 失败（若已开启 Windows 移动热点请先关闭）：{e}"
-            );
+            let msg =
+                format!("启动 Wi-Fi Direct GO 失败（若已开启 Windows 移动热点请先关闭）：{e}");
             self.last_error = Some(msg.clone());
             msg
         })?;
@@ -86,7 +87,8 @@ impl WindowsP2pBackend {
         if let Ok(status) = publisher.Status()
             && status == WiFiDirectAdvertisementPublisherStatus::Aborted
         {
-            let msg = "Wi-Fi Direct GO 启动中止（请检查无线开关或 Windows 移动热点冲突）".to_owned();
+            let msg =
+                "Wi-Fi Direct GO 启动中止（请检查无线开关或 Windows 移动热点冲突）".to_owned();
             self.last_error = Some(msg.clone());
             return Err(msg);
         }

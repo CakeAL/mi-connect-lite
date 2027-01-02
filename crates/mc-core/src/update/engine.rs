@@ -637,6 +637,7 @@ fn load_valid_cached_marker(
     }
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn updates_cache_root() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
@@ -653,8 +654,7 @@ fn updates_cache_root() -> Result<PathBuf, String> {
     {
         let base = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("TEMP"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         Ok(base.join("MiConnectLite").join("updates"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

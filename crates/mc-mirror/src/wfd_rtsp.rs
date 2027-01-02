@@ -709,10 +709,9 @@ pub fn run_wfd_client_with_refresh(
             if playing
                 && !tcp_nonblocking
                 && matches!(active_transport, RtpTransport::UdpUnicast { .. })
+                && tcp.set_nonblocking(true).is_ok()
             {
-                if tcp.set_nonblocking(true).is_ok() {
-                    tcp_nonblocking = true;
-                }
+                tcp_nonblocking = true;
             }
             (true, true, rtcp_sock.is_some())
         };
@@ -2173,7 +2172,8 @@ mod tests {
             )
             .unwrap();
             // Drop TCP cleanly (FIN) without TEARDOWN while client is still streaming.
-            let _ = sock.shutdown(std::net::Shutdown::Both);
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            let _ = io::copy(&mut sock, &mut io::sink());
         });
 
         let stop = AtomicBool::new(false);
