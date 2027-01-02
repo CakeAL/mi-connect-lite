@@ -223,6 +223,12 @@ pub fn discover_peers(
         let same_account = local_uid_hash_hex.is_some_and(|local| {
             !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
         });
+        let link_medium = match endpoint.ip() {
+            std::net::IpAddr::V4(v4) if mc_discovery::socket::is_usb_tethering_subnet(v4) => {
+                mc_core::peers::PeerLinkMedium::Usb
+            }
+            _ => mc_core::peers::PeerLinkMedium::Lan,
+        };
         peers.push(DiscoveredPeer {
             did,
             name,
@@ -232,7 +238,7 @@ pub fn discover_peers(
             same_account,
             device_type,
             source: PeerSource::Discovery,
-            link_medium: mc_core::peers::PeerLinkMedium::Lan,
+            link_medium,
         });
     }
     for peer in browser.peers().iter().filter_map(|peer| {
@@ -349,6 +355,12 @@ pub fn probe_peer_hello(
     // A `Hello` reply proves this endpoint for this DID. Batch probes still
     // report ordinary discovery; a caller that probed a manually entered
     // address marks the peer with `PeerSource::mark_manual`.
+    let link_medium = match peer.ip() {
+        std::net::IpAddr::V4(v4) if mc_discovery::socket::is_usb_tethering_subnet(v4) => {
+            mc_core::peers::PeerLinkMedium::Usb
+        }
+        _ => mc_core::peers::PeerLinkMedium::Lan,
+    };
     Ok(DiscoveredPeer {
         did,
         name: peer_name,
@@ -358,7 +370,7 @@ pub fn probe_peer_hello(
         same_account,
         device_type,
         source: PeerSource::Discovery,
-        link_medium: mc_core::peers::PeerLinkMedium::Lan,
+        link_medium,
     })
 }
 

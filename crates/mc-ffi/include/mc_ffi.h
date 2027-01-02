@@ -558,6 +558,16 @@ bool mc_ble_hint_cache_insert_fc66(
 /** Returns a JSON envelope containing sorted unexpired `BleHint` entries. */
 char *mc_ble_hint_cache_snapshot_json(McBleHintCache *cache, double now_secs);
 
+/** Returns a JSON envelope containing the official Xiaomi Lyra BLE GATT UUID bundle. */
+char *mc_ble_gatt_uuids_json(void);
+
+/** Evaluates the shared LAN-first Wi-Fi Direct P2P upgrade policy from JSON input. */
+char *mc_p2p_evaluate_upgrade_json(const char *input_json);
+
+/** Pushes a local clipboard image (`mime`, `data[..len]`) as a lazy-pull broadcast. */
+bool mc_service_push_clipboard_image(
+    const McServiceHandle *handle, const char *mime, const uint8_t *data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

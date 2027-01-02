@@ -2163,6 +2163,74 @@ mod capi {
         true
     }
 
+    /// Returns a JSON envelope containing the canonical official Xiaomi Lyra BLE
+    /// GATT UUID bundle (`0xFC66` / `0xFCC0` / Read / Write).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_ble_gatt_uuids_json() -> *mut c_char {
+        into_c_char(run_json(|| {
+            serde_json::to_value(mc_ble::transport::BleGattUuids::official())
+                .map_err(|e| e.to_string())
+        }))
+    }
+
+    /// Evaluates the shared LAN-first Wi-Fi Direct P2P upgrade policy from JSON
+    /// input (`mc_daemon::p2p::P2pUpgradeInput`) and returns a JSON decision.
+    ///
+    /// # Safety
+    /// `input_json` must be a valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_p2p_evaluate_upgrade_json(
+        input_json: *const c_char,
+    ) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: caller supplies a valid NUL-terminated string.
+            let raw = unsafe { read_c_str(input_json, "input_json") }?;
+            let input: mc_daemon::p2p::P2pUpgradeInput =
+                serde_json::from_str(raw).map_err(|e| format!("invalid p2p policy input: {e}"))?;
+            let decision = mc_daemon::p2p::P2pUpgradePolicy::evaluate(&input);
+            serde_json::to_value(decision).map_err(|e| e.to_string())
+        }))
+    }
+
+    /// Pushes a host-observed local clipboard image payload (`mime`, `data[..len]`)
+    /// as a lazy-pull broadcast served over the encrypted clipboard channel.
+    ///
+    /// # Safety
+    /// `handle` must be null or valid; `mime` must be NUL-terminated UTF-8;
+    /// `data` must be readable for `len` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_push_clipboard_image(
+        handle: *const McServiceHandle,
+        mime: *const c_char,
+        data: *const u8,
+        len: usize,
+    ) -> bool {
+        if handle.is_null()
+            || mime.is_null()
+            || data.is_null()
+            || len == 0
+            || len > isize::MAX as usize
+        {
+            return false;
+        }
+        // SAFETY: caller supplies valid pointers for the duration of this call.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let Ok(mime_str) = (unsafe { read_c_str(mime, "mime") }) else {
+            return false;
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        super::send_command(
+            handle,
+            super::ServiceCommand::PushClipboardImage {
+                mime: mime_str.to_owned(),
+                bytes,
+            },
+        )
+        .is_ok()
+    }
+
     /// Prunes expired hints and returns a deterministically sorted JSON array of live `BleHint`s.
     ///
     /// # Safety

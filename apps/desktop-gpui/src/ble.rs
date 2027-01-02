@@ -16,6 +16,25 @@ const AD_TYPE_SERVICE_DATA_16: u8 = 0x16;
 /// Xiaomi Lyra BLE 16-bit service UUID (`0xFC66`), little-endian on the wire.
 const FC66_UUID_LE: [u8; 2] = [0x66, 0xFC];
 
+/// Encodes a [`BleHint`] into a 24-byte `FC66` advertisement payload prefixed
+/// with the little-endian `0xFC66` service UUID (`[0x66, 0xFC, ...]`).
+#[must_use]
+#[allow(dead_code)]
+pub fn encode_service_data_section(hint: &BleHint) -> Option<Vec<u8>> {
+    let payload = mc_ble::encode_fc66(hint)?;
+    let mut section = Vec::with_capacity(2 + payload.len());
+    section.extend_from_slice(&FC66_UUID_LE);
+    section.extend_from_slice(&payload);
+    Some(section)
+}
+
+/// Returns the canonical official Xiaomi Lyra BLE GATT UUIDs from `mc-ble`.
+#[must_use]
+#[allow(dead_code)]
+pub fn gatt_uuids() -> mc_ble::transport::BleGattUuids {
+    mc_ble::transport::BleGattUuids::official()
+}
+
 /// Extracts a [`BleHint`] from a single BLE `0x16` Service Data section payload
 /// (`[uuid_lo, uuid_hi, service_data...]`).
 #[must_use]

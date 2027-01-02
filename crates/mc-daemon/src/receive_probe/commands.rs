@@ -153,6 +153,15 @@ fn process_command<P: Pasteboard>(
                 }
             }
         }
+        ServiceCommand::PushClipboardImage { mime, bytes } => {
+            if let Some(bridge) = clipboard
+                && let Some(pkt) = bridge.push_local_image(&mime, &bytes)
+            {
+                for session in links.values_mut() {
+                    session.broadcast_clip_packet(socket, now, &pkt, on_event);
+                }
+            }
+        }
         ServiceCommand::UpdateTrustCapability {
             rsa_pub_pkcs1_hex,
             touch_id_available,

@@ -213,6 +213,24 @@ fn is_usable_lan_interface(name: &str, ip: Ipv4Addr) -> bool {
             .any(|prefix| lower.starts_with(prefix))
 }
 
+/// Returns `true` when `ip` falls inside a standard Android/iOS USB tethering
+/// subnet (`192.168.42.0/24` RNDIS or `172.20.10.0/28` Apple personal hotspot/USB).
+#[must_use]
+pub const fn is_usb_tethering_subnet(ip: Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    (a == 192 && b == 168 && c == 42) || (a == 172 && b == 20 && c == 10 && d < 16)
+}
+
+/// Returns `true` when an interface name or IPv4 address indicates USB tethering.
+#[must_use]
+pub fn is_usb_tethering_interface(name: &str, ip: Ipv4Addr) -> bool {
+    if is_usb_tethering_subnet(ip) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("rndis") || lower.contains("usb")
+}
+
 /// Every reachable non-loopback, non-virtual IPv4 address this host has, paired
 /// with its subnet mask.
 #[must_use]
@@ -309,6 +327,13 @@ mod tests {
 
     #[test]
     fn select_reply_ipv4s_prefers_matching_subnet_over_usb_tethering() {
+        assert!(is_usb_tethering_subnet(Ipv4Addr::new(192, 168, 42, 129)));
+        assert!(is_usb_tethering_subnet(Ipv4Addr::new(172, 20, 10, 1)));
+        assert!(!is_usb_tethering_subnet(Ipv4Addr::new(192, 168, 1, 42)));
+        assert!(is_usb_tethering_interface(
+            "rndis0",
+            Ipv4Addr::new(10, 20, 30, 40)
+        ));
         let interfaces = [
             (
                 Ipv4Addr::new(10, 150, 233, 235),

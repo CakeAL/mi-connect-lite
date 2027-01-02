@@ -19,6 +19,7 @@ mod input;
 mod logger;
 mod login;
 mod mirror;
+mod p2p;
 mod screenshot;
 mod service;
 mod settings;

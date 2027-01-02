@@ -4,12 +4,19 @@
 //! remote text applied locally, preventing infinite echo loops and filtering
 //! sensitive (password manager / transient) pasteboard entries.
 
+use std::collections::VecDeque;
 use std::io;
 
 use sha2::{Digest, Sha256};
 
-use crate::codec::{BroadcastMessage, ClipPacket, CodecError};
+use crate::codec::{
+    BroadcastMessage, ClipChannelMessage, ClipPacket, ClipboardItem, CodecError,
+    MAX_CLIPBOARD_ITEM_BYTES,
+};
 use crate::pasteboard::Pasteboard;
+
+/// Maximum number of recent lazy-pull outbound items retained in memory.
+const MAX_CACHED_LAZY_ITEMS: usize = 4;
 
 /// Error from the clipboard synchronization bridge.
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +36,7 @@ pub struct ClipboardBridge<P> {
     next_seq: u64,
     last_digest: Option<[u8; 32]>,
     last_seq_num: Option<u32>,
+    lazy_items: VecDeque<(u8, ClipboardItem)>,
 }
 
 impl<P: Pasteboard> ClipboardBridge<P> {
@@ -59,6 +67,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             next_seq,
             last_digest: initial,
             last_seq_num: seq_num,
+            lazy_items: VecDeque::new(),
         })
     }
 
@@ -80,6 +89,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             next_seq: fresh_sequence(),
             last_digest: initial,
             last_seq_num: seq_num,
+            lazy_items: VecDeque::new(),
         }
     }
 
@@ -154,6 +164,94 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         Some(self.build_local_packet(text, digest))
     }
 
+    /// Stages a local image payload (bounded by [`MAX_CLIPBOARD_ITEM_BYTES`]) and
+    /// returns a `needs_channel_pull = true` broadcast [`ClipPacket`].
+    pub fn push_local_image(&mut self, mime: &str, bytes: &[u8]) -> Option<ClipPacket> {
+        if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_ITEM_BYTES {
+            return None;
+        }
+        let digest = sha256(bytes);
+        if self.last_digest == Some(digest) {
+            return None;
+        }
+        self.last_digest = Some(digest);
+        let seq = self.next_seq;
+        self.next_seq = (self.next_seq % 127) + 1;
+        let seq_id = u8::try_from(((seq - 1) % 127) + 1).unwrap_or(1);
+        let item = ClipboardItem::Image {
+            mime: mime.to_owned(),
+            bytes: bytes.to_vec(),
+        };
+        let broadcast = BroadcastMessage::lazy_pull(seq_id, item.mime_codes());
+        let (base, extend) = broadcast.encode();
+        self.cache_lazy_item(seq_id, item);
+        Some(ClipPacket {
+            sequence: seq,
+            source_did: self.local_did.clone(),
+            base,
+            extend,
+            full_text: None,
+        })
+    }
+
+    /// Answers an inbound [`ClipChannelMessage::PullRequest`] from the retained cache.
+    #[must_use]
+    pub fn serve_pull_request(&self, version: u8) -> ClipChannelMessage {
+        let ver = version & 0x7f;
+        let Some((_, item)) = self.lazy_items.iter().rev().find(|(v, _)| *v == ver) else {
+            return ClipChannelMessage::Error {
+                version: ver,
+                message: "clipboard item unavailable or expired".to_owned(),
+            };
+        };
+        ClipChannelMessage::PullResponse {
+            version: ver,
+            mime: item.mime().to_owned(),
+            data: item.primary_bytes().to_vec(),
+        }
+    }
+
+    /// Applies a lazy-pulled [`ClipChannelMessage::PullResponse`] with SHA-256 anti-loop dedup.
+    pub fn apply_pulled_response(
+        &mut self,
+        mime: &str,
+        data: &[u8],
+    ) -> Result<Option<ClipboardItem>, SyncError> {
+        if data.is_empty() || data.len() > MAX_CLIPBOARD_ITEM_BYTES {
+            return Ok(None);
+        }
+        let digest = sha256(data);
+        if self.last_digest == Some(digest) {
+            return Ok(None);
+        }
+        let item = if mime.starts_with("image/") {
+            self.pasteboard.write_image(mime, data)?;
+            ClipboardItem::Image {
+                mime: mime.to_owned(),
+                bytes: data.to_vec(),
+            }
+        } else if mime.contains("html") {
+            let html = String::from_utf8(data.to_vec()).map_err(|_| CodecError::InvalidUtf8)?;
+            self.pasteboard.write_text(&html)?;
+            ClipboardItem::Html { html, plain: None }
+        } else {
+            let text = String::from_utf8(data.to_vec()).map_err(|_| CodecError::InvalidUtf8)?;
+            self.pasteboard.write_text(&text)?;
+            ClipboardItem::PlainText(text)
+        };
+        self.last_digest = Some(digest);
+        self.last_seq_num = self.pasteboard.sequence_number();
+        Ok(Some(item))
+    }
+
+    fn cache_lazy_item(&mut self, version: u8, item: ClipboardItem) {
+        self.lazy_items.retain(|(v, _)| *v != version);
+        while self.lazy_items.len() >= MAX_CACHED_LAZY_ITEMS {
+            self.lazy_items.pop_front();
+        }
+        self.lazy_items.push_back((version, item));
+    }
+
     fn build_local_packet(&mut self, text: &str, digest: [u8; 32]) -> ClipPacket {
         self.last_digest = Some(digest);
         let seq = self.next_seq;
@@ -161,7 +259,12 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         let seq_id = u8::try_from(((seq - 1) % 127) + 1).unwrap_or(1);
         let broadcast = BroadcastMessage::from_text_with_sequence(text, seq_id);
         let (base, extend) = broadcast.encode();
-        let full_text = broadcast.needs_channel_pull.then(|| text.to_owned());
+        let full_text = if broadcast.needs_channel_pull {
+            self.cache_lazy_item(seq_id, ClipboardItem::PlainText(text.to_owned()));
+            Some(text.to_owned())
+        } else {
+            None
+        };
         ClipPacket {
             sequence: seq,
             source_did: self.local_did.clone(),
@@ -379,5 +482,50 @@ mod tests {
             assert_eq!(bridge.poll_local().unwrap(), None);
         }
         assert_eq!(bridge.pasteboard().read_count(), 2);
+    }
+
+    #[test]
+    fn lazy_pull_serves_long_utf8_text_and_png_images_without_echo() {
+        let mut sender =
+            ClipboardBridge::new_with_sequence("SEND1111", MemoryPasteboard::new(), 1).unwrap();
+        let mut receiver =
+            ClipboardBridge::new_with_sequence("RECV2222", MemoryPasteboard::new(), 1).unwrap();
+
+        // > 3072 B UTF-8 text
+        let long_text = "跨设备长文本懒加载测试🚀".repeat(200);
+        assert!(long_text.len() > 3072);
+        let pkt = sender.push_local_text(&long_text).unwrap();
+        let version = pkt.base[0] >> 1;
+        let resp = sender.serve_pull_request(version);
+        let ClipChannelMessage::PullResponse { mime, data, .. } = resp else {
+            panic!("expected PullResponse");
+        };
+        let applied = receiver.apply_pulled_response(&mime, &data).unwrap();
+        assert_eq!(applied, Some(ClipboardItem::PlainText(long_text.clone())));
+        assert_eq!(receiver.push_local_text(&long_text), None);
+
+        // PNG image lazy pull
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42, 43];
+        let img_pkt = sender.push_local_image("image/png", &png).unwrap();
+        let img_ver = img_pkt.base[0] >> 1;
+        assert_eq!(img_pkt.base[0] & 1, 1); // needs_channel_pull = true
+        let img_resp = sender.serve_pull_request(img_ver);
+        let ClipChannelMessage::PullResponse { mime, data, .. } = img_resp else {
+            panic!("expected PullResponse for image");
+        };
+        assert_eq!(mime, "image/png");
+        let applied_img = receiver.apply_pulled_response(&mime, &data).unwrap();
+        assert_eq!(
+            applied_img,
+            Some(ClipboardItem::Image {
+                mime: "image/png".to_owned(),
+                bytes: png.clone(),
+            })
+        );
+        assert_eq!(
+            receiver.pasteboard().read_image().unwrap(),
+            Some(("image/png".to_owned(), png.clone()))
+        );
+        assert_eq!(receiver.push_local_image("image/png", &png), None);
     }
 }

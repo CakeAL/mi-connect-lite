@@ -1218,3 +1218,33 @@ func mirrorOptionsEncodeInboxDirAndDecodeFileReceived() throws {
     let event = try JSONDecoder().decode(MirrorStateEvent.self, from: Data(eventJSON.utf8))
     #expect(event == .fileReceived(filename: "a.jpg", path: "/tmp/mcl-mirror-inbox/a.jpg", bytes: 1234))
 }
+
+@Test
+func bleGattUuidsAndLanFirstP2pPolicyWorkViaRustFFI() {
+    let uuids = RustCore.bleGattUuids()
+    #expect(uuids.fc66ServiceUuid == "0000fc66-0000-1000-8000-00805f9b34fb")
+    #expect(uuids.gattServiceUuid == "0000fcc0-36a2-11ea-8467-484d7e99a198")
+    #expect(uuids.readCharacteristicUuid == "00000001-09da-4bed-9652-f507366fcfc5")
+    #expect(uuids.writeCharacteristicUuid == "00000002-09da-4bed-9652-f507366fcfc5")
+
+    // Same LAN reachable MUST stay on LAN even when BLE discovered.
+    let lanOk = RustCore.evaluateP2pUpgrade(
+        P2pUpgradeInput(lanReachable: true, crossSubnetOrApIsolated: false, bleDiscovered: true)
+    )
+    #expect(!lanOk.shouldUpgrade)
+    #expect(lanOk.reason == "stay_on_lan")
+
+    // Cross-subnet or AP-isolated WITHOUT BLE MUST NOT upgrade.
+    let noBle = RustCore.evaluateP2pUpgrade(
+        P2pUpgradeInput(lanReachable: false, crossSubnetOrApIsolated: true, bleDiscovered: false)
+    )
+    #expect(!noBle.shouldUpgrade)
+    #expect(noBle.reason == "missing_ble_discovery")
+
+    // Cross-subnet or AP-isolated WITH BLE authorizes P2P direct upgrade.
+    let upgrade = RustCore.evaluateP2pUpgrade(
+        P2pUpgradeInput(lanReachable: false, crossSubnetOrApIsolated: true, bleDiscovered: true)
+    )
+    #expect(upgrade.shouldUpgrade)
+    #expect(upgrade.targetMedium == "p2p_direct")
+}

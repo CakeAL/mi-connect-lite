@@ -16,8 +16,9 @@ use crate::mesh_initiator::{
     AccountPairFlow, AccountPairRejectStage, AccountPairStep, MeshInitiator, MeshInitiatorStep,
 };
 use mc_clipboard::codec::{
-    BroadcastMessage, ClipPacket, MODULE_ID_MESSAGE_CENTER, SERVICE_NAME as CLIPBOARD_SERVICE,
-    TOPIC_NAME as CLIPBOARD_TOPIC_NAME, encode_message_center_clipboard,
+    BroadcastMessage, ClipChannelMessage, ClipPacket, ClipboardItem, MODULE_ID_MESSAGE_CENTER,
+    SERVICE_NAME as CLIPBOARD_SERVICE, TOPIC_NAME as CLIPBOARD_TOPIC_NAME,
+    encode_message_center_clipboard,
 };
 use mc_clipboard::pasteboard::{NoopPasteboard, Pasteboard, SystemPasteboard};
 use mc_clipboard::sync::ClipboardBridge;
@@ -73,6 +74,8 @@ const PROBE_CHANNEL_ID: u32 = 1;
 const EXPRESS_DATA_CONNECTIONS: i8 = 8;
 /// `ChannelPayload::Message` type tag carrying a native `ClipPacket`.
 pub(crate) const CLIP_MESSAGE_TYPE: u16 = 1;
+/// `ChannelPayload::Message` type tag carrying a [`ClipChannelMessage`] lazy-pull frame.
+pub(crate) const CLIP_PULL_MESSAGE_TYPE: u16 = 2;
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Which Lyra service a negotiated channel serves.
@@ -261,6 +264,14 @@ pub enum ServiceCommand {
     DisconnectMesh,
     /// Pushes a host-observed local clipboard update immediately to synced peers.
     PushClipboardText(String),
+    /// Pushes a host-observed local clipboard image (`mime`, raw bytes) as a
+    /// `needs_channel_pull = true` broadcast served lazily over `ClipChannel`.
+    PushClipboardImage {
+        /// Canonical MIME type (e.g. `"image/png"`).
+        mime: String,
+        /// Encoded image payload (bounded by `MAX_CLIPBOARD_ITEM_BYTES`).
+        bytes: Vec<u8>,
+    },
     /// Synchronizes local Touch ID availability and cached RSA-2048 public key (270B DER hex)
     /// used by `MiTrustService` status queries (`578 -> 577`).
     UpdateTrustCapability {

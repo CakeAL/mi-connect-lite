@@ -5,6 +5,8 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
+pub mod transport;
+
 /// Default TTL (in seconds) for cached `FC66` discovery hints.
 pub const DEFAULT_HINT_TTL_SECS: f64 = 120.0;
 

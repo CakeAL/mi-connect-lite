@@ -26,6 +26,51 @@ private struct Envelope<T: Decodable>: Decodable {
     let error: String?
 }
 
+public struct BleGattUuids: Codable, Equatable, Sendable {
+    public let fc66ServiceUuid: String
+    public let gattServiceUuidShort: String
+    public let gattServiceUuid: String
+    public let readCharacteristicUuid: String
+    public let writeCharacteristicUuid: String
+}
+
+public enum P2pLocalRole: String, Codable, Equatable, Sendable {
+    case unavailable
+    case clientOnly = "client_only"
+    case goAndClient = "go_and_client"
+}
+
+public struct P2pUpgradeInput: Codable, Equatable, Sendable {
+    public let lanReachable: Bool
+    public let crossSubnetOrApIsolated: Bool
+    public let bleDiscovered: Bool
+    public let localDeviceType: UInt8
+    public let disconnectReasonCode: UInt32?
+    public let localRole: P2pLocalRole
+
+    public init(
+        lanReachable: Bool,
+        crossSubnetOrApIsolated: Bool,
+        bleDiscovered: Bool,
+        localDeviceType: UInt8 = 14,
+        disconnectReasonCode: UInt32? = nil,
+        localRole: P2pLocalRole = .clientOnly
+    ) {
+        self.lanReachable = lanReachable
+        self.crossSubnetOrApIsolated = crossSubnetOrApIsolated
+        self.bleDiscovered = bleDiscovered
+        self.localDeviceType = localDeviceType
+        self.disconnectReasonCode = disconnectReasonCode
+        self.localRole = localRole
+    }
+}
+
+public struct P2pUpgradeDecision: Codable, Equatable, Sendable {
+    public let shouldUpgrade: Bool
+    public let reason: String
+    public let targetMedium: String
+}
+
 public struct AccountStatus: Codable, Sendable, Equatable {
     public let loggedIn: Bool
     public let source: String
@@ -1278,6 +1323,36 @@ public enum RustCore {
         }
     }
 
+    /// Returns the official Xiaomi Lyra BLE GATT UUID bundle from Rust.
+    public static func bleGattUuids() -> BleGattUuids {
+        if let ptr = mc_ble_gatt_uuids_json(),
+           let decoded = try? decodeResult(ptr, as: BleGattUuids.self)
+        {
+            return decoded
+        }
+        return BleGattUuids(
+            fc66ServiceUuid: "0000fc66-0000-1000-8000-00805f9b34fb",
+            gattServiceUuidShort: "0000fcc0-0000-1000-8000-00805f9b34fb",
+            gattServiceUuid: "0000fcc0-36a2-11ea-8467-484d7e99a198",
+            readCharacteristicUuid: "00000001-09da-4bed-9652-f507366fcfc5",
+            writeCharacteristicUuid: "00000002-09da-4bed-9652-f507366fcfc5"
+        )
+    }
+
+    /// Evaluates the shared LAN-first Wi-Fi Direct P2P upgrade policy in Rust.
+    public static func evaluateP2pUpgrade(_ input: P2pUpgradeInput) -> P2pUpgradeDecision {
+        guard let encoded = try? JSONEncoder().encode(input),
+              let json = String(data: encoded, encoding: .utf8),
+              let decision = json.withCString({ cStr -> P2pUpgradeDecision? in
+                  guard let ptr = mc_p2p_evaluate_upgrade_json(cStr) else { return nil }
+                  return try? decodeResult(ptr, as: P2pUpgradeDecision.self)
+              })
+        else {
+            return P2pUpgradeDecision(shouldUpgrade: false, reason: "stay_on_lan", targetMedium: "lan")
+        }
+        return decision
+    }
+
     public struct ParsedVideoAccessUnitData: Sendable, Equatable {
         public let vpsList: [Data]
         public let spsList: [Data]
@@ -1647,6 +1722,19 @@ public final class ManagedNativeService: @unchecked Sendable {
         try withHandle { ptr in
             _ = try text.withCString { cStr in
                 try RustCore.decodeResult(mc_service_push_clipboard_text(ptr, cStr), as: Bool.self)
+            }
+        }
+    }
+
+    @discardableResult
+    public func pushClipboardImage(mime: String, data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        return withHandleOptional(default: false) { ptr in
+            mime.withCString { mimePtr in
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                    return mc_service_push_clipboard_image(ptr, mimePtr, base, raw.count)
+                }
             }
         }
     }

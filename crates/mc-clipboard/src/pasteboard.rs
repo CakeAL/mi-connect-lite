@@ -59,6 +59,16 @@ pub trait Pasteboard {
     fn needs_polling(&self) -> bool {
         true
     }
+
+    /// Reads an optional `(mime, bytes)` image payload from the clipboard.
+    fn read_image(&self) -> io::Result<Option<(String, Vec<u8>)>> {
+        Ok(None)
+    }
+
+    /// Writes an image payload to the clipboard.
+    fn write_image(&self, _mime: &str, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Live macOS pasteboard backed by `pbpaste`, `pbcopy`, and `osascript` (JXA).
@@ -133,6 +143,7 @@ pub struct MemoryPasteboard {
 #[derive(Debug, Default)]
 struct MemoryState {
     text: Option<String>,
+    image: Option<(String, Vec<u8>)>,
     sensitive: bool,
     seq: u32,
 }
@@ -148,6 +159,17 @@ impl MemoryPasteboard {
     pub fn set(&self, text: Option<&str>, sensitive: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.text = text.map(str::to_owned);
+            guard.image = None;
+            guard.sensitive = sensitive;
+            guard.seq = guard.seq.wrapping_add(1);
+        }
+    }
+
+    /// Sets the current clipboard image payload for testing.
+    pub fn set_image(&self, mime: &str, bytes: Vec<u8>, sensitive: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.text = None;
+            guard.image = Some((mime.to_owned(), bytes));
             guard.sensitive = sensitive;
             guard.seq = guard.seq.wrapping_add(1);
         }
@@ -188,6 +210,26 @@ impl Pasteboard for MemoryPasteboard {
 
     fn sequence_number(&self) -> Option<u32> {
         self.state.lock().ok().map(|guard| guard.seq)
+    }
+
+    fn read_image(&self) -> io::Result<Option<(String, Vec<u8>)>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("memory pasteboard poisoned"))?;
+        Ok(guard.image.clone())
+    }
+
+    fn write_image(&self, mime: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("memory pasteboard poisoned"))?;
+        guard.text = None;
+        guard.image = Some((mime.to_owned(), bytes.to_vec()));
+        guard.sensitive = false;
+        guard.seq = guard.seq.wrapping_add(1);
+        Ok(())
     }
 }
 

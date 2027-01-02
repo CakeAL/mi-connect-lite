@@ -370,12 +370,91 @@ impl ChannelSocket {
                                 );
                             }
                             Ok(None) => {}
+                            Err(mc_clipboard::sync::SyncError::Codec(
+                                mc_clipboard::codec::CodecError::RequiresChannelPull,
+                            )) => {
+                                if let Ok(msg) =
+                                    mc_clipboard::codec::BroadcastMessage::decode(
+                                        &packet.base,
+                                        &packet.extend,
+                                    )
+                                {
+                                    let req = ClipChannelMessage::PullRequest {
+                                        version: msg.version,
+                                        mime_codes: msg.mime_codes,
+                                    };
+                                    let _ = self.send_clip_pull_message(peer, now, &req);
+                                }
+                            }
                             Err(error) => {
                                 eprintln!("<- failed to apply remote clipboard: {error}");
                             }
                         },
                         Err(error) => {
                             eprintln!("<- invalid ClipPacket ({} bytes): {error}", payload.len());
+                        }
+                    }
+                } else if message_type == CLIP_PULL_MESSAGE_TYPE
+                    && let Some(bridge) = clipboard
+                {
+                    match ClipChannelMessage::decode(&payload) {
+                        Ok(ClipChannelMessage::PullRequest { version, .. }) => {
+                            let resp = bridge.serve_pull_request(version);
+                            let _ = self.send_clip_pull_message(peer, now, &resp);
+                        }
+                        Ok(ClipChannelMessage::PullResponse { mime, data, .. }) => {
+                            match bridge.apply_pulled_response(&mime, &data) {
+                                Ok(Some(ClipboardItem::PlainText(text))) => {
+                                    if let Some(cb) = on_event {
+                                        cb(crate::NativeEvent::ClipboardReceived {
+                                            source_did: peer_did.to_owned(),
+                                            preview: truncate_preview(
+                                                &text,
+                                                CLIPBOARD_PREVIEW_CHARS,
+                                            ),
+                                            char_count: text.chars().count(),
+                                            text,
+                                        });
+                                    }
+                                }
+                                Ok(Some(ClipboardItem::Html { html, .. })) => {
+                                    if let Some(cb) = on_event {
+                                        cb(crate::NativeEvent::ClipboardReceived {
+                                            source_did: peer_did.to_owned(),
+                                            preview: truncate_preview(
+                                                &html,
+                                                CLIPBOARD_PREVIEW_CHARS,
+                                            ),
+                                            char_count: html.chars().count(),
+                                            text: html,
+                                        });
+                                    }
+                                }
+                                Ok(Some(ClipboardItem::Image { mime, bytes })) => {
+                                    emit_diagnostic(
+                                        on_event,
+                                        format!(
+                                            "<= clipboard image synced from {peer_did} ({mime}, {} bytes)",
+                                            bytes.len()
+                                        ),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    eprintln!("<- failed to apply pulled clipboard item: {error}");
+                                }
+                            }
+                        }
+                        Ok(ClipChannelMessage::Error { version, message }) => {
+                            eprintln!(
+                                "<- clipboard pull error for seq={version} from {peer_did}: {message}"
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "<- invalid ClipChannelMessage ({} bytes): {error}",
+                                payload.len()
+                            );
                         }
                     }
                 } else {
@@ -1061,6 +1140,20 @@ impl ChannelSocket {
             }
         }
         Ok(())
+    }
+
+    fn send_clip_pull_message(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        msg: &ClipChannelMessage,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let channel_frame = ChannelPayload::Message {
+            payload: msg.encode(),
+            message_type: CLIP_PULL_MESSAGE_TYPE,
+        }
+        .encode();
+        self.send_channel_frame(peer, now, &channel_frame)
     }
 
     fn send_clip_packet(

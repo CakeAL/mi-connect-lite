@@ -21,6 +21,7 @@ mod mesh_initiator;
 pub mod native_camera;
 pub mod native_mirror;
 pub mod native_send;
+pub mod p2p;
 pub mod platform;
 pub mod receive_probe;
 pub(crate) mod socket_wait;

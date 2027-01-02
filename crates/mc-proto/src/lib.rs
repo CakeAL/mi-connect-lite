@@ -35,6 +35,7 @@ pub mod express_frame;
 pub mod file_send;
 pub mod hello;
 pub mod kcp;
+pub mod link_upgrade;
 pub mod logical;
 pub mod message_center;
 pub mod pb;

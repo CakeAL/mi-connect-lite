@@ -21,6 +21,175 @@ pub const TOPIC_NAME: &str = "topic.name:universalClipboard";
 /// `BroadcastCodec::Encode`. Larger payloads set `needs_channel_pull = true`.
 pub const MAX_SHORT_TEXT_BYTES: usize = 3072;
 
+/// Hard safety cap for lazy-pulled clipboard payloads (20 MiB).
+pub const MAX_CLIPBOARD_ITEM_BYTES: usize = 20 * 1024 * 1024;
+
+/// Rich clipboard content exchanged either inline (short plain text) or lazily
+/// over the encrypted `com.milink.service:universalClipboard` channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardItem {
+    /// Plain UTF-8 text (inline when `<= 3072` bytes, lazy pull when larger).
+    PlainText(String),
+    /// HTML markup with optional plain-text fallback.
+    Html {
+        /// HTML fragment string.
+        html: String,
+        /// Optional plain-text representation.
+        plain: Option<String>,
+    },
+    /// Binary image payload (e.g. `"image/png"`, `"image/bmp"`).
+    Image {
+        /// Canonical MIME type.
+        mime: String,
+        /// Raw encoded image bytes (bounded by [`MAX_CLIPBOARD_ITEM_BYTES`]).
+        bytes: Vec<u8>,
+    },
+}
+
+impl ClipboardItem {
+    /// Returns the raw primary payload bytes used for SHA-256 deduplication.
+    #[must_use]
+    pub fn primary_bytes(&self) -> &[u8] {
+        match self {
+            Self::PlainText(text) => text.as_bytes(),
+            Self::Html { html, .. } => html.as_bytes(),
+            Self::Image { bytes, .. } => bytes,
+        }
+    }
+
+    /// Returns the primary MIME type string for this item.
+    #[must_use]
+    pub fn mime(&self) -> &str {
+        match self {
+            Self::PlainText(_) => "text/universal",
+            Self::Html { plain: Some(_), .. } => "text/universal-both-text-html",
+            Self::Html { plain: None, .. } => "text/universal-html",
+            Self::Image { mime, .. } => mime.as_str(),
+        }
+    }
+
+    /// Returns `MimeMapper` code(s) advertised in a lazy-pull broadcast.
+    #[must_use]
+    pub fn mime_codes(&self) -> Vec<u8> {
+        match self {
+            Self::PlainText(_) => vec![MIME_TEXT_UNIVERSAL],
+            Self::Html { plain: Some(_), .. } => {
+                vec![MIME_TEXT_UNIVERSAL_BOTH, MIME_TEXT_UNIVERSAL]
+            }
+            Self::Html { plain: None, .. } => vec![MIME_TEXT_UNIVERSAL_HTML],
+            Self::Image { mime, .. } => {
+                vec![mime_to_code(mime).unwrap_or(MIME_IMAGE_ANY)]
+            }
+        }
+    }
+
+    /// Returns whether this item must be fetched lazily over `ClipChannel`.
+    #[must_use]
+    pub fn needs_channel_pull(&self) -> bool {
+        match self {
+            Self::PlainText(text) => text.len() > MAX_SHORT_TEXT_BYTES,
+            Self::Html { .. } | Self::Image { .. } => true,
+        }
+    }
+}
+
+/// Control/data message carried over the encrypted `universalClipboard` channel
+/// when a broadcast sets `needs_channel_pull = true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipChannelMessage {
+    /// Receiver requests full payload for `version` (7-bit broadcast sequence).
+    PullRequest {
+        /// 7-bit broadcast version / sequence id.
+        version: u8,
+        /// Requested `MimeMapper` codes.
+        mime_codes: Vec<u8>,
+    },
+    /// Sender delivers the full payload for `version`.
+    PullResponse {
+        /// 7-bit broadcast version / sequence id.
+        version: u8,
+        /// Canonical MIME string of `data`.
+        mime: String,
+        /// Full UTF-8 text/HTML or raw image bytes.
+        data: Vec<u8>,
+    },
+    /// Sender reports why the requested item is unavailable (evicted, too large, etc.).
+    Error {
+        /// 7-bit broadcast version / sequence id.
+        version: u8,
+        /// Human-readable reason.
+        message: String,
+    },
+}
+
+impl ClipChannelMessage {
+    /// Encodes this channel message as protobuf bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        match self {
+            Self::PullRequest {
+                version,
+                mime_codes,
+            } => {
+                enc.varint(1, 1);
+                enc.varint(2, u64::from(*version & 0x7f));
+                enc.bytes(3, mime_codes);
+            }
+            Self::PullResponse {
+                version,
+                mime,
+                data,
+            } => {
+                enc.varint(1, 2);
+                enc.varint(2, u64::from(*version & 0x7f));
+                enc.bytes(4, mime.as_bytes());
+                enc.bytes(5, data);
+            }
+            Self::Error { version, message } => {
+                enc.varint(1, 3);
+                enc.varint(2, u64::from(*version & 0x7f));
+                enc.bytes(6, message.as_bytes());
+            }
+        }
+        enc.into_vec()
+    }
+
+    /// Decodes a `ClipChannelMessage`, rejecting payloads above [`MAX_CLIPBOARD_ITEM_BYTES`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let fields = pb::decode(bytes)?;
+        let kind = pb::varint(&fields, 1).unwrap_or(0);
+        let version = pb::varint(&fields, 2)
+            .and_then(|v| u8::try_from(v & 0x7f).ok())
+            .unwrap_or(0);
+        match kind {
+            1 => Ok(Self::PullRequest {
+                version,
+                mime_codes: pb::bytes(&fields, 3).unwrap_or(&[]).to_vec(),
+            }),
+            2 => {
+                let data = pb::bytes(&fields, 5).unwrap_or(&[]);
+                if data.len() > MAX_CLIPBOARD_ITEM_BYTES {
+                    return Err(CodecError::MalformedExtend);
+                }
+                let mime = pb::bytes(&fields, 4)
+                    .map_or_default(|v| String::from_utf8_lossy(v).into_owned());
+                Ok(Self::PullResponse {
+                    version,
+                    mime,
+                    data: data.to_vec(),
+                })
+            }
+            3 => Ok(Self::Error {
+                version,
+                message: pb::bytes(&fields, 6)
+                    .map_or_default(|v| String::from_utf8_lossy(v).into_owned()),
+            }),
+            _ => Err(CodecError::MalformedExtend),
+        }
+    }
+}
+
 /// Default `BroadcastCodec` protocol version byte (`version = 0` observed as `0x00`).
 pub const PROTOCOL_VERSION: u8 = 0;
 
@@ -131,6 +300,21 @@ pub struct BroadcastMessage {
 }
 
 impl BroadcastMessage {
+    /// Builds a lazy-pull broadcast announcement (`needs_channel_pull = true`, empty `extend`).
+    #[must_use]
+    pub fn lazy_pull(sequence_id: u8, mime_codes: Vec<u8>) -> Self {
+        Self {
+            version: sequence_id & 0x7f,
+            needs_channel_pull: true,
+            mime_codes: if mime_codes.is_empty() {
+                vec![MIME_TEXT_UNIVERSAL]
+            } else {
+                mime_codes
+            },
+            extend: Vec::new(),
+        }
+    }
+
     /// Encodes a single plain-text clipboard item (`text/universal`, code 236) with `version = 0`.
     ///
     /// Texts up to [`MAX_SHORT_TEXT_BYTES`] are embedded inline in `extend`
@@ -642,5 +826,36 @@ mod tests {
         assert_eq!(seq, 4);
         assert_eq!(msg.version, 1);
         assert_eq!(msg.preferred_text().unwrap(), "hello");
+    }
+
+    #[test]
+    fn clip_channel_messages_round_trip_and_respect_size_cap() {
+        let req = ClipChannelMessage::PullRequest {
+            version: 17,
+            mime_codes: vec![MIME_IMAGE_PNG],
+        };
+        assert_eq!(ClipChannelMessage::decode(&req.encode()).unwrap(), req);
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let resp = ClipChannelMessage::PullResponse {
+            version: 17,
+            mime: "image/png".to_owned(),
+            data: png_bytes,
+        };
+        assert_eq!(ClipChannelMessage::decode(&resp.encode()).unwrap(), resp);
+
+        let err = ClipChannelMessage::Error {
+            version: 17,
+            message: "evicted".to_owned(),
+        };
+        assert_eq!(ClipChannelMessage::decode(&err.encode()).unwrap(), err);
+
+        let lazy = BroadcastMessage::lazy_pull(17, vec![MIME_IMAGE_PNG]);
+        assert!(lazy.needs_channel_pull);
+        let (base, extend) = lazy.encode();
+        let decoded = BroadcastMessage::decode(&base, &extend).unwrap();
+        assert_eq!(decoded.version, 17);
+        assert!(decoded.needs_channel_pull);
+        assert_eq!(decoded.mime_codes, vec![MIME_IMAGE_PNG]);
     }
 }
