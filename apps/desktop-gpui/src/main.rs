@@ -28,6 +28,7 @@ mod tray;
 mod trust;
 mod ui;
 mod update;
+mod wifi_join;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

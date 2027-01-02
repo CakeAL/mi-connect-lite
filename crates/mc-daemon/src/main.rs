@@ -310,6 +310,16 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "ap-probe" => {
+            let seconds = flag_seconds(args).unwrap_or(5);
+            let peer = flag_value(args, "--peer");
+            let self_did = flag_did(args)
+                .unwrap_or_else(|_| mc_proto::did::DidShort::parse("02F72D77").expect("valid did"));
+            if let Err(error) = mc_daemon::ap_probe::run_probe(self_did, seconds, peer.as_deref()) {
+                eprintln!("mcl: ap-probe failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         "discover" => {
             let seconds = match flag_seconds(args) {
                 Ok(seconds) => seconds,
@@ -416,6 +426,8 @@ fn print_help() {
     println!("    passport    dry-run the service-token exchange for a sid");
     println!("    token <sid> do the real exchange (needs --really)");
     println!("    did <id>    decode a lyra device id (--long / --short to disambiguate)");
+    println!("    ap-probe [--seconds N] [--peer <did|ip:port>]");
+    println!("                run sanitized LyraAccountApService discovery probe");
     println!("    plan        print the milestone roadmap");
     println!("    version     print the version");
     println!("    help        print this message");

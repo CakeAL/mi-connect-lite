@@ -15,6 +15,7 @@ use mc_proto::hello::{DeviceInfo, Hello};
 use mc_proto::pb::Field;
 use serde::Serialize;
 
+pub mod ap_probe;
 pub mod config;
 pub mod control;
 mod mesh_initiator;

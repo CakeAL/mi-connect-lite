@@ -4,6 +4,7 @@ pub mod camera;
 pub mod clipboard;
 pub mod drag_source;
 pub mod file_notification;
+pub mod hotspot;
 pub mod mirror;
 pub mod notification;
 pub mod notification_center;

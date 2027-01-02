@@ -29,6 +29,15 @@ pub const CHANNEL_PEER_FIELD: &str = "dc_id";
 /// The service segment shared by the macOS and Android ends.
 pub const FILE_TRANSFER_SERVICE: &str = "miLyraShareTransfer";
 
+/// Official service name for phone cellular hotspot collaboration (`NetCollab`).
+pub const LYRA_ACCOUNT_AP_SERVICE: &str = "com.xiaomi.bluetooth:LyraAccountApService";
+
+/// `DistData` registry hash for `LyraAccountApService` observed in `lyra_dist_data_srv.dll`.
+pub const LYRA_ACCOUNT_AP_DIST_HASH: &str = "50aa84a5425a7db9c28521fa90fbe8d1";
+
+/// `DistData` service id for `LyraAccountApService` observed in `lyra_dist_data_srv.dll`.
+pub const LYRA_ACCOUNT_AP_SERVICE_ID: u32 = 3;
+
 /// Largest payload a lyra channel reports it can carry, from
 /// `ClientChannelListener::OnChannelConfirm:68 channel_mtu:65280`.
 pub const CHANNEL_MTU: u32 = 65_280;
@@ -49,6 +58,8 @@ pub enum AppId {
     MiShareConnectivity,
     /// `pcmanager` — the Windows PC manager's file-transfer service id.
     PcManager,
+    /// `com.xiaomi.bluetooth` — hosts `LyraAccountApService` for phone hotspot sharing.
+    XiaomiBluetooth,
     /// An application id this build does not know.
     Other,
 }
@@ -61,6 +72,7 @@ impl AppId {
             Self::HyperConnect => "com.xiaomi.hyperConnect",
             Self::MiShareConnectivity => "com.miui.mishare.connectivity",
             Self::PcManager => "pcmanager",
+            Self::XiaomiBluetooth => "com.xiaomi.bluetooth",
             Self::Other => "",
         }
     }
@@ -75,6 +87,7 @@ impl AppId {
             "com.xiaomi.hyperConnect" => Self::HyperConnect,
             "com.miui.mishare.connectivity" => Self::MiShareConnectivity,
             "pcmanager" => Self::PcManager,
+            "com.xiaomi.bluetooth" => Self::XiaomiBluetooth,
             _ => Self::Other,
         }
     }
