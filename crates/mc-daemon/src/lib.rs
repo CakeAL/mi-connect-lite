@@ -319,6 +319,19 @@ impl HelloRole {
     }
 }
 
+/// Builds an initiator `Hello` greeting frame for out-of-band BLE/P2P probing.
+#[allow(dead_code)]
+pub(crate) fn build_initiator_hello(
+    did_hex: &str,
+    name: &str,
+    account_hash: &str,
+    device_type: u8,
+) -> Hello {
+    let did =
+        DidShort::parse(did_hex).unwrap_or_else(|_| DidShort::from_bytes([0x0F, 0x1E, 0x2D, 0x3C]));
+    HelloRole::Initiator.build_with_device_type(did, name, account_hash, u64::from(device_type))
+}
+
 /// Builds a computer TXT record from a captured template and local identity/port.
 pub fn computer_txt(
     path: &std::path::Path,

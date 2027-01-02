@@ -98,11 +98,10 @@ pub struct BleAdvertInfo {
     pub port: Option<u16>,
 }
 
-/// Decodes a version-2 24-byte `FC66` payload without requiring a valid LAN IPv4/port.
+/// Decodes a version-2 `FC66` payload (18-byte offline or 24-byte online) without requiring a valid LAN IPv4/port.
 #[must_use]
 pub fn parse_fc66_relaxed(data: &[u8]) -> Option<BleAdvertInfo> {
-    let data = data.get(..24)?;
-    if data[0] != 2 {
+    if data.len() < 18 || data[0] != 2 {
         return None;
     }
     let did = u32::from_be_bytes(data[3..7].try_into().ok()?);
@@ -112,10 +111,15 @@ pub fn parse_fc66_relaxed(data: &[u8]) -> Option<BleAdvertInfo> {
     let account = u16::from_be_bytes([data[7], data[8]]);
     let mut extra_bytes = [0_u8; 9];
     extra_bytes.copy_from_slice(&data[9..18]);
-    let raw_ip = Ipv4Addr::new(data[18], data[19], data[20], data[21]);
-    let ip = (!matches!(data[18], 0 | 127 | 224..=255)).then_some(raw_ip);
-    let raw_port = u16::from_be_bytes([data[22], data[23]]);
-    let port = (raw_port != 0).then_some(raw_port);
+    let (ip, port) = if data.len() >= 24 {
+        let raw_ip = Ipv4Addr::new(data[18], data[19], data[20], data[21]);
+        let ip = (!matches!(data[18], 0 | 127 | 224..=255)).then_some(raw_ip);
+        let raw_port = u16::from_be_bytes([data[22], data[23]]);
+        let port = (raw_port != 0).then_some(raw_port);
+        (ip, port)
+    } else {
+        (None, None)
+    };
     Some(BleAdvertInfo {
         version: data[0],
         flags: data[1],
@@ -126,6 +130,98 @@ pub fn parse_fc66_relaxed(data: &[u8]) -> Option<BleAdvertInfo> {
         ip,
         port,
     })
+}
+
+/// Encodes a [`BleAdvertInfo`] into its compact on-wire `FC66` length:
+/// 18 bytes when offline (omitting IPv4/port so legacy BLE PDUs fit in 31 B),
+/// or 24 bytes when both `ip` and `port` are present.
+#[must_use]
+pub fn encode_fc66_wire(info: &BleAdvertInfo) -> Option<Vec<u8>> {
+    let full = encode_fc66_relaxed(info)?;
+    if info.ip.is_some() && info.port.is_some() {
+        Some(full.to_vec())
+    } else {
+        Some(full[..18].to_vec())
+    }
+}
+
+/// Decoded Xiaomi `0x038F` Manufacturer Specific Data payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum XiaomiMfgAdvert {
+    /// Type `0x13` Lyra discovery record (offline or online with IPv4/port).
+    LyraDiscovery {
+        /// Four-byte flags/token matching `FC66[14..18]`.
+        flags_token: [u8; 4],
+        /// Optional LAN IPv4 address when online bit `0x80` of `flags_token[1]` is set.
+        ip: Option<Ipv4Addr>,
+        /// Optional LAN UDP/KCP port when online.
+        port: Option<u16>,
+        /// Short UTF-8 device name from TLV `0x20 | len`, if present.
+        device_name: String,
+        /// Remaining trailing bytes after the optional device name TLV.
+        trailer: Vec<u8>,
+    },
+    /// Type `0x1E 0x11` account-scoped offline beacon carrying `uid_hash` and `device_type`.
+    AccountBeacon {
+        /// Two-byte account hash in uppercase hex (`data[14..16]`).
+        uid_hash_hex: String,
+        /// Lyra device type (`data[17]`).
+        device_type: u8,
+        /// Raw manufacturer data bytes.
+        payload: Vec<u8>,
+    },
+    /// Any other Xiaomi `0x038F` IoT/ecosystem payload.
+    Unknown,
+}
+
+/// Parses Xiaomi `0x038F` Manufacturer Specific Data (excluding the 2-byte company ID).
+#[must_use]
+pub fn parse_xiaomi_mfg(data: &[u8]) -> XiaomiMfgAdvert {
+    if data.len() >= 7 && data[1] == 0x13 && usize::from(data[0]) + 2 <= data.len() {
+        let flags_token = [data[2], data[3], data[4], data[5]];
+        let has_endpoint = (data[3] & 0x80) != 0 && data.len() >= 13;
+        let (ip, port, cursor) = if has_endpoint {
+            let raw_ip = Ipv4Addr::new(data[6], data[7], data[8], data[9]);
+            let ip = (!matches!(data[6], 0 | 127 | 224..=255)).then_some(raw_ip);
+            let raw_port = u16::from_be_bytes([data[10], data[11]]);
+            let port = (raw_port != 0).then_some(raw_port);
+            (ip, port, 12)
+        } else {
+            (None, None, 6)
+        };
+        let (device_name, trailer) = if cursor < data.len() && (data[cursor] & 0xF0) == 0x20 {
+            let name_len = usize::from(data[cursor] & 0x0F);
+            let name_start = cursor + 1;
+            let name_end = name_start + name_len;
+            if name_end <= data.len() {
+                (
+                    String::from_utf8_lossy(&data[name_start..name_end]).into_owned(),
+                    data[name_end..].to_vec(),
+                )
+            } else {
+                (String::new(), data[cursor..].to_vec())
+            }
+        } else {
+            (String::new(), data[cursor..].to_vec())
+        };
+        return XiaomiMfgAdvert::LyraDiscovery {
+            flags_token,
+            ip,
+            port,
+            device_name,
+            trailer,
+        };
+    }
+    if data.len() >= 18 && data[0] == 0x1E && data[1] == 0x11 {
+        let uid_hash = u16::from_be_bytes([data[14], data[15]]);
+        return XiaomiMfgAdvert::AccountBeacon {
+            uid_hash_hex: format!("{uid_hash:04X}"),
+            device_type: data[17],
+            payload: data.to_vec(),
+        };
+    }
+    XiaomiMfgAdvert::Unknown
 }
 
 /// Encodes a [`BleAdvertInfo`] into a 24-byte `FC66` payload (`0.0.0.0:0` allowed).
@@ -306,6 +402,85 @@ mod tests {
         let raw_online = encode_fc66_relaxed(&online).expect("encode online");
         assert_eq!(parse_fc66_relaxed(&raw_online), Some(online));
         assert!(parse_fc66(&raw_online).is_some());
+    }
+
+    #[test]
+    fn wire_fc66_uses_18_bytes_offline_and_24_bytes_online() {
+        let offline = BleAdvertInfo {
+            version: 2,
+            flags: 0x09,
+            device_type: 1,
+            did: "11223344".to_owned(),
+            uid_hash_hex: "ABCD".to_owned(),
+            extra_bytes: [4, 5, 6, 7, 3, 0xA1, 0x20, 0x54, 0xBD],
+            ip: None,
+            port: None,
+        };
+        let wire_offline = encode_fc66_wire(&offline).expect("encode offline wire");
+        assert_eq!(wire_offline.len(), 18);
+        assert_eq!(parse_fc66_relaxed(&wire_offline), Some(offline.clone()));
+        assert!(parse_fc66_relaxed(&wire_offline[..17]).is_none());
+
+        let online = BleAdvertInfo {
+            ip: Some(Ipv4Addr::new(192, 0, 2, 10)),
+            port: Some(45_678),
+            ..offline
+        };
+        let wire_online = encode_fc66_wire(&online).expect("encode online wire");
+        assert_eq!(wire_online.len(), 24);
+        assert_eq!(parse_fc66_relaxed(&wire_online), Some(online));
+    }
+
+    #[test]
+    fn parses_xiaomi_mfg_lyra_discovery_account_beacon_and_unknown() {
+        // Offline 0x13: body_len=0x11, type=0x13, token=[A1,20,54,BD], name="TestPhone" (len 9 -> 0x29), trailer=[BC,21,01,36]
+        let mut offline_13 = vec![0x11, 0x13, 0xA1, 0x20, 0x54, 0xBD, 0x29];
+        offline_13.extend_from_slice(b"TestPhone");
+        offline_13.extend_from_slice(&[0xBC, 0x21, 0x01, 0x36]);
+        assert_eq!(
+            parse_xiaomi_mfg(&offline_13),
+            XiaomiMfgAdvert::LyraDiscovery {
+                flags_token: [0xA1, 0x20, 0x54, 0xBD],
+                ip: None,
+                port: None,
+                device_name: "TestPhone".to_owned(),
+                trailer: vec![0xBC, 0x21, 0x01, 0x36],
+            }
+        );
+
+        // Online 0x13: token[1] has 0x80 bit -> IPv4 192.0.2.10, port 45678 (0xB26E)
+        let mut online_13 = vec![
+            0x17, 0x13, 0xA1, 0x81, 0x54, 0xBD, 192, 0, 2, 10, 0xB2, 0x6E, 0x29,
+        ];
+        online_13.extend_from_slice(b"TestPhone");
+        online_13.extend_from_slice(&[0xBC, 0x21, 0x01, 0x36]);
+        assert_eq!(
+            parse_xiaomi_mfg(&online_13),
+            XiaomiMfgAdvert::LyraDiscovery {
+                flags_token: [0xA1, 0x81, 0x54, 0xBD],
+                ip: Some(Ipv4Addr::new(192, 0, 2, 10)),
+                port: Some(45_678),
+                device_name: "TestPhone".to_owned(),
+                trailer: vec![0xBC, 0x21, 0x01, 0x36],
+            }
+        );
+
+        // Type 0x1E 0x11 AccountBeacon (20 bytes): uid_hash at 14..16 = ABCD, device_type at 17 = 1
+        let beacon = vec![
+            0x1E, 0x11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0xAB, 0xCD, 0x57, 0x01, 0x03, 0x02,
+        ];
+        assert_eq!(
+            parse_xiaomi_mfg(&beacon),
+            XiaomiMfgAdvert::AccountBeacon {
+                uid_hash_hex: "ABCD".to_owned(),
+                device_type: 1,
+                payload: beacon.clone(),
+            }
+        );
+
+        // Unrelated Xiaomi IoT packet
+        let iot = vec![0x0A, 0x10, 0x1C, 0x00, 0x00, 0x03, 0x82, 0x40];
+        assert_eq!(parse_xiaomi_mfg(&iot), XiaomiMfgAdvert::Unknown);
     }
 
     #[test]

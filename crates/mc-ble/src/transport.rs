@@ -2,9 +2,10 @@
 //!
 //! UUIDs and framing are verified from `XiaomiPCManager 6.0.2.47` (`micont_rtm.dll`):
 //! - Advertising service data: `0000fc66-0000-1000-8000-00805f9b34fb` (`0xFC66`)
-//! - GATT control service: `0000fcc0-36a2-11ea-8467-484d7e99a198` (short `0xFCC0`)
-//! - Read/Notify characteristic: `00000001-09da-4bed-9652-f507366fcfc5`
-//! - Write characteristic: `00000002-09da-4bed-9652-f507366fcfc5`
+//! - GATT control service: `0000fcc0-0000-1000-8000-00805f9b34fb` (live `HyperOS` short `0xFCC0`;
+//!   `0000fcc0-36a2-11ea-8467-484d7e99a198` also retained for reference)
+//! - `00000001-09da-4bed-9652-f507366fcfc5`: Server Read / **Client Write** (`Write | WriteWithoutResponse`, `Plain`)
+//! - `00000002-09da-4bed-9652-f507366fcfc5`: Server Write (Notify) / **Client Subscribe** (`Notify` + CCCD `0x2902`, `Plain`)
 //! - Packet framing (`lyra::netbus::bluetooth::BleDataFormatter`):
 //!   - `[0..2]`: magic `0x55AA` (big-endian)
 //!   - `[2..4]`: `(total_length << 4) | (header_length & 0x0F)` (big-endian, `header_length = 8`)
@@ -20,14 +21,18 @@ use serde::{Deserialize, Serialize};
 
 /// 128-bit UUID for Xiaomi Lyra passive `FC66` advertising service data.
 pub const FC66_SERVICE_UUID: &str = "0000fc66-0000-1000-8000-00805f9b34fb";
-/// Short-form 128-bit UUID for Xiaomi Lyra BLE GATT service (`0xFCC0`).
+/// Short-form 128-bit UUID for Xiaomi Lyra BLE GATT service (`0xFCC0`), exposed by live `HyperOS` phones.
 pub const LYRA_GATT_SERVICE_UUID_SHORT: &str = "0000fcc0-0000-1000-8000-00805f9b34fb";
 /// Full Xiaomi Lyra BLE GATT control service UUID.
 pub const LYRA_GATT_SERVICE_UUID: &str = "0000fcc0-36a2-11ea-8467-484d7e99a198";
-/// Xiaomi Lyra BLE GATT Read / Notify characteristic UUID.
+/// Xiaomi Lyra BLE GATT characteristic (`0001`): Server Read / **Client Write** (`Write | WriteWithoutResponse`, `Plain`).
 pub const LYRA_GATT_CHAR_READ_UUID: &str = "00000001-09da-4bed-9652-f507366fcfc5";
-/// Xiaomi Lyra BLE GATT Write characteristic UUID.
+/// Xiaomi Lyra BLE GATT characteristic (`0002`): Server Write (Notify) / **Client Subscribe** (`Notify` + CCCD `0x2902`, `Plain`).
 pub const LYRA_GATT_CHAR_WRITE_UUID: &str = "00000002-09da-4bed-9652-f507366fcfc5";
+/// Explicit role alias for [`LYRA_GATT_CHAR_READ_UUID`]: clients write frames to this characteristic.
+pub const LYRA_GATT_CHAR_CLIENT_WRITE_UUID: &str = LYRA_GATT_CHAR_READ_UUID;
+/// Explicit role alias for [`LYRA_GATT_CHAR_WRITE_UUID`]: servers notify frames on this characteristic.
+pub const LYRA_GATT_CHAR_SERVER_NOTIFY_UUID: &str = LYRA_GATT_CHAR_WRITE_UUID;
 
 /// Canonical bundle of official BLE GATT UUIDs exported over FFI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

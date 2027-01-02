@@ -38,10 +38,13 @@ pub enum BleProbeMode {
     Server,
     /// Connect outbound to `--ble-addr` as a `0xFCC0` GATT client.
     Connect,
+    /// Scan for the first same-account device matching local `uid_hash` and connect to its `0xFCC0` GATT server.
+    AutoConnect,
 }
 
 /// Parsed CLI options for `mcl ble-probe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BleProbeOptions {
     /// Probe duration in seconds.
     pub seconds: u64,
@@ -49,8 +52,12 @@ pub struct BleProbeOptions {
     pub mode: BleProbeMode,
     /// Target 48-bit peer Bluetooth address (required for `--mode connect`).
     pub ble_addr: Option<u64>,
-    /// Whether `--mode connect` sends a `LinkUpgradeFrame::ServerQuery` probe packet.
+    /// Whether client mode sends a `LinkUpgradeFrame::ServerQuery` probe packet.
     pub send_query: bool,
+    /// Whether client mode sends an initiator `Hello` greeting frame over `0x55AA`.
+    pub send_hello: bool,
+    /// Disables trailing IEEE 802.3 CRC-32 on outbound `0x55AA` packets for protocol probing.
+    pub no_crc: bool,
     /// Forces `0xFC66` advertised IPv4/port to `0.0.0.0:0` to simulate no-Wi-Fi discovery.
     pub offline: bool,
     /// Explicit short DID override (8 uppercase hex chars).
@@ -70,6 +77,8 @@ impl Default for BleProbeOptions {
             mode: BleProbeMode::Both,
             ble_addr: None,
             send_query: false,
+            send_hello: false,
+            no_crc: false,
             offline: false,
             did_override: None,
             uid_hash_override: None,
@@ -80,6 +89,7 @@ impl Default for BleProbeOptions {
 }
 
 /// Parses arguments passed after `mcl ble-probe`.
+#[allow(clippy::too_many_lines)]
 pub fn parse_ble_probe_args(args: &[String]) -> Result<BleProbeOptions, String> {
     let mut opts = BleProbeOptions::default();
     let mut idx = 0;
@@ -97,17 +107,18 @@ pub fn parse_ble_probe_args(args: &[String]) -> Result<BleProbeOptions, String> 
                 idx += 2;
             }
             "--mode" => {
-                let raw = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "--mode requires both|scan|server|connect".to_owned())?;
+                let raw = args.get(idx + 1).ok_or_else(|| {
+                    "--mode requires both|scan|server|connect|auto-connect".to_owned()
+                })?;
                 opts.mode = match raw.to_ascii_lowercase().as_str() {
                     "both" => BleProbeMode::Both,
                     "scan" => BleProbeMode::Scan,
                     "server" => BleProbeMode::Server,
                     "connect" => BleProbeMode::Connect,
+                    "auto-connect" => BleProbeMode::AutoConnect,
                     other => {
                         return Err(format!(
-                            "invalid --mode `{other}` (expected both|scan|server|connect)"
+                            "invalid --mode `{other}` (expected both|scan|server|connect|auto-connect)"
                         ));
                     }
                 };
@@ -124,6 +135,14 @@ pub fn parse_ble_probe_args(args: &[String]) -> Result<BleProbeOptions, String> 
             }
             "--send-query" => {
                 opts.send_query = true;
+                idx += 1;
+            }
+            "--send-hello" => {
+                opts.send_hello = true;
+                idx += 1;
+            }
+            "--no-crc" => {
+                opts.no_crc = true;
                 idx += 1;
             }
             "--offline" => {
@@ -316,6 +335,16 @@ mod tests {
             .map(|s| (*s).to_owned())
             .collect();
         assert!(parse_ble_probe_args(&bad_mode).is_err());
+
+        let auto_args: Vec<String> = ["--mode", "auto-connect", "--send-hello", "--no-crc"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let auto_opts = parse_ble_probe_args(&auto_args).expect("parse auto-connect args");
+        assert_eq!(auto_opts.mode, BleProbeMode::AutoConnect);
+        assert!(auto_opts.send_hello);
+        assert!(auto_opts.no_crc);
+        assert!(auto_opts.ble_addr.is_none());
     }
 
     #[test]
